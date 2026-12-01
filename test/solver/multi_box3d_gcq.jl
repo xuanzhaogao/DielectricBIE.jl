@@ -218,9 +218,12 @@ groove_U() = (cube.([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]), [Inf, 
         m0 = multi_dielectric_box3d_gcq(boxes, epses; kwg...)
         g0 = groove(m0)
         @test !isempty(g0)
-        # the test rule across the groove: Gauss-Legendre with as many points as the edge rule has nodes
+        # the test rule across the groove: Gauss-Legendre with as many points as the edge rule has nodes (min(r, D):
+        # the degree D of the smooth factor exceeds r here, as the powers 1, 3, 5, ... differ by integers)
         rt = DB._rhs_test_rule(g0[1].ru)
         @test !DB.is_gcq(rt) && length(rt.x) == length(g0[1].ru.x) && rt.pw == 0
+        hg, Dg = DB._gcq_family_smooth(g0[1].ru)
+        @test !hg && Dg > length(g0[1].ru.x)
         @test DB._rhs_test_rule(g0[1].rv) === g0[1].rv
         # L 201 panels (19044 nodes), U 254 (14660); before, at max_depth 8, 1633 and 1020 and growing (4753 and 2580
         # at 10): the groove edge panels split across down to 0.5 / 2^max_depth
@@ -247,6 +250,48 @@ groove_U() = (cube.([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]), [Inf, 
     @test nodeset(mpb.interface) == nodeset(mp.interface)
     sd = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 2.0, 1.0; kw0..., center = (0.0, 1.8, 0.0), rhs = f0)
     @test (length(sd.panels), DB.num_points(sd)) == (198, 12384)
+end
+
+# Without the integer powers (edge_gcq_rule(...; integers = false)) the span of an edge rule does not hold the
+# constant: the RHS is then tested across the edge by Gauss-Legendre with min(r, D, 20) points (DB._rhs_test_rule); in
+# the span the edge panels at a charge would split across down to max_depth. A family with them (the default) keeps
+# the test in its own span.
+@testset "RHS refinement without the integer powers" begin
+    ri = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-6))
+    @test DB._rhs_test_rule(ri) === ri && first(DB._gcq_family_smooth(ri))
+    rn = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-6, integers = false))
+    hn, Dn = DB._gcq_family_smooth(rn)
+    rt = DB._rhs_test_rule(rn)
+    @test !hn && Dn == 38 && !DB.is_gcq(rt) && rt.pw == 0 && length(rt.x) == min(length(rn.x), Dn, 20)
+    rq = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-6, qmax = 8.0, integers = false))
+    @test DB._gcq_family_smooth(rq) == (false, floor(Int, 8.0 - rq.pw))       # s^(pw + n) up to qmax
+    # the regular tetrahedron's edge of study 109 at tol 1e-12: 28 nodes, D = 20 (no other power differs from the
+    # leading one by an integer), so 20-point Gauss-Legendre; a right-angle edge (D = 38, 27 nodes) is capped at 20
+    rtet = DB.gcq_tensor_rule(edge_gcq_rule(edge_density_powers(10.0, 1.0; angle = acos(1 / 3)); tol = 1e-12,
+                                            integers = false))
+    @test DB._gcq_family_smooth(rtet) == (false, 20) && length(DB._rhs_test_rule(rtet).x) == 20
+    rra = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-12, integers = false))
+    @test length(rra.x) > 20 && length(DB._rhs_test_rule(rra).x) == 20
+    gl = DB.gl_tensor_rule(5)
+    @test DB._rhs_test_rule(gl) === gl
+    # a rule without global interpolation data (as deserialized) keeps the test in its own span
+    rc = DB.TensorRule1D(rn.x, rn.w, rn.segs, rn.z0, rn.wz, copy(rn.P), rn.pw)
+    @test DB._gcq_family_smooth(rc) === nothing && DB._rhs_test_rule(rc) === rc
+
+    # a charge 0.12 above the face z = 1/2 of a dielectric cube
+    f(x, n) = -DB.laplace3d_grad((0.3, 0.2, 0.62), x, n)
+    geo(itf) = sort([(round.(p.anchor .+ p.o, digits = 13), p.eu, p.ev, p.Lu, p.Lv, p.kind) for p in itf.panels])
+    kw = (; nlev = 1, n_quad = 4, tol = 1e-6, rhs = f, rhs_atol = 1e-4)
+    m0 = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 1, n_quad = 4, tol = 1e-6)
+    mi = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; kw...)
+    mn = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; kw..., integers = false, max_depth = 8)
+    @test length(mn.panels) > length(m0.panels)                                  # it refined
+    # it stopped by itself: the same panels with the default max_depth (30), about as many as with the integer powers
+    @test geo(single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; kw..., integers = false)) == geo(mn)
+    @test length(mn.panels) <= 2 * length(mi.panels)
+    # the multi-box mesh passes integers on to its rules
+    mm = multi_dielectric_box3d_gcq([cube((0.0, 0.0, 0.0))], [10.0]; kw..., integers = false, max_depth = 8)
+    @test geo(mm.interface) == geo(mn) && DB.num_points(mm) == DB.num_points(mn)
 end
 
 @testset "multi_dielectric_box3d_gcq: RHS refinement at conductor grooves, solve" begin

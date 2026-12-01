@@ -234,16 +234,24 @@ Base.show(io::IO, r::EdgeGCQRule) =
     print(io, "EdgeGCQRule with $(length(r.x)) nodes (tol $(r.tol), weight x^$(round(r.pw, digits = 4)))")
 
 """
-    edge_gcq_rule(dpows; tol=1e-10, nsmooth=20, qmax=nothing, ninterp=14)
-    edge_gcq_rule(eps_in, eps_out; angle=π/2, tol=1e-10, nsmooth=20, qmax=nothing, ninterp=14)
+    edge_gcq_rule(dpows; tol=1e-10, nsmooth=20, qmax=nothing, ninterp=14, integers=true)
+    edge_gcq_rule(eps_in, eps_out; angle=π/2, tol=1e-10, nsmooth=20, qmax=nothing, ninterp=14, integers=true)
 
 Weighted GCQ rule for the density powers `dpows` (several contrasts may be
 combined with `vcat`). The family is {s^{p_k + n}} ∪ {s^n}, n = 0..nsmooth; with
 `qmax` given it is instead every such exponent up to `qmax` (n as large as
 needed), so `dpows` (the powers up to some gmax) choose the classes and `qmax`
-alone sets the size. Steps: fine grid for the weighted family, SVD of the
-weighted sample matrix (rank at `tol`), column-pivoted QR for the nodes,
-transposed Vandermonde solve for the weights.
+alone sets the size. `integers = false` leaves out the chain {s^n}: the density at an edge holds the powers p_k + 2j
+only (the total potential has no integer-power part with a normal-derivative jump), and the kernel's smooth factor
+makes them p_k + n, so unless some p_k is an integer the chain serves smooth data alone. The RHS refinement then
+tests the RHS by Gauss-Legendre interpolation across the rule (`_rhs_test_rule`), not in its span. It saves a node or
+two but is not more accurate per unknown, so it is not the default. Study 109 of dielectric_edge_singularity: a
+regular tetrahedron (ε = 10, no integer power, a charge 0.02 from an edge, tol 1e-12), 28 nodes against 29, the
+same potentials near the charge and ~3× larger far-field errors (4e-12 against 1e-12) on the same meshes; a cube
+(ε = 10, a charge inside, nlev ≤ 3), the Gauss-law charge 1.5-2× less accurate at tol 1e-6 and 1e-10 with ~5% fewer
+unknowns, 10-100× at tol 1e-3. Such a rule integrates smooth functions alone (no density factor) only approximately:
+Σ w - 1 ≈ 1e-7 at tol 1e-12, ~1e-5 at tol 1e-6. Steps: fine grid for the weighted family, SVD of the weighted sample
+matrix (rank at `tol`), column-pivoted QR for the nodes, transposed Vandermonde solve for the weights.
 
 Fine grid (`grid`):
 - `:graded` (default): dyadic segments [2^-k, 2^-k+1], k = 1..K, with 14-point
@@ -297,7 +305,7 @@ function edge_gcq_rule(dpows::AbstractVector; tol::Real = 1e-10, nsmooth::Int = 
                        qmax::Union{Nothing, Real} = nothing, grid::Symbol = :graded, floor::Real = 0.0,
                        ninterp::Int = 14, grid_tol::Union{Nothing, Real} = nothing,
                        density_tol::Union{Nothing, Real} = nothing, rank_max::Union{Nothing, Int} = nothing,
-                       lebesgue_max::Real = 100.0, negative_weight_max::Real = 1e-4)
+                       lebesgue_max::Real = 100.0, negative_weight_max::Real = 1e-4, integers::Bool = true)
     ninterp >= 2 || throw(ArgumentError("ninterp must be at least 2, got $ninterp"))
     grid_tol === nothing || grid_tol > 0 || throw(ArgumentError("grid_tol must be positive, got $grid_tol"))
     density_tol === nothing || density_tol > 0 || throw(ArgumentError("density_tol must be positive, got $density_tol"))
@@ -310,7 +318,7 @@ function edge_gcq_rule(dpows::AbstractVector; tol::Real = 1e-10, nsmooth::Int = 
     p1 > -1 || throw(ArgumentError("density power $p1 is not integrable"))
     qmax === nothing || (nsmooth = ceil(Int, qmax - p1))
     q = sort(unique(round.(vcat([(p - p1) .+ (0:nsmooth) for p in dpows]...,
-                                collect((0:nsmooth) .- p1)); digits = 12)))
+                                integers ? collect((0:nsmooth) .- p1) : Float64[]); digits = 12)))
     q = q[q .>= -1e-12]
     qmax === nothing || (q = q[q .+ p1 .<= qmax + 1e-12])
     fs = s -> [s^qi for qi in q]
@@ -650,10 +658,11 @@ build), "model_error_node_range" / "_positive" / "_terminal" (the retained globa
 gcq_certificate(r) = gcq_global_interp(r).cert
 
 """
-    universal_gcq_rule(pmin; qmax = 20.0, h = 0.01, tol = 1e-10, floor = 1e-10, ninterp = 14)
+    universal_gcq_rule(pmin; qmax = 20.0, h = 0.01, tol = 1e-10, floor = 1e-10, ninterp = 14, integers = true)
 
 Universal weighted GCQ rule: one rule for every density power in [pmin, qmax], for edges whose powers vary
-along the curve (sector angles changing) or are not known. The family is {s^q : q ∈ pmin:h:qmax} ∪ {s^n},
+along the curve (sector angles changing) or are not known. The family is {s^q : q ∈ pmin:h:qmax} ∪ {s^n}
+(without {s^n} for `integers = false`, as in `edge_gcq_rule`),
 refined to the step h/10 on [pmin, pmin + 10h] (the step h alone leaves ~1e-11 at exponents just above pmin),
 built by `edge_gcq_rule` with the weight s^pmin. A continuous band of exponents also spans s^q log^k s, the
 terms a varying power generates. Left free, the nodes reach much closer to s = 0 than a dedicated rule's (~1e-17 of
@@ -662,11 +671,11 @@ pmin ≳ -0.5 the default 1e-10 costs nothing (tol 1e-12: exponents in [pmin, 10
 as pmin → -1 a floor costs accuracy.
 """
 function universal_gcq_rule(pmin::Real; qmax::Real = 20.0, h::Real = 0.01, tol::Real = 1e-10, floor::Real = 1e-10,
-                            ninterp::Int = 14)
+                            ninterp::Int = 14, integers::Bool = true)
     pmin > -1 || throw(ArgumentError("density power $pmin is not integrable"))
     0 < h < 1 || throw(ArgumentError("the step h must be in (0, 1)"))
     dpows = pmin .+ unique(vcat(collect(0:h:1-h/2), collect(0:h/10:10h)))
-    return edge_gcq_rule(dpows; tol, qmax, floor, ninterp)
+    return edge_gcq_rule(dpows; tol, qmax, floor, ninterp, integers)
 end
 
 "Largest relative error of the rule over its own family (∫₀¹ x^p = 1/(p+1))."
