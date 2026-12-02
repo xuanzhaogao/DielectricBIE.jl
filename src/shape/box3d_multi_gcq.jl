@@ -81,13 +81,13 @@ end
 """
     multi_dielectric_box3d_gcq(boxes, epses, eps_out = 1.0; nlev = 2, n_quad = 8, tol = 1e-10,
                                qmax = nothing, gmax = 20.0, rhs = nothing, rhs_batch = nothing,
-                               rhs_atol = 1e-10, max_depth = 30) -> MultiBoxGCQ
+                               rhs_atol = 1e-10, max_depth = 30, integers = true) -> MultiBoxGCQ
 
 Boxes `boxes = [(center = (x, y, z), Lx, Ly, Lz), ...]` (as for `multi_dielectric_box3d`) with
 permittivities `epses` (`Inf` = perfect conductor) in a medium `eps_out`, meshed with
 `TensorPanel`s. Boxes may share faces (meshed once, as ε_A | ε_B interfaces), edges or vertices,
 but not overlap. Every edge gets the weighted GCQ rule of its own junction
-(`edge_gcq_rule(junction_powers(...) .- 1; tol, qmax)`, powers up to `gmax`); equal junctions
+(`edge_gcq_rule(junction_powers(...) .- 1; tol, qmax, integers)`, powers up to `gmax`); equal junctions
 share one rule. `nlev`, `n_quad`, `rhs`, `rhs_atol` and `max_depth` are as in
 `single_dielectric_box3d_gcq`; quadrants are refined toward true vertices only. `nlev` may also be a function
 `(vertex, a1, a2) -> levels` of a true vertex (a 3-tuple) and the sides of one of its quadrants, called once per
@@ -115,7 +115,7 @@ function multi_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVector
                                     rhs = nothing, rhs_batch = nothing, rhs_atol::Real = 1e-10, max_depth::Int = 30,
                                     targets = nothing, target_tol::Real = 1e-10, target_eta::Real = 2.0,
                                     target_far::Symbol = :direction, target_depth::Int = 20, target_min_size::Real = 0.0,
-                                    target_skin::Real = 0.0)
+                                    target_skin::Real = 0.0, integers::Bool = true)
     length(boxes) == length(epses) || throw(ArgumentError("boxes and epses must have equal length"))
     isempty(boxes) && throw(ArgumentError("no boxes"))
     isinf(eps_out) && throw(ArgumentError("eps_out must be finite"))
@@ -208,7 +208,7 @@ function multi_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVector
             sec = [(round(angs[j], digits = 12), es[j]) for j in 1:n]
             key = minimum(vcat([circshift(sec, j) for j in 0:n-1], [circshift(reverse(sec), j) for j in 0:n-1]))
             get!(rules, key) do
-                gcq_tensor_rule(edge_gcq_rule(_junction_density_powers(angs, es; gmax); tol, qmax))
+                gcq_tensor_rule(edge_gcq_rule(_junction_density_powers(angs, es; gmax); tol, qmax, integers))
             end
         end
     end

@@ -91,6 +91,24 @@ using Test
     @test length(ra2.x) == length(ra.x) && edge_gcq_family_error(ra2) < 1e-11
 end
 
+@testset "edge GCQ rule without the integer powers" begin
+    # the edge of a regular tetrahedron (opening arccos(1/3), an irrational multiple of π): no density power is an
+    # integer; integers = false drops exactly the chain s^n, n = 0..nsmooth (study 109 of dielectric_edge_singularity)
+    p = edge_density_powers(10.0, 1.0; angle = acos(1 / 3), gmax = 8.0)
+    @test minimum(abs.(p .- round.(p))) > 1e-2
+    ri = edge_gcq_rule(p; tol = 1e-10); rn = edge_gcq_rule(p; tol = 1e-10, integers = false)
+    pi9, pn9 = round.(ri.pows, digits = 9), round.(rn.pows, digits = 9)
+    @test issubset(pn9, pi9) && sort(setdiff(pi9, pn9)) == collect(0.0:20.0)
+    @test length(rn.x) <= length(ri.x) && edge_gcq_family_error(rn) < 1e-9
+    # its span does not hold the constant (the RHS refinement tests the RHS by Gauss-Legendre, `_rhs_test_rule`)
+    one_err(r) = (xf = reduce(vcat, [(a + b) / 2 .+ (b - a) / 2 .* r.z0 for (a, b) in r.segs]); m = 0.05 .<= xf .<= 0.95;
+                  maximum(abs, ((r.P * ones(length(r.x))) .* xf .^ r.pw .- 1)[m]))
+    @test one_err(ri) < 1e-8 && one_err(rn) > 1e-7
+    # the default keeps them; without them the constant is integrated only approximately (not in the family)
+    @test edge_gcq_rule(p; tol = 1e-10, integers = true).x == ri.x
+    @test 1e-12 < abs(sum(rn.w) - 1) < 1e-3 && abs(sum(ri.w) - 1) < 1e-12
+end
+
 @testset "universal GCQ rule" begin
     pmin = -0.3
     ru = universal_gcq_rule(pmin; qmax = 12.0, tol = 1e-12)

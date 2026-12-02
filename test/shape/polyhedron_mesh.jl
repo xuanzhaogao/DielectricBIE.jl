@@ -27,6 +27,21 @@ const OCT_F = reduce(hcat, [(i == 1 ? 1 : -1) * (j == 3 ? 1 : -1) * (k == 5 ? 1 
     @test_throws ArgumentError orient_outward(V, F[:, 1:7])            # not closed
 end
 
+@testset "polyhedron mesh without the integer powers" begin
+    # the octahedron's edges (arccos(-1/3), an irrational multiple of π) have no integer density power: the rule without
+    # the chain s^n has the same panels and fewer (or as many) nodes
+    F, _ = orient_outward(OCT_V, OCT_F)
+    patches, quads = polyhedron_patches(OCT_V, F; eps_in = 2.0)
+    g = CurvedGeometry(patches)
+    kw = (; nlev = 1, n_quad = 5, tol = 1e-8, corner = :gcq)
+    ii, ri, _ = polyhedron_mesh(g, quads; kw...)
+    iN, rN, _ = polyhedron_mesh(g, quads; kw..., integers = false)
+    rr, rn = only(values(ri)), only(values(rN))
+    @test length(iN.panels) == length(ii.panels) && length(rn.x) <= length(rr.x) && DB.num_points(iN) <= DB.num_points(ii)
+    @test !(0.0 in round.(DB.gcq_global_interp(rn).q .+ rn.pw, digits = 9))   # s^0 is not in its family
+    @test 0.0 in round.(DB.gcq_global_interp(rr).q .+ rr.pw, digits = 9)
+end
+
 @testset "polyhedron mesh and planar near quadrature" begin
     F, _ = orient_outward(OCT_V, OCT_F)
     patches, quads = polyhedron_patches(OCT_V, F; eps_in = 2.0)

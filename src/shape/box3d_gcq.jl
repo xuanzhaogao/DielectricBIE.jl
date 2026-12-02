@@ -11,9 +11,10 @@
 #
 # With `rhs` given, panels are then split until their tensor rule interpolates
 # rhs(point, normal) to `rhs_atol` (absolute, on a 10 × 10 grid of interior test
-# points, as in `single_dielectric_box3d_rhs_adaptive`; across an edge whose rule
-# has a positive density power, e.g. between two perfect conductors, by
-# Gauss-Legendre interpolation instead, see `_rhs_test_rule`): GL panels split
+# points, as in `single_dielectric_box3d_rhs_adaptive`; across an edge whose rule's
+# family does not hold the constant, i.e. a positive density power, e.g. between two
+# perfect conductors, or a family without the integer powers, by Gauss-Legendre
+# interpolation instead, see `_rhs_test_rule`): GL panels split
 # 2×2; an edge panel splits along the edge (two edge panels) and/or across it (an edge
 # panel next to the edge and a GL panel beyond it), in the direction that is
 # unresolved; a corner panel splits like one more vertex level.
@@ -30,14 +31,14 @@
     single_dielectric_box3d_gcq(Lx, Ly, Lz, eps_in, eps_out; nlev=2, n_quad=8,
                                 corner=:gcq, tol=1e-10, rule=nothing, corner_rule=nothing,
                                 edge_rule=nothing, center=(0,0,0),
-                                rhs=nothing, rhs_atol=1e-10, max_depth=30)
+                                rhs=nothing, rhs_atol=1e-10, max_depth=30, integers=true)
 
 Box [-Lx/2, Lx/2] × [-Ly/2, Ly/2] × [-Lz/2, Lz/2] with permittivity `eps_in`
 in a medium `eps_out`, discretized with `TensorPanel`s (see the file header).
 `n_quad` is the Gauss-Legendre order: an Int, or a function `level -> order`
 for the panels created at refinement level 1..nlev (the corner panel has level
 nlev). `rule` may pass a prebuilt `EdgeGCQRule`; by default one is built for
-the right-angle edge with `edge_gcq_rule(eps_in, eps_out; tol)`. A GCQ × GCQ
+the right-angle edge with `edge_gcq_rule(eps_in, eps_out; tol, integers)`. A GCQ × GCQ
 corner panel uses `corner_rule` if given, else `rule`. `edge_rule(m, axis)`, if
 given, returns the `EdgeGCQRule` for the edge with midpoint `m` along coordinate
 `axis` (or `nothing` for the default); the box is centred at `center`. `rhs(p, n)`
@@ -49,9 +50,9 @@ function single_dielectric_box3d_gcq(Lx::T, Ly::T, Lz::T, eps_in::T, eps_out::T;
                                      tol::Real = 1e-10, rule = nothing, corner_rule = nothing,
                                      edge_rule = nothing, center = (zero(T), zero(T), zero(T)),
                                      rhs = nothing, rhs_atol::Real = 1e-10,
-                                     max_depth::Int = 30) where T
+                                     max_depth::Int = 30, integers::Bool = true) where T
     corner in (:gcq, :gl) || throw(ArgumentError("corner must be :gcq or :gl"))
-    er = rule === nothing ? edge_gcq_rule(eps_in, eps_out; tol) : rule
+    er = rule === nothing ? edge_gcq_rule(eps_in, eps_out; tol, integers) : rule
     gq = gcq_tensor_rule(er)
     glcache = Dict{Int, TensorRule1D}()
     glk(k) = (n = n_quad isa Integer ? n_quad : n_quad(k); get!(() -> gl_tensor_rule(n), glcache, n))
@@ -105,15 +106,48 @@ end
 
 const _GCQ_TEST_PTS = collect(((1:10) .- 0.5) ./ 10)
 
-# The rule that tests the RHS in one direction of a panel: the panel's own rule, except a GCQ rule with a positive
-# density power pw. Its span s^pw × smooth vanishes at the edge, as the density does at the bottom of a wedge
-# narrower than π between perfect conductors (pw = 1 in a π/2 groove: two conductors touching along an edge, or a
-# re-entrant conductor edge), but the RHS does not: it would leave an error of a fixed fraction of |rhs| at the
-# edge on panels of any size, and the panel would split across the edge down to max_depth. In such a direction
-# the smooth variation of the RHS is tested instead, by Gauss-Legendre interpolation on the same interval with as
-# many points as the rule has nodes (the rule holds s^pw times a polynomial of about that degree). A rule with
-# pw ≤ 0 holds the polynomials themselves and tests the RHS in its own span, as before.
-_rhs_test_rule(r::TensorRule1D) = is_gcq(r) && r.pw > 0 ? gl_tensor_rule(length(r.x)) : r
+# The rule that tests the RHS in one direction of a panel: the panel's own rule, unless it is a GCQ rule whose family
+# does not hold the constant s^0. Such a span leaves an error of a fixed fraction of |rhs| at the edge on panels of any
+# size, and the panel would split across the edge down to max_depth:
+# - a positive power pw: s^pw × smooth vanishes at the edge, as the density does at the bottom of a wedge narrower
+#   than π between perfect conductors (pw = 1 in a π/2 groove: two conductors touching along an edge, or a
+#   re-entrant conductor edge);
+# - a family without the integer chain (`edge_gcq_rule(...; integers = false)`): the density at an edge holds no
+#   integer power unless some p_k is one, but the RHS does.
+# In such a direction the RHS, smooth up to the edge, is tested by Gauss-Legendre interpolation on the same interval
+# with Q points. With D the degree of the smooth factor of the rule's leading power in its family (the largest n with
+# s^(pw + n) in it: nsmooth = 20 for edge_gcq_rule's default family, more where other powers differ from pw by
+# integers, as at right-angle junctions; floor(qmax - pw) with qmax) and r the rule's number of nodes:
+# - pw > 0: Q = min(r, D), as validated in study 107;
+# - pw ≤ 0: Q = min(r, D, 20), 20 the default nsmooth and the order validated in study 109. The span of an r-node rule
+#   holds polynomials of a degree well below r - 1: at tol 1e-12 the 29-node rule with the integer powers interpolates
+#   the RHS about as 16-point Gauss-Legendre does.
+# A panel on which degree-(Q-1) polynomials resolve the RHS is one on which they resolve the smooth factors of the
+# density's powers (their analyticity is set by the same sources). Study 109 of dielectric_edge_singularity (a regular
+# tetrahedron, ε = 10 or 2, a charge 0.02 from an edge, tol 1e-12: r = 28, D = 20): on the meshes of this test the
+# family without the integer powers gives the potentials of the family with them to ~1e-12, and the meshes are those of
+# the test in the latter's span at rhs_atol 1e-2 ... 1e-8. A rule without global interpolation data (built outside
+# this session, `gcq_global_interp`): its own span, or for pw > 0 Gauss-Legendre with as many points as it has nodes.
+function _rhs_test_rule(r::TensorRule1D)
+    is_gcq(r) || return r
+    fam = _gcq_family_smooth(r)
+    fam === nothing && return r.pw > 0 ? gl_tensor_rule(length(r.x)) : r
+    holds_one, D = fam
+    holds_one && return r
+    return gl_tensor_rule(max(2, r.pw > 0 ? min(length(r.x), D) : min(length(r.x), D, 20)))
+end
+
+# For the GCQ rule r: whether its family holds s^0 (the regularized exponent q = -pw), and the largest n with
+# s^(pw + n) in it (the integer regularized exponents); nothing for a rule without global interpolation data.
+function _gcq_family_smooth(r::TensorRule1D)
+    g = try
+        gcq_global_interp(r)
+    catch e
+        e isa ArgumentError || rethrow()
+        return nothing
+    end
+    return any(q -> abs(q + g.pw) < 1e-9, g.q), round(Int, maximum(q for q in g.q if abs(q - round(q)) < 1e-9))
+end
 
 # max interpolation error of rhs on panel p: total, in u only, in v only
 function _gcq_rhs_errors(p::TensorPanel, rhs)

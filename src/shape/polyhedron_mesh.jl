@@ -105,9 +105,10 @@ end
 """
     polyhedron_mesh(g, quads; nlev = 4, n_quad = 10, n_corner = n_quad, tol = 1e-10, gmax = 20.0, edge = :gcq,
                     corner = :gl, ninterp = 14, grid_tol = :auto, density_tol = nothing,
-                    floor = 0.0)
+                    floor = 0.0, integers = true)
 
-Mesh the patches of `polyhedron_patches` (the file header). `edge = :gl` puts Gauss-Legendre on the edge panels
+Mesh the patches of `polyhedron_patches` (the file header). `integers = false` leaves the integer powers out of the
+GCQ rules' families (`edge_gcq_rule`). `edge = :gl` puts Gauss-Legendre on the edge panels
 too (an h-graded reference, with `nlev` levels toward the vertices only: use it with care). `corner = :gcq` gives
 the corner panels the GCQ rule in both directions (`n_corner` is then unused; needs `PlanarProductNearQuad`).
 `ninterp` is the GCQ rules' interpolation points per fine segment (`edge_gcq_rule`; the nodes are unchanged);
@@ -121,14 +122,15 @@ the density powers of every curve (rules are shared between curves of equal powe
 function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 10, n_corner::Int = n_quad,
                          tol::Real = 1e-10, gmax::Real = 20.0, edge::Symbol = :gcq, corner::Symbol = :gl,
                          ninterp::Int = 14, grid_tol::Union{Nothing, Real, Symbol} = :auto,
-                         density_tol::Union{Nothing, Real} = nothing, floor::Real = 0.0)
+                         density_tol::Union{Nothing, Real} = nothing, floor::Real = 0.0, integers::Bool = true)
     corner in (:gcq, :gl) || throw(ArgumentError("corner must be :gcq or :gl"))
     powers = [c.smooth ? Float64[] : _junction_density_powers(c.angles, c.eps; gmax) for c in g.curves]
     rgl = gl_tensor_rule(n_quad); rcorner = gl_tensor_rule(n_corner)
     cache = Dict{Vector{Float64}, TensorRule1D}()
     grid_tol === :auto && (grid_tol = density_tol === nothing ? Float64(tol) : nothing)
     grid_tol isa Symbol && throw(ArgumentError("grid_tol must be a positive number, nothing or :auto, got :$grid_tol"))
-    rule(i) = edge == :gl ? rgl : get!(() -> gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, ninterp, grid_tol, density_tol, floor)),
+    rule(i) = edge == :gl ? rgl : get!(() -> gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, ninterp, grid_tol, density_tol, floor,
+                                                                           integers)),
                                        cache, round.(powers[i], digits = 9))
     panels = CurvedPanel[]; ein = Float64[]; eout = Float64[]
     for (k, P) in enumerate(g.patches)
