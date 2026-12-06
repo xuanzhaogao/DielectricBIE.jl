@@ -61,6 +61,7 @@ using Test
     include("kernel/curved_geometry_ops.jl")
     include("kernel/duffy.jl")
     include("kernel/gcq_curved_near.jl")
+    include("kernel/product_near_geometry.jl")
 
     # shape functions
     if run_full

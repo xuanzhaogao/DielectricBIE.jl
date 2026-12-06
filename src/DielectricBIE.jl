@@ -125,6 +125,7 @@ include("core/panels.jl")
 include("utils/edge_gcq.jl")       # needed by the tensor panels (EdgeGCQRule)
 include("core/tensor_panels.jl")
 include("core/curved_panels.jl")
+include("core/bilinear_map.jl")    # BilinearQuad and the polyhedron panels' map as data
 include("core/gl_panels.jl")       # GL×GL panels: predicate, aspect ratio, splitting to GL_MAX_ASPECT
 include("utils/threads.jl")          # _tforeach: dynamic self-scheduling on the threads
 include("core/block_corrections.jl") # near corrections as per-panel dense blocks

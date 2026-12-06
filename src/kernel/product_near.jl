@@ -142,3 +142,61 @@ function _tensor_dir_split(r::TensorRule1D, kseg, c, a, b)
     m = (a + b) / 2
     return ((kseg, a, m), (kseg, m, b))
 end
+
+# ---- Panel geometry of the near traversal ----
+# A panel's point map in its anchor frame, read by the traversal through `_step`, `_jac` and `_admit`.
+
+# y(u, v) = o + u a + v b + u v c, (u, v) in [0, 1]^2; `diam` bounds the panel's diameter. A TensorPanel has c = 0 and
+# o = its local origin; a bilinear polyhedron panel has o = 0 (the anchor) and the c of its quadrilateral.
+struct _AffineGeom
+    o::NTuple{3, Float64}
+    a::NTuple{3, Float64}
+    b::NTuple{3, Float64}
+    c::NTuple{3, Float64}
+    diam::Float64
+end
+
+# any other CurvedPanel: its methods (point map, frame, admissibility by sampling) come with the curved rows, Task 5.1
+struct _CurvedGeom{P <: CurvedPanel}
+    P::P
+    diam::Float64
+end
+
+# y(u + du, v + dv) - y(u, v), formed from the differences so that a small step near the edge keeps its relative precision
+_step(g::_AffineGeom, u, v, du, dv) = du .* g.a .+ dv .* g.b .+ (u * dv + v * du + du * dv) .* g.c
+
+# |y_u × y_v| at (u, v)
+function _jac(g::_AffineGeom, u, v)
+    yu = g.a .+ v .* g.c
+    yv = g.b .+ u .* g.c
+    return hypot(yu[2] * yv[3] - yu[3] * yv[2], yu[3] * yv[1] - yu[1] * yv[3], yu[1] * yv[2] - yu[2] * yv[1])
+end
+
+# A far test for the box [u0, u1] × [v0, v1] of an affine panel (u, v absolute in the panel): true when the target x
+# (in the anchor frame, as y) lies farther than η box diameters from the box's bounding sphere. The sphere is centred
+# at the image of the box's midpoint with the radius of the farthest of the box's four corners; the image is a convex
+# combination of its corners, so the sphere contains the box. Task 1.3 may refine the signature and the test.
+function _admit(g::_AffineGeom, x::NTuple{3, Float64}, u0, u1, v0, v1, η)
+    um = (u0 + u1) / 2; vm = (v0 + v1) / 2
+    cen = g.o .+ um .* g.a .+ vm .* g.b .+ (um * vm) .* g.c
+    r = 0.0
+    for u in (u0, u1), v in (v0, v1)
+        y = g.o .+ u .* g.a .+ v .* g.b .+ (u * v) .* g.c
+        r = max(r, norm(y .- cen))
+    end
+    return norm(x .- cen) - r > η * 2r
+end
+
+_corner_diam(f) = maximum(norm(f(u1, v1) .- f(u2, v2)) for (u1, v1) in ((0, 0), (1, 0), (0, 1), (1, 1)),
+                                                          (u2, v2) in ((0, 0), (1, 0), (0, 1), (1, 1)))
+
+_near_geom(p::TensorPanel) = _AffineGeom(NTuple{3, Float64}(p.o), NTuple{3, Float64}(p.Lu .* p.eu), NTuple{3, Float64}(p.Lv .* p.ev),
+                                         (0.0, 0.0, 0.0), hypot(p.Lu, p.Lv))
+
+function _near_geom(P::CurvedPanel{<:_BilinearMap})
+    o, a, b, c = _affine_coeffs(P.lmap)
+    return _AffineGeom(o, a, b, c, _corner_diam(P.lmap))
+end
+
+# the diameter is that of the panel's four corners (a lower bound of the panel's, refined with the curved rows)
+_near_geom(P::CurvedPanel) = _CurvedGeom(P, _corner_diam(P.lmap))
