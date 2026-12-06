@@ -17,11 +17,11 @@
 #
 # One rule (the traversal's): a box is a leaf for the targets (1 + 2 η_leaf) circumradii from it, or `max_depth`
 # halvings deep; clusters of fine segments and intervals across segment ends by the weighted moment builder (the
-# kernel interpolated at 18 points, the basis's moments exact), parts of one segment by 16 Gauss points with the
-# segment's Lagrange basis; the single layer at a panel's own node by the Duffy rule on a rectangle in the node's own
-# fine cell plus the walk of the rest of the panel (exact for every density of the span). The alternatives this file
-# had (scaled-GCQ endpoint clusters, Duffy rectangles across cells, the peel split, the global-interpolant self rows)
-# are retired.
+# kernel interpolated at 18 points, the basis's moments exact), parts of one segment by max(16, nz) Gauss points with
+# the segment's Lagrange basis (nz its interpolation nodes); the single layer at a panel's own node by the Duffy rule
+# on a rectangle in the node's own fine cell plus the walk of the rest of the panel (exact for every density of the
+# span). The alternatives this file had (scaled-GCQ endpoint clusters, Duffy rectangles across cells, the peel split,
+# the global-interpolant self rows) are retired.
 #
 # On-surface targets that are not nodes (planar_slp_potential only; the corrections' targets are the nodes): the walk
 # resolves a target to ~eps |w| (near_walk.jl); on the surface w is the rounding of its foot, so the boxes around the
@@ -43,9 +43,10 @@ equal inputs in a canonical frame, or rotated pairs at least 1e-2 diameters apar
 timings.
 
 One rule, exact for every density of the panel's span: clusters and intervals across fine segments by the moment
-builder, parts of one segment by 16 Gauss points, the single layer at a panel's own node by the Duffy rule in the
-node's own fine cell and the walk elsewhere. The keywords `duffy`, `endpoint_rule`, `self` and `split` of the
-alternate quadratures are retired: passing one throws an `ArgumentError`.
+builder, parts of one segment by max(16, nz) Gauss points (nz its interpolation nodes), the single layer at a panel's
+own node by the Duffy rule in the node's own fine cell and the walk elsewhere. The keywords `duffy`, `endpoint_rule`,
+`self` and `split` of the alternate quadratures are retired: passing one throws an `ArgumentError`, as do η ≤ 0,
+η_leaf < 0 and max_depth < 0.
 """
 struct PlanarProductNearQuad <: NearQuadrature
     η::Float64
@@ -57,9 +58,9 @@ end
 
 const _PN_RETIRED = (:duffy, :endpoint_rule, :self, :split)
 const _PN_ONE_RULE = "the near rows have one rule: clusters and intervals across fine segments by the weighted moment " *
-    "builder (the kernel interpolated at 18 points, the basis's moments exact), parts of one segment by 16 Gauss " *
-    "points with the segment's Lagrange basis, and the single layer at a panel's own node by the Duffy rule on a " *
-    "rectangle in the node's own fine cell plus the walk of the rest of the panel"
+    "builder (the kernel interpolated at 18 points, the basis's moments exact), parts of one segment by max(16, nz) " *
+    "Gauss points with the segment's Lagrange basis (nz its interpolation nodes), and the single layer at a panel's " *
+    "own node by the Duffy rule on a rectangle in the node's own fine cell plus the walk of the rest of the panel"
 
 function PlanarProductNearQuad(; η::Real = 1.5, η_leaf::Real = 1.0, max_depth::Integer = 80, symmetry::Bool = true,
                                verbose::Bool = false, kw...)
@@ -68,6 +69,11 @@ function PlanarProductNearQuad(; η::Real = 1.5, η_leaf::Real = 1.0, max_depth:
                                                 "quadratures; " * _PN_ONE_RULE))
         throw(ArgumentError("PlanarProductNearQuad: unknown keyword `$k` (η, η_leaf, max_depth, symmetry, verbose)"))
     end
+    # (a box is a leaf (1 + 2 η_leaf) circumradii from its target, or max_depth halvings deep: below these bounds a box
+    # holding its target would be admitted)
+    η > 0 || throw(ArgumentError("PlanarProductNearQuad: η must be positive, got $η"))
+    η_leaf >= 0 || throw(ArgumentError("PlanarProductNearQuad: η_leaf must be ≥ 0, got $η_leaf"))
+    max_depth >= 0 || throw(ArgumentError("PlanarProductNearQuad: max_depth must be ≥ 0, got $max_depth"))
     return PlanarProductNearQuad(Float64(η), Float64(η_leaf), Int(max_depth), symmetry, verbose)
 end
 
@@ -98,24 +104,43 @@ end
 # The targets `ts` (interface nodes: owner panel and local index) of panel k's rows (geometries gs): P's own nodes at
 # their parameters (w = 0), in their owned cells for the single layer (_self_cell: an ArgumentError for a node in the
 # weighted edge segment of a GCQ rule, where no self row exists); any other node by _near_target; the normals
-# Nrm[:, ts] for Dᵀ
+# Nrm[:, ts] for Dᵀ. The nodes go by owner panel (a run of ts: a panel's nodes are consecutive) through _pn_place!, a
+# function barrier: the panels of a polyhedron mesh differ in their dmap closures, so a vector of them is abstract, and
+# placing each node through it dispatched dynamically (~700 ns and 12 allocations a target, against ~95 ns)
 function _pn_targets(ps, gs, k::Int, ts::Vector{Int}, owner::Vector{Int}, loc::Vector{Int}, Nrm::Matrix{Float64},
                      kernel::Symbol)
-    P = ps[k]; g = gs[k]; nt = length(ts)
+    nt = length(ts)
     ur = zeros(nt); vr = zeros(nt); W = zeros(3, nt); cell = fill((0, 0), nt)
-    for (r, t) in enumerate(ts)
-        Pt = ps[owner[t]]; nvt = length(Pt.rv.x); i = loc[t]
+    a = 1
+    while a <= nt
+        kt = owner[ts[a]]; b = a
+        while b < nt && owner[ts[b + 1]] == kt
+            b += 1
+        end
+        _pn_place!(ur, vr, W, cell, a:b, ps[k], gs[k], ps[kt], gs[kt], kt == k, kernel == :slp, ts, loc)
+        a = b + 1
+    end
+    return _NearTargets(ur, vr, W, kernel == :dt ? Nrm[:, ts] : nothing, cell, fill(_NO_EXCL, nt))
+end
+
+# the targets rr of _pn_targets, nodes of one panel Pt (geometry gt) placed on P (geometry g): own nodes (`own`, P === Pt)
+# at their parameters, in their cells for the single layer (`slp`); the others by _near_target
+function _pn_place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, cell::Vector{NTuple{2, Int}},
+                    rr::UnitRange{Int}, P, g::_AffineGeom, Pt, gt::_AffineGeom, own::Bool, slp::Bool, ts::Vector{Int},
+                    loc::Vector{Int})
+    nvt = length(Pt.rv.x); at = Pt.anchor .- P.anchor
+    @inbounds for r in rr
+        i = loc[ts[r]]
         ut, vt = Pt.ru.x[(i - 1) ÷ nvt + 1], Pt.rv.x[(i - 1) % nvt + 1]
-        if owner[t] == k
+        if own
             ur[r], vr[r] = ut, vt
-            kernel == :slp && (cell[r] = _self_cell(P, ut, vt))
+            slp && (cell[r] = _self_cell(P, ut, vt))
         else
-            at = Pt.anchor .- P.anchor
-            ur[r], vr[r], w = _near_target(P, g, Pt, gs[owner[t]], at, ut, vt, at .+ Pt.lpoints[i])
+            ur[r], vr[r], w = _near_target(P, g, Pt, gt, at, ut, vt, at .+ Pt.lpoints[i])
             W[1, r], W[2, r], W[3, r] = w
         end
     end
-    return _NearTargets(ur, vr, W, kernel == :dt ? Nrm[:, ts] : nothing, cell, fill(_NO_EXCL, nt))
+    return nothing
 end
 
 near_corrections(q::PlanarProductNearQuad, interface::DielectricInterface) = _pn_corrections(q, interface, :dt)
@@ -154,17 +179,31 @@ end
 
 # B[r, j] -= the node rule from node j of a panel (its `points` and `weights`) at the node ts[r] (positions X, normals
 # Nrm): the Dᵀ term of dt_node_rule_block (`dt`) or the single-layer term of _pn_slp_node_block, with their arithmetic,
-# the coincident node skipped; in place, without the block of node-rule values
+# the coincident node skipped; in place, without the block of node-rule values. The targets are gathered once and the
+# skip is an ifelse (B - 0.0 is B, bit for bit), so the inner loop has no branch: the same bits as the scalar loop with
+# `continue`, 2.6× (single layer) and 5.4× (Dᵀ) faster
 function _pn_sub_node_rule!(B::AbstractMatrix{Float64}, points::Vector{NTuple{3, Float64}}, weights::Vector{Float64},
                             ts::Vector{Int}, X::Matrix{Float64}, Nrm::Matrix{Float64}, dt::Bool)
-    @inbounds for j in eachindex(points)
-        y = points[j]; wj = weights[j]
-        for (r, i) in enumerate(ts)
-            d1, d2, d3 = X[1, i] - y[1], X[2, i] - y[2], X[3, i] - y[3]
-            r2 = d1^2 + d2^2 + d3^2
-            r2 == 0 && continue
-            B[r, j] -= dt ? wj * (Nrm[1, i] * d1 + Nrm[2, i] * d2 + Nrm[3, i] * d3) / (4π * r2 * sqrt(r2)) :
-                            wj / (4π * sqrt(r2))
+    m = length(ts)
+    x1 = X[1, ts]; x2 = X[2, ts]; x3 = X[3, ts]
+    if dt
+        n1 = Nrm[1, ts]; n2 = Nrm[2, ts]; n3 = Nrm[3, ts]
+        @inbounds for j in eachindex(points)
+            y = points[j]; wj = weights[j]
+            @simd for r in 1:m
+                d1, d2, d3 = x1[r] - y[1], x2[r] - y[2], x3[r] - y[3]
+                r2 = d1^2 + d2^2 + d3^2
+                B[r, j] -= ifelse(r2 == 0, 0.0, wj * (n1[r] * d1 + n2[r] * d2 + n3[r] * d3) / (4π * r2 * sqrt(r2)))
+            end
+        end
+    else
+        @inbounds for j in eachindex(points)
+            y = points[j]; wj = weights[j]
+            @simd for r in 1:m
+                d1, d2, d3 = x1[r] - y[1], x2[r] - y[2], x3[r] - y[3]
+                r2 = d1^2 + d2^2 + d3^2
+                B[r, j] -= ifelse(r2 == 0, 0.0, wj / (4π * sqrt(r2)))
+            end
         end
     end
     return B
@@ -190,9 +229,9 @@ end
 # and a copy into blocks).
 function _pn_corrections(q::PlanarProductNearQuad, interface::DielectricInterface, kernel::Symbol; blocks::Bool = false)
     kernel in (:dt, :slp) || throw(ArgumentError("kernel must be :dt or :slp"))
-    all(p -> p isa CurvedPanel, interface.panels) || throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only"))
-    ps = map(identity, interface.panels)       # of their concrete type when they share one (a polyhedron mesh's panels):
-    np = length(ps); n = num_points(interface) # the placement of millions of targets then dispatches statically
+    ps = interface.panels
+    all(p -> p isa CurvedPanel, ps) || throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only"))
+    np = length(ps); n = num_points(interface)
     offs = cumsum([0; [num_points(P) for P in ps]])
     owner = zeros(Int, n); loc = zeros(Int, n)
     for (k, P) in enumerate(ps), i in 1:num_points(P)
@@ -358,7 +397,8 @@ left out) or FMM3D (`far = :fmm`, off-surface targets only: it does not drop a c
 `q.η` × a panel's diameter of one of its nodes, that panel's node rule is replaced by its product integral (the near
 traversal, `chunk` targets at a time), the target placed on the panel by its projection's foot. An on-surface target
 is resolved by the boxes around its foot halved `q.max_depth` times (2^-80 of the panel by default, whose integrable
-1/r adds ~2^-80 of the potential); a target that coincides with a leaf's quadrature point is an error. The direct sum
+1/r adds ~2^-80 of the potential); a target that coincides with a leaf's quadrature point is an error. Every near row
+is computed: no reuse between arbitrary targets (`q.symmetry` does not apply here). The direct sum
 is the default: the near correction subtracts the node terms exactly, so the node sum must be exact too, and a target
 δ from a node has a term ~ w σ / δ that FMM3D evaluates only to ~1e-8 relative (a 1e-6 error at δ = 1e-8).
 """
@@ -367,8 +407,8 @@ function planar_slp_potential(interface::DielectricInterface, σ::AbstractVector
                               fmm_tol::Real = 1e-13, chunk::Int = 64)
     chunk >= 1 || throw(ArgumentError("planar_slp_potential: chunk must be positive, got $chunk"))
     size(T, 1) == 3 || throw(DimensionMismatch("planar_slp_potential: the targets must be 3 × m, got $(size(T))"))
-    all(p -> p isa CurvedPanel, interface.panels) || throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only"))
-    ps = map(identity, interface.panels)
+    ps = interface.panels
+    all(p -> p isa CurvedPanel, ps) || throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only"))
     T = Matrix{Float64}(T)
     X, _ = _interface_targets_normals(interface); X = Matrix{Float64}(X)
     w = all_weights(interface)

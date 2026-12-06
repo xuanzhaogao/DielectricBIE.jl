@@ -58,15 +58,16 @@ _near_geom(P::CurvedPanel) = _CurvedGeom(P, _corner_diam(P.lmap))
 # A node of panel Pt near a GCQ side of its own panel (u = 0 or v = 0, where the rule's nodes crowd the edge) that lies
 # on a side of P is placed through that side: its foot on Pt's side (at + o_t + s d_t, error-free), moved to P's side
 # line (λ, by projection; not clamped, so a node past P's corner gets the point of the line beside it), and w its own
-# step from the foot by Pt's map plus the foot's residual from P's point y(ur, vr) (the retired planar engine's
-# construction), so that its distance from the shared edge is exact however small. The residual's part along the line
-# is kept: the rounding of λ, and a node's offset from a shared corner below the ulp of λ (Pt's side starting at P's
-# far corner). Its part across the line, the two panels' versions of the side differing by rounding (or more if the
-# sides only look alike), is dropped only where the geometry supplies one exact line [R5-3]: TensorPanel sides
-# axis-aligned along the same axis, with the same two fixed coordinates (==) and overlapping running intervals (a
-# coarse side and a fine piece of it alike; equal endpoints are the shortcut for one segment). Polyhedron panels keep
-# it all: their sides come from two faces' maps. A geometry-scoped side id only locates the candidate side: (geom_id,
-# curve id) for polyhedron panels, the sides of a TensorPanel within the old line tolerance otherwise. Everything is
+# step from the foot by Pt's map plus the foot's residual from P's point y(ur, vr) (the retired planar engine placed it
+# through the side too, but dropped the residual), so that its distance from the shared edge is exact however small.
+# The residual's part along the line is kept: the rounding of λ, and a node's offset from a shared corner below the
+# ulp of λ (Pt's side starting at P's far corner). Its part across the line, the two panels' versions of the side
+# differing by rounding (or more if the sides only look alike), is dropped only where the geometry supplies one exact
+# line [R5-3]: TensorPanel sides axis-aligned along the same axis, with the same two fixed coordinates (==) and
+# overlapping running intervals (a coarse side and a fine piece of it alike; equal endpoints are the shortcut for one
+# segment). Polyhedron panels, and any other flat CurvedPanel, keep it all: their sides come from two maps. A
+# geometry-scoped side id only locates the candidate side: (geom_id, curve id) for polyhedron panels, the sides of a
+# TensorPanel or of any other flat CurvedPanel (a callable map) within the old line tolerance otherwise. Everything is
 # formed in the panels' affine representations (_AffineGeom), never from `lmap` (which _affine_coeffs reproduces to ~4
 # eps only), so an own node lies exactly on y.
 
@@ -134,18 +135,31 @@ function _shared_side(P::CurvedPanel{<:_BilinearMap}, g, Pt::CurvedPanel{<:_Bili
     return j === nothing ? 0 : j, false
 end
 
-# TensorPanels: a side of P parallel to Pt's side (to 1e-10) and through its line (within tol) locates it
-function _shared_side(P::TensorPanel, g, Pt::TensorPanel, gt, at, jt, tol)
+# the side of P (affine geometry g) on the line of Pt's side jt (geometry gt, its anchor at `at` in P's frame): parallel
+# to it (to 1e-10) and through it (within tol), the first of P's sides in side_curves' order; 0 for none
+function _side_on_line(g::_AffineGeom, gt::_AffineGeom, at, jt::Int, tol)
     p0, e = _affine_side_line(gt, jt); p0 = at .+ p0
     for j in 1:4
         q0, d = _affine_side_line(g, j)
         dd = _dot3(d, d)
         dd > 0 && _norm3(_cross3(e, d)) <= 1e-10 * _norm3(e) * sqrt(dd) && _norm3(_cross3(p0 .- q0, d)) <= tol * sqrt(dd) ||
             continue
-        return j, _tensor_common_line(_tensor_side(P, j), _tensor_side(Pt, jt))
+        return j
     end
-    return 0, false
+    return 0
 end
+
+# TensorPanels: the side located geometrically (_side_on_line)
+function _shared_side(P::TensorPanel, g, Pt::TensorPanel, gt, at, jt, tol)
+    j = _side_on_line(g, gt, at, jt, tol)
+    return j, j != 0 && _tensor_common_line(_tensor_side(P, j), _tensor_side(Pt, jt))
+end
+
+# Any other pair of flat CurvedPanels (a callable map on either side; a polyhedron panel's own pairs go by curve id
+# above): the side located geometrically, as the retired planar engine located it, and its residual kept (two maps'
+# versions of a side agree only to rounding). Without it a callable map's node beside a shared GCQ edge went by
+# projection, and its Dᵀ row sums beside the octahedron's edge erred by up to 4.1e-11 against ≤ 4e-12 through the side.
+_shared_side(P::CurvedPanel, g, Pt::CurvedPanel, gt, at, jt, tol) = (_side_on_line(g, gt, at, jt, tol), false)
 _shared_side(P, g, Pt, gt, at, jt, tol) = 0, false
 
 """

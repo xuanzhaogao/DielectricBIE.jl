@@ -74,6 +74,11 @@ sp_rel(X, R) = maximum(maximum(abs.(X[t, :] .- R[t, :])) / sum(abs, R[t, :]) for
         @test err isa ArgumentError && occursin("`$k` is retired", err.msg) && occursin("one rule", err.msg)
     end
     @test_throws ArgumentError PlanarProductNearQuad(eta = 2.0)
+    # values the traversal cannot take: η_leaf < 0 or max_depth < 0 would admit a box holding its target
+    for kw in ((η = 0.0,), (η = -1.0,), (η_leaf = -0.1,), (max_depth = -1,))
+        @test_throws ArgumentError PlanarProductNearQuad(; kw...)
+    end
+    @test PlanarProductNearQuad(η_leaf = 0.0, max_depth = 0).max_depth == 0
     q = PlanarProductNearQuad()
     @test (q.η, q.η_leaf, q.max_depth, q.symmetry, q.verbose) == (1.5, 1.0, 80, true, false)
     q = PlanarProductNearQuad(η = 2, η_leaf = 3, max_depth = 30, symmetry = false, verbose = true)
@@ -278,11 +283,15 @@ end
     offs, owner, loc = sp_owners(ps)
     X0, N0 = DB._interface_targets_normals(sub); X = Matrix{Float64}(X0); Nrm = Matrix{Float64}(N0)
     gs = map(DB._pn_geom, ps); frames = DB._pn_frame.(ps); cols = DB.panel_column_ranges(sub)
-    for kernel in (:slp, :dt), reuse in (true, false)
-        C = DB._pn_corrections(PlanarProductNearQuad(symmetry = reuse), sub, kernel)
+    # the defaults, and a non-default η_leaf and max_depth, which must reach the traversal: the blocks differ from the
+    # defaults' (as rows, not only bits) and equal the rows _near_pair_rows computes with them
+    for kernel in (:slp, :dt), reuse in (true, false), (η_leaf, max_depth) in ((1.0, 80), (2.5, 3))
+        C = DB._pn_corrections(PlanarProductNearQuad(; symmetry = reuse, η_leaf, max_depth), sub, kernel)
+        η_leaf == 1.0 || @test norm(C - DB._pn_corrections(PlanarProductNearQuad(symmetry = reuse), sub, kernel), Inf) >
+                               1e-8 * norm(C, Inf)
         tsl, inpl = DB._pn_lists(ps, X, Nrm, frames, [g.diam for g in gs], 1.5, kernel)
         Ts = DB._pn_pairs(ps, gs, tsl, inpl, owner, loc, Nrm, kernel)
-        Rs, plan = DB._near_pair_rows(ps, gs, Ts, kernel == :dt ? :dt : :sl; reuse, max_depth = 80)
+        Rs, plan = DB._near_pair_rows(ps, gs, Ts, kernel == :dt ? :dt : :sl; reuse, η_leaf, max_depth)
         same = true
         for k in eachindex(ps)
             E = zeros(length(tsl[k]), DB.num_points(ps[k]))
@@ -296,12 +305,32 @@ end
         @test reuse ? plan.computed < plan.eligible : plan.computed == plan.eligible
         kernel == :dt && @test any(any, inpl)                                       # in-plane rows (exact zeros) present
     end
+    # the node-rule pass (its targets gathered once, no branch per entry) against the scalar loop it replaced, bit for
+    # bit, with coincident pairs (skipped) among the targets
+    rng = MersenneTwister(11); Xr = randn(rng, 3, 400); Nr = randn(rng, 3, 400); ts = sort(randperm(rng, 400)[1:150])
+    pts = [Tuple(Xr[:, t]) for t in ts[1:7]]; append!(pts, [Tuple(randn(rng, 3)) for _ in 1:9]); wts = rand(rng, 16)
+    for dt in (false, true)
+        B0 = randn(MersenneTwister(12), 150, 16); B1 = copy(B0)
+        @inbounds for j in eachindex(pts)
+            y = pts[j]; wj = wts[j]
+            for (r, i) in enumerate(ts)
+                d1, d2, d3 = Xr[1, i] - y[1], Xr[2, i] - y[2], Xr[3, i] - y[3]
+                r2 = d1^2 + d2^2 + d3^2
+                r2 == 0 && continue
+                B0[r, j] -= dt ? wj * (Nr[1, i] * d1 + Nr[2, i] * d2 + Nr[3, i] * d3) / (4π * r2 * sqrt(r2)) : wj / (4π * sqrt(r2))
+            end
+        end
+        DB._pn_sub_node_rule!(B1, pts, wts, ts, Xr, Nr, dt)
+        @test reinterpret(UInt64, B1) == reinterpret(UInt64, B0)
+    end
 end
 
 @testset "flat panels with callable maps: the polyhedron's panels as plain closures" begin
     # the same panels with their maps as anonymous closures: _pn_geom probes them for bilinearity and takes their
-    # corners; the rows differ from the _BilinearMap panels' by rounding only (the targets near a shared side are placed
-    # by projection there, through the side here)
+    # corners, and a node beside a shared side is placed through it (located geometrically for callable maps, by curve
+    # id for _BilinearMap). Row by row (not by the largest entry, the node rule's), the Dᵀ row sums at every near node
+    # agree with the _BilinearMap panels'; by projection, the closures' rows beside the edge moved by up to ~1e-11 (the
+    # closed-form check in test/shape/polyhedron_mesh.jl sees the same on its wrapped panels)
     sub = sp_two_faces(); ps = sub.panels
     wrap(P) = CurvedPanel(P.anchor, (u, v) -> P.lmap(u, v), P.ru, P.rv; kind = P.kind, flip = P.flip, dmap = P.dmap)
     cw = DB.DielectricInterface{CurvedPanel, Float64}(wrap.(ps), sub.eps_in, sub.eps_out)
@@ -311,10 +340,20 @@ end
     for kernel in (:slp, :dt)
         C = DB._pn_corrections(PlanarProductNearQuad(), sub, kernel); Cw = DB._pn_corrections(PlanarProductNearQuad(), cw, kernel)
         @test C.colptr == Cw.colptr && C.rowval == Cw.rowval
-        d = maximum(abs.(nonzeros(C) .- nonzeros(Cw))) / maximum(abs, nonzeros(C))
-        @test d < 1e-12
-        @info "callable maps vs _BilinearMap" kernel max_rel_diff = d
     end
+    sd = sp_two_faces(; tol = 1e-14, n_quad = 6)                # nodes down to ~1e-7 of a panel from the edge
+    sdw = DB.DielectricInterface{CurvedPanel, Float64}(wrap.(sd.panels), sd.eps_in, sd.eps_out)
+    C = near_corrections(PlanarProductNearQuad(), sd); Cw = near_corrections(PlanarProductNearQuad(), sdw)
+    X, N = DB._interface_targets_normals(sd); X = Matrix{Float64}(X); N = Matrix{Float64}(N)
+    offs = cumsum([0; DB.num_points.(sd.panels)]); worst = 0.0
+    for k in eachindex(sd.panels)
+        cols = offs[k] + 1:offs[k + 1]; ts = C.rowval[nzrange(C, first(cols))]
+        nr = DB.dt_node_rule_block(sd, k, X[:, ts], N[:, ts])
+        sb = vec(sum(Matrix(C[ts, cols]) .+ nr; dims = 2)); sw = vec(sum(Matrix(Cw[ts, cols]) .+ nr; dims = 2))
+        worst = max(worst, maximum(abs.(sw .- sb) ./ max.(1.0, abs.(sb))))
+    end
+    @test worst < 1e-12
+    @info "callable maps vs _BilinearMap: Dᵀ row sums, worst relative difference" worst
     # a curved map is refused, and so is a panel that is not a CurvedPanel
     P = ps[1]
     bent = CurvedPanel(P.anchor, (u, v) -> P.lmap(u, v) .+ (0.0, 0.0, 0.01 * u^2), P.ru, P.rv; kind = P.kind)
