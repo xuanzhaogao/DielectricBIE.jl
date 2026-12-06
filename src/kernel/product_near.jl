@@ -92,8 +92,13 @@ function _gauss_jacobi_build(n::Int, pw::Float64)
         end
         return p1, d1
     end
-    # Newton from FastGaussQuadrature's nodes (~1e-13), quadratic, to the double-double rounding (~1e-32 of |x|):
-    # converged when its last step is at most 2^-80 |x|, far below half an ulp of the Float64 node
+    # Newton from FastGaussQuadrature's nodes (~1e-13), quadratic, to the double-double rounding of the recurrence at the
+    # root (~1e-32 |x|, and ~1e-33 absolute near x = 0: the central root of an odd order, which tends to 0 with pw).
+    # Converged, the same test for the loop and the check, when its last step is at most max(2^-100, 2^-80 |x|): far
+    # below half an ulp of the Float64 node, and above that rounding floor (a relative test alone, 2e-36 at the
+    # central root of 33 points for pw = -1e-10, could not be met). The error left after that step is of the order of
+    # its square: the double-double floor.
+    newton_done(δ, xi) = abs(δ) <= max(2.0^-100, 2.0^-80 * abs(xi.hi))
     x = _DD.(t0); conv = true
     for i in 1:n
         δ = _DD(Inf)
@@ -101,9 +106,9 @@ function _gauss_jacobi_build(n::Int, pw::Float64)
             p, d = jac(x[i])
             δ = p / d
             x[i] -= δ
-            abs(δ) <= 2.0^-80 * abs(x[i]) && break
+            newton_done(δ, x[i]) && break
         end
-        conv &= abs(δ) <= 2.0^-80 * abs(x[i])
+        conv &= newton_done(δ, x[i])
     end
     c2 = _dd_exp2(β + 1); I = c2 / (β + 1)                      # ∫ (1 + x)^β = 2^(β+1) / (β+1)
     w = [(d = jac(xi)[2]; c2 / ((1 - xi * xi) * (d * d))) for xi in x]

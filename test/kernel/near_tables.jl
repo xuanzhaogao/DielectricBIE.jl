@@ -69,7 +69,7 @@ function ntb_moments_ref(r, lo, hi; n = 64)
 end
 
 @testset "gauss_jacobi_accurate: the near tables' Gauss-Jacobi rules integrate (1 + x)^pw x^m to rounding" begin
-    for pw in (-0.99, -0.9, -0.6, -0.27, 0.3), n in (12, 28, 32, 64)
+    for pw in (-0.99, -0.9, -0.6, -0.27, 0.3), n in (12, 28, 32, 33, 64)
         x, w = DB._gauss_jacobi(n, pw)
         # ∫_{-1}^{1} (1 + x)^pw ((1 + x)/2)^m dx = 2^(pw + 1) / (pw + m + 1)
         @test maximum(m -> abs(sum(w .* ((1 .+ x) ./ 2) .^ m) * (pw + m + 1) / 2^(pw + 1) - 1), 0:8) <= 8 * eps()
@@ -98,6 +98,20 @@ end
         @test abs(sum(w) * (pw + 1) / 2^(pw + 1) - 1) <= 8 * eps()
     end
     @test_throws ArgumentError DB._gauss_jacobi_build(12, -1.0)
+end
+
+@testset "gauss_jacobi_central_root: an odd order's root near x = 0 (pw near 0), at the tables' order for nz = 15" begin
+    # 33 = nz + Q at nz = 15 (ninterp = 15): the central root of P_33^(0, pw) tends to 0 with pw, where Newton's last
+    # step is the recurrence's absolute rounding (~5e-34), not a fraction of |x|. pw = -1e-10 built cold through a
+    # weighted rule's tables (their mgj), then pw = 1e-11; the nodes bitwise and the weights to 2 eps of the reference
+    r = ntb_rule(ntb_nondyadic(2, 1e-3); nz = 15, pw = -1e-10)
+    tb = DB._tensor_near_tables(r)
+    @test length(tb.mgj[1]) == 33
+    for (pw, (x, w)) in ((-1e-10, tb.mgj), (1e-11, DB._gauss_jacobi_build(33, 1e-11)))
+        xr, wr = _near_ref_gj(33, pw)
+        @test x == xr
+        @test maximum(abs.(w .- wr) ./ wr) <= 2 * eps()
+    end
 end
 
 @testset "gauss_jacobi_precision: the rules do not depend on the caller's BigFloat precision, nor change it" begin
