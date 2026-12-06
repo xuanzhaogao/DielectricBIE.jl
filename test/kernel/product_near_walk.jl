@@ -13,41 +13,13 @@ include(joinpath(@__DIR__, "near_reference.jl"))
 
 const PNW_NOE = (NaN, NaN, NaN, NaN)
 
-# exact values: a Float64, an origin (the sum of its terms), a box's bounds (u lower, u upper, v lower, v upper)
-pnw_q(x::Float64) = Rational{BigInt}(x)
-pnw_q(o::DB._Origin) = pnw_q(o.t1) + pnw_q(o.t2) + pnw_q(o.t3) + pnw_q(o.t4)
-pnw_rect(b::DB._NearBox) = (pnw_q(b.ou) + pnw_q(b.ua), pnw_q(b.ou) + pnw_q(b.ub), pnw_q(b.ov) + pnw_q(b.va), pnw_q(b.ov) + pnw_q(b.vb))
+# (the exact checks pnw_q, pnw_rect, pnw_tiles are near_reference.jl's, shared with the self-row tests)
 
 # the leaves of every target: target => the boxes admitted for it, in the order of the walk
 function pnw_walk(g, ru, rv, T, tix; roots = DB._near_roots(ru, rv), kw...)
     L = Dict(t => DB._NearBox[] for t in eachindex(T.ur))
     DB._near_walk!((b, far) -> foreach(t -> push!(L[t], b), far), g, ru, rv, T, DB._NearWS(), collect(tix), roots; kw...)
     return L
-end
-
-# Whether the boxes tile the rectangle `dom` minus the rectangle e (NaNs: none) exactly: every box of positive widths
-# inside dom and apart from e, no two overlapping, their areas summing to dom's minus e's (e ⊂ dom)
-function pnw_tiles(boxes, e; dom = (0.0, 1.0, 0.0, 1.0))
-    R = [pnw_rect(b) for b in boxes]
-    D = pnw_q.(dom)
-    all(r -> r[1] < r[2] && r[3] < r[4] && r[1] >= D[1] && r[2] <= D[2] && r[3] >= D[3] && r[4] <= D[4], R) || return false
-    ex = 0 // 1
-    if !isnan(e[1])
-        E = pnw_q.(e)
-        all(r -> r[2] <= E[1] || r[1] >= E[2] || r[4] <= E[3] || r[3] >= E[4], R) || return false
-        ex = (E[2] - E[1]) * (E[4] - E[3])
-    end
-    sum(r -> (r[2] - r[1]) * (r[4] - r[3]), R) == (D[2] - D[1]) * (D[4] - D[3]) - ex || return false
-    # no two overlapping: a sweep by the lower u bound, outward-rounded Float64 bounds as a filter, then exact
-    F = [(prevfloat(Float64(r[1])), nextfloat(Float64(r[2])), prevfloat(Float64(r[3])), nextfloat(Float64(r[4]))) for r in R]
-    p = sortperm(F; by = first)
-    for (ii, i) in enumerate(p), j in view(p, ii + 1:length(p))
-        F[j][1] >= F[i][2] && break
-        (F[j][3] >= F[i][4] || F[j][4] <= F[i][3]) && continue
-        a, b = R[i], R[j]
-        a[2] <= b[1] || b[2] <= a[1] || a[4] <= b[3] || b[4] <= a[3] || return false
-    end
-    return true
 end
 
 # targets: (foot u, foot v, offset w, exclusion rectangle) each, single layer (no normals)
@@ -227,6 +199,23 @@ end
         end
         @test err isa ErrorException && occursin("near walk: target 1 on a leaf point of panel 7", err.msg)
     end
+    # the runtime path: _near_rows! (the leaf contraction's own guard in _near_kernel!, not _near_r2) on the whole square
+    # as the leaf, at the points of its runtime map, the target second in its batch behind one 0.3 above the square;
+    # every kernel, on the point and 1e-200 above it
+    tb = DB._tensor_near_tables(gl); root = only(DB._near_roots(gl, gl)); ws = DB._NearWS()
+    pu = copy(DB._near_dir_map!(ws.u, gl, tb, root.ku, root.ou, root.ua, root.ub)[1])
+    pv = copy(DB._near_dir_map!(ws.v, gl, tb, root.kv, root.ov, root.va, root.vb)[1])
+    nb = size(gl.P, 2); nrm = [0.3 0.0; -0.5 0.0; 0.8 1.0]
+    for w in ((0.0, 0.0, 0.0), (0.0, 0.0, 1e-200)), kern in (Val(:sl), Val(:dt), d -> 1 / sqrt(d[1]^2 + d[2]^2 + d[3]^2))
+        T = DB._NearTargets([0.5, pu[3]], [0.5, pv[5]], [0.0 w[1]; 0.0 w[2]; 0.3 w[3]], nrm)
+        err = try
+            DB._near_rows!(zeros(nb, 2, nb), g, gl, gl, T, ws, kern; max_depth = 0, panel = 7)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ErrorException && occursin("near walk: target 2 on a leaf point of panel 7", err.msg)
+    end
 end
 
 @testset "walk_rebase_keeps_width: a rebase keeps the box, its segment and a positive width" begin
@@ -341,20 +330,24 @@ end
     @test nloc > 0 && nres > 0                                             # residuals of rounding exist, and are kept
 
     # TensorPanels of a translated box edge along x at (y0, z0): a coarse panel P on the face z = z0 and a fine one
-    # Pt on y = y0 holding half of P's side: one exact line, in both orders the residual dropped (w = the target's own
-    # step); a twin of Pt shifted 1e-13 off the line keeps it
+    # Pt on y = y0 holding part of P's side: one exact line, in both orders the residual dropped (w = the target's own
+    # step), nonzero in both (lengths not powers of two: the panels' versions of a foot differ by rounding); a twin of
+    # Pt shifted 1e-13 off the line keeps it
     gq = pnw_gcq(); gl = DB.gl_tensor_rule(6)
     c = (off[1] - 0.5, off[2] + 0.5, off[3] + 0.5)
-    P = TensorPanel((0.0, 0.0, 1.0), c, (0.0, 0.0, 0.0), (0.0, -1.0, 0.0), (1.0, 0.0, 0.0), 0.25, 0.5, gq, gl, :edge, 1)
-    Pt = TensorPanel((0.0, 1.0, 0.0), c, (0.25, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), 0.125, 0.25, gq, gl, :edge, 2)
-    Ps = TensorPanel((0.0, 1.0, 0.0), c .+ (0.0, 1e-13, 0.0), (0.25, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), 0.125, 0.25,
+    P = TensorPanel((0.0, 0.0, 1.0), c, (0.0, 0.0, 0.0), (0.0, -1.0, 0.0), (1.0, 0.0, 0.0), 0.25, 0.7, gq, gl, :edge, 1)
+    Pt = TensorPanel((0.0, 1.0, 0.0), c, (0.2, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), 0.125, 0.3, gq, gl, :edge, 2)
+    Ps = TensorPanel((0.0, 1.0, 0.0), c .+ (0.0, 1e-13, 0.0), (0.2, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), 0.125, 0.3,
                      gq, gl, :edge, 3)
     for (S, Tp) in ((P, Pt), (Pt, P))
+        ndrop = 0
         for i in 1:length(Tp.rv.x)
             tg = target(S, Tp, i)
             @test tg.ur == 0 && tg.w == tg.wu                             # on S's side u = 0, the residual dropped
             @test norm(tg.x .- tg.xt) <= 2 * eps() * scale
+            ndrop += any(!=(0), tg.at .+ tg.gt.o .+ tg.vt .* tg.gt.b .- pnw_y(tg.g, tg.ur, tg.vr))   # as (b)'s r
         end
+        @test ndrop > 0                                                    # nonzero residuals exist, and are dropped
     end
     for i in 1:length(Ps.rv.x)
         tg = target(P, Ps, i)
@@ -415,10 +408,30 @@ end
     @test worst <= 1e-14
 end
 
+@testset "near_reference_independent: the reference sees an error in the package's barycentric path" begin
+    # One barycentric weight of a GL(8) rule off by 1e-6 (its own P: its own near tables, built with it): the package's
+    # basis between the nodes (_barycentric! through bw, in every leaf map and moment) is then a rational interpolant off
+    # the Lagrange polynomial, and so are its rows; the reference evaluates the basis from the nodes alone. Intact, the
+    # two agree to the rows' bound
+    gl = DB.gl_tensor_rule(8)
+    sl(d) = 1 / (4π * norm(d))
+    for corrupt in (false, true)
+        r = DB.TensorRule1D(gl.x, gl.w, gl.segs, gl.z0, gl.wz, copy(gl.P), gl.pw)
+        corrupt && (r.bw[3] *= 1 + 1e-6)
+        P = TensorPanel((0.0, 0.0, 1.0), (0.1, 0.3, 0.7), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 0.5, 0.25, r, r, :gl, 1)
+        u, v, h = 0.3, 0.6, 0.01                                          # (the panel's frame is the axes)
+        T = DB._NearTargets([u], [v], reshape([0.0, 0.0, h], 3, 1), nothing)
+        R = DB._near_rows!(zeros(8, 1, 8), DB._near_geom(P), r, r, T, DB._NearWS(), Val(:sl))
+        ref = _near_row_ref(sl, P, P.o .+ (u * P.Lu, v * P.Lv, h))
+        card = maximum(abs, vec(permutedims(R[:, 1, :])) .- ref) / sum(abs, ref)
+        corrupt ? (@test card > 1e-9) : (@test card <= 1e-13)
+    end
+end
+
 @testset "near_reference_converged: _near_row_ref in η and leaf order, against BigFloat closed forms" begin
     run_full = get(ENV, "BI_RUN_FULL_TESTS", "0") == "1"
     nx = normalize([0.3, -0.5, 0.8])
-    sl(d) = 1 / (4π * norm(d)); dt(d) = DB._tensor_dnG(nx, d)
+    sl(d) = 1 / (4π * norm(d)); dt(d) = -dot(nx, d) / (4π * norm(d)^3)     # n·∇ 1/(4π r), the closed forms' sign
     card(a, b) = maximum(abs, a .- b) / sum(abs, b)
     # a GL × GL rectangle at a non-dyadic position (rows of densities 1, u, v exact in its span), and GCQ × GL
     # rectangles with the weights s^p, p = -0.6, -0.9 (the edge at u = 0)

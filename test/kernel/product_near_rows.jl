@@ -176,9 +176,10 @@ end
                 Rm = R[:, 1, :]
                 @test all(iszero, Rm[A .== 0])                       # the basis of segments the leaf misses
                 @test maximum(abs.(Rm .- I)[A .> 0] ./ A[A .> 0]) <= 1e-13
-                # the density |s - s_j| (its kink at the segment end), smooth in v
+                # the density |s - s_j| (its kink at the segment end), smooth in v: |Δ·σ| / (|row|·|σ|), floor 16 eps A·σ
                 σ = abs.(ru.x .- sj) * ones(nbv)'
-                @test abs(sum((Rm .- I) .* σ)) / sum(A .* σ) <= 1e-13
+                den = sum(abs.(I) .* σ)
+                @test abs(sum((Rm .- I) .* σ)) / den <= 1e-13 + 16 * eps() * sum(A .* σ) / den
             end
         end
     end
@@ -306,7 +307,7 @@ end
                 @test card <= 1e-13 + fl
                 for _ in 1:3
                     σ = randn(rng, length(ref))
-                    den = norm(ref) * norm(σ)
+                    den = dot(abs.(ref), abs.(σ))                          # |row|·|σ| = Σ_j |row_j| |σ_j|
                     e = abs(dot(Δ, σ)) / den; fd = 16 * eps() * dot(A, abs.(σ)) / den
                     @test e <= 1e-13 + fd
                 end

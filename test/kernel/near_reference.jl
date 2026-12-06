@@ -14,14 +14,20 @@
 #   node weights), the Gauss-Jacobi rules refined in BigFloat (FastGaussQuadrature's are off by ~1e-13 for
 #   pw = -0.9). _near_row_ref_fine returns the rows at the fine nodes (the smooth factor's Lagrange bases, s^pw in
 #   the weights), _near_row_ref their projection by the rules' P; _near_row_abs_ref the same quadrature of |K φ_j|
-#   (A_j = ∫ |K φ_j|, the scale of the floors in the Global Constraints' metrics);
+#   (A_j = ∫ |K φ_j|, the scale of the floors in the Global Constraints' metrics). The leaves' distances and the
+#   segments' Lagrange bases are the reference's own (_near_ref_dist; _near_ref_bw and _near_ref_lagrange!, the
+#   barycentric weights from the nodes alone), never the package's (_tensor_leaf_dist, the rules' bw, _barycentric!):
+#   it outlives the old engine, and an error in the package's barycentric path shows in a comparison against it
+#   (near_reference_independent);
 # - rect_sl_big(x, A, B, σ) / rect_dt_big(x, A, B, σ): the single layer S[σ] of the rectangle [0, A] × [0, B] of the
 #   plane ζ = 0 at x = (ξ, η, ζ), ζ ≠ 0, and its gradient ∇_x S[σ] (Dᵀ with the target normal n is n·∇S), for the
 #   densities σ = :one, :u (= ξ'/A) and :v (= η'/B), closed forms in BigFloat;
 # - weighted_sl_big(x, A, B, p; q): S of the density u^p v^q (q = 0, 1; u = ξ'/A, v = η'/B) on the same rectangle,
 #   the v integral in closed form and the u integral by HCubature's hquadrature in BigFloat in the variable
 #   s = u^(p+1) (u^p du = ds / (p + 1)), where the density's singularity at the edge u = 0 is gone; for a target on the
-#   rectangle (ζ = 0) split at its s, where the v integral has a logarithmic singularity.
+#   rectangle (ζ = 0) split at its s, where the v integral has a logarithmic singularity;
+# - pnw_q, pnw_rect, pnw_tiles: exact checks of the near traversal's leaves (rational arithmetic on the boxes' bounds),
+#   shared by the walk and self-row tests.
 # Functions only: including the file twice is harmless.
 using DielectricBIE
 import DielectricBIE as DB
@@ -64,10 +70,42 @@ end
 # whether segment k of r is the weighted one at the edge, which its own nodes integrate only as an interpolant
 _near_ref_weighted(r, k) = r.pw != 0 && r.segs[k][1] == 0
 
+# The reference's own Lagrange basis of the nodes z (a segment's, on [-1, 1]): the barycentric weights from the products
+# of the nodes' differences in BigFloat (scaled to max 1), and the second (true) barycentric form at τ (nz × points,
+# into L), the exact node a unit vector. Independent of the package's rule data (bw) and code.
+function _near_ref_bw(z)
+    bz = big.(z)
+    b = [1 / prod(bz[i] - bz[m] for m in eachindex(z) if m != i) for i in eachindex(z)]
+    return Float64.(b ./ maximum(abs, b))
+end
+function _near_ref_lagrange!(L, z, bw, τ)
+    for (a, x) in enumerate(τ)
+        j = findfirst(==(x), z)
+        if j !== nothing
+            L[:, a] .= 0.0; L[j, a] = 1.0
+            continue
+        end
+        s = 0.0
+        for i in eachindex(z)
+            L[i, a] = bw[i] / (x - z[i]); s += L[i, a]
+        end
+        for i in eachindex(z)
+            L[i, a] /= s
+        end
+    end
+    return L
+end
+_near_ref_lagrange(z, bw, τ) = _near_ref_lagrange!(zeros(length(z), length(τ)), z, bw, τ)
+
+# the distance from the target to the leaf [ua, ub] × [va, vb] of the rectangle panel p: (tu, tv) the target's offsets
+# and the leaf's bounds from the target's projection (clamped to the panel), h its height above the plane
+_near_ref_dist(p, tu, tv, h, ua, ub, va, vb) =
+    sqrt(((tu - clamp(tu, ua, ub)) * p.Lu)^2 + ((tv - clamp(tv, va, vb)) * p.Lv)^2 + h^2)
+
 # _tensor_leaf_rule with M points on the leaf [s_a + xa, s_a + xb] ⊂ segment k = [s_a, s_b]: its points as offsets δ
 # from s_a + xa (exact relative to the leaf wherever it lies), the weights (with s^pw and the length L) and the segment's
-# Lagrange basis at the points (nothing for the segment's own nodes)
-function _near_leaf_rule_ref(r, L, k, xa, xb, M)
+# Lagrange basis at the points (nothing for the segment's own nodes; bw the reference's weights of r.z0)
+function _near_leaf_rule_ref(r, bw, L, k, xa, xb, M)
     sa, sb = r.segs[k]; ws = sb - sa
     if xa == 0 && xb == ws && length(r.z0) >= M && !_near_ref_weighted(r, k)
         return r.fx[:, k] .- sa, L .* r.fw[:, k], nothing
@@ -80,7 +118,7 @@ function _near_leaf_rule_ref(r, L, k, xa, xb, M)
         δ = (xb - xa) .* (1 .+ zm) ./ 2
         wts = (xb - xa) / 2 .* wm .* L .* (r.pw == 0 ? 1.0 : (sa .+ (xa .+ δ)) .^ r.pw)
     end
-    return δ, wts, DB._tensor_lagrange_mat(r.z0, r.bw, 2 .* (xa .+ δ) ./ ws .- 1)
+    return δ, wts, _near_ref_lagrange(r.z0, bw, 2 .* (xa .+ δ) ./ ws .- 1)
 end
 
 """
@@ -90,6 +128,7 @@ With `absolute`, ∫ |K φ_j| in the node basis instead (nb_u × nb_v): each lea
 function _near_row_ref_fine(kern::F, p::TensorPanel, xl; η = 6.0, maxdepth = 120, M = 12, absolute::Bool = false) where F
     ru, rv = p.ru, p.rv
     nzu, nzv = length(ru.z0), length(rv.z0)
+    bwu, bwv = _near_ref_bw(ru.z0), _near_ref_bw(rv.z0)
     rowfine = absolute ? zeros(size(ru.P, 2), size(rv.P, 2)) : zeros(length(ru.segs) * nzu, length(rv.segs) * nzv)
     # |the basis| at a leaf's points (nb × points), from the segment's Lagrange basis there (nothing: its own nodes)
     absbasis(r, i, B) = abs.(B === nothing ? r.P[i, :]' : r.P[i, :]' * B)
@@ -104,7 +143,7 @@ function _near_row_ref_fine(kern::F, p::TensorPanel, xl; η = 6.0, maxdepth = 12
         iu = (ku - 1) * nzu .+ (1:nzu); iv = (kv - 1) * nzv .+ (1:nzv)
         cu0, cv0 = sau - cu, sav - cv                     # the segments' starts as offsets from the target's projection
         if direct && !_near_ref_weighted(ru, ku) && !_near_ref_weighted(rv, kv) &&
-           DB._tensor_leaf_dist(p, tu, tv, h, cu0, sbu - cu, cv0, sbv - cv) > η * max((sbu - sau) * p.Lu, (sbv - sav) * p.Lv)
+           _near_ref_dist(p, tu, tv, h, cu0, sbu - cu, cv0, sbv - cv) > η * max((sbu - sau) * p.Lu, (sbv - sav) * p.Lv)
             if absolute
                 K = [kern(sep(ru.fx[a, ku] - cu, rv.fx[b, kv] - cv)) * (p.Lu * ru.fw[a, ku]) * (p.Lv * rv.fw[b, kv])
                      for a in 1:nzu, b in 1:nzv]
@@ -121,7 +160,7 @@ function _near_row_ref_fine(kern::F, p::TensorPanel, xl; η = 6.0, maxdepth = 12
         while !isempty(stack)
             ua, ub, va, vb, depth = pop!(stack)
             du = (ub - ua) * p.Lu; dv = (vb - va) * p.Lv
-            d = DB._tensor_leaf_dist(p, tu, tv, h, cu0 + ua, cu0 + ub, cv0 + va, cv0 + vb)
+            d = _near_ref_dist(p, tu, tv, h, cu0 + ua, cu0 + ub, cv0 + va, cv0 + vb)
             if d <= η * max(du, dv) && depth < maxdepth
                 su = du > dv / 2 && η * du >= d
                 sv = dv > du / 2 && η * dv >= d
@@ -133,8 +172,8 @@ function _near_row_ref_fine(kern::F, p::TensorPanel, xl; η = 6.0, maxdepth = 12
                 end
                 continue
             end
-            pu, wu, Bu = _near_leaf_rule_ref(ru, p.Lu, ku, ua, ub, M)
-            pv, wv, Bv = _near_leaf_rule_ref(rv, p.Lv, kv, va, vb, M)
+            pu, wu, Bu = _near_leaf_rule_ref(ru, bwu, p.Lu, ku, ua, ub, M)
+            pv, wv, Bv = _near_leaf_rule_ref(rv, bwv, p.Lv, kv, va, vb, M)
             K = [kern(sep((cu0 + ua) + pu[a], (cv0 + va) + pv[b])) * wu[a] * wv[b] for a in eachindex(pu), b in eachindex(pv)]
             if absolute
                 rowfine .+= absbasis(ru, iu, Bu) * abs.(K) * absbasis(rv, iv, Bv)'
@@ -235,4 +274,35 @@ function weighted_sl_big(x, A, B, p; q::Int = 0, rtol = 1e-24)
         I = sum(hquadrature(f, cuts[i], cuts[i + 1]; rtol, atol = 0, maxevals = 10^6)[1] for i in 1:length(cuts) - 1)
         return A * I / ((p + 1) * 4 * big(π))
     end
+end
+
+# ---- exact checks of the near traversal's leaves ----
+# exact values: a Float64, an origin (the sum of its terms), a box's bounds (u lower, u upper, v lower, v upper)
+pnw_q(x::Float64) = Rational{BigInt}(x)
+pnw_q(o::DB._Origin) = pnw_q(o.t1) + pnw_q(o.t2) + pnw_q(o.t3) + pnw_q(o.t4)
+pnw_rect(b::DB._NearBox) = (pnw_q(b.ou) + pnw_q(b.ua), pnw_q(b.ou) + pnw_q(b.ub), pnw_q(b.ov) + pnw_q(b.va), pnw_q(b.ov) + pnw_q(b.vb))
+
+# Whether the boxes tile the rectangle `dom` minus the rectangle e (NaNs: none) exactly: every box of positive widths
+# inside dom and apart from e, no two overlapping, their areas summing to dom's minus e's (e ⊂ dom)
+function pnw_tiles(boxes, e; dom = (0.0, 1.0, 0.0, 1.0))
+    R = [pnw_rect(b) for b in boxes]
+    D = pnw_q.(dom)
+    all(r -> r[1] < r[2] && r[3] < r[4] && r[1] >= D[1] && r[2] <= D[2] && r[3] >= D[3] && r[4] <= D[4], R) || return false
+    ex = 0 // 1
+    if !isnan(e[1])
+        E = pnw_q.(e)
+        all(r -> r[2] <= E[1] || r[1] >= E[2] || r[4] <= E[3] || r[3] >= E[4], R) || return false
+        ex = (E[2] - E[1]) * (E[4] - E[3])
+    end
+    sum(r -> (r[2] - r[1]) * (r[4] - r[3]), R) == (D[2] - D[1]) * (D[4] - D[3]) - ex || return false
+    # no two overlapping: a sweep by the lower u bound, outward-rounded Float64 bounds as a filter, then exact
+    F = [(prevfloat(Float64(r[1])), nextfloat(Float64(r[2])), prevfloat(Float64(r[3])), nextfloat(Float64(r[4]))) for r in R]
+    p = sortperm(F; by = first)
+    for (ii, i) in enumerate(p), j in view(p, ii + 1:length(p))
+        F[j][1] >= F[i][2] && break
+        (F[j][3] >= F[i][4] || F[j][4] <= F[i][3]) && continue
+        a, b = R[i], R[j]
+        a[2] <= b[1] || b[2] <= a[1] || a[4] <= b[3] || b[4] <= a[3] || return false
+    end
+    return true
 end

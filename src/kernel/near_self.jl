@@ -8,9 +8,10 @@
 # physically shorter side whole (in the metric at the target) and along the longer an interval as long, centred on the
 # target and clipped to the cell: the polar rule's triangles are never needles, however elongated the cell (the dyadic
 # cells of a GCQ direction beside a Gauss-Legendre one reach aspects of 1e12). The rest of the panel goes down the
-# traversal with the target's batch: rect is the target's exclusion (T.excl), whose boxes the walk drops for it, and a
-# box overlapping it splits for that target alone (near_walk.jl), so its leaves tile [0, 1]² minus rect, while the
-# boxes far from the batch's rectangles stay shared.
+# traversal with the target's batch: rect is the target's exclusion (T.excl, for the self call only), whose boxes the
+# walk drops for it, and a box overlapping it splits for that target alone (near_walk.jl), so its leaves tile [0, 1]²
+# minus rect, while the boxes far from the batch's rectangles stay shared. The caller's T.excl is restored on every
+# exit, an exception included: a rectangle left behind would be dropped silently by any later walk of the target.
 #
 # A target in the weighted edge segment [0, s₁] of a GCQ direction (the density's factor s^pw, pw ≠ 0, singular at
 # s = 0): no rule node lies there, and a polyhedron or curved panel has no self row there (an ArgumentError, as their
@@ -53,7 +54,7 @@ _self_cell(P::CurvedPanel, u0::Real, v0::Real) = (_self_seg(P.ru, Float64(u0), f
     _self_targets(P) -> _NearTargets
 
 P's own nodes as owned targets of P (single layer: no normals): node (i, j) is target (i - 1) n_v + j, at its
-parameters with w = 0, in its cell (_self_cell); no exclusions yet (_self_rows! sets them).
+parameters with w = 0, in its cell (_self_cell); no exclusions (_self_rows! holds the rectangles for its walk).
 """
 function _self_targets(P::Union{TensorPanel, CurvedPanel})
     ru, rv = P.ru, P.rv
@@ -157,31 +158,47 @@ end
 
 R[:, t, :] += the single-layer rows of the panel (geometry `geom`, rules ru, rv) at the targets `tix` of T (default
 all), R as _near_rows!'s (nb_u × all targets × nb_v). An owned target (T.cell[t] ≠ (0, 0): on the panel at
-(T.ur[t], T.vr[t]) with w = 0, in that fine cell; _self_cell) gets its self row: T.excl[t] is set to its Duffy
-rectangle (_self_region), the rest of the panel is walked with the batch, and _self_duffy! adds the rectangle. Any
-other target gets its near row (_near_rows!). The walk takes the targets in batches of SELF_BATCH, in the order of
+(T.ur[t], T.vr[t]) with w = 0, in that fine cell) gets its self row: its Duffy rectangle and metric are formed once
+(_self_region), the rectangle is its exclusion T.excl[t] while the rest of the panel is walked with the batch, and
+_self_duffy! adds the rectangle. Any other target gets its near row (_near_rows!, with its own T.excl[t]). The owned
+targets' entries of T.excl belong to the call: all owned targets are checked and their rectangles formed before any
+is written, and the caller's entries are restored on every exit, an exception in the walk included, so that T serves
+later rows as it came (T's other fields are only read). The cells are taken as given: the weighted-segment guard (no
+self row in the weighted edge segment of a polyhedron or curved panel, none at a TensorPanel's edge) is _self_cell's,
+so T.cell must come from it (_self_targets does). The walk takes the targets in batches of SELF_BATCH, in the order of
 `tix`; `ws` one task's workspace.
 """
 function _self_rows!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, T::_NearTargets,
                      ws::_NearWS; tix::Vector{Int} = collect(eachindex(T.ur)), η_leaf::Real = 1.0, max_depth::Int = 120,
                      panel::Int = 0)
-    for t in tix
+    # the owned targets' rectangles and metrics (reg[i] for tix[i]), all of them before T is touched
+    reg = Vector{Tuple{NTuple{4, Float64}, NTuple{3, Float64}}}(undef, length(tix))
+    for (i, t) in enumerate(tix)
         T.cell[t] == (0, 0) && continue
         T.w[1, t] == 0 && T.w[2, t] == 0 && T.w[3, t] == 0 ||
             throw(ArgumentError("_self_rows!: the owned target $t lies off the panel (w ≠ 0)"))
-        T.excl[t] = _self_region(g, ru, rv, T.cell[t][1], T.cell[t][2], T.ur[t], T.vr[t])[1]
+        reg[i] = _self_region(g, ru, rv, T.cell[t][1], T.cell[t][2], T.ur[t], T.vr[t])
     end
-    batch = _near_take!(ws)
-    for i in 1:SELF_BATCH:length(tix)
-        empty!(batch); append!(batch, view(tix, i:min(i + SELF_BATCH - 1, length(tix))))
-        _near_rows!(R, g, ru, rv, T, ws, Val(:sl); tix = batch, η_leaf, max_depth, panel)
+    saved = T.excl[tix]                          # (before any write: a target listed twice gets the caller's entry)
+    try
+        for (i, t) in enumerate(tix)
+            T.cell[t] == (0, 0) || (T.excl[t] = reg[i][1])
+        end
+        batch = _near_take!(ws)
+        for i in 1:SELF_BATCH:length(tix)
+            empty!(batch); append!(batch, view(tix, i:min(i + SELF_BATCH - 1, length(tix))))
+            _near_rows!(R, g, ru, rv, T, ws, Val(:sl); tix = batch, η_leaf, max_depth, panel)
+        end
+        _near_give!(ws, batch)
+    finally
+        for (i, t) in enumerate(tix)
+            T.cell[t] == (0, 0) || (T.excl[t] = saved[i])
+        end
     end
-    _near_give!(ws, batch)
-    for t in tix
+    for (i, t) in enumerate(tix)
         T.cell[t] == (0, 0) && continue
         (k, l), u0, v0 = T.cell[t], T.ur[t], T.vr[t]
-        rect, G = _self_region(g, ru, rv, k, l, u0, v0)
-        _self_duffy!(R, g, ru, rv, t, u0, v0, k, l, rect, G, ws)
+        _self_duffy!(R, g, ru, rv, t, u0, v0, k, l, reg[i]..., ws)
     end
     return R
 end
