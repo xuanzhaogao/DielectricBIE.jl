@@ -76,6 +76,7 @@ const NEAR_GJ_LOCK = ReentrantLock()
 _gauss_jacobi(n::Int, pw::Float64) = lock(() -> get!(() -> _gauss_jacobi_build(n, pw), NEAR_GJ_CACHE, (n, pw)), NEAR_GJ_LOCK)
 
 function _gauss_jacobi_build(n::Int, pw::Float64)
+    pw > -1 || throw(ArgumentError("_gauss_jacobi: the weight (1 + x)^$pw is not integrable"))
     t0, _ = gaussjacobi(n, 0.0, pw)
     β = _DD(pw)
     # P_n^(0, β)(x) and its derivative by the three-term recurrence
@@ -91,22 +92,33 @@ function _gauss_jacobi_build(n::Int, pw::Float64)
         end
         return p1, d1
     end
-    # Newton from FastGaussQuadrature's nodes (~1e-13), quadratic: to the double-double rounding of P_n near the root,
-    # ~1e-30 absolute, which leaves 1 + x to ~1e-26 relative at the nodes nearest -1 (1 + x ≳ 1e-4 for n ≤ 100)
-    x = _DD.(t0)
+    # Newton from FastGaussQuadrature's nodes (~1e-13), quadratic, to the double-double rounding (~1e-32 of |x|):
+    # converged when its last step is at most 2^-80 |x|, far below half an ulp of the Float64 node
+    x = _DD.(t0); conv = true
     for i in 1:n
-        for _ in 1:8
+        δ = _DD(Inf)
+        for _ in 1:10
             p, d = jac(x[i])
             δ = p / d
             x[i] -= δ
-            abs(δ) <= 2.0^-95 * (1 + x[i]) && break
+            abs(δ) <= 2.0^-80 * abs(x[i]) && break
         end
+        conv &= abs(δ) <= 2.0^-80 * abs(x[i])
     end
-    c2 = _dd_exp2(β + 1)
+    c2 = _dd_exp2(β + 1); I = c2 / (β + 1)                      # ∫ (1 + x)^β = 2^(β+1) / (β+1)
     w = [(d = jac(xi)[2]; c2 / ((1 - xi * xi) * (d * d))) for xi in x]
-    # the rule found is the Gauss rule: ordered nodes inside (-1, 1), weights summing to ∫ (1 + x)^β = 2^(β+1) / (β+1)
-    issorted(x) && allunique(Float64.(x)) && all(xi -> -1 < xi < 1, x) &&
-        abs(Float64(sum(w) / (c2 / (β + 1)) - 1)) < 1e-26 ||
+    # The weight of the node nearest -1, where (1 + x)^β concentrates as β → -1: its formula needs 1 + x to relative
+    # precision, which the double-double node holds only to ~1e-32 / (1 + x) (1 + x₁ ≈ 0.014 (β + 1) at 12 points, 0.002
+    # (β + 1) at 32: one ulp off from β + 1 = 1e-14, 26 at 1e-16). When it carries most of the mass it is the complement
+    # I - Σ_{i>1} w_i instead (the Gauss rule integrates 1 exactly), relative error ≤ 2× the double-double's, and the
+    # formula, still accurate to ~1e-14 there, must agree with it to 1e-8 (a wrong root is off by O(1)).
+    w1 = w[1]
+    w1 > I / 2 && (w[1] = I - sum(w[2:end]))
+    # the rule found is the Gauss rule: Newton converged at every node, the nodes ordered inside (-1, 1) and distinct
+    # as Float64 (the first may round to -1 when 1 + x₁ < 2^-54), the weights positive and summing to I to a sixteenth
+    # of the Float64 weights' rounding
+    conv && issorted(x) && allunique(Float64.(x)) && all(xi -> -1 < xi < 1, x) && all(wi -> wi > 0, w) &&
+        abs(Float64(w1 / w[1] - 1)) <= 1e-8 && abs(Float64(sum(w) / I - 1)) <= eps() / 16 ||
         throw(ErrorException("_gauss_jacobi: Newton's method did not refine the $n-point rule for the weight (1 + x)^$pw"))
     return Float64.(x), Float64.(w)
 end
