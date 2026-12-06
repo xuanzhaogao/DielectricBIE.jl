@@ -142,8 +142,16 @@ end
 # ---- The leaf contraction ----
 # An admitted box adds ∫_leaf K(x_t - y) φ_i(u) φ_j(v) J du dv to the rows of its far targets t: each direction's map G
 # (basis × points: the moment builder's, or a part of one segment's, see above), the kernel at the points times the
-# Jacobian (u point × target × v point: K), then Gu K and (Gu K) Gvᵀ by two GEMMs, the second needing no permutation
-# in this layout, and a scatter-add into R (nb_u × all targets × nb_v). The separation x - y of every point is
+# Jacobian (u point × target × v point: K), then Gu K_t Gvᵀ for all the leaf's targets t by two products over the batch
+# (u first or v first, whichever takes fewer operations: the leaf's shapes choose), and a scatter-add into R (nb_u × all
+# targets × nb_v). The products are _fma_mul!'s, whose every entry is one fma chain in order and depends on its own row
+# and column alone: the bits of a target's row do not depend on how many targets share its leaves or where it sits among
+# them, so that a row is the same in any batch (the exact tier of reuse, solver/product_near.jl, shares rows across
+# batches). BLAS did not keep that: it blocks a product by its operands' sizes, and a GL(18) × GL(18) Dᵀ row computed
+# with nine targets differed from the same row alone by 3.4e-21. (A target's leaves come in the same order in any batch:
+# the walk visits its boxes depth-first in one order, whichever other targets go down the same boxes.) The cost against
+# two OpenBLAS GEMMs: +4 % on the Dᵀ rows, -1 % on the self rows of the cube nlev 4 (one thread). The separation x - y
+# of every point is
 # _near_sep's: w - step from the target's foot, the parameter steps (o + a - foot) + offset (exact relative to the
 # distance however small, in absolute and relative boxes alike), with the loop invariants hoisted out without changing
 # a bit. A relative box (the hand-off: ref = t) is one target's leaf, the same contraction with one target.
@@ -282,6 +290,69 @@ function _near_kernel!(K, kern::F, g::_AffineGeom, J::Union{Float64, AbstractMat
     return K
 end
 
+# ---- Products whose entries do not depend on the operands' sizes ----
+# C = A B with every entry C[i, j] one fma chain over k = 1 … kk in order from 0, held in a register across k: its bits
+# depend on row i of A and column j of B alone, not on the sizes of the operands, nor on which register block computes
+# it (a vector lane or a scalar: fma is rounded once either way). The operands by linear index into their storage:
+# A[i, k] = A[ao + i + (k - 1) la], B[k, j] = B[bo + 1 + (k - 1) bk + (j - 1) bj], C[i, j] = C[co + i + (j - 1) lc].
+# Blocks of MI × NJ entries, MI = 8, 4, 2 or 1 rows and NJ ≤ 8 columns, each block's rows stored contiguously (which
+# the compiler needs to vectorize a block: 8 × 8 keeps sixteen 4-wide accumulators).
+for MI in (8, 4, 2, 1), NJ in 1:8
+    @eval @inline function _fma_block!(C, co::Int, lc::Int, A, ao::Int, la::Int, B, bo::Int, bk::Int, bj::Int,
+                                       i0::Int, j0::Int, kk::Int, ::Val{$MI}, ::Val{$NJ})
+        z = ntuple(_ -> 0.0, Val($MI))
+        Base.Cartesian.@nexprs $NJ jj -> c_jj = z
+        @inbounds for k in 1:kk
+            a = ntuple(l -> @inbounds(A[ao + i0 + l + (k - 1) * la]), Val($MI))     # (@inbounds reaches no closure)
+            o = bo + 1 + (k - 1) * bk + j0 * bj
+            Base.Cartesian.@nexprs $NJ jj -> c_jj = fma.(a, B[o + (jj - 1) * bj], c_jj)
+        end
+        @inbounds Base.Cartesian.@nexprs $NJ jj -> for l in 1:$MI
+            C[co + i0 + l + (j0 + jj - 1) * lc] = c_jj[l]
+        end
+        return nothing
+    end
+end
+
+# the rows i0 + 1 … i0 + MI of C, all its n columns: blocks of 8, then one of the rest
+@inline function _fma_rows!(C, co, lc, A, ao, la, B, bo, bk, bj, i0, n, kk, mi::Val)
+    j0 = 0
+    while n - j0 >= 8
+        _fma_block!(C, co, lc, A, ao, la, B, bo, bk, bj, i0, j0, kk, mi, Val(8))
+        j0 += 8
+    end
+    r = n - j0
+    r == 0 && return nothing
+    Base.Cartesian.@nif 7 d -> (r == d) d -> _fma_block!(C, co, lc, A, ao, la, B, bo, bk, bj, i0, j0, kk, mi, Val(d))
+    return nothing
+end
+
+"""
+    _fma_mul!(C, co, lc, A, ao, la, B, bo, bk, bj, m, n, kk) -> C
+
+C (m × n) = A (m × kk) B (kk × n), the operands by linear index (see the section's header), every entry one fma chain
+over k in order from 0: the same bits whatever m, n and the entry's place.
+"""
+function _fma_mul!(C, co::Int, lc::Int, A, ao::Int, la::Int, B, bo::Int, bk::Int, bj::Int, m::Int, n::Int, kk::Int)
+    i0 = 0
+    while m - i0 >= 8
+        _fma_rows!(C, co, lc, A, ao, la, B, bo, bk, bj, i0, n, kk, Val(8))
+        i0 += 8
+    end
+    m - i0 >= 4 && (_fma_rows!(C, co, lc, A, ao, la, B, bo, bk, bj, i0, n, kk, Val(4)); i0 += 4)
+    m - i0 >= 2 && (_fma_rows!(C, co, lc, A, ao, la, B, bo, bk, bj, i0, n, kk, Val(2)); i0 += 2)
+    m - i0 >= 1 && _fma_rows!(C, co, lc, A, ao, la, B, bo, bk, bj, i0, n, kk, Val(1))
+    return C
+end
+
+# a leaf map G (a Matrix, or a view of one by ranges) as (storage, offset, leading dimension): G[i, k] =
+# storage[offset + i + (k - 1) ld]
+_strided(G::Matrix{Float64}) = (G, 0, size(G, 1))
+function _strided(G::SubArray{Float64, 2, Matrix{Float64}, <:Tuple{UnitRange{Int}, UnitRange{Int}}})
+    P = parent(G); r, c = parentindices(G)
+    return P, (first(r) - 1) + (first(c) - 1) * size(P, 1), size(P, 1)
+end
+
 """
     _near_leaf!(R, geom, kern, box, far, T, ws, ru, rv, tu, tv, panel)
 
@@ -308,13 +379,27 @@ function _near_leaf!(R::AbstractArray{Float64, 3}, g::_AffineGeom, kern::F, b::_
         end
         _near_kernel!(K, kern, g, J, b, T, far, pu, pv, panel)
     end
-    A1 = _near_buf(ws.A1, nbu, nf * mv)
-    mul!(A1, Gu, reshape(K, mu, nf * mv))
-    A2 = _near_buf(ws.A2, nbu * nf, nbv)
-    mul!(A2, reshape(A1, nbu * nf, mv), transpose(Gv))
-    A = reshape(A2, nbu, nf, nbv)
-    @inbounds for j in 1:nbv, (f, t) in enumerate(far), i in 1:nbu
-        R[i, t, j] += A[i, f, j]
+    # Gu K_f Gvᵀ for every target f by two _fma_mul! products, the batch in the second's columns, in the order of fewer
+    # operations (a leaf's shapes alone choose it): an entry depends on its own target's K alone either way
+    _near_buf(ws.A1, max(nbu, mu) * nf * max(mv, nbv)); _near_buf(ws.A2, max(nbu, mu) * nf * max(mv, nbv))
+    A1 = ws.A1; A2 = ws.A2
+    Pu, ou, lu = _strided(Gu); Pv, ov, lv = _strided(Gv)
+    if nbu * mv * (mu + nbv) <= mu * nbv * (mv + nbu)
+        # u first: A1 = Gu K (nbu × nf mv: K's columns (f, j) at q + (n - 1) mu of ws.K); A2 = A1 Gvᵀ (A1 as
+        # nbu nf × mv, rows (i, f); Gvᵀ[j, jb] = Gv[jb, j]), entry ((i, f), jb)
+        _fma_mul!(A1, 0, nbu, Pu, ou, lu, ws.K, 0, 1, mu, nbu, nf * mv, mu)
+        _fma_mul!(A2, 0, nbu * nf, A1, 0, nbu * nf, Pv, ov, lv, 1, nbu * nf, nbv, mv)
+        @inbounds for j in 1:nbv, (f, t) in enumerate(far), i in 1:nbu
+            R[i, t, j] += A2[i + (f - 1) * nbu + (j - 1) * nbu * nf]
+        end
+    else
+        # v first: A1 = K Gvᵀ (K as mu nf × mv, rows (q, f); entry ((q, f), jb)); A2 = Gu A1 (nbu × nf nbv: A1's columns
+        # (f, jb) at q + (n - 1) mu), entry (i, (f, jb))
+        _fma_mul!(A1, 0, mu * nf, ws.K, 0, mu * nf, Pv, ov, lv, 1, mu * nf, nbv, mv)
+        _fma_mul!(A2, 0, nbu, Pu, ou, lu, A1, 0, 1, mu, nbu, nf * nbv, mu)
+        @inbounds for j in 1:nbv, (f, t) in enumerate(far), i in 1:nbu
+            R[i, t, j] += A2[i + (f - 1 + (j - 1) * nf) * nbu]
+        end
     end
     return nothing
 end

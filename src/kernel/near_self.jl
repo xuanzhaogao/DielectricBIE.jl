@@ -149,7 +149,14 @@ function _self_duffy!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRu
     tu, tv = _tensor_near_tables(ru), _tensor_near_tables(rv)
     PM = _near_buf(ws.PM, nbu, nzv)
     mul!(PM, tu.pk[k], M)
-    mul!(view(R, :, t, :), PM, transpose(tv.pk[l]), 1.0, 1.0)
+    # P_kᵀ M P_l into a buffer of this target's own, then added to its row: no product writes into R, whose layout
+    # depends on the batch (every product here has the shapes and operands of the target alone)
+    nbv = size(rv.P, 2)
+    Q = _near_buf(ws.A2, nbu, nbv)
+    mul!(Q, PM, transpose(tv.pk[l]))
+    @inbounds for j in 1:nbv, i in 1:nbu
+        R[i, t, j] += Q[i, j]
+    end
     return R
 end
 

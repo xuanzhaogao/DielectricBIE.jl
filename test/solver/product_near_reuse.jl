@@ -1,11 +1,13 @@
 # Guarded reuse of near rows (src/solver/product_near.jl): a (panel, target) pair takes the row of an earlier pair only
 # when a tier's own test says so. The exact tier: the canonical inputs (the panel and target moved by a signed
 # permutation of the axes and a translation, which is exact; every row is evaluated there) bitwise equal, at any
-# distance, own-node rows included. The gated tier (rotations): the inputs in the panel's own frame within
-# δ = 1.5e-15 diam, the diameters within 4 eps, no own-node row, the target ≥ 1e-2 diam from the panel on both sides.
-# The reviews' counterexamples [R2-2, R3-2] are not shared; shared rows against rows computed directly, in
-# max_j |Δrow_j| / A_j with A_j = ∫ |K φ_j| from the reference (near_reference.jl) [R5-1]; reuse = false computes no
-# key and every row.
+# distance, own-node rows included, and a shared row the recipient's own bit for bit whatever the batches they were
+# computed in. The gated tier (rotations): the inputs in the panel's own frame within δ = 1.5e-15 diam, the diameters
+# within 4 eps, no own-node row, the target ≥ 1e-2 diam from the panel on both sides, and a conservative bound of
+# max_j |Δrow_j| / A_j (the kernel, the Dᵀ numerator, the Jacobian, each side's rounding) within 1e-12 less the
+# traversal's allowance. The reviews' counterexamples [R2-2, R3-2; Codex phase 2, items 1 and 2] are not shared or
+# shared bitwise; shared rows against rows computed directly, in max_j |Δrow_j| / A_j with A_j = ∫ |K φ_j| from the
+# reference (near_reference.jl) [R5-1]; reuse = false computes no key and every row.
 using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra, Printf
@@ -138,6 +140,22 @@ pnu_corners(g) = reduce(hcat, [collect(DB._point(g, u, v)) for (u, v) in ((0.0, 
 pnu_x(g, T, t) = collect(DB._point(g, T.ur[t], T.vr[t])) .+ T.w[:, t]
 pnu_q(v, p) = (s = sort(v); s[clamp(round(Int, p * length(s)), 1, length(s))])
 
+# a flat square of side L (GL(nq) × GL(nq) with a callable map, as the planar builder takes it), its corner at o, in the
+# plane z = o[3], normal +z
+function pnu_flat(o, L, nq)
+    r = DB.gl_tensor_rule(nq); A = (L, 0.0, 0.0); B = (0.0, L, 0.0)
+    return CurvedPanel(Tuple(o), (u, v) -> u .* A .+ v .* B, r, r; kind = :gl, dmap = (u, v) -> (A, B))
+end
+# the same square as a polyhedron panel (its map a _BilinearMap of the quadrilateral, as polyhedron_mesh builds them),
+# rule r in both directions (one rule object for congruent panels, as a mesh shares them)
+function pnu_bsquare(o, L, r::DB.TensorRule1D)
+    q = DB.BilinearQuad(Tuple(o), (L, 0.0, 0.0), (0.0, L, 0.0), (0.0, 0.0, 0.0))
+    return CurvedPanel(q(0.0, 0.0), DB._BilinearMap(q, 0.0, 0.0, 1.0, 1.0, false, (0, 0, 0, 0), UInt(7)), r, r)
+end
+# a TensorPanel congruent to pnu_rect(Lu, Lv, ru, rv), anchored elsewhere (the same inputs in its anchor frame)
+pnu_rect_at(anchor, Lu, Lv, ru, rv) = TensorPanel((0.0, 0.0, 1.0), Tuple(anchor), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
+                                                  (0.0, 1.0, 0.0), Lu, Lv, ru, rv, :edge, 1)
+
 @testset "reuse_square_counterexample: targets 1.416e-8 diam outside a unit square, 4e-14 apart, are not shared [R2-2]" begin
     gl = DB.gl_tensor_rule(8)
     P = pnu_rect(1.0, 1.0, gl, gl); g = DB._near_geom(P)
@@ -178,10 +196,10 @@ end
     # the gated inputs agree within δ (the shapes differ by 2.2e-16, the targets and normals not at all): the distance
     # gate is what keeps them apart
     gi = [DB._gated_inputs(DB._gated_panel(ps[k], gs[k]), gs[k], Ts[k], 1) for k in 1:2]
-    δ = DB.REUSE_DELTA * gi[1].diam
-    @test maximum(abs, gi[1].shape .- gi[2].shape) <= δ && maximum(abs, gi[1].x .- gi[2].x) <= δ &&
-          gi[1].nrm == gi[2].nrm && abs(gi[1].diam - gi[2].diam) <= 4 * eps() * gi[1].diam
-    @test gi[1].dist < DB.REUSE_GATE * gi[1].diam && !DB._gated_match(gi[2], gi[1])
+    δ = DB.REUSE_DELTA * gi[1].gp.diam
+    @test maximum(abs, gi[1].gp.shape .- gi[2].gp.shape) <= δ && maximum(abs, gi[1].x .- gi[2].x) <= δ &&
+          gi[1].nrm == gi[2].nrm && abs(gi[1].gp.diam - gi[2].gp.diam) <= 4 * eps() * gi[1].gp.diam
+    @test gi[1].dist < DB.REUSE_GATE * gi[1].gp.diam && !DB._gated_match(gi[2], gi[1], DB.REUSE_TOL)
     # their constant-density Dᵀ row sums against rect_dt_big, and how far apart sharing would have put them
     sums = [sum(Rs[k][:, 1, :]) for k in 1:2]
     ref = [-Float64(rect_dt_big(x, 1.0, nextfloat(1.0))[3]), -Float64(rect_dt_big(x, nextfloat(1.0), 1.0)[3])]
@@ -208,10 +226,11 @@ end
             kernel == :sl && s == 2 && @test maximum(abs, Rs[2] .- 2 .* Rs[1]) <= 1e-13 * maximum(abs, Rs[2])
             if s != 2                                 # the diameter test is what keeps them apart
                 gi = [DB._gated_inputs(DB._gated_panel(ps[k], gs[k]), gs[k], Ts[k], t) for k in 1:2, t in 1:3]
-                δ = DB.REUSE_DELTA * gi[1, 1].diam
-                @test all(DB._within(gi[1, t].x, gi[2, t].x, δ) && DB._within(gi[1, t].shape, gi[2, t].shape, δ) &&
-                          DB._gated(gi[1, t]) && DB._gated(gi[2, t]) && !DB._gated_match(gi[2, t], gi[1, t]) for t in 1:3)
-                @test abs(gi[2, 1].diam - gi[1, 1].diam) > 4 * eps() * gi[1, 1].diam
+                δ = DB.REUSE_DELTA * gi[1, 1].gp.diam
+                @test all(DB._within(gi[1, t].x, gi[2, t].x, δ) && DB._within(gi[1, t].gp.shape, gi[2, t].gp.shape, δ) &&
+                          DB._gated(gi[1, t]) && DB._gated(gi[2, t]) && !DB._gated_match(gi[2, t], gi[1, t], DB.REUSE_TOL)
+                          for t in 1:3)
+                @test abs(gi[2, 1].gp.diam - gi[1, 1].gp.diam) > 4 * eps() * gi[1, 1].gp.diam
             end
         end
     end
@@ -239,11 +258,12 @@ end
     # shared own-node rows equal the unshared rows bit for bit, by construction: both are evaluated from the canonical
     # inputs, which the exact tier found equal, each panel's own nodes in their own batches in node order
     @test all(on[k][:, t, :] == off[k][:, t, :] for (k, t) in own)
-    # the exact tier's other shared rows (their batches differ between the two builds): reported, to rounding
+    # the exact tier's other shared rows, computed in other batches than the recipients' own: bit for bit as well (the
+    # leaf contraction's entries do not depend on the batch)
     ex = [(k, t) for k in eachindex(ps) for t in eachindex(Ts[k].ur) if plan.tier[k][t] == 1 && Ts[k].cell[t] == (0, 0)]
     dev = maximum((maximum(abs, on[k][:, t, :] .- off[k][:, t, :]) / sum(abs, off[k][:, t, :]) for (k, t) in ex);
                   init = 0.0)
-    @test !isempty(ex) && dev <= 4 * eps()
+    @test !isempty(ex) && all(on[k][:, t, :] == off[k][:, t, :] for (k, t) in ex)
     # and the canonical frame against the panels' own frames (rows computed directly): rounding
     ws = DB._NearWS(); dn = 0.0
     for k in 1:3:length(ps), t in eachindex(Ts[k].ur)
@@ -271,7 +291,8 @@ end
         # every shared row against the row computed directly (in the panel's own frame), in max_j |Δrow_j| / A_j with
         # A_j of the reference; the gated pairs' distances (diam) from their panels, the recipient's and the
         # representative's, by the distance to the panel itself
-        err = [(Float64[], Float64[]) for _ in ps]; dist = [Float64[] for _ in ps]
+        err = [(Float64[], Float64[]) for _ in ps]; dist = [Float64[] for _ in ps]; bnd = [Float64[] for _ in ps]
+        q = DB.REUSE_TOL - DB._gated_budget(1.0, 120)            # the traversal's allowance in the budget
         Threads.@threads :dynamic for k in eachindex(ps)
             P = ps[k]; g = gs[k]; T = Ts[k]; ws = DB._NearWS()
             for t in eachindex(T.ur)
@@ -285,17 +306,108 @@ end
                     k2, t2 = plan.src[k][t]
                     push!(dist[k], pnu_quad_dist(pnu_corners(g), x) / g.diam,
                           pnu_quad_dist(pnu_corners(gs[k2]), pnu_x(gs[k2], Ts[k2], t2)) / gs[k2].diam)
+                    # the pair's bound, and the measured error within it (with the traversal's allowance)
+                    β = DB._gated_bound(DB._gated_inputs(DB._gated_panel(P, g), g, T, t),
+                                        DB._gated_inputs(DB._gated_panel(ps[k2], gs[k2]), gs[k2], Ts[k2], t2))
+                    push!(bnd[k], β)
+                    last(err[k])[end] <= β + q || push!(bnd[k], NaN)
                 end
             end
         end
-        ee = reduce(vcat, first.(err)); eg = reduce(vcat, last.(err)); d = reduce(vcat, dist)
+        ee = reduce(vcat, first.(err)); eg = reduce(vcat, last.(err)); d = reduce(vcat, dist); β = reduce(vcat, bnd)
         @test length(eg) == plan.gated && length(ee) == plan.exact
+        @test length(β) == plan.gated && all(b -> b <= DB.REUSE_TOL - q, β)          # (a NaN: an error beyond its bound)
         @test minimum(d) >= DB.REUSE_GATE                    # no shared pair below the gate on either side
         @test maximum(eg) <= 1e-12 && maximum(ee; init = 0.0) <= 1e-12
         @printf("  %s nlev %d: %d pairs, %d computed, %d exact, %d gated; gated pairs %.4f … %.2f diam from their panels\n",
                 name, nlev, plan.eligible, plan.computed, plan.exact, plan.gated, minimum(d), maximum(d))
         @printf("  %s: max_j |Δrow_j|/A_j gated median %.1e, 90%% %.1e, 99%% %.1e, max %.1e; exact max %.1e\n", name,
                 pnu_q(eg, 0.5), pnu_q(eg, 0.9), pnu_q(eg, 0.99), maximum(eg), maximum(ee; init = 0.0))
+        @printf("  %s: the gated pairs' bounds β: median %.1e, 99%% %.1e, max %.1e; largest error / (β + allowance) %.1e\n",
+                name, pnu_q(β, 0.5), pnu_q(β, 0.99), maximum(β), maximum(eg ./ (β .+ q)))
+    end
+end
+
+@testset "reuse_gated_dt_numerator: targets 1e-12 and 1.001e-12 above a square are not shared (Codex phase 2, 1)" begin
+    # Two unit squares 5 apart (polyhedron panels), each with a one-node panel above it at (0.5, -0.03), heights 1e-12 and
+    # 1.001e-12, normals
+    # +z: the two targets lie 0.03 from their squares (past the 1e-2 diam gate) and within δ of each other in the
+    # squares' frames, but the Dᵀ numerator n·(x - y) is the height itself, which differs by 1e-15 in 1e-12, and so do
+    # their rows (1e-3). Through the public build: the corrections with symmetry reuse are those without, bit for bit.
+    s = 1e-6; r6 = DB.gl_tensor_rule(6)
+    panels = [pnu_bsquare((0.0, 0.0, 0.0), 1.0, r6), pnu_bsquare((5.0, 0.0, 0.0), 1.0, r6),
+              pnu_flat((0.5 - s / 2, -0.03 - s / 2, 1e-12), s, 1), pnu_flat((5.5 - s / 2, -0.03 - s / 2, 1.001e-12), s, 1)]
+    itf = DB.DielectricInterface{CurvedPanel, Float64}(panels, fill(2.0, 4), fill(1.0, 4))
+    Con = near_corrections(PlanarProductNearQuad(), itf)
+    Coff = near_corrections(PlanarProductNearQuad(symmetry = false), itf)
+    @test Con == Coff
+    r1 = Vector(Coff[73, 1:36]); r2 = Vector(Coff[74, 37:72])           # the targets' corrections from their squares
+    rel = maximum(abs.(r2 .- r1)) / maximum(abs.(r1))
+    @test 5e-4 < rel < 2e-3
+    @printf("  Dᵀ numerator: the two targets' rows differ by %.2e relative; with reuse == without: %s\n", rel, Con == Coff)
+end
+
+@testset "reuse_gated_admission: targets δ apart across a leaf's admission at η_leaf = 0 (Codex phase 2, 1)" begin
+    # targets on the root box's admission sphere at η_leaf = 0 (one circumradius from the square's centre), toward a corner
+    # and 0.035 above the square, an ulp apart along the radius: one admitted at the root (the whole square one leaf, its
+    # row poor), the other split
+    gl = DB.gl_tensor_rule(8); P = pnu_rect(1.0, 1.0, gl, gl); g = DB._near_geom(P)
+    root = DB._near_roots(gl, gl)[1]
+    c = (0.5, 0.5, 0.0); dir = Tuple(normalize([1.0, 1.0, 0.07]))
+    rad = DB._box_shape(g, root).rad
+    xs = [c .+ (rad * (1 + k * eps())) .* dir for k in -16:16]
+    Tx = pnu_targets(P, xs)
+    adm = [DB._admit(g, root, Tx, t; η_leaf = 0.0) for t in eachindex(xs)]
+    k = findfirst(i -> adm[i] != adm[i + 1], 1:length(xs) - 1)
+    @test k !== nothing
+    pair = [xs[k], xs[k + 1]]
+    @test maximum(abs.(pair[1] .- pair[2])) < DB.REUSE_DELTA * g.diam
+    for (η_leaf, shared) in ((0.0, false), (1.0, true))
+        T = pnu_targets(P, pair)
+        Rs, plan = DB._near_pair_rows([P], [g], [T], :sl; η_leaf)
+        alone = DB._near_pair_rows([P], [g], [pnu_targets(P, pair[2:2])], :sl; η_leaf)[1][1]
+        @test (plan.src[1][2] == (1, 1)) == shared
+        # not shared: the second target's own row, bit for bit; shared: within 1e-12 of it, relative to A_j
+        A = _near_row_abs_ref(pnu_sl, P, pair[2])
+        err = maximum(abs.(pnu_row(Rs[1], 2) .- pnu_row(alone, 1)) ./ A)
+        shared ? (@test err <= 1e-12) : (@test pnu_row(Rs[1], 2) == pnu_row(alone, 1))
+        d12 = maximum(abs.(pnu_row(Rs[1], 1) .- pnu_row(Rs[1], 2)) ./ A)
+        @printf("  admission straddle, η_leaf = %.0f: shared %s; the two rows differ by %.1e A_j\n", η_leaf, shared, d12)
+    end
+end
+
+@testset "reuse_exact_batch_bitwise: a row shared across batches of other sizes is the recipient's own (Codex phase 2, 2)" begin
+    nblas = BLAS.get_num_threads(); BLAS.set_num_threads(1)
+    try
+        # a GL(18) × GL(18) square's Dᵀ row from a batch of one, shared into batches of nine on a congruent square (the
+        # target first, in the middle, last), against the recipient's own batch without reuse
+        gl = DB.gl_tensor_rule(18)
+        P1 = pnu_rect(1.0, 1.0, gl, gl); P2 = pnu_rect_at((3.0, 0.0, 0.0), 1.0, 1.0, gl, gl)
+        ps = [P1, P2]; gs = DB._near_geom.(ps)
+        x0 = (0.37, 0.61, 0.12); n0 = Tuple(normalize([0.3, -0.2, 1.0]))
+        others = [(0.2 + 0.07i, 0.3 + 0.05i, 0.05 + 0.03i) for i in 1:8]
+        on = [Tuple(normalize([sin(i), cos(i), 2.0])) for i in 1:8]
+        for pos in (1, 5, 9)
+            xs = copy(others); ns = copy(on); insert!(xs, pos, x0); insert!(ns, pos, n0)
+            Ts = [pnu_targets(P1, [x0]; nrm = [n0]), pnu_targets(P2, xs; nrm = ns)]
+            Rs, plan = DB._near_pair_rows(ps, gs, Ts, :dt)
+            Ro, _ = DB._near_pair_rows(ps, gs, Ts, :dt; reuse = false)
+            @test plan.src[2][pos] == (1, 1) && plan.tier[2][pos] == 1
+            @test Rs[2][:, pos, :] == Ro[2][:, pos, :]
+            @test Rs[2] == Ro[2]
+        end
+        # single layer: a square's own nodes, 5 of them on the first square (one batch of 5) and all 81 on the second,
+        # whose nodes 6 … 81 it computes in partial owned batches (6 … 69, 70 … 81); without reuse 1 … 64, 65 … 81
+        g9 = DB.gl_tensor_rule(9)
+        Q1 = pnu_rect(1.0, 1.0, g9, g9); Q2 = pnu_rect_at((3.0, 0.0, 0.0), 1.0, 1.0, g9, g9)
+        qs = [Q1, Q2]; qg = DB._near_geom.(qs)
+        Ts = [DB._sub_targets(DB._self_targets(Q1), collect(1:5)), DB._self_targets(Q2)]
+        Rs, plan = DB._near_pair_rows(qs, qg, Ts, :sl)
+        Ro, _ = DB._near_pair_rows(qs, qg, Ts, :sl; reuse = false)
+        @test plan.src[2][1:5] == [(1, t) for t in 1:5] && all(==(0x00), plan.tier[2][6:81])
+        @test Rs[2] == Ro[2]
+    finally
+        BLAS.set_num_threads(nblas)
     end
 end
 

@@ -249,7 +249,8 @@ function _pn_corrections(q::PlanarProductNearQuad, interface::DielectricInterfac
     # the pairs: per panel its near targets off its plane (Dᵀ) or all of them (single layer), placed on the panel
     Ts = _pn_pairs(ps, gs, tsl, inpl, owner, loc, Nrm, kernel)
     t_list = time() - tstart
-    plan = _reuse_plan(ps, gs, Ts, kernel == :dt ? :dt : :sl; reuse = q.symmetry)
+    plan = _reuse_plan(ps, gs, Ts, kernel == :dt ? :dt : :sl; reuse = q.symmetry, η_leaf = q.η_leaf,
+                       max_depth = q.max_depth)
     t_keys = time() - tstart - t_list
     rpos = [findall(.!inpl[k]) for k in 1:np]                  # the block row of each pair
     order = sortperm([length(tsl[k]) * num_points(ps[k]) for k in 1:np]; rev = true)
