@@ -1,6 +1,6 @@
 # Self rows of the near traversal: the single layer at a target on the panel itself, an own node (w = 0) or an
 # on-surface target of a TensorPanel, where the kernel 1/r is singular inside the panel. The row is the disjoint sum
-#     ∫_rect (duffy_rule, kernel/duffy.jl) + ∫_{[0, 1]² \ rect} (the near traversal, product_near.jl),
+#     ∫_rect (duffy_rule, kernel/duffy.jl) + ∫_{[0, 1]² \ rect} (the near traversal, near_walk.jl),
 # rect a rectangle around the target inside its owned fine cell (k, l) (_self_region). In the cell the density is one
 # polynomial (the cell's Lagrange bases through P, times s^pw), smooth along every ray of the polar rule, which so
 # integrates it to rounding however close the target is to a side; a rectangle across cell ends would put the bases'
@@ -9,7 +9,7 @@
 # target and clipped to the cell: the polar rule's triangles are never needles, however elongated the cell (the dyadic
 # cells of a GCQ direction beside a Gauss-Legendre one reach aspects of 1e12). The rest of the panel goes down the
 # traversal with the target's batch: rect is the target's exclusion (T.excl), whose boxes the walk drops for it, and a
-# box overlapping it splits for that target alone (product_near.jl), so its leaves tile [0, 1]² minus rect, while the
+# box overlapping it splits for that target alone (near_walk.jl), so its leaves tile [0, 1]² minus rect, while the
 # boxes far from the batch's rectangles stay shared.
 #
 # A target in the weighted edge segment [0, s₁] of a GCQ direction (the density's factor s^pw, pw ≠ 0, singular at

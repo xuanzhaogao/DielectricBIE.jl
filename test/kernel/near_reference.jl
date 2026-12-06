@@ -1,4 +1,4 @@
-# Test-only references for near rows, independent of the near traversal of src/kernel/product_near.jl [R2-5, R3-5]:
+# Test-only references for near rows, independent of the near traversal of src/kernel/near_walk.jl [R2-5, R3-5]:
 # - _near_row_ref(kern, p, xl; η, maxdepth, M): the fine-grid product integration of tensor_near_row (a copy of
 #   _tensor_near_row_fine at 2e740d4) with the leaf order M as a parameter. Every (fine u-segment, fine v-segment) pair of
 #   the TensorPanel p on its own, its quadtree halved until each leaf is η × its size from the target; leaves by M-point

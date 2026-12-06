@@ -1,4 +1,4 @@
-# The near traversal (src/kernel/product_near.jl): one walk of a panel's quadtree for a batch of targets, an absolute
+# The near traversal (src/kernel/near_walk.jl): one walk of a panel's quadtree for a batch of targets, an absolute
 # box handing its targets off to target-relative boxes where the absolute parameters can no longer resolve them. The
 # walk is a partition: the tests collect the leaves it admits (leaf!(box, far)) and check them exactly, in rational
 # arithmetic on the boxes' bounds o + a, o + b (o the unevaluated sum of the origin's terms). Also the targets' side-line

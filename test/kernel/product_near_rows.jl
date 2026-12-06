@@ -1,4 +1,4 @@
-# The leaf contraction of the near traversal (src/kernel/product_near.jl): the one weighted moment builder
+# The leaf contraction of the near traversal (src/kernel/near_leaf.jl): the one weighted moment builder
 # (_moment_map!) of clusters and multi-segment intervals, the leaf maps of parts of one segment, and the rows of
 # _near_rows! (the walk with _near_leaf!), against references independent of that code: the test-only rows of
 # near_reference.jl (their convergence is near_reference_converged, in product_near_walk.jl), the BigFloat closed forms
