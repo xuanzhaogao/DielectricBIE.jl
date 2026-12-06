@@ -483,8 +483,11 @@ end
     sq(ru, rv) = DB.DielectricInterface{CurvedPanel, Float64}([ep_panel((0.0, 0.0, 0.0), [1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
                                                                         zeros(3), ru, rv)], [2.0], [1.0])
     gl = DB.gl_tensor_rule(6)
+    # (the ends joining is not enough: a grid that doubles back, [0, 0.75], [0.75, 0.25], [0.25, 1], joins at every end,
+    # and a zero-width segment covers nothing; each segment must run forward, a < b)
     bad = (gap = [(0.0, 0.4), (0.6, 1.0)], overlap = [(0.0, 0.6), (0.4, 1.0)], ulp = [(0.0, 0.4), (nextfloat(0.4), 1.0)],
-           short = [(0.0, 0.5), (0.5, 0.9)], late = [(0.1, 0.5), (0.5, 1.0)], one = [(0.2, 0.8)])
+           short = [(0.0, 0.5), (0.5, 0.9)], late = [(0.1, 0.5), (0.5, 1.0)], one = [(0.2, 0.8)],
+           back = [(0.0, 0.75), (0.75, 0.25), (0.25, 1.0)], zero = [(0.0, 0.5), (0.5, 0.5), (0.5, 1.0)])
     T = reshape([0.5, 0.5, 0.3], 3, 1)
     for (name, segs) in pairs(bad), (ru, rv) in ((pl_rule(segs), gl), (gl, pl_rule(segs)))
         itf = sq(ru, rv); σ = ones(DB.num_points(itf))

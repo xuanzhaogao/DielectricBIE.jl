@@ -101,17 +101,20 @@ function _pn_geom(P::CurvedPanel)
 end
 _pn_geom(P) = throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only, got a $(typeof(P).name.name)"))
 
-# An ArgumentError unless the fine segments of each of P's rules tile its parameter interval [0, 1] exactly: the first
-# from 0, each from the end of the one before (==), the last to 1. The traversal integrates a rule's segments as given
+# An ArgumentError unless the fine segments of each of P's rules tile its parameter interval [0, 1] exactly: each
+# [a, b] running forward (a < b: ends that join can still double back, [0, 0.75], [0.75, 0.25], [0.25, 1], or hold a
+# segment of zero width), the first from 0, each from the end of the one before (==), the last to 1. The traversal integrates a rule's segments as given
 # (a rule without clusters segment by segment, near_walk.jl's roots), so a gap, an overlap or a short rule would give a
 # wrong integral silently (σ = 1 on the unit square with [0, 0.4] and [0.6, 1]: 0.1262 at the centre, against
 # 0.2805). The retired planar engine checked the same (exempting a rule of one segment, which it took to be [0, 1]).
 function _pn_check_segs(P::CurvedPanel)
     for (r, dir) in ((P.ru, 'u'), (P.rv, 'v'))
         sg = r.segs
-        !isempty(sg) && sg[1][1] == 0 && sg[end][2] == 1 && all(sg[k][1] == sg[k - 1][2] for k in 2:length(sg)) ||
+        !isempty(sg) && sg[1][1] == 0 && sg[end][2] == 1 && all(sg[k][1] == sg[k - 1][2] for k in 2:length(sg)) &&
+            all(a < b for (a, b) in sg) ||
             throw(ArgumentError("PlanarProductNearQuad: the fine segments of a panel's rule in $dir must tile [0, 1] " *
-                                "(the first from 0, each from the end of the one before, the last to 1); got $sg"))
+                                "(each [a, b] with a < b, the first from 0, each from the end of the one before, the " *
+                                "last to 1); got $sg"))
     end
     return nothing
 end
