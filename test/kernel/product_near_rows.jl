@@ -188,21 +188,20 @@ end
     # u: ratios 1.2 and 3 and one extreme segment [2^-30, 1.7e-3] (Codex's case: β/α = 1.8e6), pw = -0.9, the fine
     # nodes as nodes (cardinal functions jump at segment ends); v: Gauss-Legendre. The clusters holding the extreme
     # segment were one Gauss-Legendre pass over it (row errors 1e-2 of Σ|row|); they are the moment builder's maps now.
-    # The targets lie away from the extreme segment: a part of a weighted segment as a leaf is 12 Gauss points with
-    # s^pw in the weights, accurate for β ≤ 2α only (every graded grid: dyadic, or cells halved; a ratio-3 segment as a
-    # leaf beside its left end errs by up to 2e-11, the extreme segment by 4e-2 … 1e-1), pinned broken below
+    # Parts of the extreme segment as leaves (the last two targets, inside it and above the edge) were 12 Gauss points
+    # with s^pw in the weights (4e-2 … 1e-1 of Σ|row|); a weighted part with b > 2a is the moment builder's now
     ru = pnr_rule(pnr_nondyadic(1.2, 3.0, 5, 2.0^-30); nz = 10, pw = -0.9); rv = DB.gl_tensor_rule(8)
     P = pnr_panel(ru, rv, 0.25, 0.5); Pr = pnr_ref_panel(P)
     @test Pr !== P && length(Pr.ru.segs) > 2 * length(ru.segs)
     xls = [(0.1, 0.2, 2.0), (0.2, 0.25, 0.15), (0.05, 0.1, 0.02), (0.2, 0.3, 1e-6), (0.1, -0.05, 0.0),
-           (0.17, 0.4, 0.05), (0.03, 0.25, 1e-4), (0.0125, 0.2, 1e-3)]
+           (0.17, 0.4, 0.05), (0.03, 0.25, 1e-4), (0.0125, 0.2, 1e-3), (2e-4, 0.3, 1e-4), (0.0, 0.25, 1e-9)]
     nt = Tuple(normalize([0.3, -0.5, 0.8]))
     Rs = pnr_rows(P, xls, Val(:sl)); Rd = pnr_rows(P, xls, Val(:dt); nrm = fill(nt, length(xls)))
     # the leaves of the same walk: cached clusters holding the extreme segment, intervals (each across a ratio-3
-    # segment: the builder halves it), and no part of the extreme segment
+    # segment: the builder halves it), and parts of the extreme segment (the builder halves them too)
     @test pnr_leaf_count(b -> b.ku <= -2, P, xls) >= 1
     @test pnr_leaf_count(b -> b.ku == 0, P, xls) >= 1
-    @test pnr_leaf_count(b -> b.ku == 2, P, xls) == 0
+    @test pnr_leaf_count(b -> b.ku == 2 && b.ua > 0 && b.ub > 2 * b.ua, P, xls) >= 1
     rng = MersenneTwister(1405)
     for (t, xl) in enumerate(xls)
         for (R, k) in ((Rs, pnr_sl), (Rd, pnr_dt(collect(nt))))
@@ -216,11 +215,6 @@ end
             end
         end
     end
-    # a target 1e-4 above u = 8e-4, inside the extreme segment: its parts as leaves (3.8e-2 of Σ|row|)
-    xl = (2e-4, 0.3, 1e-4)
-    ref = _near_row_ref(pnr_sl, Pr, xl); A = _near_row_abs_ref(pnr_sl, Pr, xl)
-    Δ = pnr_row(pnr_rows(P, [xl], Val(:sl)), 1) .- ref
-    @test_broken maximum(abs, Δ) / sum(abs, ref) <= 1e-13 + 16 * eps() * maximum(A) / sum(abs, ref)
 end
 
 """
@@ -267,7 +261,8 @@ end
     tju, tjv = pnr_tj_rules()
     # non-dyadic weighted rules, whose walks admit intervals (counted below): a GCQ rule on the graded grid with cells
     # halved (grid_tol, as polyhedron_mesh builds them: ratios 4/3 … 2), and the fine nodes as nodes on ratios 1.2 and 1.6
-    # (every β ≤ 2α: their parts as leaves are in the part maps' range; wider segments, near_rows_nondyadic_walk)
+    # (every β ≤ 2α; wider weighted segments, which the builder halves as clusters, intervals and parts alike:
+    # near_rows_nondyadic_walk)
     hr = DB.gcq_tensor_rule(DB.edge_gcq_rule([-0.278]; tol = 1e-12, grid_tol = 1e-12))
     nd = pnr_rule(pnr_nondyadic(1.2, 1.6, 10, 1.92^-10 / 1.5); nz = 10, pw = -0.6)
     Q = Matrix(qr([0.3 -1.1 0.7; 2.0 0.1 -0.4; 0.9 1.3 -2.2]).Q)        # a rotated frame

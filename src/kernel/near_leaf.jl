@@ -15,7 +15,8 @@
 # - a part of one segment: TENSOR_NEAR_M Gauss points of the leaf with the segment's Lagrange basis (a polynomial of the
 #   segment's degree: no high modes), as _tensor_leaf_map!, or the segment's own nodes for a whole segment; the whole
 #   weighted segment at the edge never by its own (interpolatory) node weights, but split into a Gauss-Jacobi and a
-#   Gauss-Legendre half, as the curved rows split it (gcq_curved_near.jl), its map cached (`wx`, `wseg`).
+#   Gauss-Legendre half, as the curved rows split it (gcq_curved_near.jl), its map cached (`wx`, `wseg`); a weighted
+#   part [a, b] with 0 < a and b > 2a (no graded grid has one) by the moment builder, as a weighted piece always is.
 # Points are offsets from the leaf's lower bound, and a basis coordinate is formed from the leaf's lower bound in the
 # segment's own coordinate (never as a small offset from an unrelated coordinate, such as the target's: on a segment
 # [0, 5.7e-14] the points of offsets from a target's 0.4 lie on a grid of 1e-3 of the segment).
@@ -161,12 +162,15 @@ end
 # at the edge by its cached halves), else TENSOR_NEAR_M Gauss points of the leaf: Gauss-Jacobi for s^pw on a part from
 # s = 0, Gauss-Legendre with s^pw in the weights otherwise; the segment's Lagrange basis at the points, from the leaf's
 # lower bound in the segment's coordinate, ((o - s_a) + a) + offset (_foot_diff: exact near the leaf, Sterbenz). The
-# weights s^pw assume a part [α, β] with β ≤ 2α, as every part of a graded grid's segments is (dyadic, or cells halved);
-# a wider weighted segment of another grid errs as a leaf (2e-11 of Σ|row| at β = 3α, 1e-1 at 1.8e6 α: test
-# near_rows_nondyadic_walk), where the moment builder's sub-pieces would not
+# weights s^pw (and a segment's own nodes) need a part [α, β] with β ≤ 2α, as every part of a graded grid's segments is
+# (dyadic, or cells halved): a weighted part [a, b] with 0 < a and b > 2a, which only other grids have, is the moment
+# builder's, which halves it to such pieces (as 12 points it erred by 2e-11 of Σ|row| at b = 3a, 4e-2 at 1.8e6 a:
+# test near_rows_nondyadic_walk). A relative part is never one: it is a few ulps of its position wide.
 function _near_part_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, k::Int, o::_Origin, a::Float64, b::Float64)
     sa, sb = r.segs[k]
     nz = length(r.z0); nb = size(tb.pk[k], 1); M = TENSOR_NEAR_M
+    r.pw != 0 && o.t1 == 0 && a > 0 && b > 2 * a &&
+        return _moment_map!(view(d.G, 1:nb, 1:TENSOR_NEAR_Q), r, tb, a, 0.0, b - a, d)
     if o.t1 == 0 && a == sa && b == sb
         r.pw != 0 && sa == 0 && return view(tb.wx, 1:2M), view(tb.wseg, 1:nb, 1:2M)
         if nz >= M
