@@ -9,6 +9,51 @@ const TENSOR_GJ_LOCK = ReentrantLock()
 _tensor_gj(pw) = lock(() -> get!(() -> gaussjacobi(TENSOR_NEAR_M, 0.0, pw), TENSOR_GJ_CACHE, pw),
                       TENSOR_GJ_LOCK)
 
+# Gauss-Jacobi for the weight (1 + x)^pw on [-1, 1], accurate to rounding, for the near tables: FastGaussQuadrature's
+# nodes are off by up to ~5e-13 relative to 1 + x and its weights by ~2e-13 for pw = -0.9 at 28 to 64 points (~1e-13
+# for pw = -0.13 at 64), which put errors of that size into the moments ∫ s^pw s^m of the weighted segment (the
+# clusters' tables against _moment_map!: 1e-13). Its nodes refined by Newton's method on P_n^(0, pw) in 128-bit
+# arithmetic, the weights 2^(pw + 1) / ((1 - x²) P_n'(x)²) there (for the weight (1 + x)^pw alone the constant is
+# 2^(pw + 1)); cached per (n, pw).
+const NEAR_GJ_CACHE = Dict{Tuple{Int, Float64}, Tuple{Vector{Float64}, Vector{Float64}}}()
+const NEAR_GJ_LOCK = ReentrantLock()
+_gauss_jacobi(n::Int, pw::Float64) = lock(() -> get!(() -> _gauss_jacobi_build(n, pw), NEAR_GJ_CACHE, (n, pw)), NEAR_GJ_LOCK)
+
+function _gauss_jacobi_build(n::Int, pw::Float64)
+    t0, _ = gaussjacobi(n, 0.0, pw)
+    setprecision(BigFloat, 128) do
+        β = BigFloat(pw)
+        # P_n^(0, β)(x) and its derivative by the three-term recurrence
+        function jac(x)
+            p0, d0 = one(x), zero(x)
+            p1, d1 = 1 + (β + 2) * (x - 1) / 2, (β + 2) / 2
+            for k in 2:n
+                a = 2k * (k + β) * (2k + β - 2)
+                b0 = (2k + β - 1) * (2k + β) * (2k + β - 2)
+                c = 2 * (k - 1) * (k + β - 1) * (2k + β)
+                b = (2k + β - 1) * (-β^2) + b0 * x
+                p0, p1, d0, d1 = p1, (b * p1 - c * p0) / a, d1, (b * d1 + b0 * p1 - c * d0) / a
+            end
+            return p1, d1
+        end
+        x = BigFloat.(t0)
+        for i in 1:n
+            for _ in 1:20
+                p, d = jac(x[i])
+                δ = p / d
+                x[i] -= δ
+                abs(δ) <= 2.0^-110 * (1 + x[i]) && break
+            end
+        end
+        w = [2^(β + 1) / ((1 - xi^2) * jac(xi)[2]^2) for xi in x]
+        # the rule found is the Gauss rule: ordered nodes inside (-1, 1), weights summing to ∫ (1 + x)^β
+        issorted(x) && allunique(Float64.(x)) && all(xi -> -1 < xi < 1, x) &&
+            abs(sum(w) / (2^(β + 1) / (β + 1)) - 1) < 1e-25 ||
+            throw(ErrorException("_gauss_jacobi: Newton's method did not refine the $n-point rule for the weight x^$pw"))
+        return Float64.(x), Float64.(w)
+    end
+end
+
 # Lagrange basis at points t (columns), by _barycentric!. The normalizing sum is Base's `sum` of the column, as this
 # function always had (it differs in the last bits from the sequential sum of the leaf maps, and the rows keep their bits).
 function _tensor_lagrange_mat(z, bw, t)
@@ -27,6 +72,8 @@ end
 # [0, sb_k] (segments 1..k) to the basis: clu[k][j, q] = ∫_0^{sb_k} ℓ_q(s) s^pw v_j(s) ds, with ℓ_q the Lagrange
 # polynomials of those points and v_j = P[:, j] on each segment, so that ∫ K(s) φ_j(s) ds ≈ Σ_q clu[k][j, q] K(cx_q)
 # when K is smooth on [0, sb_k] (the target farther than η sb_k).
+# For the near traversal's leaves (_moment_map!, _near_part_map!) also: the (nz + Q)-point rules of the moment
+# builder's pieces, and the whole weighted segment at the edge as a leaf (its points wx, map wseg; see _weighted_segment_map).
 struct _TensorNearTables
     seg::Vector{Matrix{Float64}}
     pk::Vector{Matrix{Float64}}
@@ -34,6 +81,12 @@ struct _TensorNearTables
     cx::Vector{Vector{Float64}}
     gj::Tuple{Vector{Float64}, Vector{Float64}}     # TENSOR_NEAR_M-point Gauss-Jacobi for the weight x^pw
     fx::Vector{Vector{Float64}}                     # the segments' fine nodes on [0, 1]
+    qz::Vector{Float64}                             # the Q-point Gauss-Legendre nodes of cx (on [-1, 1])
+    qbw::Vector{Float64}                            # and their barycentric weights
+    mgl::Tuple{Vector{Float64}, Vector{Float64}}    # (nz + Q)-point Gauss-Legendre on [-1, 1]
+    mgj::Tuple{Vector{Float64}, Vector{Float64}}    # (nz + Q)-point Gauss-Jacobi for x^pw (mgl for pw = 0)
+    wx::Vector{Float64}                             # [0, s] (pw ≠ 0, the segment at 0): 2 TENSOR_NEAR_M points
+    wseg::Matrix{Float64}                           # and their map (nb × 2 TENSOR_NEAR_M); empty without such a segment
 end
 
 const TENSOR_NEAR_Q = 18
@@ -62,12 +115,13 @@ function _tensor_near_tables_build(r::TensorRule1D)
     seg = [pk[k] .* r.fw[:, k]' for k in 1:ns]
     clu = Matrix{Float64}[]; cx = Vector{Float64}[]
     contiguous = ns > 1 && r.segs[1][1] == 0 && all(r.segs[k][1] == r.segs[k-1][2] for k in 2:ns)
+    # (computed here, not as module constants: a constant evaluated at precompilation can differ in the last bit)
+    zq, _ = gausslegendre(TENSOR_NEAR_Q)
+    bq = gl_barycentric_weights(zq, gausslegendre(TENSOR_NEAR_Q)[2])
     if contiguous
-        zq, _ = gausslegendre(TENSOR_NEAR_Q)
-        bq = gl_barycentric_weights(zq, gausslegendre(TENSOR_NEAR_Q)[2])
         nq = 2 * (nz + TENSOR_NEAR_Q)
         tg, wg = gausslegendre(nq)
-        tj, wj = r.pw == 0 ? (tg, wg) : gaussjacobi(nq, 0.0, r.pw)
+        tj, wj = r.pw == 0 ? (tg, wg) : _gauss_jacobi(nq, r.pw)
         # per segment, the exact integrals ∫ s^pw v_j(s) g(s) ds as (points, weights, v at the points)
         quad = map(1:ns) do k
             sa, sb = r.segs[k]
@@ -90,8 +144,14 @@ function _tensor_near_tables_build(r::TensorRule1D)
             push!(clu, G)
         end
     end
-    gj = r.pw == 0 ? TENSOR_NEAR_GL : gaussjacobi(TENSOR_NEAR_M, 0.0, r.pw)
-    return _TensorNearTables(seg, pk, clu, cx, (collect(gj[1]), collect(gj[2])), [r.fx[:, k] for k in 1:ns])
+    gj = r.pw == 0 ? TENSOR_NEAR_GL : _gauss_jacobi(TENSOR_NEAR_M, r.pw)
+    gj = (collect(gj[1]), collect(gj[2]))
+    mgl = gausslegendre(nz + TENSOR_NEAR_Q)
+    mgj = r.pw == 0 ? mgl : _gauss_jacobi(nz + TENSOR_NEAR_Q, r.pw)
+    k0 = findfirst(sg -> sg[1] == 0, r.segs)
+    wx, wseg = r.pw == 0 || k0 === nothing ? (Float64[], zeros(nb, 0)) : _weighted_segment_map(r, k0, gj, pk[k0])
+    return _TensorNearTables(seg, pk, clu, cx, gj, [r.fx[:, k] for k in 1:ns], zq, bq, (collect(mgl[1]), collect(mgl[2])),
+                             (collect(mgj[1]), collect(mgj[2])), wx, wseg)
 end
 
 # one direction of a quadtree node of tensor_near_row: the cluster of segments 1..k (seg = -k, the interval
@@ -141,6 +201,151 @@ function _tensor_dir_split(r::TensorRule1D, kseg, c, a, b)
     end
     m = (a + b) / 2
     return ((kseg, a, m), (kseg, m, b))
+end
+
+# ---- The weighted moment builder ----
+# A leaf of the near traversal (below) maps its point values to the panel's node basis, per direction (nb × points, the
+# weights included). One accuracy policy:
+# - a cluster [0, s_k] or an interval across segment ends: the kernel interpolated at the TENSOR_NEAR_Q Gauss-Legendre
+#   points of the leaf, and the moments ∫ φ_j ℓ_q of the basis against their Lagrange polynomials ℓ_q integrated
+#   exactly, piece by piece (a segment ∩ the leaf), by _moment_map!. The basis has kinks or jumps at segment ends, where
+#   a quadrature of the product K φ_j on the whole leaf would converge slowly; the moments leave only the kernel's
+#   interpolation error, ~ρ^-Q for the Bernstein parameter ρ of the target (ρ ≥ 3 + √8 ≈ 5.83 at the admission
+#   d ≥ 3 × circumradius of an affine leaf: ≈ 1.6e-14 for Q = 18, against ≈ 6e-10 for 12 points; an estimate, the
+#   accuracy is the reference tests'). Clusters use the cached tables `clu`/`cx`, which this builder reproduces;
+# - a part of one segment: TENSOR_NEAR_M Gauss points of the leaf with the segment's Lagrange basis (a polynomial of the
+#   segment's degree: no high modes), as _tensor_leaf_map!, or the segment's own nodes for a whole segment; the whole
+#   weighted segment at the edge never by its own (interpolatory) node weights, but split into a Gauss-Jacobi and a
+#   Gauss-Legendre half, as the curved rows split it (gcq_curved_near.jl), its map cached (`wx`, `wseg`).
+# Points are offsets from the leaf's lower bound, and a basis coordinate is formed from the leaf's lower bound in the
+# segment's own coordinate (never as a small offset from an unrelated coordinate, such as the target's: on a segment
+# [0, 5.7e-14] the points of offsets from a target's 0.4 lie on a grid of 1e-3 of the segment).
+
+# One leaf direction's buffers (one task's: in _NearWS), grown to the largest rule they meet: the points and weights, the
+# segment's basis times the weights (B: nz × points), the direction's map (G: nb × points), and the moment builder's
+# Lagrange polynomials of the leaf at a piece's points (Lp: Q × points) and a segment's moments (S: nz × Q)
+mutable struct _NearDirWS
+    pts::Vector{Float64}
+    wts::Vector{Float64}
+    B::Matrix{Float64}
+    G::Matrix{Float64}
+    Lp::Matrix{Float64}
+    S::Matrix{Float64}
+end
+_NearDirWS() = _NearDirWS(Float64[], Float64[], zeros(0, 0), zeros(0, 0), zeros(0, 0), zeros(0, 0))
+
+# grow the buffers for a rule with nz fine nodes per segment and nb basis functions
+function _near_dir_ws!(d::_NearDirWS, nz::Int, nb::Int)
+    np = max(2 * TENSOR_NEAR_M, TENSOR_NEAR_Q, nz)          # a leaf direction's points
+    nq = nz + TENSOR_NEAR_Q                                 # a moment piece's points
+    length(d.pts) < np && (d.pts = zeros(np); d.wts = zeros(np))
+    (size(d.B, 1) < nz || size(d.B, 2) < max(np, nq)) && (d.B = zeros(max(nz, size(d.B, 1)), max(np, nq, size(d.B, 2))))
+    (size(d.G, 1) < nb || size(d.G, 2) < np) && (d.G = zeros(max(nb, size(d.G, 1)), max(np, size(d.G, 2))))
+    size(d.Lp, 2) < nq && (d.Lp = zeros(TENSOR_NEAR_Q, nq))
+    size(d.S, 1) < nz && (d.S = zeros(nz, TENSOR_NEAR_Q))
+    return d
+end
+
+"""
+    _moment_map!(G, r, tb, c, a, b, ws) -> (pts, G)
+
+The leaf [c + a, c + b] of rule r (tables tb) in one direction, a cluster or an interval across segments: its
+TENSOR_NEAR_Q Gauss-Legendre points `pts` (offsets from c, a view of `ws.pts`) and G[j, q] = ∫ φ_j ℓ_q over the leaf
+(nb × Q, written into G), φ_j the basis (Lagrange in each fine segment through r.P, times s^pw), ℓ_q the Lagrange
+polynomials of the points: ∫ K φ_j ≈ Σ_q G[j, q] K(c + pts[q]). Each piece (a segment ∩ the leaf) by nz + Q points:
+Gauss-Legendre for pw = 0 (a polynomial: exact); for pw ≠ 0 Gauss-Jacobi on a piece from s = 0 (exact), and
+Gauss-Legendre on sub-pieces [α, β] with β ≤ 2α of a piece from a positive α (halved from its left end until so; s^pw is
+then analytic in a Bernstein ellipse of parameter ≥ 3 + √8 around each). The traversal calls it with c = the leaf's
+lower bound and a = 0, so that the points are offsets from that bound (exact relative to the leaf), and a cluster
+[0, s_k] reproduces `tb.cx[k]` and `tb.clu[k]`. `ws` is one direction's buffers (_NearDirWS).
+"""
+function _moment_map!(G::AbstractMatrix{Float64}, r::TensorRule1D, tb::_TensorNearTables, c::Float64, a::Float64,
+                      b::Float64, ws::_NearDirWS)
+    nz = length(r.z0); nb = size(tb.pk[1], 1); ns = length(r.segs); Q = TENSOR_NEAR_Q
+    _near_dir_ws!(ws, nz, nb)
+    zq = tb.qz
+    h = b - a
+    pts = view(ws.pts, 1:Q)
+    @inbounds for q in 1:Q
+        pts[q] = a + h * (1 + zq[q]) / 2
+    end
+    fill!(G, 0.0)
+    lo = c + a; hi = c + b
+    S = view(ws.S, 1:nz, 1:Q)
+    k1 = clamp(searchsortedlast(r.segs, (lo, Inf)), 1, ns)
+    k2 = clamp(searchsortedlast(r.segs, (hi, -Inf)), 1, ns)
+    for k in k1:k2
+        sa, sb = r.segs[k]
+        pa = max(lo, sa); pb = min(hi, sb)
+        pb > pa || continue
+        fill!(S, 0.0)
+        if r.pw == 0
+            _moment_piece!(S, ws, r, tb.qz, tb.qbw, k, lo, h, pa, pb, tb.mgl, false)
+        elseif pa == 0
+            _moment_piece!(S, ws, r, tb.qz, tb.qbw, k, lo, h, pa, pb, tb.mgj, true)
+        else
+            β = pb
+            while β > 2 * pa                                  # terminates: pa > 0
+                m = (pa + β) / 2
+                _moment_piece!(S, ws, r, tb.qz, tb.qbw, k, lo, h, m, β, tb.mgl, false)
+                β = m
+            end
+            _moment_piece!(S, ws, r, tb.qz, tb.qbw, k, lo, h, pa, β, tb.mgl, false)
+        end
+        mul!(G, tb.pk[k], S, 1.0, 1.0)
+    end
+    return pts, G
+end
+
+# S += ∫_α^β s^pw ℓ_i(s) ℓ_q(s) ds (nz × Q) on the piece [α, β] of segment k of the leaf of lower bound `lo` and width
+# h: ℓ_i the segment's Lagrange basis (in its coordinate, from α - s_a), ℓ_q the leaf's (nodes qz, barycentric weights
+# qbw; from α - lo); the rule (t, w) on [-1, 1], Gauss-Jacobi for the weight s^pw when `jac` (then α = 0),
+# Gauss-Legendre with s^pw in the weights otherwise
+function _moment_piece!(S, ws::_NearDirWS, r::TensorRule1D, qz::Vector{Float64}, qbw::Vector{Float64}, k::Int,
+                        lo::Float64, h::Float64, α::Float64, β::Float64, rule::Tuple{Vector{Float64}, Vector{Float64}},
+                        jac::Bool)
+    t, w = rule
+    n = length(t); nz = length(r.z0); Q = TENSOR_NEAR_Q
+    sa, sb = r.segs[k]; L = sb - sa
+    B = view(ws.B, 1:nz, 1:n); Lp = view(ws.Lp, 1:Q, 1:n)
+    hw = β - α; x0 = α - sa; y0 = α - lo
+    sc = jac ? (hw / 2)^(r.pw + 1) : hw / 2
+    @inbounds for i in 1:n
+        δ = hw * (1 + t[i]) / 2
+        wi = jac || r.pw == 0 ? sc * w[i] : sc * w[i] * (α + δ)^r.pw
+        sm = _barycentric!(view(B, :, i), r.z0, r.bw, 2 * (x0 + δ) / L - 1)
+        f = wi / sm
+        for l in 1:nz
+            B[l, i] *= f
+        end
+        sq = _barycentric!(view(Lp, :, i), qz, qbw, 2 * (y0 + δ) / h - 1)
+        for q in 1:Q
+            Lp[q, i] /= sq
+        end
+    end
+    mul!(S, B, transpose(Lp), 1.0, 1.0)
+    return S
+end
+
+# The whole weighted segment k0 = [0, s] (pw ≠ 0) as a leaf: TENSOR_NEAR_M-point Gauss-Jacobi on [0, s/2] and
+# Gauss-Legendre (s^pw in the weights) on [s/2, s], with the segment's Lagrange basis (a part of one segment): its
+# points (offsets from 0) and map (nb × 2M, pk times the basis and the weights). Its own nodes integrate s^pw exactly
+# only against degree nz - 1 (their weights are interpolatory), which left up to 2.3e-7 of max|row| on the curved rows
+# (gcq_curved_near.jl, whose split this is).
+function _weighted_segment_map(r::TensorRule1D, k0::Int, gj, pk::Matrix{Float64})
+    M = TENSOR_NEAR_M; nz = length(r.z0)
+    s = r.segs[k0][2]; hs = s / 2
+    pts = zeros(2M); wts = zeros(2M); B = zeros(nz, 2M)
+    zj, wj = gj; zm, wm = TENSOR_NEAR_GL
+    for q in 1:M
+        pts[q] = hs * (1 + zj[q]) / 2; wts[q] = (hs / 2)^(r.pw + 1) * wj[q]
+        pts[M + q] = hs + (s - hs) * (1 + zm[q]) / 2; wts[M + q] = (s - hs) / 2 * wm[q] * pts[M + q]^r.pw
+    end
+    for q in 1:2M
+        sm = _barycentric!(view(B, :, q), r.z0, r.bw, 2 * pts[q] / s - 1)
+        B[:, q] .*= wts[q] / sm
+    end
+    return pts, pk * B
 end
 
 # ---- Panel geometry of the near traversal ----
@@ -296,12 +501,19 @@ end
 const _NO_EXCL = (NaN, NaN, NaN, NaN)
 _NearTargets(ur, vr, w, nrm) = _NearTargets(ur, vr, w, nrm, fill((0, 0), length(ur)), fill(_NO_EXCL, length(ur)))
 
-# The workspace of one task's walks (one per _tforeach task, never shared): the pooled target lists. Task 1.4 adds the
-# leaf buffers.
+# The workspace of one task's walks (one per _tforeach task, never shared): the pooled target lists, the leaf maps'
+# buffers of the two directions (u, v), and the leaf contraction's: the Jacobian at the points (J), the kernel (K,
+# u points × targets × v points) and the two products (A1, A2). All grow to the largest need and are reused.
 struct _NearWS
     pool::Vector{Vector{Int}}
+    u::_NearDirWS
+    v::_NearDirWS
+    J::Vector{Float64}
+    K::Vector{Float64}
+    A1::Vector{Float64}
+    A2::Vector{Float64}
 end
-_NearWS() = _NearWS(Vector{Int}[])
+_NearWS() = _NearWS(Vector{Int}[], _NearDirWS(), _NearDirWS(), Float64[], Float64[], Float64[], Float64[])
 _near_take!(ws::_NearWS) = isempty(ws.pool) ? Int[] : pop!(ws.pool)
 _near_give!(ws::_NearWS, v::Vector{Int}) = (empty!(v); push!(ws.pool, v); nothing)
 
@@ -616,6 +828,201 @@ end
     r2 = d[1] * d[1] + d[2] * d[2] + d[3] * d[3]
     r2 > 0 || _near_on_point(t, panel)
     return r2
+end
+
+# ---- The leaf contraction ----
+# An admitted box adds ∫_leaf K(x_t - y) φ_i(u) φ_j(v) J du dv to the rows of its far targets t: each direction's map G
+# (basis × points: the moment builder's, or a part of one segment's, see above), the kernel at the points times the
+# Jacobian (u point × target × v point: K), then Gu K and (Gu K) Gvᵀ by two GEMMs, the second needing no permutation
+# in this layout, and a scatter-add into R (nb_u × all targets × nb_v). The separation x - y of every point is
+# _near_sep's: w - step from the target's foot, the parameter steps (o + a - foot) + offset (exact relative to the
+# distance however small, in absolute and relative boxes alike), with the loop invariants hoisted out without changing
+# a bit. A relative box (the hand-off: ref = t) is one target's leaf, the same contraction with one target.
+
+# the map of one direction (k, a, b) of a box with origin o: (points as offsets from its lower bound o + a, map G)
+function _near_dir_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, k::Int, o::_Origin, a::Float64, b::Float64)
+    nb = size(tb.pk[1], 1)
+    k < 0 && return view(tb.cx[-k], 1:TENSOR_NEAR_Q), view(tb.clu[-k], 1:nb, 1:TENSOR_NEAR_Q)   # (absolute, from 0)
+    _near_dir_ws!(d, length(r.z0), nb)
+    if k == 0
+        # the hand-off cuts an interval at its segment end before rebasing: an interval is always absolute
+        o.t1 == 0 || throw(ErrorException("near walk: an interval across segments in a relative box"))
+        return _moment_map!(view(d.G, 1:nb, 1:TENSOR_NEAR_Q), r, tb, a, 0.0, b - a, d)
+    end
+    return _near_part_map!(d, r, tb, k, o, a, b)
+end
+
+# A part [o + a, o + b] of segment k: the whole segment by its own nodes (nz ≥ TENSOR_NEAR_M; the whole weighted segment
+# at the edge by its cached halves), else TENSOR_NEAR_M Gauss points of the leaf: Gauss-Jacobi for s^pw on a part from
+# s = 0, Gauss-Legendre with s^pw in the weights otherwise; the segment's Lagrange basis at the points, from the leaf's
+# lower bound in the segment's coordinate, ((o - s_a) + a) + offset (_foot_diff: exact near the leaf, Sterbenz)
+function _near_part_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, k::Int, o::_Origin, a::Float64, b::Float64)
+    sa, sb = r.segs[k]
+    nz = length(r.z0); nb = size(tb.pk[k], 1); M = TENSOR_NEAR_M
+    if o.t1 == 0 && a == sa && b == sb
+        r.pw != 0 && sa == 0 && return view(tb.wx, 1:2M), view(tb.wseg, 1:nb, 1:2M)
+        if nz >= M
+            pts = view(d.pts, 1:nz); fx = tb.fx[k]
+            @inbounds for i in 1:nz
+                pts[i] = fx[i] - sa
+            end
+            return pts, view(tb.seg[k], 1:nb, 1:nz)
+        end
+    end
+    pts = view(d.pts, 1:M); wts = view(d.wts, 1:M)
+    if r.pw != 0 && o.t1 == 0 && a == 0
+        zj, wj = tb.gj
+        sc = (b / 2)^(r.pw + 1)
+        @inbounds for q in 1:M
+            pts[q] = b * (1 + zj[q]) / 2; wts[q] = sc * wj[q]
+        end
+    else
+        zm, wm = TENSOR_NEAR_GL
+        h = b - a; s0 = _origin_value(o) + a                     # (s^pw: the rounded parameter is accurate enough)
+        @inbounds for q in 1:M
+            pts[q] = h * (1 + zm[q]) / 2
+            wts[q] = r.pw == 0 ? h / 2 * wm[q] : h / 2 * wm[q] * (s0 + pts[q])^r.pw
+        end
+    end
+    x0 = _foot_diff(o, a, sa); L = sb - sa
+    B = view(d.B, 1:nz, 1:M)
+    @inbounds for q in 1:M
+        sm = _barycentric!(view(B, :, q), r.z0, r.bw, 2 * (x0 + pts[q]) / L - 1)
+        f = wts[q] / sm
+        for i in 1:nz
+            B[i, q] *= f
+        end
+    end
+    G = view(d.G, 1:nb, 1:M)
+    mul!(G, tb.pk[k], B)
+    return pts, G
+end
+
+# the first n entries of the buffer b (grown to n) as an array of size dims
+function _near_buf(b::Vector{Float64}, dims::Int...)
+    n = prod(dims)
+    length(b) < n && resize!(b, n)
+    return reshape(view(b, 1:n), dims)
+end
+
+# the kernels: Dᵀ n·(x - y) / (4π |x - y|³), the single layer 1 / (4π |x - y|), or any callable kern(x - y); `s` the
+# Jacobian (over 4π for the two)
+_near_kscale(::Union{Val{:dt}, Val{:sl}}, J::Float64) = J / (4π)
+_near_kscale(kern, J::Float64) = J
+@inline _near_kval(::Val{:sl}, s, n1, n2, n3, d1, d2, d3, r2) = s / sqrt(r2)
+@inline _near_kval(::Val{:dt}, s, n1, n2, n3, d1, d2, d3, r2) = s * (n1 * d1 + n2 * d2 + n3 * d3) / (r2 * sqrt(r2))
+@inline _near_kval(kern::F, s, n1, n2, n3, d1, d2, d3, r2) where F = s * kern((d1, d2, d3))
+_near_nrm(nrm::Matrix{Float64}, t::Int) = @inbounds (nrm[1, t], nrm[2, t], nrm[3, t])
+_near_nrm(::Nothing, t::Int) = (0.0, 0.0, 0.0)
+
+# The kernel times the Jacobian at the point du (u offset from the target's foot) of column dv, and r²: x - y =
+# w - step(foot; du, dv) as _step forms it, the terms in v (e = dv b, udv = u_r dv) hoisted by the caller, which
+# changes no bit. J a number is a parallelogram's (c = 0: the term u v c of _step is +0 and left out, the same bits),
+# already over 4π for the two kernels (_near_kscale); else the matrix of J at the leaf's points (a bilinear panel).
+@inline function _near_kpoint(kern::F, J, i::Int, j::Int, du::Float64, dv::Float64, udv::Float64, vr::Float64, w, e, a, c,
+                              n) where F
+    if J isa Float64
+        d1 = w[1] - (du * a[1] + e[1]); d2 = w[2] - (du * a[2] + e[2]); d3 = w[3] - (du * a[3] + e[3])
+        s = J
+    else
+        X = (udv + vr * du) + du * dv
+        d1 = w[1] - ((du * a[1] + e[1]) + X * c[1]); d2 = w[2] - ((du * a[2] + e[2]) + X * c[2])
+        d3 = w[3] - ((du * a[3] + e[3]) + X * c[3])
+        s = _near_kscale(kern, J[i, j])
+    end
+    r2 = d1 * d1 + d2 * d2 + d3 * d3
+    return _near_kval(kern, s, n[1], n[2], n[3], d1, d2, d3, r2), r2
+end
+
+# K[i, f, j] = J(u_i, v_j) kern(x_t - y(u_i, v_j)) for t = far[f], at the offsets pu[i], pv[j] from the box's lower
+# corner (J a number for a parallelogram, a matrix for a bilinear panel). An error at r² = 0 (_near_r2's). A callable
+# kern is called in order (v point, target, u point), the two kernels vectorized.
+function _near_kernel!(K, kern::F, g::_AffineGeom, J::Union{Float64, AbstractMatrix{Float64}}, b::_NearBox,
+                       T::_NearTargets, far::Vector{Int}, pu, pv, panel::Int) where F
+    Js = J isa Float64 ? _near_kscale(kern, J) : J
+    @inbounds for j in eachindex(pv), (f, t) in enumerate(far)
+        ur = T.ur[t]; vr = T.vr[t]
+        du0 = _foot_diff(b.ou, b.ua, ur)
+        dv = _foot_diff(b.ov, b.va, vr) + pv[j]
+        e = (dv * g.b[1], dv * g.b[2], dv * g.b[3]); udv = ur * dv
+        w = (T.w[1, t], T.w[2, t], T.w[3, t])
+        n = _near_nrm(T.nrm, t)
+        bad = 0.0
+        if kern isa Val
+            @simd for i in eachindex(pu)
+                k, r2 = _near_kpoint(kern, Js, i, j, du0 + pu[i], dv, udv, vr, w, e, g.a, g.c, n)
+                bad += ifelse(r2 > 0, 0.0, 1.0)
+                K[i, f, j] = k
+            end
+        else
+            for i in eachindex(pu)
+                k, r2 = _near_kpoint(kern, Js, i, j, du0 + pu[i], dv, udv, vr, w, e, g.a, g.c, n)
+                bad += ifelse(r2 > 0, 0.0, 1.0)
+                K[i, f, j] = k
+            end
+        end
+        bad == 0 || _near_on_point(t, panel)
+    end
+    return K
+end
+
+"""
+    _near_leaf!(R, geom, kern, box, far, T, ws, ru, rv, tu, tv, panel)
+
+R[:, t, :] += the leaf `box` of the panel (geometry `geom`, rules ru, rv with their near tables tu, tv) at its far
+targets t ∈ `far`, in P's node basis (nb_u × nb_v): kern = Val(:dt) (n·(x - y) / (4π r³), T's normals), Val(:sl)
+(1 / (4π r)) or any callable kern(x - y) (the Jacobian applied outside it), specialized behind this function barrier.
+`panel` names the panel in the error of a leaf point at r² = 0.
+"""
+function _near_leaf!(R::AbstractArray{Float64, 3}, g::_AffineGeom, kern::F, b::_NearBox, far::Vector{Int},
+                     T::_NearTargets, ws::_NearWS, ru::TensorRule1D, rv::TensorRule1D, tu::_TensorNearTables,
+                     tv::_TensorNearTables, panel::Int) where F
+    pu, Gu = _near_dir_map!(ws.u, ru, tu, b.ku, b.ou, b.ua, b.ub)
+    pv, Gv = _near_dir_map!(ws.v, rv, tv, b.kv, b.ov, b.va, b.vb)
+    mu, mv, nf = length(pu), length(pv), length(far)
+    nbu, nbv = size(Gu, 1), size(Gv, 1)
+    K = _near_buf(ws.K, mu, nf, mv)
+    if g.c == (0.0, 0.0, 0.0)                                # a parallelogram: J is the same at every point
+        _near_kernel!(K, kern, g, _jac(g, 0.0, 0.0), b, T, far, pu, pv, panel)
+    else
+        J = _near_buf(ws.J, mu, mv)
+        u0 = _origin_value(b.ou) + b.ua; v0 = _origin_value(b.ov) + b.va
+        @inbounds for j in 1:mv, i in 1:mu
+            J[i, j] = _jac(g, u0 + pu[i], v0 + pv[j])
+        end
+        _near_kernel!(K, kern, g, J, b, T, far, pu, pv, panel)
+    end
+    A1 = _near_buf(ws.A1, nbu, nf * mv)
+    mul!(A1, Gu, reshape(K, mu, nf * mv))
+    A2 = _near_buf(ws.A2, nbu * nf, nbv)
+    mul!(A2, reshape(A1, nbu * nf, mv), transpose(Gv))
+    A = reshape(A2, nbu, nf, nbv)
+    @inbounds for j in 1:nbv, (f, t) in enumerate(far), i in 1:nbu
+        R[i, t, j] += A[i, f, j]
+    end
+    return nothing
+end
+
+"""
+    _near_rows!(R, geom, ru, rv, T, ws, kern; tix, roots, η_leaf = 1, max_depth = 120, panel = 0) -> R
+
+R[:, t, :] += the near rows of the panel (geometry `geom`, rules ru, rv) at the targets `tix` of T (default all), in
+the node basis: R is nb_u × (all targets of T) × nb_v, the entry of node (i_u, j_v) at R[i_u, t, j_v]. The walk
+_near_walk! from `roots` (default _near_roots(ru, rv)) with _near_leaf! at its leaves; `kern` Val(:dt), Val(:sl) or a
+callable (see _near_leaf!). `ws` one task's workspace.
+"""
+function _near_rows!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, T::_NearTargets,
+                     ws::_NearWS, kern::F; tix::Vector{Int} = collect(eachindex(T.ur)),
+                     roots::Vector{_NearBox} = _near_roots(ru, rv), η_leaf::Real = 1.0, max_depth::Int = 120,
+                     panel::Int = 0) where F
+    size(R) == (size(ru.P, 2), length(T.ur), size(rv.P, 2)) ||
+        throw(DimensionMismatch("_near_rows!: R must be $((size(ru.P, 2), length(T.ur), size(rv.P, 2))), got $(size(R))"))
+    kern isa Val{:dt} && T.nrm === nothing && throw(ArgumentError("_near_rows!: Dᵀ rows need the targets' normals"))
+    tu, tv = _tensor_near_tables(ru), _tensor_near_tables(rv)
+    _near_walk!(g, ru, rv, T, ws, tix, roots; η_leaf, max_depth) do b, far
+        _near_leaf!(R, g, kern, b, far, T, ws, ru, rv, tu, tv, panel)
+    end
+    return R
 end
 
 # ---- Targets of the near traversal ----

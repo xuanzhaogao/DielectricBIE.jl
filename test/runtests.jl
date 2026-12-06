@@ -63,6 +63,7 @@ using Test
     include("kernel/gcq_curved_near.jl")
     include("kernel/product_near_geometry.jl")
     include("kernel/product_near_walk.jl")            # the near traversal; the row references (near_reference.jl)
+    include("kernel/product_near_rows.jl")            # the moment builder and the leaf contraction: rows vs references
 
     # shape functions
     if run_full

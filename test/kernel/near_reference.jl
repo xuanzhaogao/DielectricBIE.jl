@@ -11,8 +11,10 @@
 #   fine rows erred by ~1e-4 (sums against the smooth factor 1 did not);
 #   (2) the weighted segment at the edge (s^pw, pw ≠ 0) never by its own nodes, whose weights are interpolatory (exact
 #   for s^pw × degree nz - 1 only), but by M-point Gauss-Jacobi leaves (the whole weighted edge segment never by its
-#   node weights). _near_row_ref_fine returns the rows at the fine nodes (the smooth factor's Lagrange bases, s^pw in
-#   the weights), _near_row_ref their projection by the rules' P;
+#   node weights), the Gauss-Jacobi rules refined in BigFloat (FastGaussQuadrature's are off by ~1e-13 for
+#   pw = -0.9). _near_row_ref_fine returns the rows at the fine nodes (the smooth factor's Lagrange bases, s^pw in
+#   the weights), _near_row_ref their projection by the rules' P; _near_row_abs_ref the same quadrature of |K φ_j|
+#   (A_j = ∫ |K φ_j|, the scale of the floors in the Global Constraints' metrics);
 # - rect_sl_big(x, A, B, σ) / rect_dt_big(x, A, B, σ): the single layer S[σ] of the rectangle [0, A] × [0, B] of the
 #   plane ζ = 0 at x = (ξ, η, ζ), ζ ≠ 0, and its gradient ∇_x S[σ] (Dᵀ with the target normal n is n·∇S), for the
 #   densities σ = :one, :u (= ξ'/A) and :v (= η'/B), closed forms in BigFloat;
@@ -27,8 +29,36 @@ using HCubature
 
 isdefined(@__MODULE__, :NEAR_REF_RULES) ||
     (global NEAR_REF_RULES = Dict{Tuple{Int, Float64}, Tuple{Vector{Float64}, Vector{Float64}}}())
-# M-point Gauss-Jacobi for the weight x^pw on [-1, 1] (Gauss-Legendre for pw = 0), cached
-_near_ref_gq(M, pw) = get!(() -> pw == 0 ? DB.gausslegendre(M) : DB.gaussjacobi(M, 0.0, pw), NEAR_REF_RULES, (M, Float64(pw)))
+# M-point Gauss-Jacobi for the weight (1 + x)^pw on [-1, 1] (Gauss-Legendre for pw = 0), cached
+_near_ref_gq(M, pw) = get!(() -> pw == 0 ? DB.gausslegendre(M) : _near_ref_gj(M, Float64(pw)), NEAR_REF_RULES, (M, Float64(pw)))
+
+# P_n^(α, β)(x) by the three-term recurrence
+function _near_ref_jacobi(n, α, β, x)
+    n == 0 && return one(x)
+    p0, p1 = one(x), (α - β) / 2 + (α + β + 2) * x / 2
+    for k in 2:n
+        s = 2k + α + β
+        p0, p1 = p1, ((s - 1) * (s * (s - 2) * x + α^2 - β^2) * p1 - 2 * (k + α - 1) * (k + β - 1) * s * p0) /
+                     (2k * (k + α + β) * (s - 2))
+    end
+    return p1
+end
+# FastGaussQuadrature's Gauss-Jacobi is off by up to ~5e-13 (nodes, relative to 1 + x) and ~2e-13 (weights) for
+# pw = -0.9 at 24 to 64 points: its nodes refined by Newton's method on P_M^(0, pw) in BigFloat, with the derivative
+# (M + pw + 1)/2 P_{M-1}^(1, pw + 1), and the weights ∝ 1 / ((1 - x²) P'(x)²) scaled to ∫ (1 + x)^pw = 2^(pw+1)/(pw+1)
+function _near_ref_gj(M, pw)
+    setprecision(BigFloat, 160) do
+        β = big(pw)
+        dP(x) = (M + β + 1) / 2 * _near_ref_jacobi(M - 1, big(1), β + 1, x)
+        x = big.(DB.gaussjacobi(M, 0.0, pw)[1])
+        for _ in 1:6
+            x .-= _near_ref_jacobi.(M, big(0), β, x) ./ dP.(x)
+        end
+        w = 1 ./ ((1 .- x .^ 2) .* dP.(x) .^ 2)
+        w .*= (2^(β + 1) / (β + 1)) / sum(w)
+        return Float64.(x), Float64.(w)
+    end
+end
 
 # whether segment k of r is the weighted one at the edge, which its own nodes integrate only as an interpolant
 _near_ref_weighted(r, k) = r.pw != 0 && r.segs[k][1] == 0
@@ -52,11 +82,16 @@ function _near_leaf_rule_ref(r, L, k, xa, xb, M)
     return δ, wts, DB._tensor_lagrange_mat(r.z0, r.bw, 2 .* (xa .+ δ) ./ ws .- 1)
 end
 
-"The rows of the TensorPanel p at the target xl (p's anchor frame) at the fine nodes: (nsegs_u nz_u) × (nsegs_v nz_v)."
-function _near_row_ref_fine(kern::F, p::TensorPanel, xl; η = 6.0, maxdepth = 120, M = 12) where F
+"""
+The rows of the TensorPanel p at the target xl (p's anchor frame) at the fine nodes: (nsegs_u nz_u) × (nsegs_v nz_v).
+With `absolute`, ∫ |K φ_j| in the node basis instead (nb_u × nb_v): each leaf's basis at its points projected by P first.
+"""
+function _near_row_ref_fine(kern::F, p::TensorPanel, xl; η = 6.0, maxdepth = 120, M = 12, absolute::Bool = false) where F
     ru, rv = p.ru, p.rv
     nzu, nzv = length(ru.z0), length(rv.z0)
-    rowfine = zeros(length(ru.segs) * nzu, length(rv.segs) * nzv)
+    rowfine = absolute ? zeros(size(ru.P, 2), size(rv.P, 2)) : zeros(length(ru.segs) * nzu, length(rv.segs) * nzv)
+    # |the basis| at a leaf's points (nb × points), from the segment's Lagrange basis there (nothing: its own nodes)
+    absbasis(r, i, B) = abs.(B === nothing ? r.P[i, :]' : r.P[i, :]' * B)
     direct = nzu >= M && nzv >= M
     r0 = xl .- p.o
     ut = dot(r0, p.eu) / p.Lu; vt = dot(r0, p.ev) / p.Lv; h = dot(r0, p.normal)
@@ -69,6 +104,12 @@ function _near_row_ref_fine(kern::F, p::TensorPanel, xl; η = 6.0, maxdepth = 12
         cu0, cv0 = sau - cu, sav - cv                     # the segments' starts as offsets from the target's projection
         if direct && !_near_ref_weighted(ru, ku) && !_near_ref_weighted(rv, kv) &&
            DB._tensor_leaf_dist(p, tu, tv, h, cu0, sbu - cu, cv0, sbv - cv) > η * max((sbu - sau) * p.Lu, (sbv - sav) * p.Lv)
+            if absolute
+                K = [kern(sep(ru.fx[a, ku] - cu, rv.fx[b, kv] - cv)) * (p.Lu * ru.fw[a, ku]) * (p.Lv * rv.fw[b, kv])
+                     for a in 1:nzu, b in 1:nzv]
+                rowfine .+= absbasis(ru, iu, nothing) * abs.(K) * absbasis(rv, iv, nothing)'
+                continue
+            end
             @inbounds for b in 1:nzv, a in 1:nzu
                 rowfine[iu[a], iv[b]] += kern(sep(ru.fx[a, ku] - cu, rv.fx[b, kv] - cv)) *
                                          (p.Lu * ru.fw[a, ku]) * (p.Lv * rv.fw[b, kv])
@@ -94,6 +135,10 @@ function _near_row_ref_fine(kern::F, p::TensorPanel, xl; η = 6.0, maxdepth = 12
             pu, wu, Bu = _near_leaf_rule_ref(ru, p.Lu, ku, ua, ub, M)
             pv, wv, Bv = _near_leaf_rule_ref(rv, p.Lv, kv, va, vb, M)
             K = [kern(sep((cu0 + ua) + pu[a], (cv0 + va) + pv[b])) * wu[a] * wv[b] for a in eachindex(pu), b in eachindex(pv)]
+            if absolute
+                rowfine .+= absbasis(ru, iu, Bu) * abs.(K) * absbasis(rv, iv, Bv)'
+                continue
+            end
             C = Bu === nothing ? K : Bu * K
             C = Bv === nothing ? C : C * Bv'
             @views rowfine[iu, iv] .+= C
@@ -105,6 +150,10 @@ end
 "The row of p at xl in its node basis (node (i_u, j_v) at (i_u - 1) n_v + j_v), as tensor_near_row orders it."
 _near_row_ref(kern::F, p::TensorPanel, xl; kw...) where F =
     vec(permutedims(p.ru.P' * _near_row_ref_fine(kern, p, xl; kw...) * p.rv.P))
+
+"A_j = ∫_p |K φ_j| (the order of _near_row_ref), on _near_row_ref's quadrature."
+_near_row_abs_ref(kern::F, p::TensorPanel, xl; kw...) where F =
+    vec(permutedims(_near_row_ref_fine(kern, p, xl; absolute = true, kw...)))
 
 # ---- closed forms of the rectangle [0, A] × [0, B] (plane ζ = 0) at (ξ, η, ζ), in BigFloat ----
 # [[f]]: f(X, Y) at the corners X = ξ' - ξ, Y = η' - η of the rectangle, with the signs of a double integral

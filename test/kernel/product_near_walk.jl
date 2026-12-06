@@ -426,10 +426,11 @@ end
     rect(ru, Lu, Lv) = TensorPanel((0.0, 0.0, 1.0), (0.1, 0.3, 0.7), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), Lu, Lv,
                                    ru, gl, DB.is_gcq(ru) ? :edge : :gl, 1)
     Pg = rect(gl, 0.5, 0.25)
-    # targets in the panel's frame (ξ, η, ζ): above the middle, near the edge u = 0, close above the interior, beside
-    # (default; with BI_RUN_FULL_TESTS also 1e-7 … 1e-12 from the edge and the panel, each case ≲ 1.5 s)
-    tg = [(0.2, 0.1, 0.15), (1e-4, 0.13, 2e-4), (0.31, 0.17, 1e-6), (-0.05, 0.3, 0.02)]
-    full_tg = [(1e-7, 0.12, 1e-7), (0.25, 0.125, 1e-10), (0.25, 0.125, 1e-12), (1e-9, 0.1, 1e-9), (0.6, -0.1, 1e-3)]
+    # targets in the panel's frame (ξ, η, ζ): above the middle, near the edge u = 0, close above the interior, beside,
+    # 1e-12 above the interior (default; with BI_RUN_FULL_TESTS also 1e-7 … 1e-10 from the edge and the panel, each
+    # case ≲ 1.5 s)
+    tg = [(0.2, 0.1, 0.15), (1e-4, 0.13, 2e-4), (0.31, 0.17, 1e-6), (-0.05, 0.3, 0.02), (0.25, 0.125, 1e-12)]
+    full_tg = [(1e-7, 0.12, 1e-7), (0.25, 0.125, 1e-10), (1e-9, 0.1, 1e-9), (0.6, -0.1, 1e-3)]
     for x in (run_full ? [tg; full_tg] : tg)
         xl = Pg.o .+ x                                     # eu, ev, normal = the axes
         for kern in (sl, dt)
@@ -446,8 +447,8 @@ end
     for p in (-0.6, -0.9)
         ru = pnw_wrule(p, 1e-10)
         Pw = rect(ru, 0.25, 0.5)
-        wtg = [(0.1, 0.2, 0.05), (1e-3, 0.3, 1e-3)]
-        run_full && append!(wtg, [(-1e-4, 0.25, 1e-5), (1e-6, 0.3, 1e-6), (0.05, 0.25, 1e-8), (0.3, -0.01, 0.01)])
+        wtg = [(0.1, 0.2, 0.05), (1e-3, 0.3, 1e-3), (1e-6, 0.3, 1e-6)]
+        run_full && append!(wtg, [(-1e-4, 0.25, 1e-5), (0.05, 0.25, 1e-8), (0.3, -0.01, 0.01)])
         for x in wtg
             xl = Pw.o .+ x
             for kern in (sl, dt)
