@@ -601,8 +601,9 @@ u = planar_slp_nodes(itf, σ)
 E = dot(BI.all_weights(itf) .* σ, u)                            # ∫σ Sσ, e.g. C = Q² / (4π E) (Thomson)
 ```
 A node's own panel is integrated (`duffy = true`, the default) by one sinh-mapped Duffy rule over
-the 3 × 3 fine cells around the node (`self = :block`, the default; a GL direction is one cell, a
-GCQ direction's weighted cell at the edge is left out, and the longer side is cut to twice the
+a rectangle around the node (`self = :scaled`, the default: [u0/4, 3u0] ∩ [0, 1] in a GCQ direction, the whole
+[0, 1] in a GL direction; `self = :block` is the 3 × 3 fine cells around the node, a GL direction one cell, a
+GCQ direction's weighted cell at the edge left out; either way the longer side is cut to twice the
 shorter around the node), with the density at each point from its own cell's polynomial, and by
 the adaptive refinement elsewhere: the walk starts from the whole panel, a box disjoint from the
 Duffy region is a root, a box inside it is dropped, and an overlapping box is cut at the region's

@@ -204,14 +204,46 @@ function _flat_on_side(g::_FlatGeom, p0, e, f, tol)
     return nothing
 end
 
+# The workspace of a panel's walk: _tensor_leaf_map!'s buffers, one per direction (ws[1], ws[2]); a leaf's arrays
+# (Jacobian, kernel, the two products), grown to the largest leaf; the walk's target lists, reused (pool); the
+# self rows' per-segment-pair contraction (lu, lv, M, T). No allocation per leaf or per box: study 77 found the garbage collection of these small
+# arrays a third of the near build, and in one thread most of the rest went to permutedims.
+struct _FlatWS
+    u::Tuple{Vector{Float64}, Vector{Float64}, Matrix{Float64}, Matrix{Float64}}
+    v::Tuple{Vector{Float64}, Vector{Float64}, Matrix{Float64}, Matrix{Float64}}
+    J::Vector{Float64}
+    K::Vector{Float64}
+    A1::Vector{Float64}
+    A2::Vector{Float64}
+    pool::Vector{Vector{Int}}
+    lu::Vector{Float64}
+    lv::Vector{Float64}
+    M::Matrix{Float64}
+    T::Matrix{Float64}
+end
+function _FlatWS(ru::TensorRule1D, rv::TensorRule1D)
+    buf(r) = (zeros(TENSOR_NEAR_M), zeros(TENSOR_NEAR_M), zeros(length(r.z0), TENSOR_NEAR_M), zeros(size(r.P, 2), TENSOR_NEAR_M))
+    nz = max(length(ru.z0), length(rv.z0))
+    return _FlatWS(buf(ru), buf(rv), Float64[], Float64[], Float64[], Float64[], Vector{Int}[], zeros(nz), zeros(nz),
+                   zeros(nz, nz), zeros(max(size(ru.P, 2), size(rv.P, 2)), nz))
+end
+Base.getindex(ws::_FlatWS, i::Int) = i == 1 ? ws.u : ws.v
+# the first n entries of the buffer b (grown to n) as an array of size dims
+function _flat_buf(b::Vector{Float64}, dims::Int...)
+    n = prod(dims)
+    length(b) < n && resize!(b, n)
+    return reshape(view(b, 1:n), dims)
+end
+_flat_take!(ws::_FlatWS) = isempty(ws.pool) ? Int[] : pop!(ws.pool)
+_flat_give!(ws::_FlatWS, v::Vector{Int}) = (empty!(v); push!(ws.pool, v); nothing)
+
 # the rows (targets × P's nodes, node (i_u, j_v) at (i_u - 1) n_v + j_v) of P (geometry g) at the targets T
 function _flat_rows(P::CurvedPanel, g::_FlatGeom, T::_FlatTargets, q::PlanarProductNearQuad)
     ru, rv = P.ru, P.rv
     tu, tv = _tensor_near_tables(ru), _tensor_near_tables(rv)
     nu, nv, nt = size(ru.P, 2), size(rv.P, 2), length(T.ur)
     R = zeros(nu, nt, nv)
-    buf(r) = (zeros(TENSOR_NEAR_M), zeros(TENSOR_NEAR_M), zeros(length(r.z0), TENSOR_NEAR_M), zeros(size(r.P, 2), TENSOR_NEAR_M))
-    ws = (buf(ru), buf(rv))                                   # _tensor_leaf_map!'s buffers, one per direction
+    ws = _FlatWS(ru, rv)
     root(r) = length(r.segs) == 1 ? (1, 0.0, 1.0) : (-length(r.segs), 0.0, 1.0)
     ex = _flat_cluster_rules(P, tu, tv, q.endpoint_rule)
     if q.self == :cell
@@ -306,7 +338,7 @@ function _flat_walk!(R, P, g, tu, tv, ex, ws, T, box, tix, drop, q)
     ku, ua, ub, kv, va, vb, depth = box
     um = (ua + ub) / 2; vm = (va + vb) / 2
     rad = maximum(_norm3(_flat_step(g, um, vm, s - um, t - vm)) for (s, t) in ((ua, va), (ub, va), (ub, vb), (ua, vb)))
-    far = Int[]; near = Int[]; held = Int[]
+    far = _flat_take!(ws); near = _flat_take!(ws); held = _flat_take!(ws)
     for t in tix
         k, l = T.cell[t]
         if drop && k > 0
@@ -324,15 +356,18 @@ function _flat_walk!(R, P, g, tu, tv, ex, ws, T, box, tix, drop, q)
             _flat_walk!(R, P, g, tu, tv, ex, ws, T, (k1, a1, b1, k2, a2, b2, depth), held, drop, q)
         end
     end
-    isempty(near) && return
-    half = q.split == :half && !drop                          # self = :cell's walk (drop) keeps the :peel split
-    lu = _norm3(_flat_step(g, ua, vm, ub - ua, 0.0)); lv = _norm3(_flat_step(g, um, va, 0.0, vb - va))
-    uch = lv > 2lu ? ((ku, ua, ub),) : _flat_dir_split(P.ru, ku, ua, ub, half)
-    vch = lu > 2lv ? ((kv, va, vb),) : _flat_dir_split(P.rv, kv, va, vb, half)
-    halved = length(uch) == 2 && ku >= 0 || length(vch) == 2 && kv >= 0
-    for (k1, a1, b1) in uch, (k2, a2, b2) in vch
-        _flat_walk!(R, P, g, tu, tv, ex, ws, T, (k1, a1, b1, k2, a2, b2, depth + halved), near, drop, q)
+    if !isempty(near)
+        half = q.split == :half && !drop                      # self = :cell's walk (drop) keeps the :peel split
+        lu = _norm3(_flat_step(g, ua, vm, ub - ua, 0.0)); lv = _norm3(_flat_step(g, um, va, 0.0, vb - va))
+        uch = lv > 2lu ? ((ku, ua, ub),) : _flat_dir_split(P.ru, ku, ua, ub, half)
+        vch = lu > 2lv ? ((kv, va, vb),) : _flat_dir_split(P.rv, kv, va, vb, half)
+        halved = length(uch) == 2 && ku >= 0 || length(vch) == 2 && kv >= 0
+        for (k1, a1, b1) in uch, (k2, a2, b2) in vch
+            _flat_walk!(R, P, g, tu, tv, ex, ws, T, (k1, a1, b1, k2, a2, b2, depth + halved), near, drop, q)
+        end
     end
+    _flat_give!(ws, far); _flat_give!(ws, near); _flat_give!(ws, held)
+    return
 end
 
 # one direction of a leaf: its lower end c, its points as offsets from c, and the map G (basis × points, the weights
@@ -389,35 +424,58 @@ function _flat_leaf!(R, P, g, tu, tv, ex, ws, T, ku, ua, ub, kv, va, vb, far)
     cv, ov, Gv = _flat_leaf_map!(ws[2], P.rv, tv, ex[2], kv, va, vb)
     mu, mv, nf = length(ou), length(ov), length(far)
     nu, nv = size(Gu, 1), size(Gv, 1)
-    yu = [g.a .+ (cv + o) .* g.c for o in ov]                 # the tangent y_u along each column of the leaf
-    J = [_norm3(_cross3(yu[j], g.b .+ (cu + o) .* g.c)) for o in ou, j in 1:mv]
-    K = Array{Float64}(undef, mu, mv, nf)
-    _flat_kernel!(K, T.nrm, T, far, g, cu, ou, cv, ov, yu, J)
-    A = Gu * reshape(K, mu, mv * nf)                          # nu × (mv nf)
-    A = reshape(reshape(permutedims(reshape(A, nu, mv, nf), (1, 3, 2)), nu * nf, mv) * transpose(Gv), nu, nf, nv)
-    @inbounds for (f, t) in enumerate(far), j in 1:nv, i in 1:nu
+    J = _flat_buf(ws.J, mu, mv)                               # the area element at the leaf's points
+    if g.c == (0.0, 0.0, 0.0)                                 # a parallelogram: J is the same at every point
+        fill!(J, _norm3(_cross3(g.a, g.b)))
+    else
+        @inbounds for j in 1:mv
+            yu = g.a .+ (cv + ov[j]) .* g.c                   # the tangent y_u along column j of the leaf
+            for i in 1:mu
+                J[i, j] = _norm3(_cross3(yu, g.b .+ (cu + ou[i]) .* g.c))
+            end
+        end
+    end
+    # K (points in u × targets × points in v), then Gu K (nu × targets × points in v) and (Gu K) Gv' (nu × targets × nv):
+    # the second product needs no permutation in this layout
+    K = _flat_buf(ws.K, mu, nf, mv)
+    _flat_kernel!(K, T.nrm, T, far, g, cu, ou, cv, ov, J)
+    A1 = _flat_buf(ws.A1, nu, nf * mv)
+    mul!(A1, Gu, reshape(K, mu, nf * mv))
+    A2 = _flat_buf(ws.A2, nu * nf, nv)
+    mul!(A2, reshape(A1, nu * nf, mv), transpose(Gv))
+    A = reshape(A2, nu, nf, nv)
+    @inbounds for j in 1:nv, (f, t) in enumerate(far), i in 1:nu
         R[i, t, j] += A[i, f, j]
     end
 end
 
-# K[i, j, f] = J × kernel at x - y = w - (y(cu + ou_i, cv + ov_j) - y(ur, vr)) for the target far[f]: the single layer
+# K[i, f, j] = J × kernel at x - y = w - (y(cu + ou_i, cv + ov_j) - y(ur, vr)) for the target far[f]: the single layer
 # (nrm = nothing; a target on a quadrature point, possible for a target on P after max_depth halvings, is skipped) or Dᵀ
-function _flat_kernel!(K, nrm, T, far, g, cu, ou, cv, ov, yu, J)
-    @inbounds for (f, t) in enumerate(far)
-        ur, vr = T.ur[t], T.vr[t]
-        yv = g.b .+ ur .* g.c
-        n1, n2, n3 = nrm === nothing ? (0.0, 0.0, 0.0) : (nrm[1, t], nrm[2, t], nrm[3, t])
-        bu = cu - ur; bv = cv - vr
-        for j in eachindex(ov)
-            dv = bv + ov[j]
-            e1 = T.w[1, t] - dv * yv[1]; e2 = T.w[2, t] - dv * yv[2]; e3 = T.w[3, t] - dv * yv[3]
-            a1, a2, a3 = yu[j]
-            for i in eachindex(ou)
-                du = bu + ou[i]
-                d1 = e1 - du * a1; d2 = e2 - du * a2; d3 = e3 - du * a3
-                r2 = d1 * d1 + d2 * d2 + d3 * d3
-                K[i, j, f] = nrm === nothing ? ifelse(r2 > 0, J[i, j] / (4π * sqrt(r2)), 0.0) :
-                                               J[i, j] * (n1 * d1 + n2 * d2 + n3 * d3) / (4π * r2 * sqrt(r2))
+function _flat_kernel!(K, nrm, T, far, g, cu, ou, cv, ov, J)
+    @inbounds for j in eachindex(ov)
+        a1, a2, a3 = g.a .+ (cv + ov[j]) .* g.c               # the column's tangent y_u, once for all targets
+        for (f, t) in enumerate(far)
+            ur, vr = T.ur[t], T.vr[t]
+            yv = g.b .+ ur .* g.c
+            n1, n2, n3 = nrm === nothing ? (0.0, 0.0, 0.0) : (nrm[1, t], nrm[2, t], nrm[3, t])
+            w1, w2, w3 = T.w[1, t], T.w[2, t], T.w[3, t]
+            bu = cu - ur
+            dv = cv - vr + ov[j]
+            e1 = w1 - dv * yv[1]; e2 = w2 - dv * yv[2]; e3 = w3 - dv * yv[3]
+            if nrm === nothing
+                @simd for i in eachindex(ou)
+                    du = bu + ou[i]
+                    d1 = e1 - du * a1; d2 = e2 - du * a2; d3 = e3 - du * a3
+                    r2 = d1 * d1 + d2 * d2 + d3 * d3
+                    K[i, f, j] = ifelse(r2 > 0, J[i, j] / (4π * sqrt(r2)), 0.0)
+                end
+            else
+                @simd for i in eachindex(ou)
+                    du = bu + ou[i]
+                    d1 = e1 - du * a1; d2 = e2 - du * a2; d3 = e3 - du * a3
+                    r2 = d1 * d1 + d2 * d2 + d3 * d3
+                    K[i, f, j] = J[i, j] * (n1 * d1 + n2 * d2 + n3 * d3) / (4π * r2 * sqrt(r2))
+                end
             end
         end
     end
@@ -569,36 +627,6 @@ function _flat_block_region(g::_FlatGeom, ru::TensorRule1D, rv::TensorRule1D, k,
     return (ua, ub, va, vb), G
 end
 
-# E[a, :] = the basis of the rule r (Lagrange in each fine segment through P, times t^pw) at ts[a] (tensor_rule_interp
-# without allocations per point)
-function _flat_cell_basis!(E, r::TensorRule1D, ts)
-    nz = length(r.z0); ℓ = zeros(nz); starts = first.(r.segs)
-    @inbounds for (a, t) in enumerate(ts)
-        k = clamp(searchsortedlast(starts, t), 1, length(r.segs)); sa, sb = r.segs[k]
-        τ = 2 * (t - sa) / (sb - sa) - 1
-        j = findfirst(==(τ), r.z0)
-        if j === nothing
-            s = 0.0
-            for i in 1:nz
-                ℓ[i] = r.bw[i] / (τ - r.z0[i]); s += ℓ[i]
-            end
-            ℓ ./= s
-        else
-            fill!(ℓ, 0.0); ℓ[j] = 1.0
-        end
-        f = r.pw == 0 ? 1.0 : t^r.pw
-        o = (k - 1) * nz
-        for jj in axes(E, 2)
-            acc = 0.0
-            for i in 1:nz
-                acc += r.P[o + i, jj] * ℓ[i]
-            end
-            E[a, jj] = f * acc
-        end
-    end
-    return E
-end
-
 # the radial points of a :scaled / :block self row's Duffy rule on D at the node (u0, v0). The base count is
 # _flat_self_duffy!'s, for one cell's polynomial. Across D in a GCQ direction the density (at worst a single cardinal
 # function) varies on the scale of the node gap, about once per node a ray passes, so nρ ≥ m + 4, m the most nodes of the
@@ -627,15 +655,63 @@ function _flat_block_self!(R, P, g, tu, tv, ex, ws, T, t, q)
         _flat_walk!(R, P, g, tu, tv, ex, ws, T, (k1, a1, b1, k2, a2, b2, 0), [t], false, q)
     end
     du, dv, w = duffy_rule((u0, v0), D, G; nρ = _flat_block_nrho(ru, rv, D, u0, v0))
-    us = u0 .+ du; vs = v0 .+ dv
-    wt = similar(w)
-    @inbounds for i in eachindex(w)
-        J = _norm3(_cross3(g.a .+ vs[i] .* g.c, g.b .+ us[i] .* g.c))
-        wt[i] = w[i] * J / (4π * _norm3(_flat_step(g, u0, v0, du[i], dv[i])))
+    # Σ_a wt_a E_u(a) E_v(a)ᵀ with E(a) = f(a) P_kᵀ ℓ(a) (the Lagrange weights ℓ of the point's segment k, times t^pw):
+    # per pair of segments (k, l), P_kᵀ (Σ_a wt_a f_u f_v ℓ_u ℓ_vᵀ) P_l, the points sorted by their pair
+    np_ = length(w)
+    ks = Vector{Int}(undef, np_); ls = Vector{Int}(undef, np_)
+    @inbounds for i in 1:np_
+        ks[i] = _flat_seg(ru, u0 + du[i]); ls[i] = _flat_seg(rv, v0 + dv[i])
     end
-    Eu = _flat_cell_basis!(zeros(length(w), size(ru.P, 2)), ru, us)
-    Ev = _flat_cell_basis!(zeros(length(w), size(rv.P, 2)), rv, vs)
-    R[:, t, :] .+= transpose(Eu .* wt) * Ev
+    nsl = length(rv.segs)
+    order = sortperm((ks .- 1) .* nsl .+ ls)
+    nzu, nzv = length(ru.z0), length(rv.z0)
+    M = view(ws.M, 1:nzu, 1:nzv); ℓu = view(ws.lu, 1:nzu); ℓv = view(ws.lv, 1:nzv)
+    a = 1
+    @inbounds while a <= np_
+        k, l = ks[order[a]], ls[order[a]]
+        fill!(M, 0.0)
+        while a <= np_ && ks[order[a]] == k && ls[order[a]] == l
+            i = order[a]
+            u = u0 + du[i]; v = v0 + dv[i]
+            J = _norm3(_cross3(g.a .+ v .* g.c, g.b .+ u .* g.c))
+            wt = w[i] * J / (4π * _norm3(_flat_step(g, u0, v0, du[i], dv[i]))) *
+                 _flat_lagrange!(ℓu, ru, k, u) * _flat_lagrange!(ℓv, rv, l, v)
+            for jv in 1:nzv
+                c = wt * ℓv[jv]
+                @simd for iu in 1:nzu
+                    M[iu, jv] += c * ℓu[iu]
+                end
+            end
+            a += 1
+        end
+        Pk = view(ru.P, (k - 1) * nzu + 1:k * nzu, :); Pl = view(rv.P, (l - 1) * nzv + 1:l * nzv, :)
+        Tm = view(ws.T, 1:size(ru.P, 2), 1:nzv)
+        mul!(Tm, transpose(Pk), M)                            # nbu × nzv
+        mul!(view(R, :, t, :), Tm, Pl, true, true)            # += (nbu × nzv)(nzv × nbv)
+    end
+end
+
+# the fine segment of rule r holding t
+_flat_seg(r::TensorRule1D, t) = clamp(searchsortedlast(r.segs, (t, Inf)), 1, length(r.segs))
+
+# ℓ = the Lagrange weights of segment k of rule r at t (barycentric, through r.z0), and the density factor t^pw returned
+function _flat_lagrange!(ℓ, r::TensorRule1D, k, t)
+    sa, sb = r.segs[k]
+    τ = 2 * (t - sa) / (sb - sa) - 1
+    nz = length(r.z0)
+    j = findfirst(==(τ), r.z0)
+    @inbounds if j === nothing
+        s = 0.0
+        for i in 1:nz
+            ℓ[i] = r.bw[i] / (τ - r.z0[i]); s += ℓ[i]
+        end
+        for i in 1:nz
+            ℓ[i] /= s
+        end
+    else
+        fill!(ℓ, 0.0); ℓ[j] = 1.0
+    end
+    return r.pw == 0 ? 1.0 : t^r.pw
 end
 
 # frame of a flat panel: columns e1 along its side v = 0, e2, e3 the normal
@@ -933,7 +1009,7 @@ function _pn_direct_slp(X::Matrix{Float64}, c::Vector{Float64}, T::Matrix{Float6
 end
 
 """
-    planar_slp_potential(interface, σ, T; q = PlanarProductNearQuad(), far = :direct, fmm_tol = 1e-13, chunk = 4096) -> u
+    planar_slp_potential(interface, σ, T; q = PlanarProductNearQuad(), far = :direct, fmm_tol = 1e-13, chunk = 64) -> u
 
 Single-layer potential u(x) = ∫ σ(y) / (4π |x - y|) dA(y) of the density σ (node values) on the flat CurvedPanels of
 `interface`, at the targets `T` (3 × m, off the surface, or on it: e.g. the nodes, for ∫σ u dA; the node a target
@@ -949,7 +1025,7 @@ evaluates only to ~1e-8 relative (a 1e-6 error at δ = 1e-8).
 """
 function planar_slp_potential(interface::DielectricInterface, σ::AbstractVector, T::AbstractMatrix;
                               q::PlanarProductNearQuad = PlanarProductNearQuad(), far::Symbol = :direct,
-                              fmm_tol::Real = 1e-13, chunk::Int = 4096)
+                              fmm_tol::Real = 1e-13, chunk::Int = 64)
     ps = interface.panels
     T = Matrix{Float64}(T)
     X, _ = _interface_targets_normals(interface); X = Matrix{Float64}(X)

@@ -318,8 +318,7 @@ function planar_global_self_row(P::CurvedPanel, u0::Real, v0::Real; λ::Real = 0
     tu, tv = _tensor_near_tables(ru), _tensor_near_tables(rv)
     nu, nv = length(ru.x), length(rv.x)
     T = _FlatTargets([Float64(u0)], [Float64(v0)], zeros(3, 1), nothing, [(0, 0)])
-    buf(r) = (zeros(TENSOR_NEAR_M), zeros(TENSOR_NEAR_M), zeros(length(r.z0), TENSOR_NEAR_M), zeros(size(r.P, 2), TENSOR_NEAR_M))
-    ws = (buf(ru), buf(rv))
+    ws = _FlatWS(ru, rv)
     mom = _flat_cluster_rules(P, tu, tv, q.endpoint_rule)
     ex = backend == :global ? (is_gcq(ru) ? _GlobalLeaf(ru) : mom[1], is_gcq(rv) ? _GlobalLeaf(rv) : mom[2]) : mom
     Racc = zeros(nu, 1, nv)

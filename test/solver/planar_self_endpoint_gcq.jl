@@ -68,8 +68,7 @@ end
 
 sp_sub(T, ix) = DB._FlatTargets(T.ur[ix], T.vr[ix], T.w[:, ix], nothing, T.cell[ix])
 sp_root(r) = length(r.segs) == 1 ? (1, 0.0, 1.0) : (-length(r.segs), 0.0, 1.0)
-sp_ws(P) = map(r -> (zeros(DB.TENSOR_NEAR_M), zeros(DB.TENSOR_NEAR_M), zeros(length(r.z0), DB.TENSOR_NEAR_M),
-                     zeros(size(r.P, 2), DB.TENSOR_NEAR_M)), (P.ru, P.rv))
+sp_ws(P) = DB._FlatWS(P.ru, P.rv)
 sp_vec(R) = vec(permutedims(R, (2, 3, 1)))
 sp_close(R, (ref, mag)) = maximum(abs.(R .- ref)) <= 1e-13 * sum(abs, ref) + 100eps() * maximum(mag)
 
