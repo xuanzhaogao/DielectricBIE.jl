@@ -22,6 +22,52 @@ function pnr_rule(segs; nz = 14, pw = 0.0)
 end
 # the segments of a graded GCQ rule: [0, 2^-K], then [2^-k, 2^-k+1] for k = K … 1
 pnr_dyadic(K) = vcat([(0.0, 2.0^-K)], [(2.0^-k, 2.0^(1 - k)) for k in K:-1:1])
+# A contiguous non-dyadic grid from 0: ends from 1 down, divided alternately by r1 and by r2 (`pairs` times), then
+# [lo, the last end] and [0, lo]. A cluster whose last segment is short (a ratio below 2) splits into a cluster and an
+# interval across segments (the half split cuts at the end nearest below half its length; a dyadic grid never makes
+# one); a segment of ratio above 2 takes the moment builder's halving in an interval or a cluster
+function pnr_nondyadic(r1, r2, pairs, lo)
+    e = [1.0]
+    for _ in 1:pairs
+        push!(e, e[end] / r1, e[end] / (r1 * r2))
+    end
+    e = reverse(push!(e, lo, 0.0))
+    return [(e[k], e[k + 1]) for k in 1:length(e) - 1]
+end
+# the Lagrange basis of the nodes z at t, by products
+pnr_lagrange(z, t) = [prod(((t - z[m]) / (z[i] - z[m]) for m in eachindex(z) if m != i); init = 1.0) for i in eachindex(z)]
+# The rule r on its grid refined until every positive piece of a weighted segment has β ≤ 2α (cut at α, 2α, 4α, … from
+# its left end), with the same basis (P: each piece's fine nodes in its segment's Lagrange basis): the same rows, which
+# the reference's leaves (s^pw in the weights of Gauss-Legendre leaves) integrate to rounding on such pieces only
+function pnr_refined(r)
+    nz = length(r.z0); segs = Tuple{Float64, Float64}[]; rows = Matrix{Float64}[]
+    for (k, (sa, sb)) in enumerate(r.segs)
+        cuts = [sa]
+        if r.pw != 0 && sa > 0
+            while 2 * cuts[end] < sb
+                push!(cuts, 2 * cuts[end])
+            end
+        end
+        push!(cuts, sb)
+        Pk = r.P[(k - 1) * nz .+ (1:nz), :]
+        length(cuts) == 2 && (push!(segs, (sa, sb)); push!(rows, Pk); continue)
+        for i in 1:length(cuts) - 1
+            a, b = cuts[i], cuts[i + 1]
+            push!(segs, (a, b))
+            δ = (b - a) .* (1 .+ r.z0) ./ 2
+            push!(rows, reduce(vcat, [pnr_lagrange(r.z0, 2 * ((a - sa) + d) / (sb - sa) - 1)' for d in δ]) * Pk)
+        end
+    end
+    return DB.TensorRule1D(r.x, r.w, segs, r.z0, r.wz, reduce(vcat, rows), r.pw)
+end
+# the panel whose rows _near_row_ref takes for those of P: P itself, or P with its rules refined (pnr_refined) where a
+# weighted segment from a positive α ends beyond 2α
+function pnr_ref_panel(P)
+    wide(r) = r.pw != 0 && any(sg -> sg[1] > 0 && sg[2] > 2 * sg[1], r.segs)
+    wide(P.ru) || wide(P.rv) || return P
+    ru = wide(P.ru) ? pnr_refined(P.ru) : P.ru; rv = wide(P.rv) ? pnr_refined(P.rv) : P.rv
+    return TensorPanel(P.normal, P.anchor, P.o, P.eu, P.ev, P.Lu, P.Lv, ru, rv, P.kind, P.plane)
+end
 
 # the kernels in the sign of _near_rows!: Dᵀ = n·(x - y) / (4π |x - y|³), single layer 1 / (4π |x - y|)
 pnr_sl(d) = 1 / (4π * norm(d))
@@ -45,6 +91,17 @@ function pnr_rows(P, xls, kern; nrm = nothing)
     R = zeros(size(P.ru.P, 2), nt, size(P.rv.P, 2))
     DB._near_rows!(R, g, P.ru, P.rv, T, DB._NearWS(), kern)
     return R
+end
+
+# the number of (leaf, target) pairs of the walk of P's targets xls (its anchor frame) whose box satisfies pred
+function pnr_leaf_count(pred, P, xls)
+    g = DB._near_geom(P); fts = [DB._near_point(P, g, xl) for xl in xls]
+    T = DB._NearTargets([f[1] for f in fts], [f[2] for f in fts], reduce(hcat, [collect(f[3]) for f in fts]), nothing)
+    n = 0
+    DB._near_walk!(g, P.ru, P.rv, T, DB._NearWS(), collect(eachindex(xls)), DB._near_roots(P.ru, P.rv)) do b, far
+        n += pred(b) * length(far)
+    end
+    return n
 end
 
 # the corner rules of the triple junction (study 83: Si 11.9, SiO₂ 3.9 and the slab 2.4 in vacuum), u and v the most
@@ -127,6 +184,77 @@ end
     end
 end
 
+@testset "near_rows_nondyadic_walk: a non-dyadic weighted panel, whose walk admits cached clusters and intervals" begin
+    # u: ratios 1.2 and 3 and one extreme segment [2^-30, 1.7e-3] (Codex's case: β/α = 1.8e6), pw = -0.9, the fine
+    # nodes as nodes (cardinal functions jump at segment ends); v: Gauss-Legendre. The clusters holding the extreme
+    # segment were one Gauss-Legendre pass over it (row errors 1e-2 of Σ|row|); they are the moment builder's maps now.
+    # The targets lie away from the extreme segment: a part of a weighted segment as a leaf is 12 Gauss points with
+    # s^pw in the weights, accurate for β ≤ 2α only (every graded grid: dyadic, or cells halved; a ratio-3 segment as a
+    # leaf beside its left end errs by up to 2e-11, the extreme segment by 4e-2 … 1e-1), pinned broken below
+    ru = pnr_rule(pnr_nondyadic(1.2, 3.0, 5, 2.0^-30); nz = 10, pw = -0.9); rv = DB.gl_tensor_rule(8)
+    P = pnr_panel(ru, rv, 0.25, 0.5); Pr = pnr_ref_panel(P)
+    @test Pr !== P && length(Pr.ru.segs) > 2 * length(ru.segs)
+    xls = [(0.1, 0.2, 2.0), (0.2, 0.25, 0.15), (0.05, 0.1, 0.02), (0.2, 0.3, 1e-6), (0.1, -0.05, 0.0),
+           (0.17, 0.4, 0.05), (0.03, 0.25, 1e-4), (0.0125, 0.2, 1e-3)]
+    nt = Tuple(normalize([0.3, -0.5, 0.8]))
+    Rs = pnr_rows(P, xls, Val(:sl)); Rd = pnr_rows(P, xls, Val(:dt); nrm = fill(nt, length(xls)))
+    # the leaves of the same walk: cached clusters holding the extreme segment, intervals (each across a ratio-3
+    # segment: the builder halves it), and no part of the extreme segment
+    @test pnr_leaf_count(b -> b.ku <= -2, P, xls) >= 1
+    @test pnr_leaf_count(b -> b.ku == 0, P, xls) >= 1
+    @test pnr_leaf_count(b -> b.ku == 2, P, xls) == 0
+    rng = MersenneTwister(1405)
+    for (t, xl) in enumerate(xls)
+        for (R, k) in ((Rs, pnr_sl), (Rd, pnr_dt(collect(nt))))
+            ref = _near_row_ref(k, Pr, xl); A = _near_row_abs_ref(k, Pr, xl)
+            Δ = pnr_row(R, t) .- ref
+            @test maximum(abs, Δ) / sum(abs, ref) <= 1e-13 + 16 * eps() * maximum(A) / sum(abs, ref)
+            for _ in 1:3
+                σ = randn(rng, length(ref))
+                den = dot(abs.(ref), abs.(σ))
+                @test abs(dot(Δ, σ)) / den <= 1e-13 + 16 * eps() * dot(A, abs.(σ)) / den
+            end
+        end
+    end
+    # a target 1e-4 above u = 8e-4, inside the extreme segment: its parts as leaves (3.8e-2 of Σ|row|)
+    xl = (2e-4, 0.3, 1e-4)
+    ref = _near_row_ref(pnr_sl, Pr, xl); A = _near_row_abs_ref(pnr_sl, Pr, xl)
+    Δ = pnr_row(pnr_rows(P, [xl], Val(:sl)), 1) .- ref
+    @test_broken maximum(abs, Δ) / sum(abs, ref) <= 1e-13 + 16 * eps() * maximum(A) / sum(abs, ref)
+end
+
+"""
+    pnr_weighted_grad_big(x, A, B, p; q = 0, rtol = 1e-24) -> NTuple{3, BigFloat}
+
+∇_x of weighted_sl_big (near_reference.jl): the gradient in x = (ξ, η, ζ) of ∫∫ u^p v^q / (4π |x - y|) over the
+rectangle [0, A] × [0, B] (q = 0 or 1), the v integral J(X) of weighted_sl_big differentiated in closed form and the u
+integral by `hquadrature` in BigFloat in s = u^(p+1), split at the target's own s when 0 < ξ < A (where the integrand
+peaks at the scale of the target's distance). With ρ² = X² + ζ², X = u A - ξ: ∂/∂ξ = -(X/ρ) ∂/∂ρ, ∂/∂ζ = (ζ/ρ) ∂/∂ρ.
+"""
+function pnr_weighted_grad_big(x, A, B, p; q::Int = 0, rtol = 1e-24)
+    q in (0, 1) || throw(ArgumentError("q must be 0 or 1"))
+    setprecision(BigFloat, 192) do
+        ξ, η, ζ = big.(x); A = big(A); B = big(B); p = big(p)
+        # (∂J/∂ρ, ∂J/∂η) of J(X) = ∫_0^1 v^q B / sqrt(ρ² + (vB - η)²) dv
+        function dJ(X)
+            ρ2 = X^2 + ζ^2; ρ = sqrt(ρ2)
+            RB = sqrt(ρ2 + (B - η)^2); R0 = sqrt(ρ2 + η^2)
+            a = asinh((B - η) / ρ) + asinh(η / ρ)
+            aρ = -((B - η) / RB + η / R0) / ρ; aη = 1 / R0 - 1 / RB
+            q == 0 && return aρ, aη, ρ
+            return (ρ / RB - ρ / R0 + η * aρ) / B, (-(B - η) / RB - η / R0 + a + η * aη) / B, ρ
+        end
+        function f(s)
+            X = s^(1 / (p + 1)) * A - ξ
+            jρ, jη, ρ = dJ(X)
+            return [-(X / ρ) * jρ, jη, (ζ / ρ) * jρ]
+        end
+        cuts = 0 < ξ < A ? [big(0.0), (ξ / A)^(p + 1), big(1.0)] : [big(0.0), big(1.0)]
+        I = sum(hquadrature(f, cuts[i], cuts[i + 1]; rtol, atol = 0, maxevals = 10^6)[1] for i in 1:length(cuts) - 1)
+        return Tuple(A .* I ./ ((p + 1) * 4 * big(π)))
+    end
+end
+
 @testset "near_rows_vs_reference: rows against _near_row_ref, 1e-12 … 2 panel sizes from the panel" begin
     run_full = get(ENV, "BI_RUN_FULL_TESTS", "0") == "1"
     rng = MersenneTwister(1404)
@@ -137,14 +265,22 @@ end
     wr = DB.gcq_tensor_rule(DB.edge_gcq_rule([-0.9]; tol = 1e-10))
     er = DB.gcq_tensor_rule(edge_gcq_rule(11.9, 1.0; tol = 1e-12))
     tju, tjv = pnr_tj_rules()
+    # non-dyadic weighted rules, whose walks admit intervals (counted below): a GCQ rule on the graded grid with cells
+    # halved (grid_tol, as polyhedron_mesh builds them: ratios 4/3 … 2), and the fine nodes as nodes on ratios 1.2 and 1.6
+    # (every β ≤ 2α: their parts as leaves are in the part maps' range; wider segments, near_rows_nondyadic_walk)
+    hr = DB.gcq_tensor_rule(DB.edge_gcq_rule([-0.278]; tol = 1e-12, grid_tol = 1e-12))
+    nd = pnr_rule(pnr_nondyadic(1.2, 1.6, 10, 1.92^-10 / 1.5); nz = 10, pw = -0.6)
     Q = Matrix(qr([0.3 -1.1 0.7; 2.0 0.1 -0.4; 0.9 1.3 -2.2]).Q)        # a rotated frame
     eu, ev = Tuple(Q[:, 1]), Tuple(Q[:, 2])
     panels = [("GL×GL", pnr_panel(gl, gl, 0.5, 0.25; eu, ev)),
               ("GCQ×GL", pnr_panel(wr, gl, 0.25, 0.5)),
               ("GL×GCQ", pnr_panel(gl, er, 0.5, 0.25; eu, ev, o = (0.02, -0.01, 0.03))),
-              ("GCQ×GCQ (triple junction, unequal)", pnr_panel(tju, tjv, 0.3, 0.2; eu, ev))]
+              ("GCQ×GCQ (triple junction, unequal)", pnr_panel(tju, tjv, 0.3, 0.2; eu, ev)),
+              ("GCQ halved cells×GL", pnr_panel(hr, gl, 0.25, 0.5; eu, ev)),
+              ("GCQ non-dyadic×GL", pnr_panel(nd, gl, 0.25, 0.5; eu, ev))]
     nper = run_full ? 200 : 50
     for (name, P) in panels
+        Pr = pnr_ref_panel(P)
         n = collect(P.normal); a = collect(P.eu); b = collect(P.ev)
         diam = hypot(P.Lu, P.Lv)
         xls = NTuple{3, Float64}[]; nrms = NTuple{3, Float64}[]
@@ -166,9 +302,10 @@ end
             push!(nrms, Tuple(normalize(randn(rng, 3))))
         end
         Rs = pnr_rows(P, xls, Val(:sl)); Rd = pnr_rows(P, xls, Val(:dt); nrm = nrms)
+        (P.ru === hr || P.ru === nd) && @test pnr_leaf_count(b -> b.ku == 0, P, xls) > 0   # intervals in real walks
         for (t, xl) in enumerate(xls)
             for (R, k) in ((Rs, pnr_sl), (Rd, pnr_dt(collect(nrms[t]))))
-                ref = _near_row_ref(k, P, xl); A = _near_row_abs_ref(k, P, xl)
+                ref = _near_row_ref(k, Pr, xl); A = _near_row_abs_ref(k, Pr, xl)
                 Δ = pnr_row(R, t) .- ref
                 card = maximum(abs, Δ) / sum(abs, ref); fl = 16 * eps() * maximum(A) / sum(abs, ref)
                 @test card <= 1e-13 + fl
@@ -178,6 +315,31 @@ end
                     e = abs(dot(Δ, σ)) / den; fd = 16 * eps() * dot(A, abs.(σ)) / den
                     @test e <= 1e-13 + fd
                 end
+            end
+        end
+    end
+    # A target 1e-18 and 1e-20 beside the side v = 0 (in plane) at u = 0.625 of the weighted direction: the walk hands
+    # off to relative boxes in u, whose parts carry s^pw (the non-dyadic rule's, unrotated: the frame is the axes), vs the
+    # BigFloat single layer and its gradient of the densities u^p and u^p v (weighted_sl_big, pnr_weighted_grad_big)
+    P = pnr_panel(nd, gl, 0.25, 0.5)
+    g = DB._near_geom(P)
+    nbu, nbv = size(nd.P, 2), size(gl.P, 2)
+    dens = ((0, ones(nbu * nbv)), (1, [v for u in nd.x for v in gl.x]))
+    nrms = ((0.0, -1.0, 0.0), Tuple(normalize([0.3, -0.5, 0.8])))      # the neighbouring face's normal, a generic one
+    for δ in (1e-18, 1e-20)
+        w = (0.0, -δ, 0.0)
+        Td = DB._NearTargets([0.625, 0.625], [0.0, 0.0], [collect(w) collect(w)], reduce(hcat, collect.(nrms)))
+        Rd = DB._near_rows!(zeros(nbu, 2, nbv), g, nd, gl, Td, DB._NearWS(), Val(:dt))
+        Rs = DB._near_rows!(zeros(nbu, 1, nbv), g, nd, gl, DB._NearTargets([0.625], [0.0], reshape(collect(w), 3, 1), nothing),
+                            DB._NearWS(), Val(:sl))
+        x = (0.625 * 0.25, -δ, 0.0)
+        for (q, σ) in dens
+            ref = weighted_sl_big(x, 0.25, 0.5, nd.pw; q)
+            @test abs(dot(pnr_row(Rs, 1), σ) - ref) / abs(ref) <= 1e-13
+            ∇ = pnr_weighted_grad_big(x, 0.25, 0.5, nd.pw; q)
+            for (t, nt) in enumerate(nrms)
+                ref = -sum(nt .* ∇)                                           # n·(x - y) / (4π r³) = -n·∇ 1/(4π r)
+                @test abs(dot(pnr_row(Rd, t), σ) - ref) / abs(ref) <= 1e-13
             end
         end
     end
