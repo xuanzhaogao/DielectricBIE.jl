@@ -132,8 +132,10 @@ include("core/sources.jl")
 include("core/source_geometry.jl")
 
 # kernel functions
+include("utils/barycentric.jl")    # _barycentric!, used by the product-integration tables
 include("kernel/laplace2d.jl")
 include("kernel/laplace3d.jl")
+include("kernel/product_near.jl")   # product-integration tables and leaf maps of the near engines
 include("kernel/laplace3d_tensor_near.jl")
 include("kernel/curved_geometry_ops.jl")
 include("kernel/duffy.jl")
@@ -157,7 +159,6 @@ include("shape/polyhedron_mesh.jl")  # flat-faced polyhedra from OBJ triangles, 
 include("utils/linear_algebra.jl")
 include("utils/corner_singularity.jl")
 include("utils/fftw_threads.jl")    # a non-yielding FFTW threads callback (FFTW.jl's can crash)
-include("utils/barycentric.jl")
 include("utils/quad_order.jl")
 include("utils/best_grid.jl")
 include("utils/gaussians.jl")

@@ -41,6 +41,24 @@ function barycentric_row!(r::AbstractVector, x::AbstractVector, λ::AbstractVect
     return r
 end
 
+# Barycentric Lagrange weights of the nodes z0 (barycentric weights bw) at the point τ, UNNORMALIZED:
+# ℓ[i] = bw[i] / (τ - z0[i]), and the sum of them is returned, so that the caller divides by it (the Lagrange basis) or
+# multiplies by its own weight over it (a quadrature weight folded in) in the order its rows were always computed in.
+# Exact-node test only (τ == z0[j]: the unit vector, sum 1), so that points merely close to a node are still
+# interpolated, unlike barycentric_row!, which snaps within isapprox. All of ℓ is written (the exact-node case zeroes it).
+function _barycentric!(ℓ, z0, bw, τ)
+    j = findfirst(==(τ), z0)
+    if j !== nothing
+        fill!(ℓ, 0.0); ℓ[j] = 1.0
+        return 1.0
+    end
+    s = 0.0
+    @inbounds for i in eachindex(z0)
+        ℓ[i] = bw[i] / (τ - z0[i]); s += ℓ[i]
+    end
+    return s
+end
+
 function barycentric_row(x::AbstractVector, λ::AbstractVector, xq::Real)
     T = float(promote_type(eltype(x), eltype(λ), typeof(xq)))
     r = Vector{T}(undef, length(x))

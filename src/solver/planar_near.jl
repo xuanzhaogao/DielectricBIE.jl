@@ -401,17 +401,9 @@ function _flat_interval_map!(buf, r::TensorRule1D, tb::_TensorNearTables, a, b)
             sa <= s <= sb || break
             wts[q] = (b - a) / 2 * wm[q] * (r.pw == 0 ? 1.0 : s^r.pw)
             t = 2 * (s - sa) / (sb - sa) - 1
-            j = findfirst(==(t), r.z0)
-            if j !== nothing
-                B[:, q] .= 0; B[j, q] = wts[q]
-            else
-                sm = 0.0
-                for i in 1:nz
-                    B[i, q] = r.bw[i] / (t - r.z0[i]); sm += B[i, q]
-                end
-                for i in 1:nz
-                    B[i, q] *= wts[q] / sm
-                end
+            sm = _barycentric!(view(B, :, q), r.z0, r.bw, t)
+            @inbounds for i in 1:nz
+                B[i, q] *= wts[q] / sm
             end
             q += 1
         end
@@ -701,17 +693,9 @@ function _flat_lagrange!(ℓ, r::TensorRule1D, k, t)
     sa, sb = r.segs[k]
     τ = 2 * (t - sa) / (sb - sa) - 1
     nz = length(r.z0)
-    j = findfirst(==(τ), r.z0)
-    @inbounds if j === nothing
-        s = 0.0
-        for i in 1:nz
-            ℓ[i] = r.bw[i] / (τ - r.z0[i]); s += ℓ[i]
-        end
-        for i in 1:nz
-            ℓ[i] /= s
-        end
-    else
-        fill!(ℓ, 0.0); ℓ[j] = 1.0
+    s = _barycentric!(ℓ, r.z0, r.bw, τ)
+    @inbounds for i in 1:nz
+        ℓ[i] /= s
     end
     return r.pw == 0 ? 1.0 : t^r.pw
 end
