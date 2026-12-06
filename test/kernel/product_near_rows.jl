@@ -4,7 +4,7 @@
 # near_reference.jl (their convergence is near_reference_converged, in product_near_walk.jl), the BigFloat closed forms
 # of the rectangle, and Gauss-Legendre of 64 points per segment piece. Metrics and floors as in the plan's Global
 # Constraints: cardinal max_j |Δ_j| / Σ_j |row_j| and densities |Δ·σ| / (|row| |σ|), each with the floor 16 eps × A
-# (A_j = ∫ |K φ_j|) in the same norm.
+# (A_j = ∫ |K φ_j|) in the same norm. The cluster tables and their Gauss-Jacobi rules: near_tables.jl.
 using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra, Random
@@ -57,58 +57,6 @@ function pnr_tj_rules()
     cs = [p for p in m.interface.panels if DB.is_gcq(p.ru) && DB.is_gcq(p.rv)]
     p = cs[argmax([abs(p.ru.pw - p.rv.pw) for p in cs])]
     return p.ru, p.rv
-end
-
-@testset "gauss_jacobi_accurate: the near tables' Gauss-Jacobi rules integrate (1 + x)^pw x^m to rounding" begin
-    for pw in (-0.99, -0.9, -0.6, -0.27, 0.3), n in (12, 28, 32, 64)
-        x, w = DB._gauss_jacobi(n, pw)
-        # ∫_{-1}^{1} (1 + x)^pw ((1 + x)/2)^m dx = 2^(pw + 1) / (pw + m + 1)
-        @test maximum(m -> abs(sum(w .* ((1 .+ x) ./ 2) .^ m) * (pw + m + 1) / 2^(pw + 1) - 1), 0:8) <= 8 * eps()
-        xr, wr = _near_ref_gj(n, pw)                                       # the reference's own refinement
-        @test maximum(abs.(x .- xr) ./ (1 .+ xr)) <= 4 * eps() && maximum(abs.(w .- wr) ./ wr) <= 1e-14
-    end
-end
-
-# A[j, q] = ∫ |φ_j| |ℓ_q| s^pw over the cluster [0, s_k] (|P| and the segments' |Lagrange basis|; ℓ_q the Lagrange
-# polynomials of its 18 points): the scale of the moments' rounding, by 64 points per segment
-function pnr_absmom(r, k, qz, qbw)
-    nz = length(r.z0); A = zeros(size(r.P, 2), length(qz)); sk = r.segs[k][2]
-    for kk in 1:k
-        sa, sb = r.segs[kk]
-        wtd = sa == 0 && r.pw != 0
-        t, w = wtd ? _near_ref_gq(64, r.pw) : DB.gausslegendre(64)
-        s = sa .+ (sb - sa) .* (1 .+ t) ./ 2
-        w = wtd ? ((sb - sa) / 2)^(r.pw + 1) .* w : (sb - sa) / 2 .* w .* (r.pw == 0 ? 1.0 : s .^ r.pw)
-        Li = DB._tensor_lagrange_mat(r.z0, r.bw, 2 .* (s .- sa) ./ (sb - sa) .- 1)
-        Lq = DB._tensor_lagrange_mat(qz, qbw, 2 .* s ./ sk .- 1)
-        A .+= abs.(r.P[(kk - 1) * nz .+ (1:nz), :])' * (abs.(Li) * (w .* abs.(Lq')))
-    end
-    return A
-end
-
-@testset "moment_map_matches_tables: the moment builder reproduces the clusters' cached tables" begin
-    # Both compute the moments exactly but for rounding, which a rule's rounded nodes put at up to ~1e-14 of the
-    # largest moment (the Lagrange polynomials' derivatives amplify them: the builder at 32 and at 64 points differs by
-    # as much as it differs from the tables' 64): the floor 16 eps × max A / max|clu| (A = ∫ |φ_j| |ℓ_q|)
-    ws = DB._NearWS()
-    rules = [DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-8)),
-             DB.gcq_tensor_rule(DB.edge_gcq_rule([-0.6]; tol = 1e-10)),
-             DB.gcq_tensor_rule(DB.edge_gcq_rule([-0.9]; tol = 1e-10)),
-             DB.gcq_tensor_rule(edge_gcq_rule(11.9, 1.0; tol = 1e-12)),
-             DB.gcq_tensor_rule(DB.edge_gcq_rule([-0.5]; tol = 1e-8, ninterp = 20)),   # nz = 20
-             pnr_rule(pnr_dyadic(12); nz = 8)]                                        # unweighted
-    for r in rules
-        tb = DB._tensor_near_tables(r)
-        nb = size(r.P, 2)
-        for k in eachindex(r.segs)
-            G = zeros(nb, DB.TENSOR_NEAR_Q)
-            pts, G2 = DB._moment_map!(G, r, tb, 0.0, 0.0, r.segs[k][2], ws.u)
-            @test G2 === G && pts == tb.cx[k]
-            m = maximum(abs, tb.clu[k])
-            e = maximum(abs, G .- tb.clu[k]) / m
-            @test e <= 1e-15 + 16 * eps() * maximum(pnr_absmom(r, k, tb.qz, tb.qbw)) / m
-        end
-    end
 end
 
 @testset "moment_unweighted_zero_start: a leaf [0, b] across three segments of an unweighted rule" begin

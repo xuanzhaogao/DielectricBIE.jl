@@ -11,7 +11,7 @@
 #   a quadrature of the product K φ_j on the whole leaf would converge slowly; the moments leave only the kernel's
 #   interpolation error, ~ρ^-Q for the Bernstein parameter ρ of the target (ρ ≥ 3 + √8 ≈ 5.83 at the admission
 #   d ≥ 3 × circumradius of an affine leaf: ≈ 1.6e-14 for Q = 18, against ≈ 6e-10 for 12 points; an estimate, the
-#   accuracy is the reference tests'). Clusters use the cached tables `clu`/`cx`, which this builder reproduces;
+#   accuracy is the reference tests'). Clusters use the cached tables `clu`/`cx`, which are this builder's maps;
 # - a part of one segment: TENSOR_NEAR_M Gauss points of the leaf with the segment's Lagrange basis (a polynomial of the
 #   segment's degree: no high modes), as _tensor_leaf_map!, or the segment's own nodes for a whole segment; the whole
 #   weighted segment at the edge never by its own (interpolatory) node weights, but split into a Gauss-Jacobi and a
@@ -41,9 +41,10 @@ TENSOR_NEAR_Q Gauss-Legendre points `pts` (offsets from c, a view of `ws.pts`) a
 polynomials of the points: ∫ K φ_j ≈ Σ_q G[j, q] K(c + pts[q]). Each piece (a segment ∩ the leaf) by nz + Q points:
 Gauss-Legendre for pw = 0 (a polynomial: exact); for pw ≠ 0 Gauss-Jacobi on a piece from s = 0 (exact), and
 Gauss-Legendre on sub-pieces [α, β] with β ≤ 2α of a piece from a positive α (halved from its left end until so; s^pw is
-then analytic in a Bernstein ellipse of parameter ≥ 3 + √8 around each). The traversal calls it with c = the leaf's
-lower bound and a = 0, so that the points are offsets from that bound (exact relative to the leaf), and a cluster
-[0, s_k] reproduces `tb.cx[k]` and `tb.clu[k]`. `ws` is one direction's buffers (_NearDirWS).
+then analytic in a Bernstein ellipse of parameter ≥ 3 + √8 around each), whatever the grid. The traversal calls it with
+c = the leaf's lower bound and a = 0, so that the points are offsets from that bound (exact relative to the leaf); the
+tables call it with c = a = 0 for each cluster [0, s_k] (`tb.cx[k]`, `tb.clu[k]`), and read nothing of `tb` but pk, qz,
+qbw, mgl and mgj. `ws` is one direction's buffers (_NearDirWS).
 """
 function _moment_map!(G::AbstractMatrix{Float64}, r::TensorRule1D, tb::_TensorNearTables, c::Float64, a::Float64,
                       b::Float64, ws::_NearDirWS)
@@ -114,15 +115,15 @@ function _moment_piece!(S, ws::_NearDirWS, r::TensorRule1D, qz::Vector{Float64},
 end
 
 # The whole weighted segment k0 = [0, s] (pw ≠ 0) as a leaf: TENSOR_NEAR_M-point Gauss-Jacobi on [0, s/2] and
-# Gauss-Legendre (s^pw in the weights) on [s/2, s], with the segment's Lagrange basis (a part of one segment): its
+# Gauss-Legendre (gl; s^pw in the weights) on [s/2, s], with the segment's Lagrange basis (a part of one segment): its
 # points (offsets from 0) and map (nb × 2M, pk times the basis and the weights). Its own nodes integrate s^pw exactly
 # only against degree nz - 1 (their weights are interpolatory), which left up to 2.3e-7 of max|row| on the curved rows
 # (gcq_curved_near.jl, whose split this is).
-function _weighted_segment_map(r::TensorRule1D, k0::Int, gj, pk::Matrix{Float64})
+function _weighted_segment_map(r::TensorRule1D, k0::Int, gj, gl, pk::Matrix{Float64})
     M = TENSOR_NEAR_M; nz = length(r.z0)
     s = r.segs[k0][2]; hs = s / 2
     pts = zeros(2M); wts = zeros(2M); B = zeros(nz, 2M)
-    zj, wj = gj; zm, wm = TENSOR_NEAR_GL
+    zj, wj = gj; zm, wm = gl
     for q in 1:M
         pts[q] = hs * (1 + zj[q]) / 2; wts[q] = (hs / 2)^(r.pw + 1) * wj[q]
         pts[M + q] = hs + (s - hs) * (1 + zm[q]) / 2; wts[M + q] = (s - hs) / 2 * wm[q] * pts[M + q]^r.pw
@@ -159,7 +160,10 @@ end
 # A part [o + a, o + b] of segment k: the whole segment by its own nodes (nz ≥ TENSOR_NEAR_M; the whole weighted segment
 # at the edge by its cached halves), else TENSOR_NEAR_M Gauss points of the leaf: Gauss-Jacobi for s^pw on a part from
 # s = 0, Gauss-Legendre with s^pw in the weights otherwise; the segment's Lagrange basis at the points, from the leaf's
-# lower bound in the segment's coordinate, ((o - s_a) + a) + offset (_foot_diff: exact near the leaf, Sterbenz)
+# lower bound in the segment's coordinate, ((o - s_a) + a) + offset (_foot_diff: exact near the leaf, Sterbenz). The
+# weights s^pw assume a part [α, β] with β ≤ 2α, as every part of a graded grid's segments is (dyadic, or cells halved);
+# a wider weighted segment of another grid errs as a leaf (2e-11 of Σ|row| at β = 3α, 1e-1 at 1.8e6 α: test
+# near_rows_nondyadic_walk), where the moment builder's sub-pieces would not
 function _near_part_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, k::Int, o::_Origin, a::Float64, b::Float64)
     sa, sb = r.segs[k]
     nz = length(r.z0); nb = size(tb.pk[k], 1); M = TENSOR_NEAR_M
@@ -181,7 +185,7 @@ function _near_part_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, 
             pts[q] = b * (1 + zj[q]) / 2; wts[q] = sc * wj[q]
         end
     else
-        zm, wm = TENSOR_NEAR_GL
+        zm, wm = tb.gl
         h = b - a; s0 = _origin_value(o) + a                     # (s^pw: the rounded parameter is accurate enough)
         @inbounds for q in 1:M
             pts[q] = h * (1 + zm[q]) / 2

@@ -63,6 +63,7 @@ using Test
     include("kernel/gcq_curved_near.jl")
     include("kernel/product_near_geometry.jl")
     include("kernel/product_near_walk.jl")            # the near traversal; the row references (near_reference.jl)
+    include("kernel/near_tables.jl")                  # the near tables: Gauss-Jacobi rules, publication, cluster moments
     include("kernel/product_near_rows.jl")            # the moment builder and the leaf contraction: rows vs references
     include("kernel/product_near_self.jl")            # self rows: the owned-cell Duffy rectangle and its complement's walk
 
