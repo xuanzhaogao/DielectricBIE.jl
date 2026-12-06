@@ -508,3 +508,102 @@ end
     @test err isa ArgumentError && occursin("has no width", err.msg)
     @test isequal(T.excl, [PNS_NOE])
 end
+
+# ---- The Duffy contraction ----
+# 486cac3's point-by-point contraction of the Duffy rectangle (duffy_rule's points, both cell bases at every point, M by
+# BLAS over blocks of 256 points, then P_kᵀ M P_l): the rows before the triangle-wise one, R[:, t, :] += the rectangle
+function pns_duffy_points!(R, g, ru, rv, t, u0, v0, k, l, rect, G)
+    nzu, nzv = length(ru.z0), length(rv.z0)
+    du, dv, w = DB.duffy_rule((u0, v0), rect, G; nρ = DB._self_nrho(ru, rv))
+    (sa, sb), (ta, tb) = ru.segs[k], rv.segs[l]
+    J0 = g.c == (0.0, 0.0, 0.0) ? DB._jac(g, 0.0, 0.0) : NaN
+    Bu = zeros(nzu, length(w)); Bv = zeros(nzv, length(w))
+    for i in eachindex(w)
+        u = u0 + du[i]; v = v0 + dv[i]
+        f = w[i] * (isnan(J0) ? DB._jac(g, u, v) : J0) / (4π * DB._norm3(DB._step(g, u0, v0, du[i], dv[i])))
+        ru.pw == 0 || (f *= u^ru.pw)
+        rv.pw == 0 || (f *= v^rv.pw)
+        fu = f / DB._barycentric!(view(Bu, :, i), ru.z0, ru.bw, 2 * ((u0 - sa) + du[i]) / (sb - sa) - 1)
+        fv = 1 / DB._barycentric!(view(Bv, :, i), rv.z0, rv.bw, 2 * ((v0 - ta) + dv[i]) / (tb - ta) - 1)
+        Bu[:, i] .*= fu; Bv[:, i] .*= fv
+    end
+    tu, tv = DB._tensor_near_tables(ru), DB._tensor_near_tables(rv)
+    R[:, t, :] .+= tu.pk[k] * (Bu * Bv') * tv.pk[l]'
+    return R
+end
+
+# a cube (square faces, one bilinear quadrilateral per face corner: c = 0) and the octahedron (c ≠ 0), meshed
+function pns_poly(name; nlev)
+    if name == :cube
+        V = reduce(hcat, [[x, y, z] for z in (-0.5, 0.5) for y in (-0.5, 0.5) for x in (-0.5, 0.5)])
+        quads = DB.BilinearQuad[]
+        for d in 1:3, s in (-1, 1)
+            p, q = mod1(d + 1, 3), mod1(d + 2, 3)
+            pt(a, b) = (x = zeros(3); x[d] = s / 2; x[p] = a / 2; x[q] = b / 2; findfirst(j -> V[:, j] == x, axes(V, 2)))
+            f = [pt(-1, -1), pt(1, -1), pt(1, 1), pt(-1, 1)]
+            s > 0 || reverse!(f)
+            for a in eachindex(f)
+                i, j, kk = f[a], f[mod1(a + 1, 4)], f[mod1(a - 1, 4)]
+                c = V[:, i]; A = (V[:, j] .- c) ./ 2; B = (V[:, kk] .- c) ./ 2; gc = vec(sum(V[:, f], dims = 2)) ./ 4
+                push!(quads, DB.BilinearQuad(Tuple(c), Tuple(A), Tuple(B), Tuple(gc .- c .- A .- B)))
+            end
+        end
+        patches = [SurfacePatch(qq; eps_in = Inf, eps_out = 1.0) for qq in quads]
+    else
+        V = [1.0 -1.0 0.0 0.0 0.0 0.0; 0.0 0.0 1.0 -1.0 0.0 0.0; 0.0 0.0 0.0 0.0 1.0 -1.0]
+        F = reduce(hcat, [dot(cross(V[:, t[2]] .- V[:, t[1]], V[:, t[3]] .- V[:, t[1]]), V[:, t[1]]) > 0 ? t : [t[1], t[3], t[2]]
+                          for t in ([i, j, k] for i in (1, 2), j in (3, 4), k in (5, 6))])
+        F, _ = orient_outward(V, F)
+        patches, quads = polyhedron_patches(V, F; eps_in = 2.0)
+    end
+    itf, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev, n_quad = 12, tol = 1e-12, corner = :gcq)
+    return itf
+end
+
+@testset "self_duffy_triangles: the triangle-wise contraction moves rows by rounding (cube nlev 2, octahedron nlev 1)" begin
+    # every own node of every panel: the Duffy part against the point-by-point contraction above, relative to the self
+    # row's Σ|row| (the walk's part is the same code in both)
+    for (name, nlev) in ((:cube, 2), (:octahedron, 1))
+        itf = pns_poly(name; nlev)
+        ps = itf.panels
+        worst = zeros(length(ps))
+        @sync for ch in Iterators.partition(eachindex(ps), cld(length(ps), 2 * Threads.nthreads()))
+            Threads.@spawn begin
+                ws = DB._NearWS()                                                   # one task's workspace
+                for p in ch
+                    P = ps[p]; g = DB._near_geom(P); T = DB._self_targets(P); nt = length(T.ur)
+                    ru, rv = P.ru, P.rv
+                    Rrow = DB._self_rows!(zeros(size(ru.P, 2), nt, size(rv.P, 2)), g, ru, rv, T, ws)
+                    Rn = zeros(size(Rrow)); Ro = zeros(size(Rrow))
+                    for t in 1:nt
+                        (k, l) = T.cell[t]
+                        rect, G = DB._self_region(g, ru, rv, k, l, T.ur[t], T.vr[t])
+                        DB._self_duffy!(Rn, g, ru, rv, t, T.ur[t], T.vr[t], k, l, rect, G, ws)
+                        pns_duffy_points!(Ro, g, ru, rv, t, T.ur[t], T.vr[t], k, l, rect, G)
+                        worst[p] = max(worst[p], maximum(abs, Rn[:, t, :] .- Ro[:, t, :]) / sum(abs, Rrow[:, t, :]))
+                    end
+                end
+            end
+        end
+        flat = count(P -> DB._near_geom(P).c == (0.0, 0.0, 0.0), ps)
+        @test maximum(worst) <= 1e-15
+        @test name == :cube ? flat == length(ps) : flat < length(ps)                # both kernels' branches met
+    end
+end
+
+pns_duffy_alloc(R, g, ru, rv, t, u0, v0, k, l, rect, G, ws, tu, tv) =
+    @allocated DB._self_duffy!(R, g, ru, rv, t, u0, v0, k, l, rect, G, ws, tu, tv)
+
+@testset "self_duffy_no_alloc: a warm Duffy contraction allocates nothing (given the near tables, as _self_rows! does)" begin
+    gcq = DB.gcq_tensor_rule(edge_gcq_rule(11.9, 1.0; tol = 1e-12)); gl = DB.gl_tensor_rule(12)
+    tju, tjv = pns_tj_rules()
+    for (g, ru, rv) in ((pns_rect_geom(0.25, 0.5), gcq, gl), (pns_bilinear(), tju, tjv))
+        T = pns_owned(ru, rv); t = cld(length(T.ur), 3)
+        (k, l) = T.cell[t]
+        rect, G = DB._self_region(g, ru, rv, k, l, T.ur[t], T.vr[t])
+        R = zeros(size(ru.P, 2), length(T.ur), size(rv.P, 2)); ws = DB._NearWS()
+        tu, tv = DB._tensor_near_tables(ru), DB._tensor_near_tables(rv)
+        pns_duffy_alloc(R, g, ru, rv, t, T.ur[t], T.vr[t], k, l, rect, G, ws, tu, tv)
+        @test pns_duffy_alloc(R, g, ru, rv, t, T.ur[t], T.vr[t], k, l, rect, G, ws, tu, tv) == 0
+    end
+end

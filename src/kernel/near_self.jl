@@ -21,7 +21,6 @@
 # same shorter-side rule inside that range; the endpoint u0 = 0 itself has none.
 
 const SELF_BATCH = 64       # targets per walk of a panel's self rows (their kernel buffers, the walk's lists)
-const SELF_BLOCK = 256      # Duffy points per block of the contraction, so that their bases stay in cache
 
 """
     _self_seg(r, x, weighted, dir) -> k
@@ -105,59 +104,115 @@ _self_nrho(ru::TensorRule1D, rv::TensorRule1D) =
     (n = max(DUFFY_NRHO, cld(length(ru.z0) + length(rv.z0) + 9, 2)); n + isodd(n))
 
 """
-    _self_duffy!(R, geom, ru, rv, t, u0, v0, k, l, rect, G, ws) -> R
+    _self_duffy!(R, geom, ru, rv, t, u0, v0, k, l, rect, G, ws[, tu, tv]) -> R
 
 R[:, t, :] += ∫_rect φ_i(u) φ_j(v) J / (4π r) du dv for the target at (u0, v0) on the panel (geometry `geom`, rules ru,
-rv; w = 0), rect ⊂ its cell (k, l) and G from _self_region: duffy_rule's points (_self_nrho radial, DUFFY_NSIDE along
-a side, twice that along a near one) as offsets from the target, r = |the map's step| from them; the cell's Lagrange
-bases at the points (one segment pair: no other cell's polynomial), M = Σ_points w J/(4π r) s^pw ℓ_u ℓ_vᵀ by GEMMs over
-blocks of SELF_BLOCK points, and P_kᵀ M P_l into the node basis. `ws` holds the buffers.
+rv; w = 0), rect ⊂ its cell (k, l) and G from _self_region, by duffy_rule's points and weights (_self_nrho radial,
+DUFFY_NSIDE along a side, twice that along a near one; the same, bit for bit) contracted triangle by triangle. The
+rectangle's sides are axis-aligned in the parameters, so on the triangle of a side along u every ray has
+v = v0 + ρ p0_v, and on one along v, u = u0 + ρ p0_u: that direction's basis (times its s^pw) is formed at the nρ radial
+points of the triangle only, and the other's, at every point, is summed over the side's points per radial point,
+C[:, m] = Σ_j f_mj ℓ(point mj). The four triangles' blocks, u's in U (nz_u × 4 nρ) and v's in V (nz_v × 4 nρ), give
+M = U Vᵀ, then P_kᵀ M P_l into the node basis (one segment pair: no other cell's polynomial). Against forming both
+bases at every point and adding their outer product (as the planar self rows did), half the basis evaluations and no
+per-point outer product: the Duffy part of the cube nlev 4's self rows ~2× faster on genoa, the rows moved by rounding
+(~1e-16 of Σ|row|). On a parallelogram (c = 0) the map's step is linear, |step(ρ q)| = ρ |step(q)|,
+and the ρ of the polar Jacobian cancels the ρ of r: the kernel is formed once per side point, not at every point. The
+products are _fma_mul!'s (entries that depend on their own row and column alone), into the task's buffers, and the
+last is added to R: nothing here depends on the batch, and nothing is allocated (given the rules' near tables tu, tv,
+whose lookup allocates; _self_rows! looks them up once).
 """
 function _self_duffy!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, t::Int,
                       u0::Float64, v0::Float64, k::Int, l::Int, rect::NTuple{4, Float64}, G::NTuple{3, Float64},
-                      ws::_NearWS)
-    nzu, nzv = length(ru.z0), length(rv.z0); nbu = size(ru.P, 2)
-    du, dv, w = duffy_rule!(ws.du, ws.dv, ws.dw, (u0, v0), rect, G; nρ = _self_nrho(ru, rv))
+                      ws::_NearWS, tu::_TensorNearTables = _tensor_near_tables(ru)::_TensorNearTables,
+                      tv::_TensorNearTables = _tensor_near_tables(rv)::_TensorNearTables)
+    nzu, nzv = length(ru.z0), length(rv.z0); nbu, nbv = size(ru.P, 2), size(rv.P, 2)
+    nρ = _self_nrho(ru, rv); nk = 4nρ
+    E, F, Gg = G
+    (E > 0 && E * Gg > F^2) || throw(ArgumentError("duffy_rule: the first fundamental form G must be positive definite"))
+    ρs, wρ = _duffy_gl(nρ)
+    τ1, wτ1 = _duffy_gl(DUFFY_NSIDE); τ2, wτ2 = _duffy_gl(2DUFFY_NSIDE)
     (sa, sb), (ta, tb) = ru.segs[k], rv.segs[l]
     xu = u0 - sa; hu = sb - sa; xv = v0 - ta; hv = tb - ta     # the target in its segments' coordinates
     J0 = g.c == (0.0, 0.0, 0.0) ? _jac(g, 0.0, 0.0) : NaN      # a parallelogram's J is the same at every point
-    length(ws.Bu) < nzu * SELF_BLOCK && resize!(ws.Bu, nzu * SELF_BLOCK)
-    length(ws.Bv) < nzv * SELF_BLOCK && resize!(ws.Bv, nzv * SELF_BLOCK)
-    M = _near_buf(ws.M, nzu, nzv)
-    fill!(M, 0.0)
-    np = length(w)
-    for p0 in 1:SELF_BLOCK:np
-        nc = min(SELF_BLOCK, np - p0 + 1)
-        @inbounds for q in 1:nc
-            i = p0 + q - 1
-            u = u0 + du[i]; v = v0 + dv[i]
-            f = w[i] * (isnan(J0) ? _jac(g, u, v) : J0) / (4π * _norm3(_step(g, u0, v0, du[i], dv[i])))
-            ru.pw == 0 || (f *= u^ru.pw)
-            rv.pw == 0 || (f *= v^rv.pw)
-            bu = view(ws.Bu, (q - 1) * nzu + 1:q * nzu); bv = view(ws.Bv, (q - 1) * nzv + 1:q * nzv)
-            fu = f / _barycentric!(bu, ru.z0, ru.bw, 2 * (xu + du[i]) / hu - 1)
-            fv = 1 / _barycentric!(bv, rv.z0, rv.bw, 2 * (xv + dv[i]) / hv - 1)
-            for a in 1:nzu
-                bu[a] *= fu
-            end
-            for b in 1:nzv
-                bv[b] *= fv
-            end
+    U = ws.Bu; V = ws.Bv; ℓ = ws.du
+    length(U) < nzu * nk && resize!(U, nzu * nk)
+    length(V) < nzv * nk && resize!(V, nzv * nk)
+    length(ℓ) < max(nzu, nzv) && resize!(ℓ, max(nzu, nzv))
+    fill!(view(U, 1:nzu * nk), 0.0); fill!(view(V, 1:nzv * nk), 0.0)  # (a side through the target leaves its block 0)
+    ua, ub, va, vb = rect
+    corners = ((ua, va), (ub, va), (ub, vb), (ua, vb))
+    for i in 1:4
+        p = corners[i]; q = corners[mod1(i + 1, 4)]
+        p0 = (p[1] - u0, p[2] - v0); e = (q[1] - p[1], q[2] - p[2])
+        det = abs(p0[1] * e[2] - p0[2] * e[1])           # twice the triangle's area, the Jacobian of (ρ, t) ↦ c + ρ (p0 + t e)
+        det == 0 && continue
+        tstar, s, a, b, near = _duffy_side(p0, e, G, det)
+        τ, wτ = near ? (τ2, wτ2) : (τ1, wτ1)
+        col = (i - 1) * nρ
+        if e[2] == 0                                     # along u: v on the rays is v0 + ρ p0_v
+            _self_triangle!(U, V, col, ℓ, g, u0, v0, p0, e, det, true, ru, xu, hu, rv, xv, hv, ρs, wρ, τ, wτ,
+                            tstar, s, a, b, J0)
+        else                                             # along v: u on the rays is u0 + ρ p0_u
+            _self_triangle!(V, U, col, ℓ, g, u0, v0, p0, e, det, false, rv, xv, hv, ru, xu, hu, ρs, wρ, τ, wτ,
+                            tstar, s, a, b, J0)
         end
-        mul!(M, reshape(view(ws.Bu, 1:nzu * nc), nzu, nc), transpose(reshape(view(ws.Bv, 1:nzv * nc), nzv, nc)), 1.0, 1.0)
     end
-    tu, tv = _tensor_near_tables(ru), _tensor_near_tables(rv)
-    PM = _near_buf(ws.PM, nbu, nzv)
-    mul!(PM, tu.pk[k], M)
-    # P_kᵀ M P_l into a buffer of this target's own, then added to its row: no product writes into R, whose layout
-    # depends on the batch (every product here has the shapes and operands of the target alone)
-    nbv = size(rv.P, 2)
-    Q = _near_buf(ws.A2, nbu, nbv)
-    mul!(Q, PM, transpose(tv.pk[l]))
+    # M = U Vᵀ (nz_u × nz_v), PM = P_kᵀ M (nb_u × nz_v), Q = PM P_lᵀ (nb_u × nb_v), into the task's buffers
+    length(ws.M) < nzu * nzv && resize!(ws.M, nzu * nzv)
+    length(ws.PM) < nbu * nzv && resize!(ws.PM, nbu * nzv)
+    length(ws.A2) < nbu * nbv && resize!(ws.A2, nbu * nbv)
+    _fma_mul!(ws.M, 0, nzu, U, 0, nzu, V, 0, nzv, 1, nzu, nzv, nk)
+    _fma_mul!(ws.PM, 0, nbu, tu.pk[k], 0, nbu, ws.M, 0, 1, nzu, nbu, nzv, nzu)
+    _fma_mul!(ws.A2, 0, nbu, ws.PM, 0, nbu, tv.pk[l], 0, nbv, 1, nbu, nbv, nzv)
+    Q = ws.A2
     @inbounds for j in 1:nbv, i in 1:nbu
-        R[i, t, j] += Q[i, j]
+        R[i, t, j] += Q[i + (j - 1) * nbu]
     end
     return R
+end
+
+# One triangle (the target, a side) of _self_duffy!: the side runs along the point direction p (rule rp, the target at
+# xp of a segment of length hp), and on every ray the radial direction q (rq, xq, hq) is the target's plus ρ p0_q.
+# Columns col + 1 … col + nρ: of Qm (nz_q × ·) the q basis at the radial points times q^pw, of Pm (nz_p × ·) the sums
+# over the side's points of the p basis times the rest of the integrand, f = w J s_p^pw / (4π r), w = wρ ρ wτ det (the
+# side's weights from duffy_rule's map: t = t* + s sinh(a + (b - a) τ)).
+function _self_triangle!(Pm::Vector{Float64}, Qm::Vector{Float64}, col::Int, ℓ::Vector{Float64}, g::_AffineGeom,
+                         u0::Float64, v0::Float64, p0, e, det::Float64, alongu::Bool, rp::TensorRule1D, xp::Float64,
+                         hp::Float64, rq::TensorRule1D, xq::Float64, hq::Float64, ρs, wρ, τ, wτ, tstar::Float64,
+                         s::Float64, a::Float64, b::Float64, J0::Float64)
+    nρ = length(ρs); nzp, nzq = length(rp.z0), length(rq.z0)
+    q0 = alongu ? p0[2] : p0[1]; qr = alongu ? v0 : u0; pr = alongu ? u0 : v0
+    @inbounds for m in 1:nρ
+        dq = ρs[m] * q0
+        c0 = (col + m - 1) * nzq
+        sm = _barycentric!(view(Qm, c0 + 1:c0 + nzq), rq.z0, rq.bw, 2 * (xq + dq) / hq - 1)
+        f = (rq.pw == 0 ? 1.0 : (qr + dq)^rq.pw) / sm
+        for i in 1:nzq
+            Qm[c0 + i] *= f
+        end
+    end
+    lp = view(ℓ, 1:nzp)
+    @inbounds for j in eachindex(τ)
+        x = a + (b - a) * τ[j]
+        tj = tstar + s * sinh(x); wj = wτ[j] * (b - a) * s * cosh(x)
+        dzu = p0[1] + tj * e[1]; dzv = p0[2] + tj * e[2]
+        ray = !isnan(J0)                                 # c = 0: the kernel once per ray, the ρ's cancelled
+        kq = ray ? wj * det * J0 / (4π * _norm3(_step(g, u0, v0, dzu, dzv))) : 0.0
+        for m in 1:nρ
+            du = ρs[m] * dzu; dv = ρs[m] * dzv
+            f = ray ? wρ[m] * kq :
+                wρ[m] * wj * ρs[m] * det * _jac(g, u0 + du, v0 + dv) / (4π * _norm3(_step(g, u0, v0, du, dv)))
+            dp = alongu ? du : dv
+            rp.pw == 0 || (f *= (pr + dp)^rp.pw)
+            f /= _barycentric!(lp, rp.z0, rp.bw, 2 * (xp + dp) / hp - 1)
+            c0 = (col + m - 1) * nzp
+            for i in 1:nzp
+                Pm[c0 + i] += f * lp[i]
+            end
+        end
+    end
+    return nothing
 end
 
 """
@@ -202,10 +257,11 @@ function _self_rows!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRul
             T.cell[t] == (0, 0) || (T.excl[t] = saved[i])
         end
     end
+    tu = _tensor_near_tables(ru)::_TensorNearTables; tv = _tensor_near_tables(rv)::_TensorNearTables
     for (i, t) in enumerate(tix)
         T.cell[t] == (0, 0) && continue
         (k, l), u0, v0 = T.cell[t], T.ur[t], T.vr[t]
-        _self_duffy!(R, g, ru, rv, t, u0, v0, k, l, reg[i]..., ws)
+        _self_duffy!(R, g, ru, rv, t, u0, v0, k, l, reg[i]..., ws, tu, tv)
     end
     return R
 end
