@@ -146,16 +146,24 @@ end
                 @test maximum(abs.(y .- m(u, v))) <= 4 * eps(1.0) * scale
             end
             @test m.geom_id == objectid(g)
+            # a labelled side lies on its curve: the curve (a straight patch side) through the side's line
+            for j in 1:4
+                id = m.side_curves[j]; id == 0 && continue
+                q0, d = j == 1 ? (o, b) : j == 2 ? (o, a) : j == 3 ? (o .+ a, b .+ c) : (o .+ b, a .+ c)
+                x = collect(g.curves[id].midpoint) .- collect(P.anchor) .- collect(q0)
+                @test norm(cross(x, collect(d))) <= 1e-12 * norm(collect(d))
+            end
         end
         # one panel per kind at nlev 1 (rects: edge V = 0 (swapped), edge U = 0, GL × GL, corner); side order u = 0,
         # v = 0, u = 1, v = 1 in the panel's own (u, v), 0 inside a patch
         for k in eachindex(quads)
             sc = g.side_curve[:, k]
             Ps = itf.panels[4(k - 1) .+ (1:4)]
-            @test Ps[1].lmap.swap && Ps[1].lmap.side_curves == (sc[2], 0, 0, sc[3])
+            # (g.side_curve's rows: the patch sides U = 0, U = 1, V = 0, V = 1)
+            @test Ps[1].lmap.swap && Ps[1].lmap.side_curves == (sc[3], 0, 0, sc[2])
             @test !Ps[2].lmap.swap && Ps[2].lmap.side_curves == (sc[1], 0, 0, sc[4])
-            @test !Ps[3].lmap.swap && Ps[3].lmap.side_curves == (0, 0, sc[3], sc[4])
-            @test !Ps[4].lmap.swap && Ps[4].lmap.side_curves == (sc[1], sc[2], 0, 0)
+            @test !Ps[3].lmap.swap && Ps[3].lmap.side_curves == (0, 0, sc[2], sc[4])
+            @test !Ps[4].lmap.swap && Ps[4].lmap.side_curves == (sc[1], sc[3], 0, 0)
         end
     end
 end

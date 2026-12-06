@@ -131,8 +131,9 @@ function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 
             throw(ArgumentError("patch $k: expected edges at U = 0, V = 0 and seams at U = 1, V = 1"))
         for (U0, U1, V0, V1, s) in polyhedron_quad_rects(nlev)
             dU = U1 - U0; dV = V1 - V0
-            # the geometry's curves on the sub-rectangle's sides (0: inside the patch)
-            sU0 = U0 == 0 ? sc[1] : 0; sV0 = V0 == 0 ? sc[2] : 0; sU1 = U1 == 1 ? sc[3] : 0; sV1 = V1 == 1 ? sc[4] : 0
+            # the geometry's curves on the sub-rectangle's sides (0: inside the patch); side_curve's rows are the patch
+            # sides U = 0, U = 1, V = 0, V = 1 (_side_uv's order)
+            sU0 = U0 == 0 ? sc[1] : 0; sU1 = U1 == 1 ? sc[2] : 0; sV0 = V0 == 0 ? sc[3] : 0; sV1 = V1 == 1 ? sc[4] : 0
             xU(V) = q.A .+ V .* q.C; xV(U) = q.B .+ U .* q.C
             if s == 3            # edge V = 0 at the panel's u = 0: U = U0 + v dU, V = u dV
                 anchor = q(U0, 0.0)
