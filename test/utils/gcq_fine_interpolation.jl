@@ -89,18 +89,17 @@ end
     m20, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 0, n_quad = 5, tol = 1e-6, corner = :gcq, ninterp = 20)
     @test all(P.points == Q.points && P.weights == Q.weights for (P, Q) in zip(m14.panels, m20.panels))
     @test all(length(r.z0) == (DB.is_gcq(r) ? 20 : 5) for P in m20.panels for r in (P.ru, P.rv))
-    # a self row of a panel with refined rules: the production row against the independent fine-grid reference of the
-    # same (refined) interpolant, and the global row on a physical density
+    # a self row of a panel with refined rules (20 points per cell): the production row (_self_rows!, the owned-cell
+    # Duffy rectangle and the walk of the rest) against the independent fine-grid reference of the same (refined)
+    # interpolant, cardinal entries
     ru = gcq_tensor_rule(edge_gcq_rule([-0.268308]; tol = 1e-12, ninterp = 20)); rv = DB.gl_tensor_rule(8)
-    P = ep_panel((0.3, -0.2, 0.1), (1.0, 0.0, 0.1), (0.2, 0.9, 0.0), (0.3, -0.25, 0.0), ru, rv); g = DB._flat_geom(P)
+    P = ep_panel((0.3, -0.2, 0.1), (1.0, 0.0, 0.1), (0.2, 0.9, 0.0), (0.3, -0.25, 0.0), ru, rv); g = DB._pn_geom(P)
     for i in (3, 11, 19)
-        u0, v0 = ru.x[i], rv.x[3]; k = DB._pn_cell(ru, u0, 0, "u")
-        T = DB._FlatTargets([u0], [v0], zeros(3, 1), nothing, [(k, 1)])
-        row = vec(DB._flat_rows(P, g, T, PlanarProductNearQuad(self = :cell, endpoint_rule = :moment)))
-        ref, mag = sp_self_ref(P, u0, v0, k, 1)
+        u0, v0 = ru.x[i], rv.x[3]; k, l = DB._self_cell(P, u0, v0)
+        T = DB._NearTargets([u0], [v0], zeros(3, 1), nothing, [(k, l)], [DB._NO_EXCL])
+        R = DB._self_rows!(zeros(size(ru.P, 2), 1, size(rv.P, 2)), g, ru, rv, T, DB._NearWS())
+        row = vec(permutedims(R[:, 1, :]))                          # node order (i_u - 1) n_v + j_v
+        ref, mag = sp_self_ref(P, u0, v0, k, l)
         @test maximum(abs.(row - ref)) <= 1e-13 * sum(mag)
-        σ = vec(transpose((ru.x .^ ru.pw .* (1 .+ 0.3 .* ru.x)) * (1 .+ 0.5 .* rv.x .^ 2)'))
-        rg = DB.planar_global_self_row(P, u0, v0; λ = 0.0)
-        @test abs(dot(row - rg, σ)) <= 1e-14 * dot(abs.(rg), abs.(σ))
     end
 end

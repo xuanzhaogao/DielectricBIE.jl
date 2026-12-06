@@ -358,7 +358,6 @@ end
 
 @testset "shared_side_verified: a residual line offset is dropped only on an exact common line" begin
     off = (0.1, 0.3, 0.7)
-    tolf(P, g) = 1e-12 * (g.diam + norm(collect(P.anchor)))
     # the target of P built from node i of Pt, the target's own affine point, and the reconstructed point
     function target(P, Pt, i)
         g, gt = DB._near_geom(P), DB._near_geom(Pt)
@@ -372,14 +371,14 @@ end
 
     # polyhedra: two independent cubes, rotated (no edge along an axis: the faces' versions of a side differ by rounding)
     # and translated, the second shifted by 1e-13 (every edge line 1e-13 from its twin of the same curve id, inside the
-    # old line tolerance): the old construction snaps, the new keeps the offset
+    # old line tolerance, by which the retired planar construction moved some nodes by 8e-14): the offset is kept
     V = reduce(hcat, [[x, y, z] for z in (-0.5, 0.5) for y in (-0.5, 0.5) for x in (-0.5, 0.5)])
     Q = Matrix(qr(reshape(collect(1.0:9.0) .^ 1.5 .+ [0.3, -1.1, 0.7, 2.0, 0.1, -0.4, 0.9, 1.3, -2.2], 3, 3)).Q)
     s = 1e-13 .* (1.0, 1.0, 1.0) ./ sqrt(3.0)
     g1, q1 = pnw_cube(V; tf = x -> Q * x .+ collect(off)); g2, q2 = pnw_cube(V; tf = x -> Q * x .+ collect(off .+ s))
     itf1, _, _ = polyhedron_mesh(g1, q1; nlev = 1, n_quad = 6, tol = 1e-8, corner = :gcq)
     itf2, _, _ = polyhedron_mesh(g2, q2; nlev = 1, n_quad = 6, tol = 1e-8, corner = :gcq)
-    nchk = 0; nsnap = 0
+    nchk = 0
     for (k, Pt) in enumerate(itf2.panels)
         Pt.kind == :edge || continue
         c = Pt.lmap.side_curves[1]
@@ -388,13 +387,10 @@ end
             i = 1                                                          # the node nearest the side u = 0
             tg = target(P, Pt, i)
             @test norm(tg.x .- tg.xt) <= 2 * eps() * scale                # the target where it is
-            gf, gtf = DB._flat_geom(P), DB._flat_geom(Pt)
-            o = DB._flat_target(gf, Pt, gtf, Pt.anchor .- P.anchor, tg.ut, tg.vt, Pt.lpoints[i], tolf(P, gf))
-            nsnap += norm(DB._flat_step(gf, 0.0, 0.0, o[1], o[2]) .+ gf.o .+ o[3] .- tg.xt) > 1e-14   # the old one snapped
             nchk += 1
         end
     end
-    @test nchk > 0 && nsnap > 0                                            # the old construction moved some by 8e-14
+    @test nchk > 0
 
     # polyhedron: a side shared by two faces of one geometry is located, the residual kept (w = wu + f - y(ur, vr),
     # formed error-free: y(ur, vr) + w is the node by Pt's map, exactly but for the rounding of w)
@@ -499,55 +495,6 @@ end
         # of P's corner (0, 1), the foot
         @test norm(w) <= ut * LC * (1 + 1e-12) + (vt < 1e-12 ? vt * LB * (1 + 1e-12) : 0.0) + 2 * eps() * LB
     end
-end
-
-@testset "walk_rows_match_planar: the planar leaf rule on the new walk gives the planar rows (transitional, Task 2.2)" begin
-    V = reduce(hcat, [[x, y, z] for z in (-0.5, 0.5) for y in (-0.5, 0.5) for x in (-0.5, 0.5)])
-    gm, quads = pnw_cube(V)
-    itf, _, _ = polyhedron_mesh(gm, quads; nlev = 2, n_quad = 8, tol = 1e-10, corner = :gcq)
-    ps = itf.panels; np = length(ps)
-    # the panels of one face corner (its quadrilateral: edge, swapped edge, GL × GL and corner panels), all their targets
-    own = 1:length(polyhedron_quad_rects(2))
-    q = DB.PlanarProductNearQuad(symmetry = false)
-    offs = cumsum([0; [DB.num_points(P) for P in ps]])
-    owner = zeros(Int, offs[end]); loc = zeros(Int, offs[end])
-    for (k, P) in enumerate(ps), i in 1:DB.num_points(P)
-        owner[offs[k] + i] = k; loc[offs[k] + i] = i
-    end
-    X = reduce(hcat, [collect(y) for P in ps for y in P.points])
-    Nrm = reduce(hcat, [collect(n) for P in ps for n in P.normals])
-    gs = DB._flat_geom.(ps); cells = fill((0, 0), offs[end])
-    worst = 0.0; ncmp = 0; nhand = 0
-    for k in own
-        P = ps[k]; gf = gs[k]; nP = collect(P.normals[1])
-        # Dᵀ near targets off the panel's plane, within η diameters of one of its nodes
-        ts = [t for t in axes(X, 2) if owner[t] != k && abs(dot(nP, X[:, t] .- collect(P.points[1]))) > 1e-10 &&
-                                       any(y -> norm(X[:, t] .- collect(y)) <= q.η * gf.diam, P.points)]
-        isempty(ts) && continue
-        for ch in Iterators.partition(ts, 64)
-            Tf = DB._pn_targets(ps, gs, k, collect(ch), owner, loc, Nrm, cells, :dt)
-            Rp = DB._flat_rows(P, gf, Tf, q)
-            nt = length(ch); nu, nv = size(P.ru.P, 2), size(P.rv.P, 2)
-            R = zeros(nu, nt, nv); hand = falses(nt)
-            tu, tv = DB._tensor_near_tables(P.ru), DB._tensor_near_tables(P.rv)
-            ex = DB._flat_cluster_rules(P, tu, tv, q.endpoint_rule); wsf = DB._FlatWS(P.ru, P.rv)
-            T = DB._NearTargets(Tf.ur, Tf.vr, Tf.w, Tf.nrm, Tf.cell, fill(PNW_NOE, nt))
-            g = DB._AffineGeom(gf.o, gf.a, gf.b, gf.c, gf.diam)
-            DB._near_walk!(g, P.ru, P.rv, T, DB._NearWS(), collect(1:nt), DB._near_roots(P.ru, P.rv);
-                           η_leaf = q.η_leaf, max_depth = q.max_depth) do b, far
-                b.ref != 0 && (hand[far] .= true; return)
-                DB._flat_leaf!(R, P, gf, tu, tv, ex, wsf, Tf, b.ku, b.ua, b.ub, b.kv, b.va, b.vb, far)
-            end
-            Rm = reshape(permutedims(R, (2, 3, 1)), nt, nu * nv)
-            for t in 1:nt
-                hand[t] && (nhand += 1; continue)
-                worst = max(worst, maximum(abs, Rm[t, :] .- Rp[t, :]) / sum(abs, Rp[t, :]))
-                ncmp += 1
-            end
-        end
-    end
-    @test ncmp > 500 && nhand <= ncmp ÷ 100
-    @test worst <= 1e-14
 end
 
 @testset "near_reference_independent: the reference sees an error in the package's barycentric path" begin

@@ -46,11 +46,6 @@ using Test
     include("core/gl_panels.jl")
     include("shape/curved_geometry.jl")
     include("shape/polyhedron_mesh.jl")
-    include("solver/planar_endpoint_gcq.jl")              # PlanarProductNearQuad(endpoint_rule = :gcq)
-    include("solver/planar_self_endpoint_gcq.jl")         # self rows: Duffy + the walk, either endpoint rule
-    include("solver/planar_block_self.jl")                # self rows: Duffy over the scaled region (default) or 3 x 3 cells
-    include("solver/planar_near_half_split.jl")           # the walk's half-cluster split (default) against :peel
-    include("solver/planar_global_self.jl")               # experimental: self rows from the global interpolant
     include("solver/planar_near_assembly.jl")             # the assembly: deterministic on the threads, shared rows
     include("shape/volume_field.jl")
     include("shape/volume_field_window.jl")
@@ -67,6 +62,7 @@ using Test
     include("kernel/product_near_rows.jl")            # the moment builder and the leaf contraction: rows vs references
     include("kernel/product_near_self.jl")            # self rows: the owned-cell Duffy rectangle and its complement's walk
     include("solver/product_near_reuse.jl")           # guarded reuse: the exact and the distance-gated tier
+    include("solver/planar_near_rows.jl")             # the planar builders on the traversal: rows vs references, contact
 
     # shape functions
     if run_full

@@ -19,9 +19,10 @@
 # equal). Every row of an affine panel is evaluated from its canonical inputs, with reuse or without (rows from the
 # panels' own frames would agree only to rounding: permuting a separation's components changes the order of the sums
 # |x - y|² and n·(x - y)), and a panel's own nodes are evaluated together, in their order, in batches of their own
-# (_near_pair_rows). So a shared own-node row is by construction, bit for bit, the row its recipient computes without
-# reuse; another shared row was computed in another batch of targets than the recipient's own would be, the same up to
-# the leaf contraction's GEMMs over a batch (bitwise in the tests). Any distance, own-node (self) rows included: box
+# (_near_pair_rows!). So a shared own-node row is by construction, bit for bit, the row its recipient computes without
+# reuse; another shared row was computed in another batch of targets than the recipient's own would be, the same bit
+# for bit if a GEMM column's bits do not depend on the number of other columns (the leaf contraction's two GEMMs over
+# a batch: OpenBLAS's behaviour, bitwise in the tests, not guaranteed by BLAS). Any distance, own-node (self) rows included: box
 # meshes, the cube polyhedron, any mesh whose symmetries are signed permutations and whose construction commutes with
 # them bit for bit.
 #
@@ -250,11 +251,12 @@ end
 Which pairs of a build compute their rows and which take another's. Per panel k and pair t (target t of Ts[k]):
 `src[k][t]` = (0, 0) for a computed row, else the representative (k', t') whose computed row it takes; `tier[k][t]` 0,
 1 (exact) or 2 (gated); `perm[k][t]` the signed permutation of the pair's canonical frame (_canon_targets). `geom[k]`
-is the geometry panel k's rows are evaluated in (its canonical frame when affine). Counters: `keys` computed,
-`eligible` pairs (all given), rows `computed`, rows shared by the `exact` and the `gated` tier.
+is the canonical frame panel k's rows are evaluated in when it is affine, `nothing` for a curved panel (its rows in
+its own geometry). Counters: `keys` computed, `eligible` pairs (all given), rows `computed`, rows shared by the `exact`
+and the `gated` tier.
 """
 struct _ReusePlan
-    geom::Vector{Any}
+    geom::Vector{Union{Nothing, _AffineGeom}}
     perm::Vector{Vector{UInt8}}
     src::Vector{Vector{NTuple{2, Int}}}
     tier::Vector{Vector{UInt8}}
@@ -290,7 +292,7 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
             throw(ArgumentError("_reuse_plan: panel $k has owned targets in a Dᵀ build (an own node lies in its " *
                                 "panel's plane, where the row is zero: no self row)"))
     end
-    geom = Vector{Any}(undef, np); perm = Vector{Vector{UInt8}}(undef, np)
+    geom = Vector{Union{Nothing, _AffineGeom}}(nothing, np); perm = Vector{Vector{UInt8}}(undef, np)
     gps = Vector{Union{Nothing, _GatedPanel}}(nothing, np); cells = Vector{Vector{UInt8}}(undef, np)
     src = [fill((0, 0), length(T.ur)) for T in Ts]; tier = [zeros(UInt8, length(T.ur)) for T in Ts]
     _tforeach(np) do k
@@ -301,7 +303,7 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
             perm[k] = _canon_perms(sp, T)
             reuse && (gps[k] = _gated_panel(ps[k], g); cells[k] = _group_cells(gc, T, perm[k]))
         else
-            geom[k] = g; perm[k] = UInt8[]
+            perm[k] = UInt8[]
         end
     end
     n = sum(T -> length(T.ur), Ts; init = 0)
@@ -432,33 +434,82 @@ end
 # ---- The rows of a build's pairs ----
 
 """
+    _near_pair_rows!(sink!, ps, gs, Ts, plan, kernel; η_leaf = 1, max_depth = 120)
+
+The rows of the computed pairs of `plan` (_reuse_plan of the same ps, gs, Ts and kernel), batch by batch, each handed
+to `sink!(k, ix, R)` as it is produced: panel k, the batch's targets ix (indices into Ts[k], in their order) and R
+(nb_u × length(ix) × nb_v, as _near_rows! writes them), a buffer of the calling task that sink! must read before it
+returns (no row is kept here). The batches of a panel: its owned targets (single layer: its own nodes) in their order,
+SELF_BATCH at a time by _self_rows!, then the others NEAR_BATCH at a time by _near_rows!; an affine panel's in the frame
+plan.geom[k] (_canon_targets), a curved panel's in its own geometry gs[k]. The batches go over the threads, the owned
+ones (the Duffy rules) first, one workspace and row buffer per task; sink! is called from the threads, never twice for
+one pair. The rows do not depend on the number of threads: a batch is the same targets in the same order on any.
+"""
+function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
+                          plan::_ReusePlan, kernel::Symbol; η_leaf::Real = 1.0, max_depth::Int = 120) where F
+    kernel in (:dt, :sl) || throw(ArgumentError("_near_pair_rows!: kernel must be :dt or :sl, got :$kernel"))
+    items = Tuple{Int, Vector{Int}, Bool}[]                     # (panel, targets, owned)
+    for k in eachindex(ps)
+        src = plan.src[k]; cell = Ts[k].cell
+        own = [t for t in eachindex(src) if src[t] == (0, 0) && cell[t] != (0, 0)]
+        rest = [t for t in eachindex(src) if src[t] == (0, 0) && cell[t] == (0, 0)]
+        foreach(c -> push!(items, (k, collect(c), true)), Iterators.partition(own, SELF_BATCH))
+        foreach(c -> push!(items, (k, collect(c), false)), Iterators.partition(rest, NEAR_BATCH))
+    end
+    order = sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)])
+    nt = Threads.nthreads()
+    pool = Channel{Tuple{_NearWS, Vector{Float64}}}(nt)
+    foreach(_ -> put!(pool, (_NearWS(), Float64[])), 1:nt)
+    _tforeach(order) do i
+        k, ix, own = items[i]
+        ws, buf = take!(pool)
+        try
+            _pair_batch!(sink!, ps[k], gs[k], plan.geom[k], plan.perm[k], Ts[k], k, ix, own, kernel, ws, buf;
+                         η_leaf, max_depth)
+        finally
+            put!(pool, (ws, buf))
+        end
+    end
+    return nothing
+end
+
+# One batch of _near_pair_rows! (behind this function barrier the panel's, geometry's and targets' types are concrete):
+# the targets ix of T0, moved to the canonical frame gc (unless nothing), their rows into the task's buffer, then sink!
+function _pair_batch!(sink!::F, P, g0, gc, perm::Vector{UInt8}, T0::_NearTargets, k::Int, ix::Vector{Int}, own::Bool,
+                      kernel::Symbol, ws::_NearWS, buf::Vector{Float64}; η_leaf, max_depth) where F
+    T = _sub_targets(T0, ix)
+    gc === nothing || (T = _canon_targets(T, perm[ix]))
+    nbu, nbv = size(P.ru.P, 2), size(P.rv.P, 2)
+    R = _near_buf(buf, nbu, length(ix), nbv)
+    fill!(R, 0.0)
+    g = gc === nothing ? g0 : gc
+    if own
+        _self_rows!(R, g, P.ru, P.rv, T, ws; η_leaf, max_depth, panel = k)
+    else
+        _near_rows!(R, g, P.ru, P.rv, T, ws, kernel == :dt ? Val(:dt) : Val(:sl); η_leaf, max_depth, panel = k)
+    end
+    sink!(k, ix, R)
+    return nothing
+end
+
+# the targets ix of T, in that order (copies)
+_sub_targets(T::_NearTargets, ix::Vector{Int}) =
+    _NearTargets(T.ur[ix], T.vr[ix], T.w[:, ix], T.nrm === nothing ? nothing : T.nrm[:, ix], T.cell[ix], T.excl[ix])
+
+"""
     _near_pair_rows(ps, gs, Ts, kernel; reuse = true, η_leaf = 1, max_depth = 120) -> (Rs, plan)
 
-The rows of every pair of a build (see _reuse_plan for the arguments), with guarded reuse: Rs[k] (nb_u × the targets
-of Ts[k] × nb_v, as _near_rows!) holds the row of each target of panel k. The plan first; then the computed rows, a
-panel at a time on the threads (one workspace per task), in the frame of plan.geom (an affine panel's canonical frame:
-_canon_targets): for a single-layer build _self_rows! for the owned targets (a panel's own nodes, in their order, in
-batches of their own) and _near_rows! for the others in batches of NEAR_BATCH in their order; then every shared row
-copied from its representative's panel.
+The rows of every pair of a build (see _reuse_plan for the arguments), with guarded reuse, as dense arrays: Rs[k]
+(nb_u × the targets of Ts[k] × nb_v, as _near_rows!) holds the row of each target of panel k. The plan, the computed
+rows by _near_pair_rows!, then every shared row copied from its representative's panel. All the pairs' rows at once:
+for tests and small builds; a builder writes each batch into its own storage through _near_pair_rows! instead.
 """
 function _near_pair_rows(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets}, kernel::Symbol;
                          reuse::Bool = true, η_leaf::Real = 1.0, max_depth::Int = 120)
     plan = _reuse_plan(ps, gs, Ts, kernel; reuse)
     Rs = [zeros(size(P.ru.P, 2), length(T.ur), size(P.rv.P, 2)) for (P, T) in zip(ps, Ts)]
-    ncomp = [count(==((0, 0)), s) for s in plan.src]
-    pool = Channel{_NearWS}(Threads.nthreads())
-    foreach(_ -> put!(pool, _NearWS()), 1:Threads.nthreads())
-    _tforeach(sortperm(ncomp; rev = true)) do k
-        ncomp[k] == 0 && return
-        ws = take!(pool)
-        try
-            tix = [t for t in eachindex(plan.src[k]) if plan.src[k][t] == (0, 0)]
-            g = plan.geom[k]
-            T = g isa _AffineGeom ? _canon_targets(Ts[k], plan.perm[k]) : Ts[k]
-            _pair_rows!(Rs[k], g, ps[k].ru, ps[k].rv, T, tix, kernel, ws; η_leaf, max_depth, panel = k)
-        finally
-            put!(pool, ws)
-        end
+    _near_pair_rows!(ps, gs, Ts, plan, kernel; η_leaf, max_depth) do k, ix, R
+        @views Rs[k][:, ix, :] .= R
     end
     _tforeach(length(ps)) do k
         for (t, (k2, t2)) in enumerate(plan.src[k])
@@ -466,19 +517,4 @@ function _near_pair_rows(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVec
         end
     end
     return Rs, plan
-end
-
-# R[:, t, :] += the rows of the targets tix of T (the panel's geometry g, rules ru, rv): owned targets by _self_rows!
-# (single layer), in batches of their own, the others by _near_rows! in batches of NEAR_BATCH, each in tix's order
-function _pair_rows!(R, g, ru, rv, T::_NearTargets, tix::Vector{Int}, kernel::Symbol, ws::_NearWS; η_leaf, max_depth,
-                     panel)
-    own = [t for t in tix if T.cell[t] != (0, 0)]
-    rest = [t for t in tix if T.cell[t] == (0, 0)]
-    isempty(own) || _self_rows!(R, g, ru, rv, T, ws; tix = own, η_leaf, max_depth, panel)
-    kern = kernel == :dt ? Val(:dt) : Val(:sl)
-    for i in 1:NEAR_BATCH:length(rest)
-        _near_rows!(R, g, ru, rv, T, ws, kern; tix = rest[i:min(i + NEAR_BATCH - 1, length(rest))], η_leaf, max_depth,
-                    panel)
-    end
-    return R
 end

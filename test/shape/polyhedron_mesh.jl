@@ -109,10 +109,8 @@ end
         @test maximum(norm(collect(x .- y)) for (x, y) in zip(C.points, T.points)) < 1e-14
         σ = randn(DB.num_points(T))
         ut = DB.potential_tensor(DB.DielectricInterface{typeof(T), Float64}([T], [Inf], [1.0]), σ, T.points; quad_tol = 1e-16)
-        # (the moment endpoint rule and own-cell self rows: exact for every density of the span; the defaults, scaled
-        # GCQ endpoints and 3 × 3 self rows, to the rule's tolerance for resolved densities: planar_block_self.jl)
-        uc = planar_slp_nodes(DB.DielectricInterface{CurvedPanel, Float64}([C], [Inf], [1.0]), σ;
-                              q = PlanarProductNearQuad(endpoint_rule = :moment, self = :cell))
+        # (the one rule: own-cell self rows and the moment builder's clusters, exact for every density of the span)
+        uc = planar_slp_nodes(DB.DielectricInterface{CurvedPanel, Float64}([C], [Inf], [1.0]), σ)
         @test maximum(abs.(uc .- ut)) < 1e-12 * maximum(abs.(ut))
     end
     # σ = 1 (in the GCQ span to the rule's tol) on GCQ × GL and GCQ × GCQ panels: the closed form at their own nodes
@@ -163,19 +161,18 @@ end
         # two faces of a perfect-conductor octahedron sharing an edge, as given and turned and moved away from the
         # origin (generic coordinates): σ = 1 (in the GCQ span, p1 < 0), the Dᵀ row sums at the nodes beside the edge on
         # the other face (down to 2.6e-7 of the panel from it) against the closed form. Differences of Float64 positions
-        # left 1.2e-11 and 2.7e-11; the check itself is good to ~2e-12 (the node rule, up to ~2e4, added back to C). Both
-        # endpoint rules: σ = 1 is in the GCQ family, which the scaled GCQ rule of endpoint_rule = :gcq integrates to tol
+        # left 1.2e-11 and 2.7e-11; the check itself is good to ~2e-12 (the node rule, up to ~2e4, added back to C)
         F0, _ = orient_outward(OCT_V, OCT_F)
         ta = 1; tb = findfirst(t -> t != ta && length(intersect(F0[:, t], F0[:, ta])) == 2, axes(F0, 2))
         ax = normalize([0.3, -0.81, 0.47]); K = [0 -ax[3] ax[2]; ax[3] 0 -ax[1]; -ax[2] ax[1] 0]
         rot = I + sin(0.7310281) * K + (1 - cos(0.7310281)) * K^2
-        for V in (OCT_V, rot * OCT_V .+ [37.3, -51.9, 93.1]), rule in (:moment, :gcq)
+        for V in (OCT_V, rot * OCT_V .+ [37.3, -51.9, 93.1])
             patches, quads = polyhedron_patches(V, F0; eps_in = Inf)
             nlev = 1; npq = length(polyhedron_quad_rects(nlev))
             itf, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev, n_quad = 6, tol = 1e-14, corner = :gcq)
             sel = [K for t in (ta, tb) for k in 3(t - 1) + 1:3t for K in (k - 1) * npq + 1:k * npq]
             sub = DB.DielectricInterface{CurvedPanel, Float64}(itf.panels[sel], itf.eps_in[sel], itf.eps_out[sel])
-            C = DB.near_corrections(PlanarProductNearQuad(endpoint_rule = rule), sub)
+            C = DB.near_corrections(PlanarProductNearQuad(), sub)
             X, N = DB._interface_targets_normals(sub); X = Matrix{Float64}(X); N = Matrix{Float64}(N)
             offs = cumsum([0; DB.num_points.(sub.panels)])
             owner(t) = searchsortedlast(offs, t - 1)
@@ -217,9 +214,9 @@ end
     itf, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 12, n_quad = 4, tol = 1e-4, corner = :gcq)
     k = findlast(P -> P.kind == :gl, itf.panels)               # a GL panel of the last level, at a vertex
     P = itf.panels[k]
-    @test DB._flat_geom(P).diam < 1e-3
+    @test DB._pn_geom(P).diam < 1e-3
     X = reduce(hcat, [collect(y) for y in P.points])
-    @test maximum(abs.(X' * collect(P.normals[1]) .- dot(collect(P.anchor), collect(P.normals[1])))) > 1e-13 * DB._flat_geom(P).diam
+    @test maximum(abs.(X' * collect(P.normals[1]) .- dot(collect(P.anchor), collect(P.normals[1])))) > 1e-13 * DB._pn_geom(P).diam
     one = DB.DielectricInterface{CurvedPanel, Float64}([P], [Inf], [1.0])
     C = near_corrections(PlanarProductNearQuad(), one)
     n = DB.num_points(P)

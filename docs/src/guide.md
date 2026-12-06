@@ -507,16 +507,16 @@ u = planar_slp_potential(itf, σ, T)                           # Sσ at the targ
    pivoted-QR nodes, the weights and the Float64 map P from the node values to the fine grid. (`edge_gcq_rule` alone,
    and the box and curved meshes, keep the bare dyadic grid.)
 2. Near rows (`PlanarProductNearQuad()`): P maps the node values to the fine grid, every fine cell carries its local
-   polynomial, and the cells at an edge are clustered into a smaller GCQ panel, the rule scaled to [0, s_k]
-   (`endpoint_rule = :gcq`).
-3. Single-layer self rows: one Duffy rule over the 3 × 3 fine cells around the node (`self = :block`); the rest of
-   the panel by the walk from the whole panel with the Duffy region left out, so the cells at an edge stay clustered
-   beyond it (study 75: 2.4× fewer leaves at a corner node beside the vertex, the same energy).
+   polynomial, and the near traversal integrates that basis against the kernel: clusters of the cells at an edge and
+   intervals across cells by a moment builder (the kernel interpolated at 18 points, the basis's moments exact),
+   parts of one cell by 16 Gauss points.
+3. Single-layer self rows: one Duffy rule over a rectangle in the node's own fine cell (the cell's polynomial there);
+   the rest of the panel by the traversal with that rectangle left out.
 
 As a perfect conductor (Dᵀ solve with Q = 1, direct far field, Thomson energy Q²/(4πE)), the unit cube's capacitance
-comes to −2.7e-15 of the reference at n_quad = 12, nlev = 12, and the octahedron conv(±e_i) to C = 0.72048161272881. The
-floor is set by n_quad (2.9e-12, 3e-14, ≤ 3e-15 at 8, 10, 12), not by the edge rules or the self rows
-(`dielectric_edge_singularity/results/polyhedra3d/73_pec_capacitance_simple`).
+came to −2.7e-15 of the reference at n_quad = 12, nlev = 12 (study 73, with the near rules of that time), and the
+octahedron conv(±e_i) to C = 0.72048161272881. The floor is set by n_quad (2.9e-12, 3e-14, ≤ 3e-15 at 8, 10, 12),
+not by the edge rules or the self rows (`dielectric_edge_singularity/results/polyhedra3d/73_pec_capacitance_simple`).
 
 **Near quadrature.** `PlanarProductNearQuad` computes the near corrections of flat panels by
 product integration, so it also handles GCQ in both directions.
@@ -526,69 +526,20 @@ product integration, so it also handles GCQ in both directions.
 - Separations come from parameter differences of the panel's bilinear map, and a node beside an
   edge is placed by its own panel's parameters, so its distance from the edge is exact however
   small (nodes come within ~1e-7 of the panel size of a GCQ edge).
-- Rows are computed once per congruent panel class and relative target position, so a symmetric
-  polyhedron costs about one symmetry orbit.
+- Rows are shared between congruent pairs (`symmetry = true`): pairs whose inputs are equal bit for bit in a
+  canonical frame (a signed permutation of the axes), or rotated pairs at least 1e-2 panel diameters apart whose
+  inputs agree to rounding, so a symmetric polyhedron costs about one symmetry orbit.
 
-**Endpoint rule.** A leaf on an endpoint cluster [0, s_k] of a GCQ direction uses, by default
-(`endpoint_rule = :gcq`), the panel's own GCQ rule scaled to [0, s_k]: nodes s_k x, weights s_k w
-(density weights, so the factor s^p is not applied again), and the parent basis interpolated at the
-scaled nodes. `endpoint_rule = :moment` instead uses an 18-point rule with the exact moments of the
-panel's basis, exact for every density of the span.
-- Each GCQ direction takes its own rule, so a leaf is GL × GL, scaled GCQ × GL, GL × scaled GCQ or
-  scaled GCQ × scaled GCQ, H_u (K J) H_vᵀ. This holds on GCQ × GL and GCQ × GCQ panels, for
-  off-surface rows and for the walk of a self row. GL × GL panels have no clusters.
-- The cutoff of each target is the first admissible cluster along the walk, the first one far
-  enough for the adaptive refinement. It depends on the target and the transverse box. The segments
-  beyond the cutoff and the target's other boxes are integrated as before.
-- A self row at an owned node is the disjoint sum ∫_{Ω∖C} + ∫_{C∖R} + ∫_R, where C is the node's
-  fine cell and R is its Duffy region. The first term comes from the walk with the selected
-  endpoint rule. C∖R is at most two strips; they lie inside C, so they have no clusters and are
-  the same under both rules. ∫_R uses the Duffy rule, unchanged. A cluster holding
-  C is peeled for that node only, so each target's leaves are its own whatever targets share the
-  walk. (The illustrations of this decomposition in the project notes are schematic.)
-- Self rows exist only at a panel's own nodes. No node of a GCQ rule lies in the weighted segment
-  at an edge, and arbitrary on-surface targets have no owned cell, so they are not supported.
-- The scaled rule integrates the GCQ family (s^p times smooth factors) to the rule's tolerance. It
-  does not integrate every density of the panel's span: a cardinal basis function times the kernel
-  is not in the family.
-
-Measured on flat GCQ × GL panels (study 56 in the companion repository, η_leaf = 1). A cardinal row
-is measured as max_j |Δ_j| / Σ_j |row_j|; a density σ as |Δ·σ| / (|row|·|σ|).
-
-| | `:moment` | `:gcq`, tol 1e-12 | tol 1e-8 | tol 1e-4 |
-|---|---|---|---|---|
-| s^p and smooth mixtures | ≤ 4e-14 | 9e-13 | 2e-9 | 1e-5 |
-| cardinal rows | ≤ 8e-15 | 1.3e-7 | 4.2e-6 | 1.2e-4 |
-| random densities of the span | ≤ 4e-14 | 4.6e-7 | 1.8e-5 | 9.8e-4 |
-| kernel evaluations | 1 | 1.04 | 0.98 | 0.93 |
-
-The scaled rules have 22, 16–17 and 9–10 GCQ nodes against the moment rule's 18 points.
-
-Warm time and the octahedron's total charge are the same within noise. At equal cost (η_leaf =
-0.5) the moment rule is more accurate on cardinal rows and random densities of the span. On resolved
-densities the two agree to the GCQ tolerance, and the conductor capacitance of study 73 does not
-depend on the choice; `:gcq` is the default as the simpler rule (the cells at an edge as one smaller
-GCQ panel).
-
-The same holds for self rows and GCQ × GCQ corners (study 57: 2064 owned nodes of GCQ × GL and
-unequal GCQ × GCQ panels, η_leaf = 1, against an independent graded-Duffy reference):
-
-| | `:moment` | `:gcq` |
-|---|---|---|
-| s^p, mixed-sign densities | ≤ 1.6e-15 | ≤ 1.7e-7 (tol 1e-4), ~1e-15 (tol 1e-12) |
-| cardinal rows | ≤ 6.6e-16 | ≤ 1.4e-5 |
-| random densities of the span | ≤ 1.6e-15 | ≤ 1e-4 |
-| kernel evaluations, time | 1 | 1.01, 0.96–1.05 |
-
-- The Duffy region takes 57–76 % of a self row's time under either rule.
-- On cardinal rows and random densities `:gcq` is no less accurate than the GCQ node rule itself is
-  in the far field, on the same panel at 1.5 diameters. The tests assert this: the worst measured
-  errors are 0.08 (off-surface) and 0.12 (self rows) of that error.
-- It does not reach the GCQ tolerance on general densities of the span: it misses by 10³–10⁷.
-  Restricting it to smaller endpoint prefixes would not fix this short of the weighted segment,
-  that is, short of using the moment rule.
-- On the octahedron, the corrections have the same build time, nnz and matvec cost under both
-  rules.
+**One rule.** Every near row integrates the panel's interpolation space, not only the densities of the GCQ family:
+cardinal rows, densities of the family and random densities of the span alike (the package tests assert 1e-13 of
+the row against independent references). A box is a leaf for the targets `η_leaf` box diameters away (or
+`max_depth` halvings deep). An endpoint cluster [0, s_k] of a GCQ direction and an interval across fine cells take
+the moment builder; a part of one cell takes 16 Gauss points (Gauss–Jacobi for the weight s^p at the edge) with the
+cell's Lagrange basis (12 points left up to ~1e-11 of a cardinal row of a 12-node Gauss–Legendre cell at the
+admission distance). The alternatives of earlier versions (the GCQ rule scaled to [0, s_k], Duffy regions across cells, the peel split) are retired:
+`PlanarProductNearQuad(endpoint_rule = ..., self = ..., split = ..., duffy = ...)` throws an `ArgumentError`. Studies
+56 and 57 measured the scaled rule against the moment rule: on resolved densities the two agreed to the GCQ tolerance,
+on cardinal rows the scaled rule erred by up to ~1e-5.
 
 `planar_slp_potential` evaluates the single-layer potential with the same product rows near the
 panels. Its node sum is exact (direct summation by default): FMM3D's ~1e-8 relative error on
@@ -600,20 +551,16 @@ the node sum without the coincident node plus the near correction `planar_slp_co
 u = planar_slp_nodes(itf, σ)
 E = dot(BI.all_weights(itf) .* σ, u)                            # ∫σ Sσ, e.g. C = Q² / (4π E) (Thomson)
 ```
-A node's own panel is integrated (`duffy = true`, the default) by one sinh-mapped Duffy rule over
-a rectangle around the node (`self = :scaled`, the default: [u0/4, 3u0] ∩ [0, 1] in a GCQ direction, its lower end
-clamped to the end of the weighted first segment, the whole [0, 1] in a GL direction; `self = :block` is the 3 × 3 fine cells around the node, a GL direction one cell, a
-GCQ direction's weighted cell at the edge left out; either way the longer side is cut to twice the
-shorter around the node), with the density at each point from its own cell's polynomial, and by
-the adaptive refinement elsewhere: the walk starts from the whole panel, a box disjoint from the
-Duffy region is a root, a box inside it is dropped, and an overlapping box is cut at the region's
-sides or has its endpoint cluster peeled, so the scaled-GCQ clusters at an edge reach past the
-region (study 75). The Duffy rays cross cell boundaries, where the cells'
-polynomials jump by their interpolation error: for densities the fine grid resolves, σ = 1 is
-within ~1.5e-14 of the closed form at tol 1e-12 (the own-cell rows: ~1e-14) and smooth densities
-agree with the own-cell rows to ~3e-15, but the rows of single cardinal functions err by up to
-~1e-4. `self = :cell` keeps the Duffy region inside the node's own cell (the rest of the cell and
-of the panel by the walk), exact for every density of the span.
+A node's own panel is integrated by one sinh-mapped Duffy rule over a rectangle in the node's own fine cell (the
+cell's shorter side whole, along the longer an interval as long, centred on the node), where the density is one
+polynomial, and by the traversal elsewhere with that rectangle left out: exact for every density of the span. A node
+in the weighted segment at a GCQ edge has no self row (no rule's node lies there).
+
+`planar_slp_potential` also takes on-surface targets that are not nodes (inside a panel, on a side two panels share,
+at a vertex): the target is placed on each nearby panel by its projection, and the boxes around it are halved
+`max_depth` times (2^-80 of the panel by default, whose integrable 1/r adds ~2^-80 of the potential). On a GCQ edge
+the density's factor s^p keeps ~(2^-80)^(1 + p) of the integral below the last box. A target that falls on a leaf's
+quadrature point is an error, not a skipped term.
 
 On the small stellated dodecahedron (ε = 2, all 90 edges at 116.57°/243.43°), GCQ × GCQ corners
 take ∫σ to a relative error of 2e-11 at N = 417k. GL × GL corners stall near 1e-5. As a perfect

@@ -58,7 +58,7 @@ _near_geom(P::CurvedPanel) = _CurvedGeom(P, _corner_diam(P.lmap))
 # A node of panel Pt near a GCQ side of its own panel (u = 0 or v = 0, where the rule's nodes crowd the edge) that lies
 # on a side of P is placed through that side: its foot on Pt's side (at + o_t + s d_t, error-free), moved to P's side
 # line (λ, by projection; not clamped, so a node past P's corner gets the point of the line beside it), and w its own
-# step from the foot by Pt's map plus the foot's residual from P's point y(ur, vr) (the planar `_flat_target`
+# step from the foot by Pt's map plus the foot's residual from P's point y(ur, vr) (the retired planar engine's
 # construction), so that its distance from the shared edge is exact however small. The residual's part along the line
 # is kept: the rounding of λ, and a node's offset from a shared corner below the ulp of λ (Pt's side starting at P's
 # far corner). Its part across the line, the two panels' versions of the side differing by rounding (or more if the
