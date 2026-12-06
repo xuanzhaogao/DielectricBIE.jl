@@ -5,11 +5,15 @@
 const TENSOR_NEAR_M = 12
 const TENSOR_NEAR_GL = gausslegendre(TENSOR_NEAR_M)      # (the old engines' leaves; the near tables carry their own, `pgl`)
 # The points of the near traversal's leaf in a direction that is a part of one segment, or a whole segment of fewer
-# nodes, with the segment's Lagrange basis of degree nz - 1 (owner decision 2026-12-06 on limitation L2). A leaf admitted
-# at d = 3 circumradii puts its target at a Bernstein parameter ρ ≈ 5.5 along its lines, and m points integrate the kernel
-# times that basis to ~ρ^-(2m - nz + 1): with 12 (a whole segment's 12 own nodes at n_quad = 12 alike) rows erred by up
-# to 1.5e-11 of Σ|row| (4.5e-11 on a 20:1 rectangle), with 16 by ~1e-16
+# nodes, with the segment's Lagrange basis of degree nz - 1: max(NEAR_PART_M, nz) (owner decision 2026-12-06 on
+# limitation L2, the floor 16; ruling R-v, nz above it). A leaf admitted at d = 3 circumradii puts its target at a
+# Bernstein parameter ρ ≈ 5.5 along its lines, and m points integrate the kernel times that basis to ~ρ^-(2m - nz + 1):
+# with 12 (a whole segment's 12 own nodes at n_quad = 12 alike) rows erred by up to 1.5e-11 of Σ|row| (4.5e-11 on a
+# 20:1 rectangle), with 16 by ~1e-16; at nz = 20, 16 points left 8e-13 of ∫|K φ_j| in one leaf, 20 points 2e-15. A whole
+# segment of at least max(16, nz) nodes (nz ≥ 16) keeps its own nodes. The order is set here and in the tables' rules
+# (pgl, pgj, wx) only: the leaves read it from those rules.
 const NEAR_PART_M = 16
+_near_part_order(nz::Int) = max(NEAR_PART_M, nz)
 const TENSOR_GJ_CACHE = Dict{Float64, Tuple{Vector{Float64}, Vector{Float64}}}()
 const TENSOR_GJ_LOCK = ReentrantLock()
 _tensor_gj(pw) = lock(() -> get!(() -> gaussjacobi(TENSOR_NEAR_M, 0.0, pw), TENSOR_GJ_CACHE, pw),
@@ -163,15 +167,15 @@ struct _TensorNearTables
     clu::Vector{Matrix{Float64}}
     cx::Vector{Vector{Float64}}
     gj::Tuple{Vector{Float64}, Vector{Float64}}     # TENSOR_NEAR_M-point Gauss-Jacobi for x^pw (the old engines' leaves)
-    pgl::Tuple{Vector{Float64}, Vector{Float64}}    # NEAR_PART_M-point Gauss-Legendre on [-1, 1] (_near_part_map!)
-    pgj::Tuple{Vector{Float64}, Vector{Float64}}    # NEAR_PART_M-point Gauss-Jacobi for x^pw (pgl for pw = 0)
+    pgl::Tuple{Vector{Float64}, Vector{Float64}}    # the leaf order's Gauss-Legendre on [-1, 1] (_near_part_map!), its
+    pgj::Tuple{Vector{Float64}, Vector{Float64}}    # Gauss-Jacobi for x^pw (pgl for pw = 0): max(NEAR_PART_M, nz) points
     fx::Vector{Vector{Float64}}                     # the segments' fine nodes on [0, 1]
     qz::Vector{Float64}                             # the Q-point Gauss-Legendre nodes of cx (on [-1, 1])
     qbw::Vector{Float64}                            # and their barycentric weights
     mgl::Tuple{Vector{Float64}, Vector{Float64}}    # (nz + Q)-point Gauss-Legendre on [-1, 1]
     mgj::Tuple{Vector{Float64}, Vector{Float64}}    # (nz + Q)-point Gauss-Jacobi for x^pw (mgl for pw = 0)
-    wx::Vector{Float64}                             # [0, s] (pw ≠ 0, the segment at 0): 2 NEAR_PART_M points
-    wseg::Matrix{Float64}                           # and their map (nb × 2 NEAR_PART_M); empty without such a segment
+    wx::Vector{Float64}                             # [0, s] (pw ≠ 0, the segment at 0): twice the leaf order's points
+    wseg::Matrix{Float64}                           # and their map (nb × points); empty without such a segment
 end
 
 const TENSOR_NEAR_Q = 18
@@ -205,10 +209,11 @@ function _tensor_near_tables_build(r::TensorRule1D)
     nz = length(r.z0); nb = size(r.P, 2); ns = length(r.segs); Q = TENSOR_NEAR_Q
     pk = [Matrix(r.P[(k-1)*nz+1:k*nz, :]') for k in 1:ns]
     seg = [pk[k] .* r.fw[:, k]' for k in 1:ns]
-    pgl = gausslegendre(NEAR_PART_M); mgl = gausslegendre(nz + Q)
+    np = _near_part_order(nz)                          # the leaf order of a part of one segment
+    pgl = gausslegendre(np); mgl = gausslegendre(nz + Q)
     zq, wq = gausslegendre(Q); bq = gl_barycentric_weights(zq, wq)
     gj = r.pw == 0 ? gausslegendre(TENSOR_NEAR_M) : map(copy, _gauss_jacobi(TENSOR_NEAR_M, r.pw))   # (copies of the
-    pgj = r.pw == 0 ? pgl : map(copy, _gauss_jacobi(NEAR_PART_M, r.pw))                            # cached rules)
+    pgj = r.pw == 0 ? pgl : map(copy, _gauss_jacobi(np, r.pw))                                     # cached rules)
     mgj = r.pw == 0 ? mgl : map(copy, _gauss_jacobi(nz + Q, r.pw))
     k0 = findfirst(sg -> sg[1] == 0, r.segs)
     wx, wseg = r.pw == 0 || k0 === nothing ? (Float64[], zeros(nb, 0)) : _weighted_segment_map(r, k0, pgj, pgl, pk[k0])

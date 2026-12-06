@@ -389,6 +389,68 @@ end
     end
 end
 
+@testset "near_rows_nz20: 20 nodes per segment, the upper half of a segment as a leaf at the admission boundary" begin
+    # A part of one segment, and a whole segment of fewer nodes, take max(16, nz) points of the leaf (ruling R-v): with
+    # nz = 20 (ninterp = 20) 16 points against the degree-19 basis left 1e-12 of ∫|K φ_j| in one leaf of a basis of fine
+    # cardinal functions (P = I), 2e-13 of A_j in its row. Thin panels 1 × 0.05 with a graded u-rule (P = I, and a GCQ
+    # rule built with ninterp = 20, whose basis is smooth across its fine nodes), GL(12) in v; a target 3 circumradii
+    # (1 + 1e-12) from the centre of the last segment's upper half, beyond it, raised or not, which the walk admits as
+    # one leaf, and one 2 s_1 above the edge, whose walk admits the whole weighted segment [0, s_1] (its halves at the
+    # same order). Rows against _near_row_ref with 24-point leaves (12 do not resolve the degree-19 basis): cardinal and
+    # the brief's leaf bound 1e-13 of A_j; the leaf alone against 64 Gauss points per direction
+    gl = DB.gl_tensor_rule(12)
+    z64, w64 = DB.gausslegendre(64)
+    nt = normalize([0.3, -0.5, 0.8])
+    for ru in (pnr_rule(pnr_dyadic(12); nz = 20, pw = -0.268308),
+               DB.gcq_tensor_rule(DB.edge_gcq_rule([-0.268308]; tol = 1e-12, ninterp = 20)))
+        @test length(ru.z0) == 20 && length(DB._tensor_near_tables(ru).pgl[1]) == 20
+        P = pnr_panel(ru, gl, 1.0, 0.05); g = DB._near_geom(P)
+        tu, tv = DB._tensor_near_tables(ru), DB._tensor_near_tables(gl)
+        ns = length(ru.segs); sa, sb = ru.segs[ns]
+        box = DB._NearBox(ns, (sa + sb) / 2, sb, 1, 0.0, 1.0, DB._ORIGIN0, DB._ORIGIN0, 2, 0)
+        sh = DB._box_shape(g, box)
+        us = box.ua .+ (box.ub - box.ua) .* (1 .+ z64) ./ 2; vs = (1 .+ z64) ./ 2
+        Eu = DB.tensor_rule_interp(ru, us); Ev = DB.tensor_rule_interp(gl, vs)
+        for dir in (normalize([1.0, 0.0, 0.02]), normalize([1.0, 0.3, 0.02]), normalize([1.0, 0.0, 1.0]))
+            w = 3 * (1 + 1e-12) * sh.rad .* dir
+            xl = Tuple(collect(DB._point(g, sh.uc, sh.vc)) .+ w)
+            ur, vr, wt = DB._near_point(P, g, xl)
+            leaves = DB._NearBox[]
+            DB._near_walk!((b, f) -> push!(leaves, b), g, ru, gl, DB._NearTargets([ur], [vr], reshape(collect(wt), 3, 1), nothing),
+                           DB._NearWS(), [1], DB._near_roots(ru, gl))
+            @test any(b -> (b.ku, b.ua, b.ub, b.kv, b.va, b.vb) == (box.ku, box.ua, box.ub, box.kv, box.va, box.vb), leaves)
+            for (k, kern, nrm) in ((pnr_sl, Val(:sl), nothing), (pnr_dt(nt), Val(:dt), [Tuple(nt)]))
+                ref = _near_row_ref(k, P, xl; M = 24); A = _near_row_abs_ref(k, P, xl; M = 24)
+                Δ = pnr_row(pnr_rows(P, [xl], kern; nrm), 1) .- ref
+                @test maximum(abs, Δ) / sum(abs, ref) <= 1e-13 + 16 * eps() * maximum(A) / sum(abs, ref)
+                @test maximum(abs.(Δ) ./ A) <= 1e-13
+                # the leaf alone
+                T = DB._NearTargets([sh.uc], [sh.vc], reshape(w, 3, 1), reshape(nt, 3, 1))
+                R = zeros(size(ru.P, 2), 1, size(gl.P, 2))
+                DB._near_leaf!(R, g, kern, box, [1], T, DB._NearWS(), ru, gl, tu, tv, 0)
+                x = DB._point(g, sh.uc, sh.vc) .+ Tuple(w)
+                J = 0.05 * (box.ub - box.ua) / 2 / 2
+                Kq = [k(x .- DB._point(g, u, v)) * J * w64[i] * w64[j] for (i, u) in enumerate(us), (j, v) in enumerate(vs)]
+                I = Eu' * Kq * Ev; Al = abs.(Eu') * abs.(Kq) * abs.(Ev)
+                @test maximum(abs.(R[:, 1, :] .- I)[Al .> 0] ./ Al[Al .> 0]) <= 1e-13
+            end
+        end
+        s1 = ru.segs[1][2]
+        xl = Tuple(collect(P.o) .+ (0.5 * P.Lv) .* collect(P.ev) .+ (2 * s1) .* collect(P.normal))
+        ur, vr, wt = DB._near_point(P, g, xl)
+        leaves = DB._NearBox[]
+        DB._near_walk!((b, f) -> push!(leaves, b), g, ru, gl, DB._NearTargets([ur], [vr], reshape(collect(wt), 3, 1), nothing),
+                       DB._NearWS(), [1], DB._near_roots(ru, gl))
+        @test any(b -> b.ku == 1 && b.ua == 0 && b.ub == s1 && b.ou.t1 == 0, leaves)
+        for (k, kern, nrm) in ((pnr_sl, Val(:sl), nothing), (pnr_dt(nt), Val(:dt), [Tuple(nt)]))
+            ref = _near_row_ref(k, P, xl; M = 24); A = _near_row_abs_ref(k, P, xl; M = 24)
+            Δ = pnr_row(pnr_rows(P, [xl], kern; nrm), 1) .- ref
+            @test maximum(abs, Δ) / sum(abs, ref) <= 1e-13 + 16 * eps() * maximum(A) / sum(abs, ref)
+            @test maximum(abs.(Δ) ./ A) <= 1e-13
+        end
+    end
+end
+
 @testset "near_rows_subulp_edge: row sums at targets 1e-17 … 1e-20 from an edge at v = 0.625 vs closed forms" begin
     # an edge panel (Lu = Lv = 0.25, the graded rule across the edge u = 0, its fine nodes as nodes so that the
     # densities 1, u and v are in the span exactly; Gauss-Legendre along it), its frame the axes: a target is
