@@ -502,8 +502,10 @@ const _NO_EXCL = (NaN, NaN, NaN, NaN)
 _NearTargets(ur, vr, w, nrm) = _NearTargets(ur, vr, w, nrm, fill((0, 0), length(ur)), fill(_NO_EXCL, length(ur)))
 
 # The workspace of one task's walks (one per _tforeach task, never shared): the pooled target lists, the leaf maps'
-# buffers of the two directions (u, v), and the leaf contraction's: the Jacobian at the points (J), the kernel (K,
-# u points × targets × v points) and the two products (A1, A2). All grow to the largest need and are reused.
+# buffers of the two directions (u, v), the leaf contraction's: the Jacobian at the points (J), the kernel (K,
+# u points × targets × v points) and the two products (A1, A2), and the self rows' (near_self.jl): the Duffy rule's
+# offsets and weights (du, dv, dw), the cell's Lagrange bases at a block of its points (Bu, Bv) and the products
+# (M: nz_u × nz_v, PM: nb_u × nz_v). All grow to the largest need and are reused.
 struct _NearWS
     pool::Vector{Vector{Int}}
     u::_NearDirWS
@@ -512,8 +514,16 @@ struct _NearWS
     K::Vector{Float64}
     A1::Vector{Float64}
     A2::Vector{Float64}
+    du::Vector{Float64}
+    dv::Vector{Float64}
+    dw::Vector{Float64}
+    Bu::Vector{Float64}
+    Bv::Vector{Float64}
+    M::Vector{Float64}
+    PM::Vector{Float64}
 end
-_NearWS() = _NearWS(Vector{Int}[], _NearDirWS(), _NearDirWS(), Float64[], Float64[], Float64[], Float64[])
+_NearWS() = _NearWS(Vector{Int}[], _NearDirWS(), _NearDirWS(), Float64[], Float64[], Float64[], Float64[], Float64[],
+                    Float64[], Float64[], Float64[], Float64[], Float64[], Float64[])
 _near_take!(ws::_NearWS) = isempty(ws.pool) ? Int[] : pop!(ws.pool)
 _near_give!(ws::_NearWS, v::Vector{Int}) = (empty!(v); push!(ws.pool, v); nothing)
 

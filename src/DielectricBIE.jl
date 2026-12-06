@@ -137,6 +137,7 @@ include("utils/barycentric.jl")    # _barycentric!, used by the product-integrat
 include("kernel/laplace2d.jl")
 include("kernel/laplace3d.jl")
 include("kernel/product_near.jl")   # product-integration tables and leaf maps of the near engines
+include("kernel/near_self.jl")      # self rows: the owned-cell Duffy rectangle and the near traversal of its complement
 include("kernel/laplace3d_tensor_near.jl")
 include("kernel/curved_geometry_ops.jl")
 include("kernel/duffy.jl")

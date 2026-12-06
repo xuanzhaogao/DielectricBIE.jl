@@ -1,0 +1,460 @@
+# Self rows of the near traversal (src/kernel/near_self.jl): the single layer at a target on the panel itself (an own
+# node, or an on-surface target of a TensorPanel), the owned-cell Duffy rectangle (duffy_rule) plus the walk of its
+# complement with the batch. Against references independent of that code: a graded polar (Duffy) rule over the
+# target's whole fine cell and tensor Gauss-Legendre quadtrees over every other cell, converged by doubling its orders
+# (pns_self_ref!, below), and weighted_sl_big (near_reference.jl) inside the weighted edge segment. The metric is the
+# plan's Global Constraints': cardinal max_j |Δ_j| / Σ_j |row_j|, with the floor 16 eps × max_j A_j / Σ_j |row_j|
+# (A_j = ∫ |K φ_j|, from the reference).
+using DielectricBIE
+import DielectricBIE as DB
+using LinearAlgebra, Random
+using Test
+
+include(joinpath(@__DIR__, "near_reference.jl"))
+include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
+
+const PNS_NOE = (NaN, NaN, NaN, NaN)
+
+# exact values (rational) of a box's bounds o + a, o + b: u lower, u upper, v lower, v upper
+pns_q(x::Float64) = Rational{BigInt}(x)
+pns_q(o::DB._Origin) = pns_q(o.t1) + pns_q(o.t2) + pns_q(o.t3) + pns_q(o.t4)
+pns_rect(b::DB._NearBox) = (pns_q(b.ou) + pns_q(b.ua), pns_q(b.ou) + pns_q(b.ub), pns_q(b.ov) + pns_q(b.va), pns_q(b.ov) + pns_q(b.vb))
+
+# Whether the boxes and the rectangle e tile [0, 1]² exactly (product_near_walk.jl's check): every box of positive
+# widths inside [0, 1]² and apart from e, no two overlapping, their areas summing to 1 minus e's
+function pns_tiles(boxes, e)
+    R = [pns_rect(b) for b in boxes]
+    all(r -> 0 <= r[1] < r[2] <= 1 && 0 <= r[3] < r[4] <= 1, R) || return false
+    E = pns_q.(e)
+    all(r -> r[2] <= E[1] || r[1] >= E[2] || r[4] <= E[3] || r[3] >= E[4], R) || return false
+    sum(r -> (r[2] - r[1]) * (r[4] - r[3]), R) == 1 - (E[2] - E[1]) * (E[4] - E[3]) || return false
+    F = [(prevfloat(Float64(r[1])), nextfloat(Float64(r[2])), prevfloat(Float64(r[3])), nextfloat(Float64(r[4]))) for r in R]
+    p = sortperm(F; by = first)
+    for (ii, i) in enumerate(p), j in view(p, ii + 1:length(p))
+        F[j][1] >= F[i][2] && break
+        (F[j][3] >= F[i][4] || F[j][4] <= F[i][3]) && continue
+        a, b = R[i], R[j]
+        a[2] <= b[1] || b[2] <= a[1] || a[4] <= b[3] || b[4] <= a[3] || return false
+    end
+    return true
+end
+
+# panels in their anchor frame: a rectangle Lu × Lv in a rotated frame, and a flat bilinear quadrilateral (c ≠ 0, in
+# the plane of a and b, as a polyhedron panel's)
+const PNS_Q = Matrix(qr([0.3 -1.1 0.7; 2.0 0.1 -0.4; 0.9 1.3 -2.2]).Q)
+pns_rect_geom(Lu, Lv) = DB._AffineGeom((0.0, 0.0, 0.0), Tuple(Lu .* PNS_Q[:, 1]), Tuple(Lv .* PNS_Q[:, 2]), (0.0, 0.0, 0.0),
+                                       hypot(Lu, Lv))
+pns_inplane(x, y) = Tuple(x .* PNS_Q[:, 1] .+ y .* PNS_Q[:, 2])
+pns_bilinear() = DB._AffineGeom((0.0, 0.0, 0.0), pns_inplane(0.3, 0.02), pns_inplane(0.05, 0.25), pns_inplane(0.04, -0.03), 0.45)
+
+# a rule with the given fine segments whose nodes are the fine nodes (P the identity, weight s^pw): the densities
+# s^pw × (a piecewise polynomial of degree nz - 1) are in its span exactly
+function pns_rule(segs; nz = 14, pw = 0.0)
+    z0, wz = DB.gausslegendre(nz)
+    x = reduce(vcat, [sa .+ (sb - sa) .* (1 .+ z0) ./ 2 for (sa, sb) in segs])
+    w = reduce(vcat, [(sb - sa) / 2 .* wz for (sa, sb) in segs])
+    return DB.TensorRule1D(x, w, segs, z0, wz, Matrix(1.0I, length(x), length(x)), pw)
+end
+pns_dyadic(K) = vcat([(0.0, 2.0^-K)], [(2.0^-k, 2.0^(1 - k)) for k in K:-1:1])
+
+# the corner rules of the triple junction (study 83), u and v the most unequal pair of a corner panel
+function pns_tj_rules()
+    boxes = [(center = (-129.453, 10.318, -132.0), Lx = 270.0, Ly = 270.0, Lz = 270.0),
+             (center = (140.547, 10.318, -132.0), Lx = 270.0, Ly = 270.0, Lz = 270.0),
+             (center = (5.547, 10.318, 7.5), Lx = 42.95357656, Ly = 44.06001031, Lz = 9.0)]
+    m = DB.multi_dielectric_box3d_gcq(boxes, [11.9, 3.9, 2.4], 1.0; nlev = 0, n_quad = 12, tol = 1e-12)
+    cs = [p for p in m.interface.panels if DB.is_gcq(p.ru) && DB.is_gcq(p.rv)]
+    p = cs[argmax([abs(p.ru.pw - p.rv.pw) for p in cs])]
+    return p.ru, p.rv
+end
+
+# every own node (u_i, v_j) of rules ru, rv as an owned target (node order (i - 1) n_v + j), its cell as a polyhedron
+# panel's (no weighted segment)
+function pns_owned(ru, rv)
+    ur = [u for u in ru.x for v in rv.x]; vr = [v for u in ru.x for v in rv.x]
+    cell = [(DB._self_seg(ru, u, false, 'u'), DB._self_seg(rv, v, false, 'v')) for (u, v) in zip(ur, vr)]
+    return DB._NearTargets(ur, vr, zeros(3, length(ur)), nothing, cell, fill(PNS_NOE, length(ur)))
+end
+
+# the leaves of every target of T (excl set): target => boxes, walked in batches of 64 as the self rows walk them
+function pns_leaves(g, ru, rv, T)
+    L = Dict(t => DB._NearBox[] for t in eachindex(T.ur))
+    for b in Iterators.partition(collect(eachindex(T.ur)), 64)
+        DB._near_walk!((bx, far) -> foreach(t -> push!(L[t], bx), far), g, ru, rv, T, DB._NearWS(), collect(b),
+                       DB._near_roots(ru, rv))
+    end
+    return L
+end
+
+# ---- the reference self row ----
+# The single layer 1 / (4π r) at the point (u0, v0) of the affine panel g (rules ru, rv; the point in the fine cell
+# (k, l), in no weighted edge segment), in the node basis (nb_u × nb_v), and A = ∫ |K φ_j| (the same layout):
+# - the cell (k, l): the polar rule from the target to each of the cell's four sides, nρ Gauss-Legendre points along
+#   each ray (the polar Jacobian cancels the 1/r: a polynomial times smooth factors along the ray) and, along the side,
+#   nθ Gauss-Legendre points on every interval of a grading toward the target's foot: widths σ, 2σ, 4σ, … outward
+#   from the foot (σ the target's distance from the side, in units of its length; the peak of 1/r along a near side has
+#   width σ, and on [t* + d, t* + 2d] it is analytic in a Bernstein ellipse of parameter 3 + √8), at most 1/16;
+# - every other cell: a quadtree of tensor boxes, a box a leaf once the target is 7 circumradii from its centre's image,
+#   M-point Gauss-Legendre leaves (Gauss-Jacobi for the weight s^pw on a part of the weighted edge segment from 0) with
+#   the segment's Lagrange basis; a whole cell 15 circumradii away by its own nodes when it has ≥ 12 (never the
+#   weighted segment's, whose weights are interpolatory).
+# Every separation is the bilinear map's step from the target (parameter offsets), never a difference of positions.
+# Two orders at once (the cells by their own nodes are the same for both, computed once); the rows accumulate at the
+# fine nodes' Lagrange bases, projected by the rules' P at the end; A from each leaf's node-basis values |P_kᵀ ℓ| and,
+# on the cells by their own nodes, from |P| (the basis at a fine node is a row of P).
+pns_step(g, u0, v0, du, dv) = du .* (g.a .+ v0 .* g.c) .+ dv .* (g.b .+ u0 .* g.c) .+ (du * dv) .* g.c
+function pns_jac(g, u, v)
+    p = g.a .+ v .* g.c; q = g.b .+ u .* g.c
+    return hypot(p[2] * q[3] - p[3] * q[2], p[3] * q[1] - p[1] * q[3], p[1] * q[2] - p[2] * q[1])
+end
+pns_kern(g, u0, v0, du, dv) = pns_jac(g, u0 + du, v0 + dv) / (4π * sqrt(sum(abs2, pns_step(g, u0, v0, du, dv))))
+pns_pw(r, x) = r.pw == 0 ? 1.0 : x^r.pw
+pns_iu(r, k) = (k - 1) * length(r.z0) .+ (1:length(r.z0))
+
+# the intervals of [0, 1] graded toward tc: widths σ, 2σ, 4σ, … outward, at most 1/16
+function pns_graded(tc, σ)
+    σ > 0 || error("pns_graded: the target lies on a side of its cell")
+    out = Tuple{Float64, Float64}[]
+    x = tc; h = σ
+    while x < 1
+        y = min(1.0, x + min(h, 1 / 16)); push!(out, (x, y)); x = y; h *= 2
+    end
+    x = tc; h = σ
+    while x > 0
+        y = max(0.0, x - min(h, 1 / 16)); push!(out, (y, x)); x = y; h *= 2
+    end
+    return out
+end
+
+# the blocks P_kᵀ (nb × nz) of a rule's matrix, one per fine segment
+pns_pk(r) = [Matrix(r.P[pns_iu(r, k), :]') for k in eachindex(r.segs)]
+
+# the Lagrange basis of a rule's segment at the coordinates τ ∈ [-1, 1] (nz × points, into L), barycentric
+function pns_lagrange!(L, r, τ)
+    for (a, x) in enumerate(τ)
+        j = findfirst(==(x), r.z0)
+        if j !== nothing
+            L[:, a] .= 0.0; L[j, a] = 1.0
+            continue
+        end
+        s = 0.0
+        for i in eachindex(r.z0)
+            L[i, a] = r.bw[i] / (x - r.z0[i]); s += L[i, a]
+        end
+        for i in eachindex(r.z0)
+            L[i, a] /= s
+        end
+    end
+    return L
+end
+
+# M points of the part [xa, xb] of segment k of r, into δ, w, L: offsets from the target's coordinate x0, weights (with
+# s^pw) and the segment's Lagrange basis at the points (nz × M)
+function pns_leaf_rule!(δ, w, L, r, k, xa, xb, x0, M)
+    sa, sb = r.segs[k]
+    jac = r.pw != 0 && sa == 0 && xa == 0
+    z, wz = _near_ref_gq(M, jac ? r.pw : 0.0)::Tuple{Vector{Float64}, Vector{Float64}}   # (a global Dict's: typed here)
+    τ = zeros(M)
+    for q in 1:M
+        d = (xb - xa) * (1 + z[q]) / 2
+        δ[q] = (xa - x0) + d
+        w[q] = jac ? (xb / 2)^(r.pw + 1) * wz[q] : (xb - xa) / 2 * wz[q] * pns_pw(r, xa + d)
+        τ[q] = 2 * ((xa - sa) + d) / (sb - sa) - 1
+    end
+    return pns_lagrange!(L, r, τ)
+end
+
+# The buffers of one task's references for rules ru, rv: the rows at the fine nodes of the cells by their own nodes
+# (Fd, and |K| in Fa: order-independent, shared by the orders), of the rest per order (F1, F2), and the polar rule's
+# per-interval arrays (grown as needed)
+pns_ws(ru, rv) = (n = (length(ru.segs) * length(ru.z0), length(rv.segs) * length(rv.z0));
+                  (Fd = zeros(n), Fa = zeros(n), F = (zeros(n), zeros(n)), pol = Dict{Tuple{Symbol, Int, Int}, Matrix{Float64}}()))
+pns_buf!(ws, key, m, n) = get!(() -> zeros(m, n), ws.pol, (key, m, n))
+
+# The polar rule on the cell (k, l) at the orders (nρ, nθ), into F (and A = ∫ |K φ_j| unless nothing)
+function pns_polar!(F, A, ws, g, ru, rv, u0, v0, k, l, nρ, nθ, pk)
+    (sa, sb), (ta, tb) = ru.segs[k], rv.segs[l]
+    zρ, wρ = DB.gausslegendre(nρ); ρs = (1 .+ zρ) ./ 2; wρ = wρ ./ 2
+    zθ, wθ = DB.gausslegendre(nθ)
+    yu = g.a .+ v0 .* g.c; yv = g.b .+ u0 .* g.c
+    iu, iv = pns_iu(ru, k), pns_iu(rv, l)
+    nzu, nzv, np = length(ru.z0), length(rv.z0), nρ * nθ
+    Lu = pns_buf!(ws, :Lu, nzu, np); Lv = pns_buf!(ws, :Lv, nzv, np); CL = pns_buf!(ws, :CL, np, nzv)
+    Eu = pns_buf!(ws, :Eu, size(ru.P, 2), np); Ev = pns_buf!(ws, :Ev, size(rv.P, 2), np)
+    du = zeros(np); dv = zeros(np); c = zeros(np)
+    corners = ((sa, ta), (sb, ta), (sb, tb), (sa, tb))
+    for i in 1:4
+        p, q = corners[i], corners[mod1(i + 1, 4)]
+        p0 = (p[1] - u0, p[2] - v0); e = (q[1] - p[1], q[2] - p[2])
+        det = abs(p0[1] * e[2] - p0[2] * e[1])
+        P0 = p0[1] .* yu .+ p0[2] .* yv; E = e[1] .* yu .+ e[2] .* yv
+        tc = clamp(-dot(P0, E) / dot(E, E), 0.0, 1.0)
+        for (x1, x2) in pns_graded(tc, norm(P0 .+ tc .* E) / norm(E))
+            n = 0
+            for j in 1:nθ, m in 1:nρ
+                tj = x1 + (x2 - x1) * (1 + zθ[j]) / 2
+                n += 1
+                du[n] = ρs[m] * (p0[1] + tj * e[1]); dv[n] = ρs[m] * (p0[2] + tj * e[2])
+                c[n] = wρ[m] * ρs[m] * (x2 - x1) / 2 * wθ[j] * det * pns_kern(g, u0, v0, du[n], dv[n]) *
+                       pns_pw(ru, u0 + du[n]) * pns_pw(rv, v0 + dv[n])
+            end
+            pns_lagrange!(Lu, ru, 2 .* ((u0 - sa) .+ du) ./ (sb - sa) .- 1)
+            pns_lagrange!(Lv, rv, 2 .* ((v0 - ta) .+ dv) ./ (tb - ta) .- 1)
+            CL .= c .* Lv'
+            mul!(view(F, iu, iv), Lu, CL, 1.0, 1.0)
+            if A !== nothing
+                mul!(Eu, pk[1][k], Lu); mul!(Ev, pk[2][l], Lv)
+                Eu .= abs.(Eu); Ev .= abs.(Ev) .* abs.(c')
+                mul!(A, Eu, transpose(Ev), 1.0, 1.0)
+            end
+        end
+    end
+end
+
+# The other cell (ku, kv): its own nodes when far (into ws.Fd, ws.Fa: order-independent), else a quadtree of M-point
+# leaves per order (orders[o] = (M, nρ, nθ)) into ws.F[o]; A the last order's
+function pns_cell!(ws, A, g, ru, rv, u0, v0, ku, kv, orders, pk)
+    (sa, sb), (ta, tb) = ru.segs[ku], rv.segs[kv]
+    iu, iv = pns_iu(ru, ku), pns_iu(rv, kv)
+    wtd(r, k) = r.pw != 0 && r.segs[k][1] == 0
+    own = length(ru.z0) >= 12 && length(rv.z0) >= 12 && !wtd(ru, ku) && !wtd(rv, kv)
+    stack = [(sa, sb, ta, tb, 0)]
+    while !isempty(stack)
+        ua, ub, va, vb, depth = pop!(stack)
+        uc = (ua + ub) / 2; vc = (va + vb) / 2
+        rad = maximum(sqrt(sum(abs2, pns_step(g, uc, vc, x - uc, y - vc))) for x in (ua, ub), y in (va, vb))
+        d = sqrt(sum(abs2, pns_step(g, u0, v0, uc - u0, vc - v0)))
+        if depth == 0 && own && d >= 15 * rad
+            @inbounds for b in eachindex(iv), a in eachindex(iu)
+                K = pns_kern(g, u0, v0, ru.fx[a, ku] - u0, rv.fx[b, kv] - v0) * ru.fw[a, ku] * rv.fw[b, kv]
+                ws.Fd[iu[a], iv[b]] += K; ws.Fa[iu[a], iv[b]] += abs(K)
+            end
+        elseif d >= 7 * rad || depth >= 200
+            nzu, nzv, nbu, nbv = length(ru.z0), length(rv.z0), size(ru.P, 2), size(rv.P, 2)
+            for (o, (M, _, _)) in enumerate(orders)
+                δu = pns_buf!(ws, :δu, M, 1); wu = pns_buf!(ws, :wu, M, 1); Lu = pns_buf!(ws, :Lu, nzu, M)
+                δv = pns_buf!(ws, :δv, M, 1); wv = pns_buf!(ws, :wv, M, 1); Lv = pns_buf!(ws, :Lv, nzv, M)
+                pns_leaf_rule!(δu, wu, Lu, ru, ku, ua, ub, u0, M)
+                pns_leaf_rule!(δv, wv, Lv, rv, kv, va, vb, v0, M)
+                K = pns_buf!(ws, :K, M, M); LK = pns_buf!(ws, :LK, nzu, M)
+                for j in 1:M, i in 1:M
+                    K[i, j] = pns_kern(g, u0, v0, δu[i], δv[j]) * wu[i] * wv[j]
+                end
+                mul!(LK, Lu, K)
+                mul!(view(ws.F[o], iu, iv), LK, transpose(Lv), 1.0, 1.0)
+                if o == length(orders)
+                    Eu = pns_buf!(ws, :Eu, nbu, M); Ev = pns_buf!(ws, :Ev, nbv, M); EK = pns_buf!(ws, :EK, nbu, M)
+                    mul!(Eu, pk[1][ku], Lu); mul!(Ev, pk[2][kv], Lv)
+                    Eu .= abs.(Eu); Ev .= abs.(Ev); K .= abs.(K)
+                    mul!(EK, Eu, K)
+                    mul!(A, EK, transpose(Ev), 1.0, 1.0)
+                end
+            end
+        else
+            lu = sqrt(sum(abs2, pns_step(g, ua, vc, ub - ua, 0.0))); lv = sqrt(sum(abs2, pns_step(g, uc, va, 0.0, vb - va)))
+            us = lv > 2lu ? ((ua, ub),) : ((ua, uc), (uc, ub))
+            vs = lu > 2lv ? ((va, vb),) : ((va, vc), (vc, vb))
+            for (a1, b1) in us, (a2, b2) in vs
+                push!(stack, (a1, b1, a2, b2, depth + 1))
+            end
+        end
+    end
+end
+
+"""
+The reference self rows (nb_u × nb_v) of the point (u0, v0) in the cell (k, l) at the orders (M, nρ, nθ) of `orders`
+(see above), and A = ∫ |K φ_j| at the last; `ws` one task's buffers (pns_ws), `pk` the rules' blocks (pns_pk).
+"""
+function pns_self_ref!(ws, g, ru, rv, u0, v0, k, l, pk; orders = ((12, 24, 16), (24, 48, 32)))
+    fill!(ws.Fd, 0.0); fill!(ws.Fa, 0.0); foreach(F -> fill!(F, 0.0), ws.F)
+    A = zeros(size(ru.P, 2), size(rv.P, 2))
+    for (o, (_, nρ, nθ)) in enumerate(orders)
+        pns_polar!(ws.F[o], o == length(orders) ? A : nothing, ws, g, ru, rv, u0, v0, k, l, nρ, nθ, pk)
+    end
+    for ku in eachindex(ru.segs), kv in eachindex(rv.segs)
+        (ku, kv) == (k, l) || pns_cell!(ws, A, g, ru, rv, u0, v0, ku, kv, orders, pk)
+    end
+    rows = [ru.P' * (ws.Fd .+ ws.F[o]) * rv.P for o in eachindex(orders)]
+    return rows, A .+ abs.(ru.P)' * ws.Fa * abs.(rv.P)
+end
+
+# ---- tests ----
+
+@testset "duffy_rule_into_buffers: duffy_rule! fills the caller's vectors with duffy_rule's points, bit for bit" begin
+    du = rand(5000); dv = rand(3); w = Float64[]
+    for (c, rect, G, kw) in (((0.3, 0.5), (0.0, 1.0, 0.0, 1.0), (1.0, 0.0, 1.0), (;)),
+                             ((1e-9, 0.5), (0.0, 1.0, 0.25, 0.75), (4.0, 0.3, 1.0), (; nρ = 20)),
+                             ((0.7, 0.01), (0.6, 0.8, 0.0, 0.3), (2.0, -0.1, 0.5), (; nρ = 8, nside = 8)))
+        r = DB.duffy_rule(c, rect, G; kw...)
+        r2 = DB.duffy_rule!(du, dv, w, c, rect, G; kw...)
+        @test r2[1] === du && r2[2] === dv && r2[3] === w
+        @test (du, dv, w) == r
+    end
+    DB.duffy_rule!(du, dv, w, (0.3, 0.5), (0.0, 1.0, 0.0, 1.0), (1.0, 0.0, 1.0); nρ = 20)
+    @test @allocated(DB.duffy_rule!(du, dv, w, (0.3, 0.5), (0.0, 1.0, 0.0, 1.0), (1.0, 0.0, 1.0); nρ = 20)) == 0
+end
+
+@testset "self_region_contained: the rectangle in the owned cell; it and its complement's leaves tile [0, 1]²" begin
+    gl = DB.gl_tensor_rule(8)
+    gcq = DB.gcq_tensor_rule(edge_gcq_rule(11.9, 1.0; tol = 1e-12))
+    tju, tjv = pns_tj_rules()
+    cases = [("GL×GL 1:1", pns_rect_geom(1.0, 1.0), gl, gl),
+             ("GL×GL 1e3:1", pns_rect_geom(1e3, 1.0), gl, gl), ("GL×GL 1:1e3", pns_rect_geom(1.0, 1e3), gl, gl),
+             ("GL×GL 1e6:1", pns_rect_geom(1e6, 1.0), gl, gl), ("GL×GL 1:1e6", pns_rect_geom(1.0, 1e6), gl, gl),
+             ("GCQ×GL", pns_rect_geom(4.0, 0.1), gcq, gl),                  # cells longer in u far from the edge, in v near it
+             ("GCQ×GCQ bilinear", pns_bilinear(), tju, tjv)]
+    longer_u = 0.0; longer_v = 0.0                                         # the largest aspects met, each way
+    for (name, g, ru, rv) in cases
+        T = pns_owned(ru, rv)
+        ok = true
+        for t in eachindex(T.ur)
+            k, l = T.cell[t]; u0, v0 = T.ur[t], T.vr[t]
+            (sa, sb), (ta, tb) = ru.segs[k], rv.segs[l]
+            rect, G = DB._self_region(g, ru, rv, k, l, u0, v0)
+            T.excl[t] = rect
+            # in the cell, around the target, positive widths; G the first fundamental form at the target
+            ok &= sa <= rect[1] <= u0 <= rect[2] <= sb && ta <= rect[3] <= v0 <= rect[4] <= tb
+            ok &= rect[1] < rect[2] && rect[3] < rect[4]
+            yu = g.a .+ v0 .* g.c; yv = g.b .+ u0 .* g.c
+            ok &= all(isapprox.(G, (dot(yu, yu), dot(yu, yv), dot(yv, yv)); rtol = 1e-14))
+            # the physically shorter side of the cell whole; along the other an interval as long, centred on the target
+            # and clipped to the cell
+            Lu, Lv = (sb - sa) * sqrt(G[1]), (tb - ta) * sqrt(G[3])
+            longer_u = max(longer_u, Lu / Lv); longer_v = max(longer_v, Lv / Lu)
+            if (sb - sa)^2 * G[1] <= (tb - ta)^2 * G[3]                    # (as compared there: a square cell's tie)
+                h = Lu / sqrt(G[3]) / 2
+                ok &= (rect[1], rect[2]) == (sa, sb) && isapprox(rect[3], max(ta, v0 - h); atol = 4eps(tb)) &&
+                      isapprox(rect[4], min(tb, v0 + h); atol = 4eps(tb))
+            else
+                h = Lv / sqrt(G[1]) / 2
+                ok &= (rect[3], rect[4]) == (ta, tb) && isapprox(rect[1], max(sa, u0 - h); atol = 4eps(sb)) &&
+                      isapprox(rect[2], min(sb, u0 + h); atol = 4eps(sb))
+            end
+        end
+        @test ok
+        L = pns_leaves(g, ru, rv, T)
+        @test all(t -> pns_tiles(L[t], T.excl[t]), eachindex(T.ur))
+    end
+    @test longer_u >= 0.99e6 && longer_v >= 0.99e6                          # 1e6 in the rotated frame's rounding
+end
+
+@testset "self_vs_converged_duffy: every owned node's row against a graded-Duffy reference converged by doubling" begin
+    gcq = DB.gcq_tensor_rule(edge_gcq_rule(11.9, 1.0; tol = 1e-12))
+    tju, tjv = pns_tj_rules()
+    # GCQ × GL(n_quad) edge panels (a rotated rectangle), and the triple junction's most unequal corner rules on a
+    # bilinear panel (their rules do not depend on n_quad)
+    cases = [("GCQ×GL($n)", pns_rect_geom(0.25, 0.5), gcq, DB.gl_tensor_rule(n)) for n in (8, 10, 12)]
+    push!(cases, ("GCQ×GCQ (triple junction, unequal), bilinear", pns_bilinear(), tju, tjv))
+    for (name, g, ru, rv) in cases
+        T = pns_owned(ru, rv); nt = length(T.ur)
+        R = zeros(size(ru.P, 2), nt, size(rv.P, 2))
+        DB._self_rows!(R, g, ru, rv, T, DB._NearWS())
+        conv = zeros(nt); card = zeros(nt); floor = zeros(nt)
+        pk = (pns_pk(ru), pns_pk(rv))
+        foreach(((M, pw),) -> _near_ref_gq(M, pw), Iterators.product((12, 24), (0.0, ru.pw, rv.pw)))   # (its cache: not from threads)
+        @sync for ch in Iterators.partition(1:nt, cld(nt, 2 * Threads.nthreads()))
+            Threads.@spawn begin
+                ws = pns_ws(ru, rv)                                                 # one task's buffers
+                for t in ch
+                    k, l = T.cell[t]
+                    (r1, r2), A = pns_self_ref!(ws, g, ru, rv, T.ur[t], T.vr[t], k, l, pk)
+                    s = sum(abs, r2)
+                    conv[t] = maximum(abs, r1 .- r2) / s
+                    card[t] = maximum(abs, R[:, t, :] .- r2) / s
+                    floor[t] = 16 * eps() * maximum(A) / s
+                end
+            end
+        end
+        @test maximum(conv) <= 1e-14
+        @test all(card .<= 1e-12 .+ floor)
+    end
+end
+
+@testset "self_batch_independent: an owned row alone, in batches of 64, permuted" begin
+    rng = MersenneTwister(15)
+    gcq = DB.gcq_tensor_rule(edge_gcq_rule(11.9, 1.0; tol = 1e-12))
+    tju, tjv = pns_tj_rules()
+    for (g, ru, rv) in ((pns_rect_geom(0.25, 0.5), gcq, DB.gl_tensor_rule(10)), (pns_bilinear(), tju, tjv))
+        T = pns_owned(ru, rv); nt = length(T.ur)
+        nbu, nbv = size(ru.P, 2), size(rv.P, 2)
+        ws = DB._NearWS()
+        Rb = DB._self_rows!(zeros(nbu, nt, nbv), g, ru, rv, T, ws)
+        Rp = DB._self_rows!(zeros(nbu, nt, nbv), g, ru, rv, T, ws; tix = randperm(rng, nt))
+        Ra = zeros(nbu, nt, nbv)
+        for t in 1:nt
+            DB._self_rows!(Ra, g, ru, rv, T, ws; tix = [t])
+        end
+        dev(R) = maximum(t -> maximum(abs, R[:, t, :] .- Ra[:, t, :]) / sum(abs, Ra[:, t, :]), 1:nt)
+        @test dev(Rb) <= 4 * eps() && dev(Rp) <= 4 * eps()
+        # the leaves: a target's in its batch (T.excl set by _self_rows!) are its leaves alone
+        key(b) = (b.ku, b.ua, b.ub, b.kv, b.va, b.vb, b.ou, b.ov, b.depth, b.ref)
+        Lb = pns_leaves(g, ru, rv, T)
+        same = true
+        for t in 1:7:nt
+            L1 = DB._NearBox[]
+            DB._near_walk!((bx, far) -> (t in far && push!(L1, bx)), g, ru, rv, T, ws, [t], DB._near_roots(ru, rv))
+            same &= sort(key.(L1)) == sort(key.(Lb[t]))
+        end
+        @test same
+    end
+end
+
+@testset "self_weighted_segment_error: no self row in the weighted edge segment of a polyhedron or curved panel" begin
+    # an octahedron (polyhedron_mesh, GCQ × GCQ corners) and the lens (curved_gcq_mesh): panels with a weighted GCQ rule
+    # in u; their own nodes all have cells (none lies in the weighted segment)
+    V = [1.0 -1.0 0.0 0.0 0.0 0.0; 0.0 0.0 1.0 -1.0 0.0 0.0; 0.0 0.0 0.0 0.0 1.0 -1.0]   # centred at 0
+    F = reduce(hcat, [dot(cross(V[:, t[2]] .- V[:, t[1]], V[:, t[3]] .- V[:, t[1]]), V[:, t[1]]) > 0 ? t : [t[1], t[3], t[2]]
+                      for t in ([i, j, k] for i in (1, 2), j in (3, 4), k in (5, 6))])
+    F, _ = orient_outward(V, F)
+    patches, quads = polyhedron_patches(V, F; eps_in = 2.0)
+    poly, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 1, n_quad = 6, tol = 1e-8, corner = :gcq)
+    lens = curved_gcq_mesh(CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0)); nlev = 0, n_quad = 8, tol = 1e-6)
+    for itf in (poly, lens.interface)
+        P = itf.panels[findfirst(p -> DB.is_gcq(p.ru) && p.ru.pw != 0, itf.panels)]
+        s1 = P.ru.segs[1][2]
+        for u0 in (s1 / 2, 0.0, s1 * (1 - eps()))
+            err = try
+                DB._self_cell(P, u0, P.rv.x[1]); nothing
+            catch e
+                e
+            end
+            @test err isa ArgumentError && occursin("weighted edge segment", err.msg)
+        end
+        @test DB._self_cell(P, s1, P.rv.x[1])[1] == 2                      # segment 2 starts at s1
+        T = DB._self_targets(P)
+        @test length(T.ur) == length(P.ru.x) * length(P.rv.x) && all(c -> c[1] > 1, T.cell)
+    end
+    # a TensorPanel accepts a positive u0 in the weighted segment, not the edge u = 0 itself
+    ru = pns_rule(pns_dyadic(20); pw = -0.6); gl = DB.gl_tensor_rule(8)
+    Pt = TensorPanel((0.0, 0.0, 1.0), (0.1, 0.3, 0.7), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 0.25, 0.5, ru, gl, :edge, 1)
+    @test DB._self_cell(Pt, ru.segs[1][2] / 3, 0.4) == (1, 1)
+    @test_throws ArgumentError DB._self_cell(Pt, 0.0, 0.4)
+end
+
+@testset "self_tensor_weighted_interior: TensorPanel targets inside the weighted edge segment vs weighted_sl_big" begin
+    gl = DB.gl_tensor_rule(8)
+    for pw in (-0.6, -0.9)
+        ru = pns_rule(pns_dyadic(30); pw)                                  # the densities u^pw and u^pw v exactly in its span
+        Lu, Lv = 0.25, 0.5
+        P = TensorPanel((0.0, 0.0, 1.0), (0.1, 0.3, 0.7), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), Lu, Lv, ru, gl, :edge, 1)
+        g = DB._near_geom(P)
+        s1 = ru.segs[1][2]
+        specs = [(s1 / 4, 0.37), (3s1 / 4, 0.37), (s1 / 4, gl.x[1]), (3s1 / 4, 0.5)]
+        nt = length(specs)
+        cells = [DB._self_cell(P, u, v) for (u, v) in specs]
+        T = DB._NearTargets(first.(specs), last.(specs), zeros(3, nt), nothing, cells, fill(PNS_NOE, nt))
+        R = DB._self_rows!(zeros(size(ru.P, 2), nt, size(gl.P, 2)), g, ru, gl, T, DB._NearWS())
+        for (t, (u0, v0)) in enumerate(specs)
+            # the rectangle keeps u0/2 from the edge, inside the weighted segment
+            e = T.excl[t]
+            @test cells[t][1] == 1 && u0 / 2 <= e[1] < u0 < e[2] <= min(s1, 3u0 / 2)
+            x = (u0 * Lu, v0 * Lv, 0.0)
+            for q in (0, 1)
+                σ = [q == 0 ? 1.0 : v for u in ru.x for v in gl.x]
+                ref = weighted_sl_big(x, Lu, Lv, pw; q)
+                val = dot(vec(permutedims(R[:, t, :])), σ)
+                @test abs(val - ref) / abs(ref) <= 1e-12
+            end
+        end
+    end
+end

@@ -20,7 +20,8 @@
 #   densities σ = :one, :u (= ξ'/A) and :v (= η'/B), closed forms in BigFloat;
 # - weighted_sl_big(x, A, B, p; q): S of the density u^p v^q (q = 0, 1; u = ξ'/A, v = η'/B) on the same rectangle,
 #   the v integral in closed form and the u integral by HCubature's hquadrature in BigFloat in the variable
-#   s = u^(p+1) (u^p du = ds / (p + 1)), where the density's singularity at the edge u = 0 is gone.
+#   s = u^(p+1) (u^p du = ds / (p + 1)), where the density's singularity at the edge u = 0 is gone; for a target on the
+#   rectangle (ζ = 0) split at its s, where the v integral has a logarithmic singularity.
 # Functions only: including the file twice is harmless.
 using DielectricBIE
 import DielectricBIE as DB
@@ -213,9 +214,10 @@ end
 """
     weighted_sl_big(x, A, B, p; q = 0, rtol = 1e-24) -> BigFloat
 
-∫∫ u^p v^q / (4π |x - y|) over the rectangle [0, A] × [0, B] (u = ξ'/A, v = η'/B, dA = A B du dv) at x = (ξ, η, ζ),
-the target off the rectangle (q = 0 or 1): the v integral in closed form, the u integral by `hquadrature` in BigFloat in
-s = u^(p+1).
+∫∫ u^p v^q / (4π |x - y|) over the rectangle [0, A] × [0, B] (u = ξ'/A, v = η'/B, dA = A B du dv) at x = (ξ, η, ζ)
+(q = 0 or 1): the v integral in closed form, the u integral by `hquadrature` in BigFloat in s = u^(p+1). A target on the
+rectangle (ζ = 0, 0 < ξ < A: the single layer's weak singularity) splits the u integral at its own s, where the v
+integral is logarithmic in |ξ' - ξ|; the adaptive rule converges toward that endpoint.
 """
 function weighted_sl_big(x, A, B, p; q::Int = 0, rtol = 1e-24)
     q in (0, 1) || throw(ArgumentError("q must be 0 or 1"))
@@ -229,7 +231,8 @@ function weighted_sl_big(x, A, B, p; q::Int = 0, rtol = 1e-24)
             return (sqrt(ρ^2 + (B - η)^2) - sqrt(ρ^2 + η^2) + η * a) / B
         end
         f(s) = J(s^(1 / (p + 1)) * A - ξ)
-        I, _ = hquadrature(f, big(0.0), big(1.0); rtol, atol = 0, maxevals = 10^6)
+        cuts = iszero(ζ) && 0 < ξ < A ? [big(0.0), (ξ / A)^(p + 1), big(1.0)] : [big(0.0), big(1.0)]
+        I = sum(hquadrature(f, cuts[i], cuts[i + 1]; rtol, atol = 0, maxevals = 10^6)[1] for i in 1:length(cuts) - 1)
         return A * I / ((p + 1) * 4 * big(π))
     end
 end

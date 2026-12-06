@@ -64,6 +64,7 @@ using Test
     include("kernel/product_near_geometry.jl")
     include("kernel/product_near_walk.jl")            # the near traversal; the row references (near_reference.jl)
     include("kernel/product_near_rows.jl")            # the moment builder and the leaf contraction: rows vs references
+    include("kernel/product_near_self.jl")            # self rows: the owned-cell Duffy rectangle and its complement's walk
 
     # shape functions
     if run_full
