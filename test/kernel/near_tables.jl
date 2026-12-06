@@ -80,18 +80,18 @@ end
 
 @testset "gauss_jacobi_near_minus_one: weights (1 + x)^pw up to the Float64 next to -1, at the near tables' orders" begin
     # As pw → -1 the first node nears -1 (1 + x₁ ≈ 0.014 (pw + 1) at 12 points, 0.002 (pw + 1) at 32) and carries nearly
-    # all the mass, where 1 + x₁ is ill-conditioned in a node near -1: the rules at 12 and 32 points (TENSOR_NEAR_M and
-    # nz + Q at nz = 14, the orders of the default tables) equal the reference's 160-bit refinement, the nodes bitwise
-    # (x₁ rounds to -1 below 1 + x₁ ≈ 1e-16) and the weights to 2 eps, and their sum is ∫ (1 + x)^pw to rounding.
-    # pw = -0.999999 first cold, with a rule's tables, under a 64-bit ambient precision.
+    # all the mass, where 1 + x₁ is ill-conditioned in a node near -1: the rules at 12, 16 and 32 points (TENSOR_NEAR_M,
+    # NEAR_PART_M and nz + Q at nz = 14, the orders of the default tables) equal the reference's 160-bit refinement, the
+    # nodes bitwise (x₁ rounds to -1 below 1 + x₁ ≈ 1e-16) and the weights to 2 eps, and their sum is ∫ (1 + x)^pw to
+    # rounding. pw = -0.999999 first cold, with a rule's tables, under a 64-bit ambient precision.
     pw0 = -0.999999
-    r = ntb_rule(ntb_nondyadic(2, 1e-3); nz = 14, pw = pw0)          # its tables need (12, pw0) and (32, pw0)
+    r = ntb_rule(ntb_nondyadic(2, 1e-3); nz = 14, pw = pw0)          # its tables need (12, pw0), (16, pw0), (32, pw0)
     cold, tb = setprecision(BigFloat, 64) do
-        ((DB._gauss_jacobi(12, pw0), DB._gauss_jacobi(32, pw0)), DB._tensor_near_tables(r))
+        (Dict(n => DB._gauss_jacobi(n, pw0) for n in (12, 16, 32)), DB._tensor_near_tables(r))
     end
-    @test tb.gj == cold[1] && tb.mgj == cold[2]
-    for pw in (pw0, -1 + 1e-9, -1 + 1e-12, -1 + 1e-14, -1 + 1e-15, nextfloat(-1.0)), n in (12, 32)
-        x, w = pw == pw0 ? cold[n == 12 ? 1 : 2] : DB._gauss_jacobi_build(n, pw)
+    @test tb.gj == cold[12] && tb.pgj == cold[16] && tb.mgj == cold[32]
+    for pw in (pw0, -1 + 1e-9, -1 + 1e-12, -1 + 1e-14, -1 + 1e-15, nextfloat(-1.0)), n in (12, 16, 32)
+        x, w = pw == pw0 ? cold[n] : DB._gauss_jacobi_build(n, pw)
         xr, wr = _near_ref_gj(n, pw)
         @test x == xr
         @test maximum(abs.(w .- wr) ./ wr) <= 2 * eps()

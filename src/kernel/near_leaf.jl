@@ -12,18 +12,20 @@
 #   interpolation error, ~ρ^-Q for the Bernstein parameter ρ of the target (ρ ≥ 3 + √8 ≈ 5.83 at the admission
 #   d ≥ 3 × circumradius of an affine leaf: ≈ 1.6e-14 for Q = 18, against ≈ 6e-10 for 12 points; an estimate, the
 #   accuracy is the reference tests'). Clusters use the cached tables `clu`/`cx`, which are this builder's maps;
-# - a part of one segment: TENSOR_NEAR_M Gauss points of the leaf with the segment's Lagrange basis (a polynomial of the
-#   segment's degree: no high modes), as _tensor_leaf_map!, or the segment's own nodes for a whole segment; the whole
-#   weighted segment at the edge never by its own (interpolatory) node weights, but split into a Gauss-Jacobi and a
-#   Gauss-Legendre half, as the curved rows split it (gcq_curved_near.jl), its map cached (`wx`, `wseg`); a weighted
-#   part [a, b] with 0 < a and b > 2a (no graded grid has one) by the moment builder, as a weighted piece always is.
+# - a part of one segment: the leaf's NEAR_PART_M = 16 Gauss points with the segment's Lagrange basis (a polynomial of
+#   the segment's degree: no high modes; owner decision 2026-12-06 on limitation L2: 12 points erred by up to 1.5e-11 of
+#   Σ|row| at the admission boundary), or the segment's own nodes for a whole segment of at least 16 nodes (of fewer, the
+#   16 points too: 12 own nodes erred as 12 points do); the whole weighted segment at the edge never by its own
+#   (interpolatory) node weights, but split into a Gauss-Jacobi and a Gauss-Legendre half of 16 points each, as the
+#   curved rows split it (gcq_curved_near.jl), its map cached (`wx`, `wseg`); a weighted part [a, b] with 0 < a and
+#   b > 2a (no graded grid has one) by the moment builder, as a weighted piece always is.
 # Points are offsets from the leaf's lower bound, and a basis coordinate is formed from the leaf's lower bound in the
 # segment's own coordinate (never as a small offset from an unrelated coordinate, such as the target's: on a segment
 # [0, 5.7e-14] the points of offsets from a target's 0.4 lie on a grid of 1e-3 of the segment).
 
 # grow the buffers for a rule with nz fine nodes per segment and nb basis functions
 function _near_dir_ws!(d::_NearDirWS, nz::Int, nb::Int)
-    np = max(2 * TENSOR_NEAR_M, TENSOR_NEAR_Q, nz)          # a leaf direction's points
+    np = max(2 * NEAR_PART_M, TENSOR_NEAR_Q, nz)            # a leaf direction's points
     nq = nz + TENSOR_NEAR_Q                                 # a moment piece's points
     length(d.pts) < np && (d.pts = zeros(np); d.wts = zeros(np))
     (size(d.B, 1) < nz || size(d.B, 2) < max(np, nq)) && (d.B = zeros(max(nz, size(d.B, 1)), max(np, nq, size(d.B, 2))))
@@ -115,13 +117,13 @@ function _moment_piece!(S, ws::_NearDirWS, r::TensorRule1D, qz::Vector{Float64},
     return S
 end
 
-# The whole weighted segment k0 = [0, s] (pw ≠ 0) as a leaf: TENSOR_NEAR_M-point Gauss-Jacobi on [0, s/2] and
+# The whole weighted segment k0 = [0, s] (pw ≠ 0) as a leaf: NEAR_PART_M-point Gauss-Jacobi on [0, s/2] and
 # Gauss-Legendre (gl; s^pw in the weights) on [s/2, s], with the segment's Lagrange basis (a part of one segment): its
 # points (offsets from 0) and map (nb × 2M, pk times the basis and the weights). Its own nodes integrate s^pw exactly
 # only against degree nz - 1 (their weights are interpolatory), which left up to 2.3e-7 of max|row| on the curved rows
 # (gcq_curved_near.jl, whose split this is).
 function _weighted_segment_map(r::TensorRule1D, k0::Int, gj, gl, pk::Matrix{Float64})
-    M = TENSOR_NEAR_M; nz = length(r.z0)
+    M = NEAR_PART_M; nz = length(r.z0)
     s = r.segs[k0][2]; hs = s / 2
     pts = zeros(2M); wts = zeros(2M); B = zeros(nz, 2M)
     zj, wj = gj; zm, wm = gl
@@ -158,17 +160,17 @@ function _near_dir_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, k
     return _near_part_map!(d, r, tb, k, o, a, b)
 end
 
-# A part [o + a, o + b] of segment k: the whole segment by its own nodes (nz ≥ TENSOR_NEAR_M; the whole weighted segment
-# at the edge by its cached halves), else TENSOR_NEAR_M Gauss points of the leaf: Gauss-Jacobi for s^pw on a part from
+# A part [o + a, o + b] of segment k: the whole segment by its own nodes (nz ≥ NEAR_PART_M; the whole weighted segment
+# at the edge by its cached halves), else NEAR_PART_M Gauss points of the leaf: Gauss-Jacobi for s^pw on a part from
 # s = 0, Gauss-Legendre with s^pw in the weights otherwise; the segment's Lagrange basis at the points, from the leaf's
 # lower bound in the segment's coordinate, ((o - s_a) + a) + offset (_foot_diff: exact near the leaf, Sterbenz). The
 # weights s^pw (and a segment's own nodes) need a part [α, β] with β ≤ 2α, as every part of a graded grid's segments is
 # (dyadic, or cells halved): a weighted part [a, b] with 0 < a and b > 2a, which only other grids have, is the moment
-# builder's, which halves it to such pieces (as 12 points it erred by 2e-11 of Σ|row| at b = 3a, 4e-2 at 1.8e6 a:
+# builder's, which halves it to such pieces (as 12 Gauss points it erred by 2e-11 of Σ|row| at b = 3a, 4e-2 at 1.8e6 a:
 # test near_rows_nondyadic_walk). A relative part is never one: it is a few ulps of its position wide.
 function _near_part_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, k::Int, o::_Origin, a::Float64, b::Float64)
     sa, sb = r.segs[k]
-    nz = length(r.z0); nb = size(tb.pk[k], 1); M = TENSOR_NEAR_M
+    nz = length(r.z0); nb = size(tb.pk[k], 1); M = NEAR_PART_M
     r.pw != 0 && o.t1 == 0 && a > 0 && b > 2 * a &&
         return _moment_map!(view(d.G, 1:nb, 1:TENSOR_NEAR_Q), r, tb, a, 0.0, b - a, d)
     if o.t1 == 0 && a == sa && b == sb
@@ -183,13 +185,13 @@ function _near_part_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, 
     end
     pts = view(d.pts, 1:M); wts = view(d.wts, 1:M)
     if r.pw != 0 && o.t1 == 0 && a == 0
-        zj, wj = tb.gj
+        zj, wj = tb.pgj
         sc = (b / 2)^(r.pw + 1)
         @inbounds for q in 1:M
             pts[q] = b * (1 + zj[q]) / 2; wts[q] = sc * wj[q]
         end
     else
-        zm, wm = tb.gl
+        zm, wm = tb.pgl
         h = b - a; s0 = _origin_value(o) + a                     # (s^pw: the rounded parameter is accurate enough)
         @inbounds for q in 1:M
             pts[q] = h * (1 + zm[q]) / 2

@@ -253,10 +253,10 @@ end
 @testset "near_rows_vs_reference: rows against _near_row_ref, 1e-12 … 2 panel sizes from the panel" begin
     run_full = get(ENV, "BI_RUN_FULL_TESTS", "0") == "1"
     rng = MersenneTwister(1404)
-    # Gauss-Legendre directions of 8 nodes: a part of one segment is 12 Gauss points against the segment's degree-7
-    # basis. With 12 nodes (a whole segment by its 12 own nodes, degree 11) a leaf at the admission boundary errs by up
-    # to ~1e-11 (the plan's limitation L2, inherited: the planar walk's leaves are the same), pinned below
-    gl = DB.gl_tensor_rule(8)
+    # Gauss-Legendre directions of 12 nodes (n_quad = 12, the production degree): a part or a whole segment of one is
+    # a leaf's 16 Gauss points against the segment's degree-11 basis (owner decision 2026-12-06 on limitation L2: with
+    # 12 points, its own nodes for a whole segment, a leaf at the admission boundary erred by up to ~1e-11 of Σ|row|)
+    gl = DB.gl_tensor_rule(12)
     wr = DB.gcq_tensor_rule(DB.edge_gcq_rule([-0.9]; tol = 1e-10))
     er = DB.gcq_tensor_rule(edge_gcq_rule(11.9, 1.0; tol = 1e-12))
     tju, tjv = pnr_tj_rules()
@@ -339,13 +339,54 @@ end
             end
         end
     end
-    # L2: a GCQ × GL(12) panel and a target 1.5 diameters below its corner, admitted at the root: in v the whole segment
-    # by its 12 nodes, its degree-11 basis times the kernel integrated by 12 Gauss points (6.6e-13; at η_leaf = 1.5, 2e-17)
-    P = pnr_panel(wr, DB.gl_tensor_rule(12), 0.25, 0.5)
+    # L2: a GCQ × GL(12) panel and a target 1.5 diameters below its corner, admitted at the root: in v the whole segment,
+    # its degree-11 basis times the kernel, by the leaf's 16 Gauss points (by its 12 own nodes: 6.6e-13)
+    P = pnr_panel(wr, gl, 0.25, 0.5)
     xl = (0.0, 2.534354368739365e-14, -0.8514134707645945); nt = normalize([0.3, -0.5, 0.8])
-    ref = _near_row_ref(pnr_dt(nt), P, xl); A = _near_row_abs_ref(pnr_dt(nt), P, xl)
-    Δ = pnr_row(pnr_rows(P, [xl], Val(:dt); nrm = [Tuple(nt)]), 1) .- ref
-    @test_broken maximum(abs, Δ) / sum(abs, ref) <= 1e-13 + 16 * eps() * maximum(A) / sum(abs, ref)
+    for (k, nrm) in ((pnr_dt(nt), [Tuple(nt)]), (pnr_sl, nothing))
+        ref = _near_row_ref(k, P, xl); A = _near_row_abs_ref(k, P, xl)
+        Δ = pnr_row(pnr_rows(P, [xl], nrm === nothing ? Val(:sl) : Val(:dt); nrm), 1) .- ref
+        @test maximum(abs, Δ) / sum(abs, ref) <= 1e-13 + 16 * eps() * maximum(A) / sum(abs, ref)
+    end
+end
+
+@testset "near_rows_thin_rectangle: a thin GL(12) × GL(12) rectangle as one leaf at the admission boundary" begin
+    # Codex's case (phase 1 review, (c) 7): the panel 1 × 0.05, its root admitted for a target 3 circumradii from its
+    # centre, beyond its far end along u (in plane, then raised) or over a corner, and above it: along u the whole
+    # segment's degree-11 basis times the kernel, which by the segment's 12 own nodes erred by ~4.5e-11 of Σ|row| (the
+    # old box criterion split the panel first: 1.6e-16), by the leaf's 16 Gauss points now. Then a part of that segment,
+    # [0.25, 0.75] × [0, 1], as one leaf at its own boundary along u, against 64 Gauss-Legendre points per direction
+    gl = DB.gl_tensor_rule(12)
+    P = pnr_panel(gl, gl, 1.0, 0.05)
+    g = DB._near_geom(P); root = only(DB._near_roots(gl, gl)); sh = DB._box_shape(g, root)
+    nt = normalize([0.3, -0.5, 0.8])
+    dirs = [normalize([1.0, 0.0, 0.02]), normalize([1.0, 0.0, 1.0]), normalize([1.0, 0.05, 0.02]), [0.0, 0.0, 1.0]]
+    for dir in dirs
+        xl = Tuple(collect(DB._point(g, sh.uc, sh.vc)) .+ 3 * (1 + 1e-12) * sh.rad .* dir)
+        ur, vr, w = DB._near_point(P, g, xl)
+        @test DB._admit(g, root, DB._NearTargets([ur], [vr], reshape(collect(w), 3, 1), nothing), 1)
+        for (k, kern, nrm) in ((pnr_sl, Val(:sl), nothing), (pnr_dt(nt), Val(:dt), [Tuple(nt)]))
+            ref = _near_row_ref(k, P, xl); A = _near_row_abs_ref(k, P, xl)
+            Δ = pnr_row(pnr_rows(P, [xl], kern; nrm), 1) .- ref
+            @test maximum(abs, Δ) / sum(abs, ref) <= 1e-13 + 16 * eps() * maximum(A) / sum(abs, ref)
+        end
+    end
+    tb = DB._tensor_near_tables(gl); nb = size(gl.P, 2)
+    box = DB._NearBox(1, 0.25, 0.75, 1, 0.0, 1.0, DB._ORIGIN0, DB._ORIGIN0, 1, 0)
+    bs = DB._box_shape(g, box)
+    z64, w64 = DB.gausslegendre(64)
+    us = 0.25 .+ 0.5 .* (1 .+ z64) ./ 2; vs = (1 .+ z64) ./ 2
+    Eu = DB.tensor_rule_interp(gl, us); Ev = DB.tensor_rule_interp(gl, vs)
+    for dir in dirs[1:3], (k, kern) in ((pnr_sl, Val(:sl)), (pnr_dt(nt), Val(:dt)))
+        T = DB._NearTargets([bs.uc], [bs.vc], reshape(3 * (1 + 1e-12) * bs.rad .* dir, 3, 1), reshape(nt, 3, 1))
+        @test DB._admit(g, box, T, 1)
+        R = zeros(nb, 1, nb)
+        DB._near_leaf!(R, g, kern, box, [1], T, DB._NearWS(), gl, gl, tb, tb, 0)
+        x = DB._point(g, bs.uc, bs.vc) .+ Tuple(T.w[:, 1])
+        Kq = [k(x .- DB._point(g, u, v)) * 0.05 * 0.25 * w64[i] * 0.5 * w64[j] for (i, u) in enumerate(us), (j, v) in enumerate(vs)]
+        I = Eu' * Kq * Ev; A = abs.(Eu') * abs.(Kq) * abs.(Ev)
+        @test maximum(abs.(R[:, 1, :] .- I) ./ A) <= 1e-13
+    end
 end
 
 @testset "near_rows_subulp_edge: row sums at targets 1e-17 … 1e-20 from an edge at v = 0.625 vs closed forms" begin
