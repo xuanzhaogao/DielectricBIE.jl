@@ -104,12 +104,17 @@ end
     # a flat unit square: the Jacobian is 1 everywhere and a step is exact
     sq = DB._AffineGeom((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 0.0), sqrt(2))
     @test DB._jac(sq, 0.3, 0.7) == 1.0 && DB._step(sq, 0.3, 0.7, 0.1, 0.2) == (0.1, 0.2, 0.0)
-    # admissibility: far from the box's bounding sphere (centre (0.5, 0.5, 0), radius √2/2) at η box diameters
-    η = 2.0
-    @test DB._admit(sq, (0.5, 0.5, 10.0), 0.0, 1.0, 0.0, 1.0, η)
-    @test !DB._admit(sq, (0.5, 0.5, 1.0), 0.0, 1.0, 0.0, 1.0, η)
-    @test !DB._admit(sq, (0.5, 0.5, 0.0), 0.0, 1.0, 0.0, 1.0, η)
-    @test DB._admit(sq, (0.5, 0.5, 1.0), 0.0, 0.1, 0.0, 0.1, η)       # a small box of the same panel is far from it
+    # admission of a box for a target: d ≥ (1 + 2 η_leaf) × the box's circumradius (the whole square: centre (0.5, 0.5, 0),
+    # radius √2/2), the target x = y(ur, vr) + w (here the foot (0, 0) and w = x)
+    box(u0, u1, v0, v1) = DB._NearBox(1, u0, u1, 1, v0, v1, DB._ORIGIN0, DB._ORIGIN0, 0, 0)
+    T = DB._NearTargets(zeros(4), zeros(4), [0.5 0.5 0.5 0.5; 0.5 0.5 0.5 2.65; 10.0 1.0 0.0 0.0], nothing)
+    @test DB._admit(sq, box(0.0, 1.0, 0.0, 1.0), T, 1)
+    @test !DB._admit(sq, box(0.0, 1.0, 0.0, 1.0), T, 2)
+    @test !DB._admit(sq, box(0.0, 1.0, 0.0, 1.0), T, 3)
+    @test DB._admit(sq, box(0.0, 0.1, 0.0, 0.1), T, 2)                  # a small box of the same panel is far from it
+    @test DB._admit(sq, box(0.0, 1.0, 0.0, 1.0), T, 4) && !DB._admit(sq, box(0.0, 1.0, 0.0, 1.0), T, 4; η_leaf = 1.5)
+    @test DB._split_dirs(sq, box(0.0, 1.0, 0.0, 1.0), T, 1) == (true, true)
+    @test DB._split_dirs(sq, box(0.0, 0.2, 0.0, 1.0), T, 1) == (false, true)   # more than twice as long in v
 end
 
 @testset "bilinear_map_bitwise: _BilinearMap reproduces the closures of polyhedron_mesh bit for bit" begin

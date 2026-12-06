@@ -62,6 +62,7 @@ using Test
     include("kernel/duffy.jl")
     include("kernel/gcq_curved_near.jl")
     include("kernel/product_near_geometry.jl")
+    include("kernel/product_near_walk.jl")            # the near traversal; the row references (near_reference.jl)
 
     # shape functions
     if run_full
