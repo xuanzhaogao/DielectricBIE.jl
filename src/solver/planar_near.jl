@@ -204,10 +204,12 @@ function _flat_on_side(g::_FlatGeom, p0, e, f, tol)
     return nothing
 end
 
-# The workspace of a panel's walk: _tensor_leaf_map!'s buffers, one per direction (ws[1], ws[2]); a leaf's arrays
-# (Jacobian, kernel, the two products), grown to the largest leaf; the walk's target lists, reused (pool); the
-# self rows' per-segment-pair contraction (lu, lv, M, T). No allocation per leaf or per box: study 77 found the garbage collection of these small
-# arrays a third of the near build, and in one thread most of the rest went to permutedims.
+# The workspace of a panel's walk. Reused, grown to the largest need: the leaf's Jacobian, kernel and the two products'
+# arrays (J, K, A1, A2), the walk's target lists (pool), the self rows' per-segment-pair contraction (lu, lv, M, T),
+# and _tensor_leaf_map!'s per-direction buffers (ws[1], ws[2]). Not reused: the leaf map's shifted points (`pts .- sh`
+# allocates on the ordinary path when the shift is nonzero), the Duffy arrays and segment ids of a self row, and a
+# workspace is built per batch of targets. Study 77 found the garbage collection of the per-leaf arrays a third of the
+# near build, and in one thread most of the rest went to permutedims.
 struct _FlatWS
     u::Tuple{Vector{Float64}, Vector{Float64}, Matrix{Float64}, Matrix{Float64}}
     v::Tuple{Vector{Float64}, Vector{Float64}, Matrix{Float64}, Matrix{Float64}}
