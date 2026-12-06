@@ -223,6 +223,52 @@ function _near_part_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, 
     return pts, G
 end
 
+# ---- The leaf-map cache ----
+# A direction's map of an absolute box, a part [a, b] of fine segment k (k > 0) or an interval [a, b] across segments
+# (k = 0) with origin 0, is the rule's alone: _near_dir_map! forms it from the rule's near tables and (k, a, b) only.
+# The walk meets the same parts over and over (the dyadic halves of a panel's segments, for every target, batch and
+# panel of one rule: on the cube nlev 4, ~6.5 thousand distinct maps against ~19 million looked up, their forming ~29 %
+# of the own-node self rows' time), so each task keeps them: `_NearWS.maps`, one store per workspace (one workspace
+# per task, never shared), keyed by the identity of the rule's near tables (their `pk`, checked against the entry's
+# own reference, so that a hash shared by two tables is a miss) and (k, a, b). A hit is the map that forming it again
+# gives, bit for bit: the rows do not change. Two kinds of directions bypass the store: clusters (k < 0), whose maps are
+# the tables' own, and relative directions (origin ≠ 0, a hand-off's box rebased for one target), whose maps depend on
+# that target's origin terms and which are not met again. The store is bounded: emptied whenever an entry would take
+# it past `mapcap` floats (NEAR_MAP_CACHE by default: 2^22, 32 MB per task, where the cube nlev 4 needs ~3 million), a
+# map larger than the cap is not kept, and `_NearWS(map_cache = 0)` disables it. `mapstat` counts (floats held, hits,
+# misses, times emptied).
+const NEAR_MAP_CACHE = 1 << 22
+
+"""
+    _near_dir_map_cached!(ws, d, r, tb, k, o, a, b) -> (pts, G)
+
+_near_dir_map!'s map of the direction (k, a, b) with origin o, from the task's store `ws.maps` when it holds it (see
+the section's header), else formed (in `d`) and kept.
+"""
+function _near_dir_map_cached!(ws::_NearWS, d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, k::Int, o::_Origin,
+                               a::Float64, b::Float64)
+    (ws.mapcap == 0 || k < 0 || o.t1 != 0) && return _near_dir_map!(d, r, tb, k, o, a, b)
+    st = ws.mapstat
+    key = (objectid(tb.pk), k, a, b)
+    e = get(ws.maps, key, nothing)
+    if e !== nothing
+        if e[1] === tb.pk
+            st[2] += 1
+            return view(e[2], 1:length(e[2])), view(e[3], 1:size(e[3], 1), 1:size(e[3], 2))
+        end
+        delete!(ws.maps, key); st[1] -= length(e[2]) + length(e[3])    # another tables' map under the same hash
+    end
+    st[3] += 1
+    pts, G = _near_dir_map!(d, r, tb, k, o, a, b)
+    n = length(pts) + length(G)
+    if n <= ws.mapcap
+        st[1] + n > ws.mapcap && (empty!(ws.maps); st[1] = 0; st[4] += 1)
+        ws.maps[key] = (tb.pk, Vector{Float64}(pts), Matrix{Float64}(G))
+        st[1] += n
+    end
+    return pts, G
+end
+
 # the first n entries of the buffer b (grown to n) as an array of size dims
 function _near_buf(b::Vector{Float64}, dims::Int...)
     n = prod(dims)
@@ -365,8 +411,8 @@ targets t ∈ `far`, in P's node basis (nb_u × nb_v): kern = Val(:dt) (n·(x - 
 function _near_leaf!(R::AbstractArray{Float64, 3}, g::_AffineGeom, kern::F, b::_NearBox, far::Vector{Int},
                      T::_NearTargets, ws::_NearWS, ru::TensorRule1D, rv::TensorRule1D, tu::_TensorNearTables,
                      tv::_TensorNearTables, panel::Int) where F
-    pu, Gu = _near_dir_map!(ws.u, ru, tu, b.ku, b.ou, b.ua, b.ub)
-    pv, Gv = _near_dir_map!(ws.v, rv, tv, b.kv, b.ov, b.va, b.vb)
+    pu, Gu = _near_dir_map_cached!(ws, ws.u, ru, tu, b.ku, b.ou, b.ua, b.ub)
+    pv, Gv = _near_dir_map_cached!(ws, ws.v, rv, tv, b.kv, b.ov, b.va, b.vb)
     mu, mv, nf = length(pu), length(pv), length(far)
     nbu, nbv = size(Gu, 1), size(Gv, 1)
     K = _near_buf(ws.K, mu, nf, mv)

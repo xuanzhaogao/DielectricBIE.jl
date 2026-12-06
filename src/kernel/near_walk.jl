@@ -166,7 +166,8 @@ _NearTargets(ur, vr, w, nrm) = _NearTargets(ur, vr, w, nrm, fill((0, 0), length(
 # buffers of the two directions (u, v), the leaf contraction's: the Jacobian at the points (J), the kernel (K,
 # u points × targets × v points) and the two products (A1, A2), and the self rows' (near_self.jl): the Duffy rule's
 # offsets and weights (du, dv, dw), the cell's Lagrange bases at a block of its points (Bu, Bv) and the products
-# (M: nz_u × nz_v, PM: nb_u × nz_v). All grow to the largest need and are reused.
+# (M: nz_u × nz_v, PM: nb_u × nz_v). All grow to the largest need and are reused. And the task's store of leaf maps
+# (maps, its cap in floats mapcap, and mapstat: floats held, hits, misses, times emptied; near_leaf.jl).
 struct _NearWS
     pool::Vector{Vector{Int}}
     u::_NearDirWS
@@ -182,9 +183,16 @@ struct _NearWS
     Bv::Vector{Float64}
     M::Vector{Float64}
     PM::Vector{Float64}
+    maps::Dict{Tuple{UInt, Int, Float64, Float64}, Tuple{Vector{Matrix{Float64}}, Vector{Float64}, Matrix{Float64}}}
+    mapcap::Int
+    mapstat::Vector{Int}
 end
-_NearWS() = _NearWS(Vector{Int}[], _NearDirWS(), _NearDirWS(), Float64[], Float64[], Float64[], Float64[], Float64[],
-                    Float64[], Float64[], Float64[], Float64[], Float64[], Float64[])
+# (map_cache: the leaf-map store's cap in floats, 0 for none: near_leaf.jl's _near_dir_map_cached!)
+_NearWS(; map_cache::Integer = NEAR_MAP_CACHE) =
+    _NearWS(Vector{Int}[], _NearDirWS(), _NearDirWS(), Float64[], Float64[], Float64[], Float64[], Float64[], Float64[],
+            Float64[], Float64[], Float64[], Float64[], Float64[],
+            Dict{Tuple{UInt, Int, Float64, Float64}, Tuple{Vector{Matrix{Float64}}, Vector{Float64}, Matrix{Float64}}}(),
+            Int(map_cache), zeros(Int, 4))
 _near_take!(ws::_NearWS) = isempty(ws.pool) ? Int[] : pop!(ws.pool)
 _near_give!(ws::_NearWS, v::Vector{Int}) = (empty!(v); push!(ws.pool, v); nothing)
 
