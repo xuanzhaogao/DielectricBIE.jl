@@ -5,15 +5,18 @@
 const TENSOR_NEAR_M = 12
 const TENSOR_NEAR_GL = gausslegendre(TENSOR_NEAR_M)      # (the old engines' leaves; the near tables carry their own, `pgl`)
 # The points of the near traversal's leaf in a direction that is a part of one segment, or a whole segment of fewer
-# nodes, with the segment's Lagrange basis of degree nz - 1: max(NEAR_PART_M, nz) (owner decision 2026-12-06 on
-# limitation L2, the floor 16; ruling R-v, nz above it). A leaf admitted at d = 3 circumradii puts its target at a
-# Bernstein parameter ρ ≈ 5.5 along its lines, and m points integrate the kernel times that basis to ~ρ^-(2m - nz + 1):
-# with 12 (a whole segment's 12 own nodes at n_quad = 12 alike) rows erred by up to 1.5e-11 of Σ|row| (4.5e-11 on a
-# 20:1 rectangle), with 16 by ~1e-16; at nz = 20, 16 points left 8e-13 of ∫|K φ_j| in one leaf, 20 points 2e-15. A whole
-# segment of at least max(16, nz) nodes (nz ≥ 16) keeps its own nodes. The order is set here and in the tables' rules
-# (pgl, pgj, wx) only: the leaves read it from those rules.
+# nodes, with the segment's Lagrange basis of degree nz - 1: max(NEAR_PART_M, ⌈(nz + 18) / 2⌉) (owner decision
+# 2026-12-06 on limitation L2, the floor 16; ruling R-z, above it the order whose exponent below is at least 19). A leaf
+# admitted at d = 3 circumradii puts its target at a Bernstein parameter ρ ≈ 5.5 along its lines, and m points integrate
+# the kernel times that basis to ~ρ^-(2m - nz + 1): with 12 (a whole segment's 12 own nodes at n_quad = 12 alike) rows
+# erred by up to 1.5e-11 of Σ|row| (4.5e-11 on a 20:1 rectangle), with 16 by ~1e-16; at nz = 20, 16 points left 8e-13
+# of ∫|K φ_j| in one leaf, 20 points 2e-15; a whole GL(16) segment by its 16 own nodes (ρ^-17) 1.1e-12 of A_j at
+# η_leaf = 0.77 (ρ = 4.9), by 17 points (ρ^-19) 5e-14. So nz ≤ 14 takes 16 points, nz = 16 17, nz = 20 19, and a whole
+# segment keeps its own nodes (ρ^-(nz + 1)) only when nz reaches the order (nz ≥ 18). The order is set here and in the
+# tables' rules (pgl, pgj, wx) only: the leaves read it from those rules (and the gated reuse's allowance, solver/
+# product_near.jl, from this function).
 const NEAR_PART_M = 16
-_near_part_order(nz::Int) = max(NEAR_PART_M, nz)
+_near_part_order(nz::Int) = max(NEAR_PART_M, cld(nz + 18, 2))
 const TENSOR_GJ_CACHE = Dict{Float64, Tuple{Vector{Float64}, Vector{Float64}}}()
 const TENSOR_GJ_LOCK = ReentrantLock()
 _tensor_gj(pw) = lock(() -> get!(() -> gaussjacobi(TENSOR_NEAR_M, 0.0, pw), TENSOR_GJ_CACHE, pw),
@@ -168,7 +171,7 @@ struct _TensorNearTables
     cx::Vector{Vector{Float64}}
     gj::Tuple{Vector{Float64}, Vector{Float64}}     # TENSOR_NEAR_M-point Gauss-Jacobi for x^pw (the old engines' leaves)
     pgl::Tuple{Vector{Float64}, Vector{Float64}}    # the leaf order's Gauss-Legendre on [-1, 1] (_near_part_map!), its
-    pgj::Tuple{Vector{Float64}, Vector{Float64}}    # Gauss-Jacobi for x^pw (pgl for pw = 0): max(NEAR_PART_M, nz) points
+    pgj::Tuple{Vector{Float64}, Vector{Float64}}    # Gauss-Jacobi for x^pw (pgl for pw = 0): _near_part_order(nz) points
     fx::Vector{Vector{Float64}}                     # the segments' fine nodes on [0, 1]
     qz::Vector{Float64}                             # the Q-point Gauss-Legendre nodes of cx (on [-1, 1])
     qbw::Vector{Float64}                            # and their barycentric weights

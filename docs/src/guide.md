@@ -509,7 +509,7 @@ u = planar_slp_potential(itf, σ, T)                           # Sσ at the targ
 2. Near rows (`PlanarProductNearQuad()`): P maps the node values to the fine grid, every fine cell carries its local
    polynomial, and the near traversal integrates that basis against the kernel: clusters of the cells at an edge and
    intervals across cells by a moment builder (the kernel interpolated at 18 points, the basis's moments exact),
-   parts of one cell by max(16, n) Gauss points (n the cell's interpolation points).
+   parts of one cell by max(16, ⌈(n + 18)/2⌉) Gauss points (n the cell's interpolation points).
 3. Single-layer self rows: one Duffy rule over a rectangle in the node's own fine cell (the cell's polynomial there);
    the rest of the panel by the traversal with that rectangle left out.
 
@@ -528,13 +528,15 @@ product integration, so it also handles GCQ in both directions.
   small (nodes come within ~1e-7 of the panel size of a GCQ edge).
 - Rows are shared between congruent pairs (`symmetry = true`): pairs whose inputs are equal bit for bit in a
   canonical frame (a signed permutation of the axes), or rotated pairs at least 1e-2 panel diameters apart whose
-  inputs agree to rounding, so a symmetric polyhedron costs about one symmetry orbit.
+  inputs agree to rounding and whose rows a conservative bound keeps within 1e-12 of ∫|K φ_j| (the kernel, the Dᵀ
+  numerator, the Jacobian, and the leaf rules' quadrature error at an admission), so a symmetric polyhedron costs
+  about one symmetry orbit.
 
 **One rule.** Every near row integrates the panel's interpolation space, not only the densities of the GCQ family:
 cardinal rows, densities of the family and random densities of the span alike (the package tests assert 1e-13 of
 the row against independent references). A box is a leaf for the targets `η_leaf` box diameters away (or
 `max_depth` halvings deep). An endpoint cluster [0, s_k] of a GCQ direction and an interval across fine cells take
-the moment builder; a part of one cell takes max(16, n) Gauss points, n the cell's interpolation points
+the moment builder; a part of one cell takes max(16, ⌈(n + 18)/2⌉) Gauss points, n the cell's interpolation points
 (Gauss–Jacobi for the weight s^p at the edge), with the cell's Lagrange basis (12 points left up to ~1e-11 of a
 cardinal row of a 12-node Gauss–Legendre cell at the admission distance). The alternatives of earlier versions (the GCQ rule scaled to [0, s_k], Duffy regions across cells, the peel split) are retired:
 `PlanarProductNearQuad(endpoint_rule = ..., self = ..., split = ..., duffy = ...)` throws an `ArgumentError`. Studies

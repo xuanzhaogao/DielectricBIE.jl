@@ -37,8 +37,9 @@
 # holds the bilinear quadrilateral). The δ and the gate are filters, not the guarantee: a pair shares only when a
 # conservative bound β of max_j |Δrow_j| / A_j (A_j = ∫ |K φ_j|) between the two exact rows, formed from their actual
 # differences and each side's rounding (_gated_bound: the kernel, the Dᵀ numerator n·(x - y) and the Jacobian), stays
-# within REUSE_TOL = 1e-12 less the traversal's allowance (_gated_budget: two pairs within δ may lie on either side of a
-# leaf's admission, so their rows differ by twice a leaf's quadrature error; none at η_leaf = 0 or a low depth cap).
+# within REUSE_TOL = 1e-12 less the allowance for the leaf rules (_gated_budget: two pairs within δ may lie on either
+# side of a leaf's admission, so their rows differ by a leaf's quadrature error there, from the panel's actual leaf
+# rules; no gated tier where that exceeds REUSE_TOL / 2, as at η_leaf = 0, or under a low depth cap).
 # Distance alone bounds neither the numerator nor the admission: targets 1e-12 and 1.001e-12 above a square's plane,
 # 0.03 beside it, have Dᵀ rows 1e-3 apart (the numerator is the height), and at η_leaf = 0 two targets 1e-16 apart
 # across the root box's admission have single-layer rows 7e-4 of A_j apart. Below the gate the rows' sensitivity has
@@ -159,18 +160,44 @@ _same_inputs(a::_RowInputs, b::_RowInputs) =
 const REUSE_TOL = 1e-12        # the gated tier's bound on max_j |Δrow_j| / A_j: a pair shares only below it
 const REUSE_MIN_DEPTH = 40     # the gated tier's least depth cap (a target 1e-2 diam away resolves ~20 halvings deep)
 
-# The gated tier's budget for its perturbation bound under the traversal's settings, or a negative number when the
-# settings rule the tier out: the bound covers the exact rows; the computed rows add each its quadrature error, and two
-# pairs within δ can lie on either side of a leaf's admission (a box admitted for one, split for the other: different
-# leaves), so the rows can differ by twice a leaf's error at the admission, ~ρ^-Q for the Bernstein parameter
-# ρ = f + √(f² - 1) of a target f = 1 + 2 η_leaf circumradii from the leaf (near_leaf.jl's estimate; Q = TENSOR_NEAR_Q
-# points, the fewest of a leaf direction: 2 × 1.6e-14 at η_leaf = 1; at η_leaf = 0, ρ = 1, no bound: a pair 1e-16
-# apart across the root box's admission differed by 7e-4 of A_j). A depth cap below REUSE_MIN_DEPTH may admit a box
-# near a gated target before its distance does.
-function _gated_budget(η_leaf::Real, max_depth::Int)
+const REUSE_QUAD_SAFETY = 4.0  # the leaf rules' allowance over its estimate ρ^-p (measured at most 3.2: see below)
+
+# The exponent p of a rule's leaves in one direction, a leaf erring by ~ρ^-p (ρ the Bernstein parameter of its target):
+# a part of one segment (and each half of the weighted segment at the edge) by m = _near_part_order(nz) Gauss points
+# against the segment's basis of degree nz - 1, 2m - nz + 1; a whole segment by its own nz nodes where the leaf order
+# takes them (nz ≥ m), nz + 1; a cluster or an interval across segment ends (a rule of several segments) by the kernel
+# interpolated at TENSOR_NEAR_Q points, the basis's moments exact, TENSOR_NEAR_Q. The least of the kinds the rule has.
+function _leaf_exponent(r::TensorRule1D)
+    nz = length(r.z0); m = _near_part_order(nz)
+    p = 2m - nz + 1
+    nz >= m && (p = min(p, nz + 1))
+    length(r.segs) > 1 && (p = min(p, TENSOR_NEAR_Q))
+    return p
+end
+
+"""
+    _gated_budget(ru, rv, η_leaf, max_depth) -> Float64
+
+The gated tier's budget for its perturbation bound (_gated_bound) on a panel of rules ru, rv under the traversal's
+settings, or a negative number when they rule the tier out. The bound covers the exact rows; each computed row adds its
+quadrature error, and two pairs within δ may lie on either side of a leaf's admission (a box admitted for one, split for
+the other), so their rows can differ by a leaf's error at the admission: ~ρ^-p in each direction, for p the direction's
+leaf exponent (_leaf_exponent) and ρ = f + √(f² - 1) the Bernstein parameter of a target f = 1 + 2 η_leaf circumradii
+from the leaf. The allowance is q = 2 (REUSE_QUAD_SAFETY (ρ^-p_u + ρ^-p_v) + 64 eps): the 2 for the two pairs, the
+safety factor over the estimate's constant (the root leaf of panels 1 × 1 and 1 × 1e-4, GL(4 … 20) and GCQ rules, at
+its admission over 48 directions: at most 3.2 ρ^-p, the clusters of a GCQ rule on the thin panel; 0.6 for GL rules),
+64 eps for the rows' rounding (their floor there, ~1.2e-14 of A_j). The budget is REUSE_TOL - q, none (-1) where q
+exceeds REUSE_TOL / 2 (η_leaf = 0, ρ = 1: two targets 1e-16 apart across the root's admission had rows 7e-4 of A_j
+apart; at η_leaf = 0.77, ρ = 4.9: a whole GL(16) segment by its own nodes 1.1e-12, a GCQ cluster on a thin panel
+1.3e-12), or where the depth cap is below REUSE_MIN_DEPTH (a box near a gated target admitted before its distance is).
+"""
+function _gated_budget(ru::TensorRule1D, rv::TensorRule1D, η_leaf::Real, max_depth::Int)
     max_depth >= REUSE_MIN_DEPTH || return -1.0
     f = 1 + 2 * Float64(η_leaf)
-    return REUSE_TOL - 2 * (f + sqrt(max(f^2 - 1, 0.0)))^(-TENSOR_NEAR_Q)
+    ρ = f + sqrt(max(f^2 - 1, 0.0))
+    ρ > 1 || return -1.0
+    q = 2 * (REUSE_QUAD_SAFETY * (ρ^(-_leaf_exponent(ru)) + ρ^(-_leaf_exponent(rv))) + 64 * eps())
+    return q <= REUSE_TOL / 2 ? REUSE_TOL - q : -1.0
 end
 
 """
@@ -415,9 +442,9 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
             throw(ArgumentError("_reuse_plan: panel $k has owned targets in a Dᵀ build (an own node lies in its " *
                                 "panel's plane, where the row is zero: no self row)"))
     end
-    budget = _gated_budget(η_leaf, max_depth)
     geom = Vector{Union{Nothing, _AffineGeom}}(nothing, np); perm = Vector{Vector{UInt8}}(undef, np)
     gps = Vector{Union{Nothing, _GatedPanel}}(nothing, np); cells = Vector{Vector{UInt8}}(undef, np)
+    budget = fill(-1.0, np)                                    # the gated tier's, per panel (_gated_budget)
     src = [fill((0, 0), length(T.ur)) for T in Ts]; tier = [zeros(UInt8, length(T.ur)) for T in Ts]
     _tforeach(np) do k
         g = gs[k]; T = Ts[k]
@@ -425,7 +452,11 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
             gc, sp = _canon_frame(g)
             geom[k] = gc
             perm[k] = _canon_perms(sp, T)
-            reuse && (budget > 0 && (gps[k] = _gated_panel(ps[k], g)); cells[k] = _group_cells(gc, T, perm[k]))
+            if reuse
+                budget[k] = _gated_budget(ps[k].ru, ps[k].rv, η_leaf, max_depth)
+                budget[k] > 0 && (gps[k] = _gated_panel(ps[k], g))
+                cells[k] = _group_cells(gc, T, perm[k])
+            end
         else
             perm[k] = UInt8[]
         end
@@ -462,7 +493,7 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
         for (k, tix) in groups[c]
             P = ps[k]
             r = _plan_panel!(tb, src[k], tier[k], k, P.ru, P.rv, gs[k]::_AffineGeom, geom[k]::_AffineGeom, gps[k],
-                             Ts[k], perm[k], tix, budget)
+                             Ts[k], perm[k], tix, budget[k])
             counts[c, 1] += r[1]; counts[c, 2] += r[2]; counts[c, 3] += r[3]
         end
     end

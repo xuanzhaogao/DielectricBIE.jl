@@ -19,11 +19,11 @@
 #
 # One rule (the traversal's): a box is a leaf for the targets (1 + 2 η_leaf) circumradii from it, or `max_depth`
 # halvings deep; clusters of fine segments and intervals across segment ends by the weighted moment builder (the
-# kernel interpolated at 18 points, the basis's moments exact), parts of one segment by max(16, nz) Gauss points with
-# the segment's Lagrange basis (nz its interpolation nodes); the single layer at a panel's own node by the Duffy rule
-# on a rectangle in the node's own fine cell plus the walk of the rest of the panel (exact for every density of the
-# span). The alternatives this file had (scaled-GCQ endpoint clusters, Duffy rectangles across cells, the peel split,
-# the global-interpolant self rows) are retired.
+# kernel interpolated at 18 points, the basis's moments exact), parts of one segment by max(16, ⌈(nz + 18)/2⌉) Gauss
+# points with the segment's Lagrange basis (nz its interpolation nodes); the single layer at a panel's own node by the
+# Duffy rule on a rectangle in the node's own fine cell plus the walk of the rest of the panel (exact for every density
+# of the span). The alternatives this file had (scaled-GCQ endpoint clusters, Duffy rectangles across cells, the peel
+# split, the global-interpolant self rows) are retired.
 #
 # On-surface targets that are not nodes (planar_slp_potential only; the corrections' targets are the nodes): the walk
 # resolves a target to ~eps |w| (near_walk.jl); on the surface w is the rounding of its foot, so the boxes around the
@@ -41,14 +41,14 @@ both (GCQ × GCQ vertex corners), by product integration on the one near travers
 `planar_near.jl`. A target within `η` panel diameters of one of a panel's nodes (for Dᵀ: off the panel's plane) gets
 the exact row; a box of the panel is a leaf once the target is `η_leaf` box diameters from it, or after `max_depth`
 halvings. `symmetry` reuses rows between congruent pairs (the guarded reuse of solver/product_near.jl: bitwise
-equal inputs in a canonical frame, or rotated pairs at least 1e-2 diameters apart); `verbose` logs the counts and
-timings.
+equal inputs in a canonical frame, or rotated pairs at least 1e-2 diameters apart whose rows a conservative bound keeps
+within 1e-12 of ∫|K φ_j|); `verbose` logs the counts and timings.
 
 One rule, exact for every density of the panel's span: clusters and intervals across fine segments by the moment
-builder, parts of one segment by max(16, nz) Gauss points (nz its interpolation nodes), the single layer at a panel's
-own node by the Duffy rule in the node's own fine cell and the walk elsewhere. The keywords `duffy`, `endpoint_rule`,
-`self` and `split` of the alternate quadratures are retired: passing one throws an `ArgumentError`, as do η ≤ 0,
-η_leaf < 0 and max_depth < 0.
+builder, parts of one segment by max(16, ⌈(nz + 18)/2⌉) Gauss points (nz its interpolation nodes), the single layer
+at a panel's own node by the Duffy rule in the node's own fine cell and the walk elsewhere. The keywords `duffy`,
+`endpoint_rule`, `self` and `split` of the alternate quadratures are retired: passing one throws an `ArgumentError`, as
+do η ≤ 0, η_leaf < 0 and max_depth < 0.
 """
 struct PlanarProductNearQuad <: NearQuadrature
     η::Float64
@@ -60,8 +60,9 @@ end
 
 const _PN_RETIRED = (:duffy, :endpoint_rule, :self, :split)
 const _PN_ONE_RULE = "the near rows have one rule: clusters and intervals across fine segments by the weighted moment " *
-    "builder (the kernel interpolated at 18 points, the basis's moments exact), parts of one segment by max(16, nz) " *
-    "Gauss points with the segment's Lagrange basis (nz its interpolation nodes), and the single layer at a panel's " *
+    "builder (the kernel interpolated at 18 points, the basis's moments exact), parts of one segment by " *
+    "max(16, ⌈(nz + 18)/2⌉) Gauss points with the segment's Lagrange basis (nz its interpolation nodes), and the " *
+    "single layer at a panel's " *
     "own node by the Duffy rule on a rectangle in the node's own fine cell plus the walk of the rest of the panel"
 
 function PlanarProductNearQuad(; η::Real = 1.5, η_leaf::Real = 1.0, max_depth::Integer = 80, symmetry::Bool = true,

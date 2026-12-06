@@ -291,8 +291,8 @@ end
         # every shared row against the row computed directly (in the panel's own frame), in max_j |Δrow_j| / A_j with
         # A_j of the reference; the gated pairs' distances (diam) from their panels, the recipient's and the
         # representative's, by the distance to the panel itself
-        err = [(Float64[], Float64[]) for _ in ps]; dist = [Float64[] for _ in ps]; bnd = [Float64[] for _ in ps]
-        q = DB.REUSE_TOL - DB._gated_budget(1.0, 120)            # the traversal's allowance in the budget
+        err = [(Float64[], Float64[]) for _ in ps]; dist = [Float64[] for _ in ps]
+        bnd = [Float64[] for _ in ps]; alw = [Float64[] for _ in ps]
         Threads.@threads :dynamic for k in eachindex(ps)
             P = ps[k]; g = gs[k]; T = Ts[k]; ws = DB._NearWS()
             for t in eachindex(T.ur)
@@ -306,25 +306,27 @@ end
                     k2, t2 = plan.src[k][t]
                     push!(dist[k], pnu_quad_dist(pnu_corners(g), x) / g.diam,
                           pnu_quad_dist(pnu_corners(gs[k2]), pnu_x(gs[k2], Ts[k2], t2)) / gs[k2].diam)
-                    # the pair's bound, and the measured error within it (with the traversal's allowance)
+                    # the pair's bound, and the measured error within it and the panel's leaf-rule allowance
                     β = DB._gated_bound(DB._gated_inputs(DB._gated_panel(P, g), g, T, t),
                                         DB._gated_inputs(DB._gated_panel(ps[k2], gs[k2]), gs[k2], Ts[k2], t2))
-                    push!(bnd[k], β)
+                    q = DB.REUSE_TOL - DB._gated_budget(P.ru, P.rv, 1.0, 120)
+                    push!(bnd[k], β); push!(alw[k], q)
                     last(err[k])[end] <= β + q || push!(bnd[k], NaN)
                 end
             end
         end
-        ee = reduce(vcat, first.(err)); eg = reduce(vcat, last.(err)); d = reduce(vcat, dist); β = reduce(vcat, bnd)
+        ee = reduce(vcat, first.(err)); eg = reduce(vcat, last.(err)); d = reduce(vcat, dist)
+        β = reduce(vcat, bnd); q = reduce(vcat, alw)
         @test length(eg) == plan.gated && length(ee) == plan.exact
-        @test length(β) == plan.gated && all(b -> b <= DB.REUSE_TOL - q, β)          # (a NaN: an error beyond its bound)
+        @test length(β) == plan.gated && all(β .+ q .<= DB.REUSE_TOL) && all(q .<= DB.REUSE_TOL / 2)   # (NaN: beyond)
         @test minimum(d) >= DB.REUSE_GATE                    # no shared pair below the gate on either side
         @test maximum(eg) <= 1e-12 && maximum(ee; init = 0.0) <= 1e-12
         @printf("  %s nlev %d: %d pairs, %d computed, %d exact, %d gated; gated pairs %.4f … %.2f diam from their panels\n",
                 name, nlev, plan.eligible, plan.computed, plan.exact, plan.gated, minimum(d), maximum(d))
         @printf("  %s: max_j |Δrow_j|/A_j gated median %.1e, 90%% %.1e, 99%% %.1e, max %.1e; exact max %.1e\n", name,
                 pnu_q(eg, 0.5), pnu_q(eg, 0.9), pnu_q(eg, 0.99), maximum(eg), maximum(ee; init = 0.0))
-        @printf("  %s: the gated pairs' bounds β: median %.1e, 99%% %.1e, max %.1e; largest error / (β + allowance) %.1e\n",
-                name, pnu_q(β, 0.5), pnu_q(β, 0.99), maximum(β), maximum(eg ./ (β .+ q)))
+        @printf("  %s: bounds β median %.1e, max %.1e; allowance %.1e; largest error / (β + allowance) %.1e\n",
+                name, pnu_q(β, 0.5), maximum(β), maximum(q), maximum(eg ./ (β .+ q)))
     end
 end
 
@@ -373,6 +375,44 @@ end
         shared ? (@test err <= 1e-12) : (@test pnu_row(Rs[1], 2) == pnu_row(alone, 1))
         d12 = maximum(abs.(pnu_row(Rs[1], 1) .- pnu_row(Rs[1], 2)) ./ A)
         @printf("  admission straddle, η_leaf = %.0f: shared %s; the two rows differ by %.1e A_j\n", η_leaf, shared, d12)
+    end
+end
+
+# two targets an ulp apart along the ray dir from the root box's centre, on either side of its admission at η_leaf (one
+# admitted, the other split)
+function pnu_straddle(P, g, ru, rv, dir, η_leaf)
+    root = DB._near_roots(ru, rv)[1]; sh = DB._box_shape(g, root)
+    c = DB._point(g, sh.uc, sh.vc); f = 1 + 2 * η_leaf
+    xs = [c .+ (f * sh.rad * (1 + k * eps())) .* dir for k in -24:24]
+    adm = [DB._admit(g, root, pnu_targets(P, xs), t; η_leaf) for t in eachindex(xs)]
+    k = findfirst(i -> adm[i] != adm[i + 1], 1:length(xs) - 1)
+    return k === nothing ? nothing : [xs[k], xs[k + 1]]
+end
+
+@testset "reuse_gated_leaf_allowance: the leaf rules' error at an admission bounds the shares (Codex phase 2 verify, 1)" begin
+    # Targets an ulp apart across the root's admission of a 1 × 1e-4 panel, in its plane beyond the edge u = 1, at
+    # η_leaf = 0.77 (f = 2.54, ρ = 4.88) and 1: one gets the whole panel as one leaf, the other its children, so their rows
+    # differ by the root leaf's quadrature error. GL(16) × GL(4) (Codex's case: the whole GL(16) segment by its 16 own
+    # nodes against the degree-15 basis, ~ρ^-17, erred by 1.1e-12 of A_j; 17 points now, ρ^-19) and a GCQ rule × GL(4)
+    # (the cluster's 18 points, ~3 ρ^-18 on so thin a panel: 1.3e-12). A shared row is within REUSE_TOL of the target's own
+    # row, relative to A_j; the tier declines where the leaf rules' allowance exceeds half of REUSE_TOL.
+    gq = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-8))
+    for (name, ru, rv) in (("GL(16) × GL(4)", DB.gl_tensor_rule(16), DB.gl_tensor_rule(4)), ("GCQ × GL(4)", gq, DB.gl_tensor_rule(4)))
+        P = pnu_rect(1.0, 1e-4, ru, rv); g = DB._near_geom(P)
+        for η_leaf in (0.77, 1.0)
+            pair = pnu_straddle(P, g, ru, rv, (1.0, 0.0, 0.0), η_leaf)
+            @test pair !== nothing
+            Rs, plan = DB._near_pair_rows([P], [g], [pnu_targets(P, pair)], :sl; η_leaf)
+            alone = DB._near_pair_rows([P], [g], [pnu_targets(P, pair[2:2])], :sl; η_leaf)[1][1]
+            A = _near_row_abs_ref(pnu_sl, P, pair[2]; M = 48)
+            shared = plan.src[1][2] == (1, 1)
+            err = maximum(abs.(pnu_row(Rs[1], 2) .- pnu_row(alone, 1)) ./ A)
+            d12 = maximum(abs.(pnu_row(Rs[1], 1) .- pnu_row(alone, 1)) ./ A)          # what sharing would cost
+            @test err <= DB.REUSE_TOL
+            shared || @test pnu_row(Rs[1], 2) == pnu_row(alone, 1)
+            @printf("  %s, η_leaf %.2f: x = %.17g; shared %s; the rows differ by %.2e A_j (shared row's error %.2e)\n",
+                    name, η_leaf, pair[2][1], shared, d12, err)
+        end
     end
 end
 

@@ -389,9 +389,33 @@ end
     end
 end
 
+@testset "near_rows_nz16_admission: a whole GL(16) segment at its admission boundary (ruling R-z)" begin
+    # A 1 × 1e-4 panel, GL(16) × GL(4), a target in its plane beyond the edge u = 1 at the root box's admission boundary
+    # (1 + 2 η_leaf circumradii from its centre, just past it: the whole panel one leaf). Its 16 own nodes against the
+    # degree-15 basis left ~ρ^-17 (1.1e-12 of A_j at η_leaf = 0.77, Codex's case); the leaf order max(16, ⌈(nz + 18)/2⌉)
+    # gives nz = 16 17 points, ~ρ^-19. The row (the one leaf) against _near_row_ref with 24-point leaves: within 1e-13 of
+    # A_j at η_leaf = 0.77 and 1
+    ru = DB.gl_tensor_rule(16); rv = DB.gl_tensor_rule(4)
+    @test DB._near_part_order(16) == 17 && length(DB._tensor_near_tables(ru).pgl[1]) == 17
+    P = pnr_panel(ru, rv, 1.0, 1e-4); g = DB._near_geom(P)
+    root = DB._near_roots(ru, rv)[1]; sh = DB._box_shape(g, root)
+    tu, tv = DB._tensor_near_tables(ru), DB._tensor_near_tables(rv)
+    for η_leaf in (0.77, 1.0)
+        w = (1 + 2 * η_leaf) * (1 + 1e-12) * sh.rad .* (1.0, 0.0, 0.0)
+        T = DB._NearTargets([sh.uc], [sh.vc], reshape(collect(w), 3, 1), nothing)
+        @test DB._admit(g, root, T, 1; η_leaf)
+        R = zeros(size(ru.P, 2), 1, size(rv.P, 2))
+        DB._near_leaf!(R, g, Val(:sl), root, [1], T, DB._NearWS(), ru, rv, tu, tv, 0)
+        xl = Tuple(collect(P.o) .+ collect(DB._point(g, sh.uc, sh.vc)) .+ collect(w))
+        ref = _near_row_ref(pnr_sl, P, xl; η = 8.0, M = 24); A = _near_row_abs_ref(pnr_sl, P, xl; η = 8.0, M = 24)
+        @test maximum(abs.(pnr_row(R, 1) .- ref) ./ A) <= 1e-13
+    end
+end
+
 @testset "near_rows_nz20: 20 nodes per segment, the upper half of a segment as a leaf at the admission boundary" begin
-    # A part of one segment, and a whole segment of fewer nodes, take max(16, nz) points of the leaf (ruling R-v): with
-    # nz = 20 (ninterp = 20) 16 points against the degree-19 basis left 1e-12 of ∫|K φ_j| in one leaf of a basis of fine
+    # A part of one segment, and a whole segment of fewer nodes, take max(16, ⌈(nz + 18)/2⌉) points of the leaf (ruling
+    # R-z; 19 at nz = 20, whose whole segments keep their 20 own nodes): with nz = 20 (ninterp = 20) 16 points against
+    # the degree-19 basis left 1e-12 of ∫|K φ_j| in one leaf of a basis of fine
     # cardinal functions (P = I), 2e-13 of A_j in its row. Thin panels 1 × 0.05 with a graded u-rule (P = I, and a GCQ
     # rule built with ninterp = 20, whose basis is smooth across its fine nodes), GL(12) in v; a target 3 circumradii
     # (1 + 1e-12) from the centre of the last segment's upper half, beyond it, raised or not, which the walk admits as
@@ -403,7 +427,7 @@ end
     nt = normalize([0.3, -0.5, 0.8])
     for ru in (pnr_rule(pnr_dyadic(12); nz = 20, pw = -0.268308),
                DB.gcq_tensor_rule(DB.edge_gcq_rule([-0.268308]; tol = 1e-12, ninterp = 20)))
-        @test length(ru.z0) == 20 && length(DB._tensor_near_tables(ru).pgl[1]) == 20
+        @test length(ru.z0) == 20 && length(DB._tensor_near_tables(ru).pgl[1]) == 19 == DB._near_part_order(20)
         P = pnr_panel(ru, gl, 1.0, 0.05); g = DB._near_geom(P)
         tu, tv = DB._tensor_near_tables(ru), DB._tensor_near_tables(gl)
         ns = length(ru.segs); sa, sb = ru.segs[ns]

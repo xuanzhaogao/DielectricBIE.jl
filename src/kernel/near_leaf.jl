@@ -12,12 +12,13 @@
 #   interpolation error, ~ρ^-Q for the Bernstein parameter ρ of the target (ρ ≥ 3 + √8 ≈ 5.83 at the admission
 #   d ≥ 3 × circumradius of an affine leaf: ≈ 1.6e-14 for Q = 18, against ≈ 6e-10 for 12 points; an estimate, the
 #   accuracy is the reference tests'). Clusters use the cached tables `clu`/`cx`, which are this builder's maps;
-# - a part of one segment: the leaf's max(16, nz) Gauss points (NEAR_PART_M = 16 the floor) with the segment's Lagrange
-#   basis (a polynomial of the segment's degree: no high modes; owner decision 2026-12-06 on limitation L2: 12 points
-#   erred by up to 1.5e-11 of Σ|row| at the admission boundary; ruling R-v: nz points above 16), or the segment's own
-#   nodes for a whole segment of at least 16 nodes (of fewer, the 16 points too: 12 own nodes erred as 12 points do);
+# - a part of one segment: the leaf's _near_part_order(nz) = max(16, ⌈(nz + 18)/2⌉) Gauss points with the segment's
+#   Lagrange basis (a polynomial of the segment's degree: no high modes; owner decision 2026-12-06 on limitation L2: 12
+#   points erred by up to 1.5e-11 of Σ|row| at the admission boundary; ruling R-z: the exponent 2m - nz + 1 at least
+#   19 above), or the segment's own nodes for a whole segment of as many nodes as that order or more (of fewer, the
+#   order's points too: 12 own nodes erred as 12 points do, 16 own nodes by ρ^-17);
 #   the whole weighted segment at the edge never by its own (interpolatory) node weights, but split into a Gauss-Jacobi
-#   and a Gauss-Legendre half of max(16, nz) points each, as the curved rows split it (gcq_curved_near.jl), its map
+#   and a Gauss-Legendre half of the leaf order's points each, as the curved rows split it (gcq_curved_near.jl), its map
 #   cached (`wx`, `wseg`); a weighted part [a, b] with 0 < a and b > 2a (no graded grid has one) by the moment builder,
 #   as a weighted piece always is.
 # Points are offsets from the leaf's lower bound, and a basis coordinate is formed from the leaf's lower bound in the
@@ -170,7 +171,7 @@ function _near_dir_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, k
 end
 
 # A part [o + a, o + b] of segment k: the whole segment by its own nodes (nz ≥ NEAR_PART_M; the whole weighted segment
-# at the edge by its cached halves), else the leaf order's max(NEAR_PART_M, nz) Gauss points of the leaf (the tables'
+# at the edge by its cached halves), else the leaf order's _near_part_order(nz) Gauss points of the leaf (the tables'
 # pgl, pgj): Gauss-Jacobi for s^pw on a part from s = 0, Gauss-Legendre with s^pw in the weights otherwise; the
 # segment's Lagrange basis at the points, from the leaf's lower bound in the segment's coordinate, ((o - s_a) + a) +
 # offset (_foot_diff: exact near the leaf, Sterbenz). The
