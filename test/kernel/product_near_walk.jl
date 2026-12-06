@@ -146,8 +146,7 @@ end
             return (u, v, (0.0, 0.0, 0.0), (max(0.0, u - 0.02), min(1.0, u + 0.03), max(0.0, v - 0.01), min(1.0, v + 0.04)))
         end
         T = pnw_targets(specs)
-        key(b) = (b.ku, b.ua, b.ub, b.kv, b.va, b.vb, b.ou.t1, b.ou.t2, b.ou.t3, b.ou.t4, b.ov.t1, b.ov.t2, b.ov.t3,
-                  b.ov.t4, b.depth, b.ref)
+        key(b) = (b.ku, b.ua, b.ub, b.kv, b.va, b.vb, pnw_terms(b.ou)..., pnw_terms(b.ov)..., b.depth, b.ref)   # all terms
         leaves(L, t) = sort(key.(L[t]))
         Lb = pnw_walk(g, ru, rv, T, 1:64)
         Lp = pnw_walk(g, ru, rv, T, randperm(rng, 64))
@@ -322,29 +321,36 @@ end
     @test pnw_terms(o5)[1:5] == [0.625, 3 * 2.0^-60, 5 * 2.0^-115, 7 * 2.0^-170, a]
 end
 
-@testset "walk_depth_guard: [0, b] is never narrow; the depth cap within the origin's terms (Task 1.3 review minors)" begin
+@testset "walk_depth_guard: [0, b] is never narrow; a rebase past the origin's eight terms is an error (Task 1.3 minors)" begin
     # a direction [0, b] keeps its relative precision: no hand-off (whose rebase at a = 0 would change nothing, forever)
     @test !DB._narrow(DB._ORIGIN0, 0.0, nextfloat(0.0)) && !DB._narrow(DB._ORIGIN0, 0.0, 1e-322)
     @test DB._narrow(DB._ORIGIN0, 0.5, nextfloat(0.5)) && DB._narrow(DB._ORIGIN0, 2.0^-1000, nextfloat(2.0^-1000))
-    # a rebase per 51 halvings at most, one hand-off: from an absolute root at depth 0, max_depth ≤ 407 fits 8 terms
     g = pnw_rect_geom(1.0, 1.0); gl = DB.gl_tensor_rule(8)
-    T = pnw_targets([(0.5, 0.5, (0.0, 0.0, 1.0), PNW_NOE)])
-    @test_throws ArgumentError pnw_walk(g, gl, gl, T, [1]; max_depth = 1100)
-    @test_throws ArgumentError pnw_walk(g, gl, gl, T, [1]; max_depth = 408)
-    @test length(pnw_walk(g, gl, gl, T, [1]; max_depth = 407)[1]) == length(pnw_walk(g, gl, gl, T, [1])[1])
-    # a relative root counts its terms: four, then at most one at once (a > 0: it may be stuck already) and one per 51
-    # halvings
-    o4 = DB._Origin((0.625, 2.0^-60, 2.0^-110, 2.0^-160))
-    root(a, depth) = DB._NearBox(1, 0.0, 0.5, 1, a, a + 2.0^-212, DB._ORIGIN0, o4, depth, 1)
-    @test length(pnw_walk(g, gl, gl, T, Int[]; roots = [root(0.0, 0)], max_depth = 254)[1]) == 1
-    @test_throws ArgumentError pnw_walk(g, gl, gl, T, Int[]; roots = [root(0.0, 0)], max_depth = 255)
-    @test length(pnw_walk(g, gl, gl, T, Int[]; roots = [root(2.0^-213, 0)], max_depth = 203)[1]) == 1
-    @test_throws ArgumentError pnw_walk(g, gl, gl, T, Int[]; roots = [root(2.0^-213, 0)], max_depth = 204)
-    @test length(pnw_walk(g, gl, gl, T, Int[]; roots = [root(2.0^-213, 50)], max_depth = 253)[1]) == 1
-    @test_throws ArgumentError pnw_walk(g, gl, gl, T, Int[]; roots = [root(2.0^-213, 50)], max_depth = 254)
-    # the deepest walks the guard admits stay within the terms: targets at sub-ulp offsets beside v = 0.625 + 2^-48
+    # any depth cap runs while its walks need no ninth term (the compatibility wrappers keep their callers' caps): a root
+    # admitted at once; and a target 1e-150 above the corner, whose boxes [0, b] are never rebased, ~500 halvings deep
+    far = pnw_targets([(0.5, 0.5, (0.0, 0.0, 10.0), PNW_NOE)])
+    for md in (408, 2000, 10^6)
+        @test length(pnw_walk(g, gl, gl, far, [1]; max_depth = md)[1]) == 1
+    end
+    L = pnw_walk(g, gl, gl, pnw_targets([(0.0, 0.0, (0.0, 0.0, 1e-150), PNW_NOE)]), [1]; max_depth = 2000)[1]
+    @test pnw_tiles(L, PNW_NOE) && maximum(b -> b.depth, L) > 450 && all(b -> b.ref == 0, L)
+    # a walk that needs a ninth term (a target 1e-150 above the panel beside v = 0.625 + 2^-48: a rebase of v per ~52
+    # halvings from depth ~47, the ninth at ~460) throws at that rebase, naming the target, the direction and the depth
     vr = 0.625 + 2.0^-48
-    for (τ, w3) in ((0.0, 1e-90), (0.0, 1e-120), (1e-110, 1e-120), (-1e-100, 1e-115))
+    deep = pnw_targets([(0.0, vr, (0.0, 0.0, 1e-150), PNW_NOE)])
+    err = try
+        pnw_walk(g, gl, gl, deep, [1]; max_depth = 600)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ErrorException
+    msg = err === nothing ? "" : err.msg
+    @test occursin("near walk: target 1 needs a rebase of v past its origin's 8 terms at depth", msg) &&
+          occursin("max_depth ≤ 407", msg)
+    # a rebase per 51 halvings at least, one hand-off: max_depth ≤ 407 never needs a ninth term from an absolute root at
+    # depth 0, and stops this target in time; the deepest such walks tile exactly within eight terms
+    for (τ, w3) in ((0.0, 1e-150), (0.0, 1e-120), (1e-110, 1e-120), (-1e-100, 1e-115))
         L = pnw_walk(g, gl, gl, pnw_targets([(0.0, vr, (0.0, τ, w3), PNW_NOE)]), [1]; max_depth = 407)[1]
         @test pnw_tiles(L, PNW_NOE) && maximum(b -> pnw_nterms(b.ov), L) <= 8
     end

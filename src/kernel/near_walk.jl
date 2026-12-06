@@ -35,7 +35,8 @@ _NearDirWS() = _NearDirWS(Float64[], Float64[], zeros(0, 0), zeros(0, 0), zeros(
 # relative root, or a target's offset w along the panel, can make it longer). A relative direction is rebased again
 # only after 51 halvings at least (from [0, W] down to one ulp of a bound below W, < 2^-52 W), so below a box a
 # direction gains one term at once (a hand-off) and one per 51 halvings: eight terms hold the walk of an absolute root
-# to depth 407, and _near_walk! rejects a depth cap its roots cannot hold. A parameter difference from target t's foot is
+# to depth 407 whatever its targets, and a rebase that would need a ninth term is an error naming the target (any
+# depth cap runs while its walks need none). A parameter difference from target t's foot is
 # ((t1 - ur) + t2 + …) + a (_foot_diff): the first difference is exact by Sterbenz near the target (t1 was a bound of a
 # box beside it), each later sum cancels to the next box's scale or rounds at the difference's own (the terms decrease,
 # each below the width of the box it rebased); a leaf point's offset from the box's lower bound is added last.
@@ -89,8 +90,8 @@ end
     return s
 end
 
-# o + a as an origin (a ≠ 0): a appended as the next term, exactly. An error past the last term, which _near_walk!'s
-# check of the depth cap excludes
+# o + a as an origin (a ≠ 0): a appended as the next term, exactly; an error past the last term (_rebase_box names
+# the target first)
 function _origin_push(o::_Origin, a::Float64)
     k = _origin_nterms(o) + 1
     k <= _ORIGIN_N || throw(ErrorException("near walk: a rebase past the origin's $_ORIGIN_N terms"))
@@ -101,12 +102,16 @@ end
 # already a rebased direction)
 @inline _rebase_dir(o::_Origin, a::Float64, b::Float64) = a == 0 ? (o, a, b) : (_origin_push(o, a), 0.0, b - a)
 
-# A relative direction is rebased again only after this many halvings at least (see the header). The terms a walk from
-# a box at `depth` down to max_depth may hold in a direction (origin o, lower bound a): those it has, one at once (an
-# absolute direction's hand-off; a relative one with a > 0 may be stuck already) and one per _REBASE_HALVINGS halvings
+# A relative direction is rebased again only after this many halvings at least (see the header): a walk from an
+# absolute root at depth 0 needs no ninth term above depth _ORIGIN_N _REBASE_HALVINGS - 1 = 407
 const _REBASE_HALVINGS = 51
-_origin_need(o::_Origin, a::Float64, depth::Int, max_depth::Int) =
-    _origin_nterms(o) + (o.t1 == 0 || a > 0) + max(0, fld(max_depth - depth, _REBASE_HALVINGS))
+
+# the error of a rebase of target t's box b in direction `dir` that would need a ninth origin term
+@noinline _origin_full(b, t::Int, dir::Char) =
+    throw(ErrorException("near walk: target $t needs a rebase of $dir past its origin's $_ORIGIN_N terms at depth " *
+                         "$(b.depth) (a target resolved only that deep: one rebase per $_REBASE_HALVINGS halvings " *
+                         "or more; max_depth ≤ $(_ORIGIN_N * _REBASE_HALVINGS - 1) never gets here from an absolute " *
+                         "root at depth 0)"))
 
 """
     _NearBox(ku, ua, ub, kv, va, vb, ou, ov, depth, ref)
@@ -228,8 +233,10 @@ _near_peel(r::TensorRule1D, k::Int) =
 # direction [0, b] never is (its bounds keep their relative precision; its rebase would change nothing)
 @inline _narrow(o::_Origin, a::Float64, b::Float64) = o.t1 == 0 && a > 0 && b - a < 64 * eps(max(abs(a), abs(b)))
 
-# the box with the directions du, dv rebased, for target t alone
+# the box with the directions du, dv rebased, for target t alone (an error if a rebase needs a ninth term)
 function _rebase_box(b::_NearBox, t::Int, du::Bool, dv::Bool)
+    du && b.ua != 0 && _origin_nterms(b.ou) == _ORIGIN_N && _origin_full(b, t, 'u')
+    dv && b.va != 0 && _origin_nterms(b.ov) == _ORIGIN_N && _origin_full(b, t, 'v')
     ou, ua, ub = du ? _rebase_dir(b.ou, b.ua, b.ub) : (b.ou, b.ua, b.ub)
     ov, va, vb = dv ? _rebase_dir(b.ov, b.va, b.vb) : (b.ov, b.va, b.vb)
     return _NearBox(b.ku, ua, ub, b.kv, va, vb, ou, ov, b.depth, t)
@@ -303,25 +310,19 @@ targets it is admitted for (`far`, a pooled list: read it, do not keep it). A bo
 lists (one per task).
 
 Preconditions. A root's origins are its box's place exactly: o = 0 for an absolute root (ref = 0); for a relative root
-(ref = t) the sum of its terms, nonzero terms first. Each must have room for the rebases below it: per direction its
-terms, one at once (the hand-off of an absolute direction; a relative one with a > 0 may be stuck already) and one per
-51 halvings down to `max_depth` make at most eight (an `ArgumentError` otherwise: `max_depth` ≤ 407 from an absolute
-root at depth 0, ≤ 254 from a relative root [0, b] of four terms). Beyond that the walk keeps the origins exact
-(appended, never rounded) and assumes nothing of the feet. A separation x - y = w - step cancels to rounding of |w| at
-most, so a target is resolved to ~eps |w|: to relative precision when its foot lies beside it, w its distance from the
-panel and a part along the panel no larger than the foot's rounding (_near_target, _near_point: down to ~eps² of the
-frame). A target nearer the panel than eps times w's part along it (a far foot such as the old (0, 0): eps of the frame)
-is not resolved, and the walk splits around it down to `max_depth`.
+(ref = t) the sum of its terms, nonzero terms first. The walk keeps the origins exact (appended, never rounded) and
+assumes nothing of the feet. Any `max_depth` is accepted: a rebase that would need a ninth term throws an
+`ErrorException` naming the target, the direction and the depth. A direction gains one term at once (the hand-off of an
+absolute direction; a relative one with a > 0 may be stuck already) and one per 51 halvings at most, so that never
+happens with `max_depth` ≤ 407 from an absolute root at depth 0 (≤ 254 from a relative root [0, b] of four terms), nor
+deeper for a target admitted before its ninth rebase. A separation x - y = w - step cancels to rounding of |w| at most,
+so a target is resolved to ~eps |w|: to relative precision when its foot lies beside it, w its distance from the panel
+and a part along the panel no larger than the foot's rounding (_near_target, _near_point: down to ~eps² of the frame).
+A target nearer the panel than eps times w's part along it (a far foot such as the old (0, 0): eps of the frame) is not
+resolved, and the walk splits around it down to `max_depth`.
 """
 function _near_walk!(leaf!::F, g, ru::TensorRule1D, rv::TensorRule1D, T::_NearTargets, ws::_NearWS,
                      tix::Vector{Int}, roots::Vector{_NearBox}; η_leaf::Real = 1.0, max_depth::Int = 120) where F
-    for b in roots
-        max(_origin_need(b.ou, b.ua, b.depth, max_depth), _origin_need(b.ov, b.va, b.depth, max_depth)) <= _ORIGIN_N ||
-            throw(ArgumentError("near walk: max_depth = $max_depth may rebase a direction of the root at depth " *
-                                "$(b.depth) more often than its origin's $_ORIGIN_N terms hold (a rebase per " *
-                                "$_REBASE_HALVINGS halvings; from an absolute root at depth 0, max_depth ≤ " *
-                                "$(_ORIGIN_N * _REBASE_HALVINGS - 1))"))
-    end
     fac = 1 + 2 * Float64(η_leaf)
     for b in roots
         if b.ref == 0
@@ -416,7 +417,7 @@ end
 
 # The children of the box in the chosen directions that can split in its representation. When none can, those
 # directions are rebased (again, in a relative box) and each target continues alone; a box that cannot change at all
-# (each chosen direction [0, the smallest subnormal], ~1074 halvings deep: beyond _near_walk!'s cap) is admitted.
+# (each chosen direction [0, the smallest subnormal], ~1074 halvings deep) is admitted.
 function _near_split!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, grp::Vector{Int}, su::Bool, sv::Bool,
                       fac::Float64, max_depth::Int) where F
     cu = su && _can_split(b.ku, b.ua, b.ub); cv = sv && _can_split(b.kv, b.va, b.vb)
