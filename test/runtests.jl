@@ -66,6 +66,7 @@ using Test
     include("kernel/near_tables.jl")                  # the near tables: Gauss-Jacobi rules, publication, cluster moments
     include("kernel/product_near_rows.jl")            # the moment builder and the leaf contraction: rows vs references
     include("kernel/product_near_self.jl")            # self rows: the owned-cell Duffy rectangle and its complement's walk
+    include("solver/product_near_reuse.jl")           # guarded reuse: the exact and the distance-gated tier
 
     # shape functions
     if run_full

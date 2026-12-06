@@ -14,7 +14,9 @@
 #   node weights), the Gauss-Jacobi rules refined in BigFloat (FastGaussQuadrature's are off by ~1e-13 for
 #   pw = -0.9). _near_row_ref_fine returns the rows at the fine nodes (the smooth factor's Lagrange bases, s^pw in
 #   the weights), _near_row_ref their projection by the rules' P; _near_row_abs_ref the same quadrature of |K φ_j|
-#   (A_j = ∫ |K φ_j|, the scale of the floors in the Global Constraints' metrics). The leaves' distances and the
+#   (A_j = ∫ |K φ_j|, the scale of the floors in the Global Constraints' metrics), and a method of it for a flat
+#   bilinear panel given by its affine coefficients (its own quadtree on every pair of fine segments, the same leaf
+#   rules: the scale of the reuse tests' rows on polyhedron panels). The leaves' distances and the
 #   segments' Lagrange bases are the reference's own (_near_ref_dist; _near_ref_bw and _near_ref_lagrange!, the
 #   barycentric weights from the nodes alone), never the package's (_tensor_leaf_dist, the rules' bw, _barycentric!):
 #   it outlives the old engine, and an error in the package's barycentric path shows in a comparison against it
@@ -194,6 +196,51 @@ _near_row_ref(kern::F, p::TensorPanel, xl; kw...) where F =
 "A_j = ∫_p |K φ_j| (the order of _near_row_ref), on _near_row_ref's quadrature."
 _near_row_abs_ref(kern::F, p::TensorPanel, xl; kw...) where F =
     vec(permutedims(_near_row_ref_fine(kern, p, xl; absolute = true, kw...)))
+
+"""
+    _near_row_abs_ref(kern, (o, a, b, c), ru, rv, x; η = 4, M = 12, maxdepth = 60)
+
+A_j = ∫ |K φ_j| (the order of _near_row_ref) on the flat bilinear panel y(u, v) = o + u a + v b + u v c (a polyhedron
+panel's affine coefficients, tuples) with rules ru, rv, at x (the same frame), K = kern(x - y) |y_u × y_v|: every pair of
+fine segments on its own, its quadtree split until a leaf's centre is (1 + η) circumradii from x (in the direction
+physically longer than half the other, both otherwise), leaves by _near_leaf_rule_ref (M points, Gauss-Jacobi on the
+weighted edge segment's leaves from 0, the reference's Lagrange bases). The scale of rows on bilinear panels (the reuse
+tests'), where the rectangle's reference does not apply; it shares nothing with the package's walk, maps or kernels.
+"""
+function _near_row_abs_ref(kern::F, (o, a, b, c), ru, rv, x; η = 4.0, M = 12, maxdepth = 60) where F
+    nzu, nzv = length(ru.z0), length(rv.z0)
+    bwu, bwv = _near_ref_bw(ru.z0), _near_ref_bw(rv.z0)
+    A = zeros(size(ru.P, 2), size(rv.P, 2))
+    y(u, v) = o .+ u .* a .+ v .* b .+ (u * v) .* c
+    jac(u, v) = norm(cross(collect(a .+ v .* c), collect(b .+ u .* c)))
+    absbasis(r, i, B) = abs.(B === nothing ? r.P[i, :]' : r.P[i, :]' * B)
+    stack = NTuple{5, Float64}[]
+    for (ku, (sau, sbu)) in enumerate(ru.segs), (kv, (sav, sbv)) in enumerate(rv.segs)
+        iu = (ku - 1) * nzu .+ (1:nzu); iv = (kv - 1) * nzv .+ (1:nzv)
+        empty!(stack); push!(stack, (0.0, sbu - sau, 0.0, sbv - sav, 0.0))
+        while !isempty(stack)
+            ua, ub, va, vb, depth = pop!(stack)
+            uc = sau + (ua + ub) / 2; vc = sav + (va + vb) / 2; yc = y(uc, vc)
+            rad = maximum(norm(y(sau + s, sav + t) .- yc) for s in (ua, ub), t in (va, vb))
+            if norm(x .- yc) <= (1 + η) * rad && depth < maxdepth
+                lu = norm(a .+ vc .* c) * (ub - ua); lv = norm(b .+ uc .* c) * (vb - va)
+                um = (ua + ub) / 2; vm = (va + vb) / 2
+                us = lu > lv / 2 ? ((ua, um), (um, ub)) : ((ua, ub),)
+                vs = lv > lu / 2 ? ((va, vm), (vm, vb)) : ((va, vb),)
+                for (a1, b1) in us, (a2, b2) in vs
+                    push!(stack, (a1, b1, a2, b2, depth + 1))
+                end
+                continue
+            end
+            pu, wu, Bu = _near_leaf_rule_ref(ru, bwu, 1.0, ku, ua, ub, M)
+            pv, wv, Bv = _near_leaf_rule_ref(rv, bwv, 1.0, kv, va, vb, M)
+            K = [(u = (sau + ua) + pu[i]; v = (sav + va) + pv[j]; abs(kern(x .- y(u, v))) * jac(u, v) * wu[i] * wv[j])
+                 for i in eachindex(pu), j in eachindex(pv)]
+            A .+= absbasis(ru, iu, Bu) * K * absbasis(rv, iv, Bv)'
+        end
+    end
+    return vec(permutedims(A))
+end
 
 # ---- closed forms of the rectangle [0, A] × [0, B] (plane ζ = 0) at (ξ, η, ζ), in BigFloat ----
 # [[f]]: f(X, Y) at the corners X = ξ' - ξ, Y = η' - η of the rectangle, with the signs of a double integral

@@ -1,0 +1,484 @@
+# The near builder's pairs: which (panel, target) rows a build computes, and in which frame. Not to be confused with
+# src/kernel/product_near.jl, the product-integration tables and leaf maps of the one traversal, below the walk and one
+# row at a time; this file works a level up, on the (panel, target) pairs of a whole build, over _near_rows! and
+# _self_rows!. It grows into the one near builder (predicate, node-rule policy, snapping and panel blocks come with the
+# later cutovers); so far it holds guarded reuse.
+#
+# ---- Guarded reuse ----
+# Congruent pairs have the same row in the panel's node basis: ∫ K(x - y(u, v)) φ_j(u, v) |y_u × y_v| du dv, with
+# K = 1 / (4π r) or n·(x - y) / (4π r³), is unchanged when the panel, the target and its normal move by one isometry (a
+# rotation or a reflection, and a translation) and the panel keeps its parametrization. A pair takes the row of an
+# earlier pair (its representative) only when one of two tiers says so; a key (_row_key: a hash of the class and the
+# rounded inputs) only locates the candidates, and the tier's own test decides.
+#
+# The exact tier: the panel and the target in a canonical frame reached exactly, a signed permutation of the axes (the
+# one that makes the panel's (a, b, c) least lexicographically, and among those that tie, the one that makes the
+# target's (w, n) least) and a translation (to y(0, 0), o = 0: the targets are offsets from the panel already). Two
+# pairs share iff these inputs (_RowInputs: the rules, by identity, the canonical (o, a, b, c), the foot (ur, vr), the
+# offset w, the normal and the owned cell) are equal field by field (`==`; zeros are +0.0 there, so equal is bitwise
+# equal). Every row of an affine panel is evaluated from its canonical inputs, with reuse or without (rows from the
+# panels' own frames would agree only to rounding: permuting a separation's components changes the order of the sums
+# |x - y|² and n·(x - y)), and a panel's own nodes are evaluated together, in their order, in batches of their own
+# (_near_pair_rows). So a shared own-node row is by construction, bit for bit, the row its recipient computes without
+# reuse; another shared row was computed in another batch of targets than the recipient's own would be, the same up to
+# the leaf contraction's GEMMs over a batch (bitwise in the tests). Any distance, own-node (self) rows included: box
+# meshes, the cube polyhedron, any mesh whose symmetries are signed permutations and whose construction commutes with
+# them bit for bit.
+#
+# The gated tier (rotations: the octahedron, the stellated dodecahedron, any flat panel with an orthonormal frame): the
+# inputs in the panel's own frame (_pn_frame of a polyhedron panel; eu, ev and the normal of a TensorPanel), whose
+# rounding is ≤ δ = REUSE_DELTA × diam = 1.5e-15 diam on coordinates up to 2.5 diam (2 eps per product; the near region
+# reaches 1.5 diam past the panel). Two pairs share iff the rules are the same objects, the diameters agree to 4 eps
+# (a single-layer row scales with the size), the shapes (a, b, c), the targets and the normals agree within δ (normals
+# within δ / diam), neither is an own-node row, and both targets are at least REUSE_GATE × diam = 1e-2 diam from their
+# panels (≥ with a margin δ, the distance a lower bound: to the box of the panel's corners in its frame, which holds the
+# bilinear quadrilateral). The two exact configurations then differ by ≤ 3δ, and a row changes by ~3δ/d relative to the
+# kernel's magnitude A_j = ∫ |K φ_j|, not to a row that cancels (the Dᵀ row of a constant density above a square's
+# centre is proportional to the normal's component in the square's plane): |Δrow_j| ≲ 3δ/d A_j ≤ 4.5e-13 A_j at the
+# gate. Below the gate there is no such bound: a target 1.4e-8 diam from a square moved 4e-14 along it changes its Dᵀ
+# row by 2e-6 relative, and rectangles of sides (1, nextfloat(1)) and (nextfloat(1), 1), 2.2e-16 apart in shape, differ
+# by 1e-4 at a target 2e-12 from an edge.
+#
+# Curved panels never share. reuse = false computes no key, and every pair its own row (in the canonical frame still).
+
+const REUSE_DELTA = 1.5e-15     # δ / diam: the rounding of the gated tier's inputs in a panel's frame
+const REUSE_GATE = 1e-2         # the gated tier's least distance of a target from its panel, / diam
+const NEAR_BATCH = 64           # targets per walk of a panel's ordinary rows (its kernel buffers, the walk's lists)
+
+# ---- The exact tier's canonical frame ----
+
+# the 48 signed permutations of the axes: (S x)_i = s_i x_{p_i}
+const _SIGNED_PERMS = [(p, (s1, s2, s3)) for p in ((1, 2, 3), (1, 3, 2), (2, 1, 3), (2, 3, 1), (3, 1, 2), (3, 2, 1))
+                       for s1 in (1.0, -1.0) for s2 in (1.0, -1.0) for s3 in (1.0, -1.0)]
+
+# S x for the signed permutation i, exactly (components permuted and negated), -0.0 as +0.0
+@inline function _sperm(i::Integer, x::NTuple{3, Float64})
+    p, s = _SIGNED_PERMS[i]
+    return (s[1] * x[p[1]] + 0.0, s[2] * x[p[2]] + 0.0, s[3] * x[p[3]] + 0.0)
+end
+
+"""
+    _canon_frame(g::_AffineGeom) -> (gc, perms)
+
+The exact tier's canonical frame of an affine panel: gc = ((0, 0, 0), S a, S b, S c) for the signed permutations S
+that make (S a, S b, S c) least lexicographically (`perms`, their indices; more than one when a signed permutation
+maps the panel to itself, a square in a coordinate plane say), its diameter that of these coefficients' corners, so
+that gc is a function of the canonical inputs alone.
+"""
+function _canon_frame(g::_AffineGeom)
+    coeffs(i) = (_sperm(i, g.a)..., _sperm(i, g.b)..., _sperm(i, g.c)...)
+    best = coeffs(1); perms = UInt8[1]
+    for i in 2:length(_SIGNED_PERMS)
+        c = coeffs(i)
+        if isless(c, best)
+            best = c; empty!(perms); push!(perms, i)
+        elseif c == best
+            push!(perms, i)
+        end
+    end
+    a = (best[1], best[2], best[3]); b = (best[4], best[5], best[6]); c = (best[7], best[8], best[9])
+    g0 = _AffineGeom((0.0, 0.0, 0.0), a, b, c, 0.0)
+    return _AffineGeom(g0.o, a, b, c, _corner_diam((u, v) -> _point(g0, u, v))), perms
+end
+
+# the target's signed permutation among the panel's `perms` (_canon_frame): the one that makes (S w, S n) least
+function _canon_perm(perms::Vector{UInt8}, w::NTuple{3, Float64}, n::NTuple{3, Float64})
+    best = perms[1]
+    length(perms) == 1 && return best
+    bk = (_sperm(best, w)..., _sperm(best, n)...)
+    for i in 2:length(perms)
+        k = (_sperm(perms[i], w)..., _sperm(perms[i], n)...)
+        isless(k, bk) && (best = perms[i]; bk = k)
+    end
+    return best
+end
+
+_target_w(T::_NearTargets, t::Int) = @inbounds (T.w[1, t], T.w[2, t], T.w[3, t])
+
+# every target's signed permutation (_canon_perm) among the panel's `perms`
+_canon_perms(perms::Vector{UInt8}, T::_NearTargets) =
+    UInt8[_canon_perm(perms, _target_w(T, t), _near_nrm(T.nrm, t)) for t in eachindex(T.ur)]
+
+"""
+    _canon_targets(T, perm) -> _NearTargets
+
+The targets T of a panel in its canonical frame, target t moved by the signed permutation perm[t] (w and the normal;
+the foot (ur, vr) kept, -0.0 as +0.0), their cells and exclusions copied (a self row writes its exclusions during
+the call).
+"""
+function _canon_targets(T::_NearTargets, perm::Vector{UInt8})
+    W = similar(T.w); N = T.nrm === nothing ? nothing : similar(T.nrm)
+    for t in eachindex(T.ur)
+        W[1, t], W[2, t], W[3, t] = _sperm(perm[t], _target_w(T, t))
+        N === nothing || ((N[1, t], N[2, t], N[3, t]) = _sperm(perm[t], _near_nrm(T.nrm, t)))
+    end
+    return _NearTargets(T.ur .+ 0.0, T.vr .+ 0.0, W, N, copy(T.cell), copy(T.excl))
+end
+
+"""
+    _RowInputs
+
+The exact tier's inputs of a pair: the rules (compared by identity), the panel's canonical (o, a, b, c), and in the
+canonical frame the target's foot (ur, vr), offset w and normal ((0, 0, 0) for the single layer), and its owned cell
+(0 for none, else (k - 1) n_v + l for the fine cell (k, l) of an own node's self row, n_v the fine v segments): all
+that _near_rows! and _self_rows! read of a pair besides the build's kernel and depth (and the exclusion, which a
+shared pair never has).
+"""
+struct _RowInputs
+    ru::TensorRule1D
+    rv::TensorRule1D
+    coeffs::NTuple{4, NTuple{3, Float64}}
+    ur::Float64
+    vr::Float64
+    w::NTuple{3, Float64}
+    nrm::NTuple{3, Float64}
+    owned::Int
+end
+
+# pair t of T on a panel of rules ru, rv in its canonical frame gc (_canon_frame), moved by the signed permutation s
+function _row_inputs(ru::TensorRule1D, rv::TensorRule1D, gc::_AffineGeom, T::_NearTargets, t::Int, s::Integer)
+    k, l = T.cell[t]
+    return _RowInputs(ru, rv, (gc.o, gc.a, gc.b, gc.c), T.ur[t] + 0.0, T.vr[t] + 0.0, _sperm(s, _target_w(T, t)),
+                      _sperm(s, _near_nrm(T.nrm, t)), k == 0 ? 0 : (k - 1) * length(rv.segs) + l)
+end
+
+# the exact tier's test: the rules the same objects, every other field equal
+_same_inputs(a::_RowInputs, b::_RowInputs) =
+    a.ru === b.ru && a.rv === b.rv && a.coeffs == b.coeffs && a.ur == b.ur && a.vr == b.vr && a.w == b.w &&
+    a.nrm == b.nrm && a.owned == b.owned
+
+# ---- The gated tier ----
+
+# the gated tier's frame of a flat panel (columns e1, e2, e3), or nothing (a curved panel: never shared)
+_reuse_frame(P::CurvedPanel{<:_BilinearMap}) = _pn_frame(P)
+_reuse_frame(P::TensorPanel) = hcat(collect(P.eu), collect(P.ev), collect(P.normal))
+_reuse_frame(P) = nothing
+
+"""
+    _GatedPanel
+
+A flat panel in its own frame F (the gated tier's, _reuse_frame): F's columns, the shape F'(a, b, c), the box [lo, hi]
+of its corners' coordinates (y - y(0, 0)) in F, which holds the bilinear quadrilateral, its rules and diameter.
+"""
+struct _GatedPanel
+    f1::NTuple{3, Float64}
+    f2::NTuple{3, Float64}
+    f3::NTuple{3, Float64}
+    shape::NTuple{9, Float64}
+    lo::NTuple{3, Float64}
+    hi::NTuple{3, Float64}
+    ru::TensorRule1D
+    rv::TensorRule1D
+    diam::Float64
+end
+
+_in_frame(gp::_GatedPanel, x) = (_dot3(gp.f1, x), _dot3(gp.f2, x), _dot3(gp.f3, x))
+
+# panel P (affine geometry g, its anchor frame) in its own frame; nothing without one
+function _gated_panel(P, g::_AffineGeom)
+    F = _reuse_frame(P)
+    F === nothing && return nothing
+    f1 = (F[1, 1], F[2, 1], F[3, 1]); f2 = (F[1, 2], F[2, 2], F[3, 2]); f3 = (F[1, 3], F[2, 3], F[3, 3])
+    fr(x) = (_dot3(f1, x), _dot3(f2, x), _dot3(f3, x))
+    A, B, C = fr(g.a), fr(g.b), fr(g.c)
+    cs = ((0.0, 0.0, 0.0), A, B, fr(g.a .+ g.b .+ g.c))
+    lo = ntuple(i -> minimum(c[i] for c in cs), Val(3)); hi = ntuple(i -> maximum(c[i] for c in cs), Val(3))
+    return _GatedPanel(f1, f2, f3, (A..., B..., C...), lo, hi, P.ru, P.rv, g.diam)
+end
+
+"""
+    _GatedInputs
+
+The gated tier's inputs of a pair: its panel's (rules, diameter, shape in the panel's frame) and its target's in that
+frame: the position x - y(0, 0), the normal ((0, 0, 0) for the single layer) and a lower bound of its distance from the
+panel (to the box of the corners).
+"""
+struct _GatedInputs
+    ru::TensorRule1D
+    rv::TensorRule1D
+    diam::Float64
+    shape::NTuple{9, Float64}
+    x::NTuple{3, Float64}
+    nrm::NTuple{3, Float64}
+    dist::Float64
+end
+
+# pair t of T on the panel gp (affine geometry g)
+function _gated_inputs(gp::_GatedPanel, g::_AffineGeom, T::_NearTargets, t::Int)
+    x = _in_frame(gp, _step(g, 0.0, 0.0, T.ur[t], T.vr[t]) .+ _target_w(T, t))
+    d = sqrt(sum(i -> max(gp.lo[i] - x[i], 0.0, x[i] - gp.hi[i])^2, 1:3))
+    return _GatedInputs(gp.ru, gp.rv, gp.diam, gp.shape, x, _in_frame(gp, _near_nrm(T.nrm, t)), d)
+end
+
+# whether a pair at the gate: its target at least REUSE_GATE diam from its panel, with the margin δ
+_gated(a::_GatedInputs) = a.dist >= (REUSE_GATE + REUSE_DELTA) * a.diam
+
+# whether the tuples a and b agree within tol in every component
+_within(a::NTuple{N, Float64}, b::NTuple{N, Float64}, tol::Float64) where N =
+    (ok = true; for i in 1:N; ok &= abs(a[i] - b[i]) <= tol; end; ok)
+
+# the gated tier's test of a pair (inputs a) against a representative (r): the targets, normals and shapes within δ
+# (normals δ / diam; the targets first, which tell most pairs apart), the diameters within 4 eps, the rules the same
+# objects, both at the gate
+function _gated_match(a::_GatedInputs, r::_GatedInputs)
+    δ = REUSE_DELTA * r.diam
+    return _within(a.x, r.x, δ) && _within(a.nrm, r.nrm, REUSE_DELTA) && _within(a.shape, r.shape, δ) &&
+           abs(a.diam - r.diam) <= 4 * eps() * max(a.diam, r.diam) && a.ru === r.ru && a.rv === r.rv &&
+           _gated(a) && _gated(r)
+end
+
+# ---- Keys and the plan ----
+
+"""
+    _row_key(h, x, unit) -> UInt
+
+The key that locates a pair's candidates: the hash h (its class, and the values before) extended by the values x
+rounded to `unit` (a power of two, so x / unit is exact; -0.0 as +0.0). Equal values give equal keys; values a rounding
+apart give equal keys unless they straddle an odd multiple of unit / 2, which loses a candidate and never makes a wrong
+share (the tier's test decides).
+"""
+@inline function _row_key(h::UInt, x::NTuple{N, Float64}, unit::Float64) where N
+    for xi in x
+        h = hash(round(xi / unit) + 0.0, h)
+    end
+    return h
+end
+
+"""
+    _ReusePlan
+
+Which pairs of a build compute their rows and which take another's. Per panel k and pair t (target t of Ts[k]):
+`src[k][t]` = (0, 0) for a computed row, else the representative (k', t') whose computed row it takes; `tier[k][t]` 0,
+1 (exact) or 2 (gated); `perm[k][t]` the signed permutation of the pair's canonical frame (_canon_targets). `geom[k]`
+is the geometry panel k's rows are evaluated in (its canonical frame when affine). Counters: `keys` computed,
+`eligible` pairs (all given), rows `computed`, rows shared by the `exact` and the `gated` tier.
+"""
+struct _ReusePlan
+    geom::Vector{Any}
+    perm::Vector{Vector{UInt8}}
+    src::Vector{Vector{NTuple{2, Int}}}
+    tier::Vector{Vector{UInt8}}
+    keys::Int
+    eligible::Int
+    computed::Int
+    exact::Int
+    gated::Int
+end
+
+"""
+    _reuse_plan(ps, gs, Ts, kernel; reuse = true) -> _ReusePlan
+
+The guarded-reuse plan of a build's pairs: panel k (`ps[k]`, its near geometry `gs[k]`) with the targets `Ts[k]`, one
+pair each, of the kernel :dt (normals in T.nrm; no owned targets) or :sl (owned targets for self rows). Every affine
+panel gets its canonical frame. With `reuse`, the pairs are grouped by class (the rules, and the canonical diameter to
+2^-30) and, within a class, by their target's distance from the panel's centre and height above its plane
+(_group_cells), so that a class spreads over the threads; each group in its panels' order and their pairs' order: a
+pair takes the first representative of its exact key whose inputs are equal (_same_inputs), else, at the gate and not
+owned, the first of its gated key that passes _gated_match, else it is computed and becomes a representative of both.
+A pair with a caller's exclusion (T.excl) is computed. The plan is the same on any number of threads. Without
+`reuse`, no key: every pair is computed.
+"""
+function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets}, kernel::Symbol;
+                     reuse::Bool = true)
+    kernel in (:dt, :sl) || throw(ArgumentError("_reuse_plan: kernel must be :dt or :sl, got :$kernel"))
+    np = length(ps)
+    length(gs) == np && length(Ts) == np ||
+        throw(DimensionMismatch("_reuse_plan: $np panels, $(length(gs)) geometries, $(length(Ts)) target sets"))
+    for (k, T) in enumerate(Ts)
+        kernel == :dt && T.nrm === nothing && throw(ArgumentError("_reuse_plan: Dᵀ rows need the targets' normals"))
+        kernel == :dt && any(!=((0, 0)), T.cell) &&
+            throw(ArgumentError("_reuse_plan: panel $k has owned targets in a Dᵀ build (an own node lies in its " *
+                                "panel's plane, where the row is zero: no self row)"))
+    end
+    geom = Vector{Any}(undef, np); perm = Vector{Vector{UInt8}}(undef, np)
+    gps = Vector{Union{Nothing, _GatedPanel}}(nothing, np); cells = Vector{Vector{UInt8}}(undef, np)
+    src = [fill((0, 0), length(T.ur)) for T in Ts]; tier = [zeros(UInt8, length(T.ur)) for T in Ts]
+    _tforeach(np) do k
+        g = gs[k]; T = Ts[k]
+        if g isa _AffineGeom
+            gc, sp = _canon_frame(g)
+            geom[k] = gc
+            perm[k] = _canon_perms(sp, T)
+            reuse && (gps[k] = _gated_panel(ps[k], g); cells[k] = _group_cells(gc, T, perm[k]))
+        else
+            geom[k] = g; perm[k] = UInt8[]
+        end
+    end
+    n = sum(T -> length(T.ur), Ts; init = 0)
+    reuse || return _ReusePlan(geom, perm, src, tier, 0, n, n, 0, 0)
+    # the classes: the rules and the canonical diameter (exact tier: equal; gated: within 4 eps, so a class rounds
+    # it to 2^-30), each class's panels in order
+    cls = Dict{Tuple{UInt, UInt, Int, Float64}, Vector{Int}}()
+    for k in 1:np
+        gs[k] isa _AffineGeom || continue
+        d = geom[k].diam
+        push!(get!(() -> Int[], cls, (objectid(ps[k].ru), objectid(ps[k].rv), exponent(d),
+                                      round(d / ldexp(1.0, exponent(d) - 30)))), k)
+    end
+    # the groups: a class's pairs by their cells, each a list of (panel, its pairs in order), the panels in order
+    groups = Vector{Vector{Tuple{Int, Vector{Int}}}}()
+    for ks in values(cls)
+        bins = Dict{UInt8, Vector{Tuple{Int, Vector{Int}}}}()
+        for k in ks
+            byc = Dict{UInt8, Vector{Int}}()
+            for (t, c) in enumerate(cells[k])
+                push!(get!(() -> Int[], byc, c), t)
+            end
+            for c in sort!(collect(keys(byc)))
+                push!(get!(() -> Tuple{Int, Vector{Int}}[], bins, c), (k, byc[c]))
+            end
+        end
+        append!(groups, values(bins))
+    end
+    counts = zeros(Int, length(groups), 3)
+    _tforeach(sortperm([sum(r -> length(r[2]), grp) for grp in groups]; rev = true)) do c
+        tb = _RepTables()
+        for (k, tix) in groups[c]
+            P = ps[k]
+            r = _plan_panel!(tb, src[k], tier[k], k, P.ru, P.rv, gs[k]::_AffineGeom, geom[k]::_AffineGeom, gps[k],
+                             Ts[k], perm[k], tix)
+            counts[c, 1] += r[1]; counts[c, 2] += r[2]; counts[c, 3] += r[3]
+        end
+    end
+    ne, ng = sum(counts[:, 2]), sum(counts[:, 3])
+    return _ReusePlan(geom, perm, src, tier, sum(counts[:, 1]), n, n - ne - ng, ne, ng)
+end
+
+# The group cells of a panel's pairs (canonical frame gc, the targets T moved by perm): the target's distance r from
+# the panel's centre y(1/2, 1/2) and its height h above the panel's plane, both from the canonical inputs and so
+# bitwise equal for the exact tier's pairs, and equal to rounding for the gated tier's (isometries keep them: not
+# the foot, which for a far target of a bilinear panel can land on another corner, nor a frame's signed coordinates,
+# which a reflection flips), each on a grid of diam / 4 offset from its multiples (16 × 16 cells, the last open). A pair
+# loses a candidate only where r or h lies within rounding of a cell's side, and never gets a wrong share.
+function _group_cells(gc::_AffineGeom, T::_NearTargets, perm::Vector{UInt8})
+    m = _point(gc, 0.5, 0.5)
+    nv = _cross3(gc.a, gc.b); nn = _norm3(nv)
+    n = nn > 0 ? nv ./ nn : (0.0, 0.0, 0.0)
+    s = 4 / gc.diam
+    cell(z) = clamp(floor(Int, s * z + 0.37), 0, 15)
+    return UInt8[(x = (_step(gc, 0.0, 0.0, T.ur[t] + 0.0, T.vr[t] + 0.0) .+ _sperm(perm[t], _target_w(T, t))) .- m;
+                  16 * cell(_norm3(x)) + cell(abs(_dot3(n, x)))) for t in eachindex(T.ur)]
+end
+
+# One group's representatives (see _reuse_plan): per tier a table of key => their ids, their inputs and their pairs
+struct _RepTables
+    exact::Dict{UInt, Vector{Int}}
+    re::Vector{_RowInputs}
+    we::Vector{NTuple{2, Int}}
+    gated::Dict{UInt, Vector{Int}}
+    rg::Vector{_GatedInputs}
+    wg::Vector{NTuple{2, Int}}
+end
+_RepTables() = _RepTables(Dict{UInt, Vector{Int}}(), _RowInputs[], NTuple{2, Int}[], Dict{UInt, Vector{Int}}(),
+                          _GatedInputs[], NTuple{2, Int}[])
+
+# the first representative of the key whose inputs pass the tier's test, or 0
+function _find_rep(tab::Dict{UInt, Vector{Int}}, key::UInt, reps::Vector{_RowInputs}, ri::_RowInputs)
+    ids = get(tab, key, nothing)
+    ids === nothing && return 0
+    for i in ids
+        _same_inputs(ri, reps[i]) && return i
+    end
+    return 0
+end
+function _find_rep(tab::Dict{UInt, Vector{Int}}, key::UInt, reps::Vector{_GatedInputs}, gi::_GatedInputs)
+    ids = get(tab, key, nothing)
+    ids === nothing && return 0
+    for i in ids
+        _gated_match(gi, reps[i]) && return i
+    end
+    return 0
+end
+
+# The pairs tix of panel k, in order, against the group's representatives tb (behind this function barrier the panel's
+# and the targets' types are concrete): a pair takes the first representative of its exact key with equal inputs, else
+# (at the gate, not owned) the first of its gated key that passes _gated_match, else it is computed and becomes a
+# representative of both tiers. Returns (keys, exact shares, gated shares).
+function _plan_panel!(tb::_RepTables, src::Vector{NTuple{2, Int}}, tier::Vector{UInt8}, k::Int, ru::TensorRule1D,
+                      rv::TensorRule1D, g::_AffineGeom, gc::_AffineGeom, gp::Union{Nothing, _GatedPanel},
+                      T::_NearTargets, perm::Vector{UInt8}, tix::Vector{Int})
+    nkeys = 0; ne = 0; ng = 0
+    e = exponent(gc.diam); ue = ldexp(1.0, e - 50); ug = ldexp(1.0, e - 30)
+    he = hash((gc.a, gc.b, gc.c))                                         # the panel's canonical shape
+    hg = gp === nothing ? UInt(0) : _row_key(UInt(0), gp.shape, ug)       # and in its own frame, rounded
+    for t in tix
+        isnan(T.excl[t][1]) || continue              # (a caller's exclusion is no input of the key: computed)
+        ri = _row_inputs(ru, rv, gc, T, t, perm[t])
+        key = _row_key(_row_key(_row_key(hash(ri.owned, he), (ri.ur, ri.vr), 2.0^-50), ri.w, ue), ri.nrm, 2.0^-50)
+        nkeys += 1
+        r = _find_rep(tb.exact, key, tb.re, ri)
+        if r != 0
+            src[t] = tb.we[r]; tier[t] = 0x01; ne += 1
+            continue
+        end
+        if gp !== nothing && ri.owned == 0
+            gi = _gated_inputs(gp, g, T, t)
+            if _gated(gi)
+                gkey = _row_key(_row_key(hg, gi.x, ug), gi.nrm, 2.0^-30)
+                nkeys += 1
+                r = _find_rep(tb.gated, gkey, tb.rg, gi)
+                if r != 0
+                    src[t] = tb.wg[r]; tier[t] = 0x02; ng += 1
+                    continue
+                end
+                push!(tb.rg, gi); push!(tb.wg, (k, t)); push!(get!(() -> Int[], tb.gated, gkey), length(tb.rg))
+            end
+        end
+        push!(tb.re, ri); push!(tb.we, (k, t)); push!(get!(() -> Int[], tb.exact, key), length(tb.re))
+    end
+    return nkeys, ne, ng
+end
+
+# ---- The rows of a build's pairs ----
+
+"""
+    _near_pair_rows(ps, gs, Ts, kernel; reuse = true, η_leaf = 1, max_depth = 120) -> (Rs, plan)
+
+The rows of every pair of a build (see _reuse_plan for the arguments), with guarded reuse: Rs[k] (nb_u × the targets
+of Ts[k] × nb_v, as _near_rows!) holds the row of each target of panel k. The plan first; then the computed rows, a
+panel at a time on the threads (one workspace per task), in the frame of plan.geom (an affine panel's canonical frame:
+_canon_targets): for a single-layer build _self_rows! for the owned targets (a panel's own nodes, in their order, in
+batches of their own) and _near_rows! for the others in batches of NEAR_BATCH in their order; then every shared row
+copied from its representative's panel.
+"""
+function _near_pair_rows(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets}, kernel::Symbol;
+                         reuse::Bool = true, η_leaf::Real = 1.0, max_depth::Int = 120)
+    plan = _reuse_plan(ps, gs, Ts, kernel; reuse)
+    Rs = [zeros(size(P.ru.P, 2), length(T.ur), size(P.rv.P, 2)) for (P, T) in zip(ps, Ts)]
+    ncomp = [count(==((0, 0)), s) for s in plan.src]
+    pool = Channel{_NearWS}(Threads.nthreads())
+    foreach(_ -> put!(pool, _NearWS()), 1:Threads.nthreads())
+    _tforeach(sortperm(ncomp; rev = true)) do k
+        ncomp[k] == 0 && return
+        ws = take!(pool)
+        try
+            tix = [t for t in eachindex(plan.src[k]) if plan.src[k][t] == (0, 0)]
+            g = plan.geom[k]
+            T = g isa _AffineGeom ? _canon_targets(Ts[k], plan.perm[k]) : Ts[k]
+            _pair_rows!(Rs[k], g, ps[k].ru, ps[k].rv, T, tix, kernel, ws; η_leaf, max_depth, panel = k)
+        finally
+            put!(pool, ws)
+        end
+    end
+    _tforeach(length(ps)) do k
+        for (t, (k2, t2)) in enumerate(plan.src[k])
+            k2 == 0 || (@views Rs[k][:, t, :] .= Rs[k2][:, t2, :])
+        end
+    end
+    return Rs, plan
+end
+
+# R[:, t, :] += the rows of the targets tix of T (the panel's geometry g, rules ru, rv): owned targets by _self_rows!
+# (single layer), in batches of their own, the others by _near_rows! in batches of NEAR_BATCH, each in tix's order
+function _pair_rows!(R, g, ru, rv, T::_NearTargets, tix::Vector{Int}, kernel::Symbol, ws::_NearWS; η_leaf, max_depth,
+                     panel)
+    own = [t for t in tix if T.cell[t] != (0, 0)]
+    rest = [t for t in tix if T.cell[t] == (0, 0)]
+    isempty(own) || _self_rows!(R, g, ru, rv, T, ws; tix = own, η_leaf, max_depth, panel)
+    kern = kernel == :dt ? Val(:dt) : Val(:sl)
+    for i in 1:NEAR_BATCH:length(rest)
+        _near_rows!(R, g, ru, rv, T, ws, kern; tix = rest[i:min(i + NEAR_BATCH - 1, length(rest))], η_leaf, max_depth,
+                    panel)
+    end
+    return R
+end
