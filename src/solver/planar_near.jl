@@ -13,7 +13,9 @@
 # its map's data (_BilinearMap), any other flat panel's from its callable map, probed for bilinearity. A target is a
 # foot (ur, vr) on P and its offset w (near_geometry.jl): a node of P its own parameters (w = 0); a node of another
 # panel through the side the two panels share, when they share one, so that its distance from the edge is exact
-# however small (_near_target); any other point its projection's foot (_near_point).
+# however small (_near_target); any other point its projection's foot (_near_point). The rules' fine segments must tile
+# [0, 1] (_pn_check_segs): the traversal integrates a rule's segments as given, so a gap or an overlap would be a wrong
+# integral, not an error.
 #
 # One rule (the traversal's): a box is a leaf for the targets (1 + 2 η_leaf) circumradii from it, or `max_depth`
 # halvings deep; clusters of fine segments and intervals across segment ends by the weighted moment builder (the
@@ -69,8 +71,9 @@ function PlanarProductNearQuad(; η::Real = 1.5, η_leaf::Real = 1.0, max_depth:
                                                 "quadratures; " * _PN_ONE_RULE))
         throw(ArgumentError("PlanarProductNearQuad: unknown keyword `$k` (η, η_leaf, max_depth, symmetry, verbose)"))
     end
-    # (a box is a leaf (1 + 2 η_leaf) circumradii from its target, or max_depth halvings deep: below these bounds a box
-    # holding its target would be admitted)
+    # η_leaf ≥ 0: a box is a leaf (1 + 2 η_leaf) circumradii from its target, and a factor below 1 would admit a box whose
+    # circumscribed ball holds the target. max_depth counts halvings: a negative count means nothing (it would act as 0,
+    # every root a leaf, as max_depth = 0 makes it on purpose)
     η > 0 || throw(ArgumentError("PlanarProductNearQuad: η must be positive, got $η"))
     η_leaf >= 0 || throw(ArgumentError("PlanarProductNearQuad: η_leaf must be ≥ 0, got $η_leaf"))
     max_depth >= 0 || throw(ArgumentError("PlanarProductNearQuad: max_depth must be ≥ 0, got $max_depth"))
@@ -83,9 +86,11 @@ end
 The near traversal's geometry of a flat panel: a polyhedron panel's from its map's data (`_near_geom`), any other
 `CurvedPanel`'s from its callable map, y(u, v) = o + u a + v b + u v c with o, a, b, c from the corners, accepted when
 the map agrees with it to 1e-12 of the diameter at three probe points (an `ArgumentError` otherwise: a curved map).
+Either way the rules' fine segments must tile [0, 1] (`_pn_check_segs`).
 """
-_pn_geom(P::CurvedPanel{<:_BilinearMap}) = _near_geom(P)
+_pn_geom(P::CurvedPanel{<:_BilinearMap}) = (_pn_check_segs(P); _near_geom(P))
 function _pn_geom(P::CurvedPanel)
+    _pn_check_segs(P)
     y(u, v) = curved_lpoint(P, u, v)
     o = y(0.0, 0.0); a = y(1.0, 0.0) .- o; b = y(0.0, 1.0) .- o
     g = _AffineGeom(o, a, b, y(1.0, 1.0) .- o .- a .- b, _curved_diam(P, 0.0, 1.0, 0.0, 1.0))
@@ -94,6 +99,21 @@ function _pn_geom(P::CurvedPanel)
     return g
 end
 _pn_geom(P) = throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only, got a $(typeof(P).name.name)"))
+
+# An ArgumentError unless the fine segments of each of P's rules tile its parameter interval [0, 1] exactly: the first
+# from 0, each from the end of the one before (==), the last to 1. The traversal integrates a rule's segments as given
+# (a rule without clusters segment by segment, near_walk.jl's roots), so a gap, an overlap or a short rule would give a
+# wrong integral silently (σ = 1 on the unit square with [0, 0.4] and [0.6, 1]: 0.1262 at the centre, against
+# 0.2805). The retired planar engine checked the same (exempting a rule of one segment, which it took to be [0, 1]).
+function _pn_check_segs(P::CurvedPanel)
+    for (r, dir) in ((P.ru, 'u'), (P.rv, 'v'))
+        sg = r.segs
+        !isempty(sg) && sg[1][1] == 0 && sg[end][2] == 1 && all(sg[k][1] == sg[k - 1][2] for k in 2:length(sg)) ||
+            throw(ArgumentError("PlanarProductNearQuad: the fine segments of a panel's rule in $dir must tile [0, 1] " *
+                                "(the first from 0, each from the end of the one before, the last to 1); got $sg"))
+    end
+    return nothing
+end
 
 # frame of a flat panel: columns e1 along its side v = 0, e2, e3 the normal
 function _pn_frame(P)
@@ -178,8 +198,8 @@ function planar_slp_nodes(interface::DielectricInterface, σ::AbstractVector; q:
 end
 
 # B[r, j] -= the node rule from node j of a panel (its `points` and `weights`) at the node ts[r] (positions X, normals
-# Nrm): the Dᵀ term of dt_node_rule_block (`dt`) or the single-layer term of _pn_slp_node_block, with their arithmetic,
-# the coincident node skipped; in place, without the block of node-rule values. The targets are gathered once and the
+# Nrm): the Dᵀ term of dt_node_rule_block (`dt`) or the single-layer term w_j / (4π r), with their arithmetic, the
+# coincident node skipped; in place, without the block of node-rule values. The targets are gathered once and the
 # skip is an ifelse (B - 0.0 is B, bit for bit), so the inner loop has no branch: the same bits as the scalar loop with
 # `continue`, 2.6× (single layer) and 5.4× (Dᵀ) faster
 function _pn_sub_node_rule!(B::AbstractMatrix{Float64}, points::Vector{NTuple{3, Float64}}, weights::Vector{Float64},
@@ -205,16 +225,6 @@ function _pn_sub_node_rule!(B::AbstractMatrix{Float64}, points::Vector{NTuple{3,
                 B[r, j] -= ifelse(r2 == 0, 0.0, wj / (4π * sqrt(r2)))
             end
         end
-    end
-    return B
-end
-
-# single-layer node rule w_j / (4π |x_t - y_j|) of panel P at the targets T (3 × m), the coincident node skipped
-function _pn_slp_node_block(P, T::Matrix{Float64})
-    B = zeros(size(T, 2), num_points(P))
-    for (j, y) in enumerate(P.points), t in axes(T, 2)
-        r2 = (T[1, t] - y[1])^2 + (T[2, t] - y[2])^2 + (T[3, t] - y[3])^2
-        r2 > 0 && (B[t, j] = P.weights[j] / (4π * sqrt(r2)))
     end
     return B
 end

@@ -55,7 +55,7 @@ function sp_public(P, ij; q = PlanarProductNearQuad())
     one = DB.DielectricInterface{CurvedPanel, Float64}([P], [2.0], [1.0])
     X = reduce(hcat, [collect(y) for y in P.points]); nv = length(P.rv.x)
     idx = [(i - 1) * nv + j for (i, j) in ij]
-    return Matrix(DB.planar_slp_corrections(one; q))[idx, :] .+ DB._pn_slp_node_block(P, X)[idx, :]
+    return Matrix(DB.planar_slp_corrections(one; q))[idx, :] .+ pl_slp_node_block(P, X)[idx, :]
 end
 
 # max over the targets of max_j |R_j - ref_j| / Σ_j |ref_j|, and the rounding floor 100 ε max_j ∫|kernel φ_j| / Σ_j |ref_j|
@@ -329,8 +329,9 @@ end
     # the same panels with their maps as anonymous closures: _pn_geom probes them for bilinearity and takes their
     # corners, and a node beside a shared side is placed through it (located geometrically for callable maps, by curve
     # id for _BilinearMap). Row by row (not by the largest entry, the node rule's), the Dᵀ row sums at every near node
-    # agree with the _BilinearMap panels'; by projection, the closures' rows beside the edge moved by up to ~1e-11 (the
-    # closed-form check in test/shape/polyhedron_mesh.jl sees the same on its wrapped panels)
+    # agree with the _BilinearMap panels' (placed by projection, the closures' row sums beside the edge moved by up to
+    # 1.35e-9 here; the closed-form check in test/shape/polyhedron_mesh.jl saw 4.1e-11 on its wrapped panels), and so do
+    # the single-layer rows, entry by entry
     sub = sp_two_faces(); ps = sub.panels
     wrap(P) = CurvedPanel(P.anchor, (u, v) -> P.lmap(u, v), P.ru, P.rv; kind = P.kind, flip = P.flip, dmap = P.dmap)
     cw = DB.DielectricInterface{CurvedPanel, Float64}(wrap.(ps), sub.eps_in, sub.eps_out)
@@ -354,6 +355,17 @@ end
     end
     @test worst < 1e-12
     @info "callable maps vs _BilinearMap: Dᵀ row sums, worst relative difference" worst
+    S = planar_slp_corrections(sd); Sw = planar_slp_corrections(sdw)
+    @test S.colptr == Sw.colptr && S.rowval == Sw.rowval
+    wsl = 0.0
+    for k in eachindex(sd.panels)
+        cols = offs[k] + 1:offs[k + 1]; ts = S.rowval[nzrange(S, first(cols))]
+        nr = pl_slp_node_block(sd.panels[k], X[:, ts])
+        rb = Matrix(S[ts, cols]) .+ nr; rw = Matrix(Sw[ts, cols]) .+ nr
+        wsl = max(wsl, maximum(maximum(abs.(rw[r, :] .- rb[r, :])) / sum(abs, rb[r, :]) for r in axes(rb, 1)))
+    end
+    @test wsl < 1e-12
+    @info "callable maps vs _BilinearMap: single-layer rows, worst max_j |Δ_j| / Σ_j |row_j|" wsl
     # a curved map is refused, and so is a panel that is not a CurvedPanel
     P = ps[1]
     bent = CurvedPanel(P.anchor, (u, v) -> P.lmap(u, v) .+ (0.0, 0.0, 0.01 * u^2), P.ru, P.rv; kind = P.kind)
@@ -461,4 +473,41 @@ end
         @test maximum(e) < 1e-12
         @info "planar_slp_potential on an octahedron, σ = 1" errors = e
     end
+end
+
+@testset "a rule's fine segments must tile [0, 1]" begin
+    # The traversal integrates a rule's segments as given (rules without clusters are its roots one by one), so a
+    # planar panel's rules are checked at the entry points: consecutive ends equal, 0 and 1 at the ends, exactly.
+    # Without it a unit square with the segments [0, 0.4] and [0.6, 1] in both directions gave a single layer of
+    # 0.04648 where the square's is 0.07390 (Codex, Phase 2 review).
+    sq(ru, rv) = DB.DielectricInterface{CurvedPanel, Float64}([ep_panel((0.0, 0.0, 0.0), [1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+                                                                        zeros(3), ru, rv)], [2.0], [1.0])
+    gl = DB.gl_tensor_rule(6)
+    bad = (gap = [(0.0, 0.4), (0.6, 1.0)], overlap = [(0.0, 0.6), (0.4, 1.0)], ulp = [(0.0, 0.4), (nextfloat(0.4), 1.0)],
+           short = [(0.0, 0.5), (0.5, 0.9)], late = [(0.1, 0.5), (0.5, 1.0)], one = [(0.2, 0.8)])
+    T = reshape([0.5, 0.5, 0.3], 3, 1)
+    for (name, segs) in pairs(bad), (ru, rv) in ((pl_rule(segs), gl), (gl, pl_rule(segs)))
+        itf = sq(ru, rv); σ = ones(DB.num_points(itf))
+        @test_throws "must tile [0, 1]" planar_slp_corrections(itf)
+        @test_throws ArgumentError near_corrections(PlanarProductNearQuad(), itf)
+        @test_throws ArgumentError planar_slp_nodes(itf, σ)
+        @test_throws ArgumentError planar_slp_potential(itf, σ, T)
+    end
+    # a contiguous non-dyadic grid is accepted, and integrates the whole square: σ = 1 against the closed form, off the
+    # square and on it (at a node and off the nodes)
+    nd = pl_rule([(0.0, 0.3), (0.3, 0.71), (0.71, 1.0)])
+    itf = sq(nd, nd); σ = ones(DB.num_points(itf)); P = itf.panels[1]
+    corners = [big.(v) for v in ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0])]
+    Tg = hcat([0.5, 0.5, 0.3], [0.37, 0.61, 0.0], [0.71, 0.2, 1e-9], collect(P.points[5]))
+    u = planar_slp_potential(itf, σ, Tg)
+    ref = setprecision(BigFloat, 256) do
+        [Float64(sp_polygon_sl(corners, big.(Tg[:, t]))) for t in axes(Tg, 2)]
+    end
+    @test maximum(abs.(u .- ref) ./ ref) < 1e-13
+    un = planar_slp_nodes(itf, σ)
+    refn = setprecision(BigFloat, 256) do
+        [Float64(sp_polygon_sl(corners, big.(collect(y)))) for y in P.points]
+    end
+    @test maximum(abs.(un .- refn) ./ refn) < 1e-13
+    @info "contiguous non-dyadic grid, σ = 1" potential = maximum(abs.(u .- ref) ./ ref) nodes = maximum(abs.(un .- refn) ./ refn)
 end

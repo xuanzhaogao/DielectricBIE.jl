@@ -28,6 +28,25 @@ function pl_geom(P)
 end
 pl_step(g, u, v, du, dv) = du .* (g.a .+ (v + dv) .* g.c) .+ dv .* (g.b .+ u .* g.c)
 
+# the single-layer node rule w_j / (4π |x_t - y_j|) of panel P at the targets T (3 × m), the coincident node skipped
+# (what planar_slp_corrections subtracts, to add back to its rows)
+function pl_slp_node_block(P, T::Matrix{Float64})
+    B = zeros(size(T, 2), DB.num_points(P))
+    for (j, y) in enumerate(P.points), t in axes(T, 2)
+        r2 = (T[1, t] - y[1])^2 + (T[2, t] - y[2])^2 + (T[3, t] - y[3])^2
+        r2 > 0 && (B[t, j] = P.weights[j] / (4π * sqrt(r2)))
+    end
+    return B
+end
+
+# a rule on the given fine segments: nz Gauss-Legendre nodes in each, the segments' own Lagrange bases (P the identity)
+function pl_rule(segs; nz = 6)
+    z0, wz = DB.gausslegendre(nz)
+    x = reduce(vcat, [sa .+ (sb - sa) .* (1 .+ z0) ./ 2 for (sa, sb) in segs])
+    w = reduce(vcat, [(sb - sa) / 2 .* wz for (sa, sb) in segs])
+    return DB.TensorRule1D(x, w, segs, z0, wz, Matrix(1.0I, length(x), length(x)), 0.0)
+end
+
 # The reference integrals accumulate at the fine nodes of both directions (F; Fa the same of |kernel × basis|, whose
 # 100 ε is the rounding floor of any quadrature of the row) and map to the basis by P at the end (pl_row).
 pl_fine(P) = (zeros(size(P.ru.P, 1), size(P.rv.P, 1)), zeros(size(P.ru.P, 1), size(P.rv.P, 1)))
