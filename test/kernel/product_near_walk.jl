@@ -38,6 +38,19 @@ pnw_bilinear() = DB._AffineGeom((0.1, 0.2, 0.3), (1.0, 0.1, 0.0), (0.2, 0.9, 0.1
 pnw_rect_geom(Lu, Lv) = DB._AffineGeom((0.0, 0.0, 0.0), (Lu, 0.0, 0.0), (0.0, Lv, 0.0), (0.0, 0.0, 0.0), hypot(Lu, Lv))
 pnw_y(g, u, v) = g.o .+ u .* g.a .+ v .* g.b .+ (u * v) .* g.c
 pnw_n(g, u, v) = Tuple(normalize(cross(collect(g.a .+ v .* g.c), collect(g.b .+ u .* g.c))))
+# the same exactly (BigFloat of the Float64 data): a target's representation y(ur, vr) + w against the point it stands for
+pnw_big(t) = BigFloat.(collect(t))
+pnw_ybig(g, u, v) = pnw_big(g.o) .+ big(u) .* pnw_big(g.a) .+ big(v) .* pnw_big(g.b) .+ (big(u) * big(v)) .* pnw_big(g.c)
+
+# A polyhedron panel cut from the bilinear quadrilateral q: its sub-rectangle [U0, U0 + dU] × [V0, V0 + dV] (u along V
+# when swapped), anchored at q(U0, V0), its side u = 0 on curve c1 of geometry `gid` (as polyhedron_mesh builds them)
+pnw_poly(q, U0, V0, dU, dV, swap, ru, rv; c1 = 0, gid = UInt(7)) =
+    CurvedPanel(q(U0, V0), DB._BilinearMap(q, U0, V0, dU, dV, swap, (c1, 0, 0, 0), gid), ru, rv)
+# a rotated, translated box: the sides A, B, C3 orthogonal exactly (dyadic), A + B along the axis e1, the corner C0
+const PNW_A = (0.5, 0.25, 0.5)
+const PNW_B = (0.625, -0.25, -0.5)
+const PNW_C3 = (0.0, 0.5, -0.25)
+const PNW_C0 = (1.125, -2.375, 0.75)
 
 pnw_gcq() = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-8))
 # the GCQ rule of the single density power s^p (the weight of its first segment)
@@ -309,7 +322,8 @@ end
     end
     @test nchk > 0 && nsnap > 0                                            # the old construction moved some by 8e-14
 
-    # polyhedron: a side shared by two faces of one geometry is located, the residual kept (w = wu + f - y(ur, vr))
+    # polyhedron: a side shared by two faces of one geometry is located, the residual kept (w = wu + f - y(ur, vr),
+    # formed error-free: y(ur, vr) + w is the node by Pt's map, exactly but for the rounding of w)
     nloc = 0; nres = 0
     for Pt in itf1.panels, P in itf1.panels
         (Pt.kind == :edge && P !== Pt) || continue
@@ -321,18 +335,21 @@ end
             @test (j == 1 ? tg.ur == 0 : j == 2 ? tg.vr == 0 : j == 3 ? tg.ur == 1 : tg.vr == 1)
             f = tg.at .+ tg.gt.o .+ tg.vt .* tg.gt.b
             r = f .- pnw_y(tg.g, tg.ur, tg.vr)
-            @test tg.w == tg.wu .+ r
+            @test norm(tg.w .- tg.wu .- r) <= 4 * eps() * scale             # the residual in w
             @test norm(r) <= 4 * eps() * scale                                # the side located is the shared one
             @test norm(tg.x .- tg.xt) <= 2 * eps() * scale
+            node = pnw_big(tg.at) .+ pnw_ybig(tg.gt, tg.ut, tg.vt)
+            @test norm(pnw_ybig(tg.g, tg.ur, tg.vr) .+ pnw_big(tg.w) .- node) <= 2 * eps() * norm(tg.w) + 16 * eps()^2 * scale
             nloc += 1; nres += any(!=(0), r)
         end
     end
     @test nloc > 0 && nres > 0                                             # residuals of rounding exist, and are kept
 
     # TensorPanels of a translated box edge along x at (y0, z0): a coarse panel P on the face z = z0 and a fine one
-    # Pt on y = y0 holding part of P's side: one exact line, in both orders the residual dropped (w = the target's own
-    # step), nonzero in both (lengths not powers of two: the panels' versions of a foot differ by rounding); a twin of
-    # Pt shifted 1e-13 off the line keeps it
+    # Pt on y = y0 holding part of P's side (lengths not powers of two: the panels' versions of a foot differ by
+    # rounding): one exact line, in both orders the residual across it dropped (w = the target's own step plus the
+    # residual along the line, the rounding of the foot's λ, kept: the node exactly); a twin of Pt shifted 1e-13 off the
+    # line keeps it all
     gq = pnw_gcq(); gl = DB.gl_tensor_rule(6)
     c = (off[1] - 0.5, off[2] + 0.5, off[3] + 0.5)
     P = TensorPanel((0.0, 0.0, 1.0), c, (0.0, 0.0, 0.0), (0.0, -1.0, 0.0), (1.0, 0.0, 0.0), 0.25, 0.7, gq, gl, :edge, 1)
@@ -340,14 +357,16 @@ end
     Ps = TensorPanel((0.0, 1.0, 0.0), c .+ (0.0, 1e-13, 0.0), (0.2, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), 0.125, 0.3,
                      gq, gl, :edge, 3)
     for (S, Tp) in ((P, Pt), (Pt, P))
-        ndrop = 0
+        nal = 0
         for i in 1:length(Tp.rv.x)
             tg = target(S, Tp, i)
-            @test tg.ur == 0 && tg.w == tg.wu                             # on S's side u = 0, the residual dropped
+            @test tg.ur == 0 && tg.w[2] == tg.wu[2] && tg.w[3] == tg.wu[3]   # on S's side u = 0, nothing across the line
             @test norm(tg.x .- tg.xt) <= 2 * eps() * scale
-            ndrop += any(!=(0), tg.at .+ tg.gt.o .+ tg.vt .* tg.gt.b .- pnw_y(tg.g, tg.ur, tg.vr))   # as (b)'s r
+            node = pnw_big(tg.at) .+ pnw_ybig(tg.gt, tg.ut, tg.vt)
+            @test norm(pnw_ybig(tg.g, tg.ur, tg.vr) .+ pnw_big(tg.w) .- node) <= 2 * eps() * norm(tg.w) + 16 * eps()^2 * scale
+            nal += tg.w[1] != tg.wu[1]
         end
-        @test ndrop > 0                                                    # nonzero residuals exist, and are dropped
+        @test nal > 0                                                      # residuals along the line exist, and are kept
     end
     for i in 1:length(Ps.rv.x)
         tg = target(P, Ps, i)
@@ -357,6 +376,55 @@ end
     end
     # the rows of the public builder against _near_row_ref on these geometries need the builder (Task 3.2, rerun there)
     @test_skip false
+end
+
+@testset "near_point_local_foot: a polyhedron panel's target gets a foot beside it, x = y(foot) + w to rounding of w" begin
+    gl = DB.gl_tensor_rule(6)
+    # a rotated, translated rectangle, and a bilinear quadrilateral's sub-rectangle swapped (as an edge panel's)
+    Pr = pnw_poly(DB.BilinearQuad(PNW_C0, PNW_A, PNW_B, (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0, 1.0, false, gl, gl)
+    Pb = pnw_poly(DB.BilinearQuad(PNW_C0, PNW_A, PNW_B, (0.05, -0.03, 0.02)), 0.25, 0.5, 0.5, 0.5, true, gl, gl)
+    for P in (Pr, Pb)
+        g = DB._near_geom(P)
+        # the unit in-plane direction out of the side u = 1 (v = 1): y_u (y_v) less its part along y_v (y_u)
+        tang(t, e) = (t = collect(t); e = normalize(collect(e)); Tuple(normalize(t .- dot(t, e) .* e)))
+        outu(u, v) = tang(g.a .+ v .* g.c, g.b .+ u .* g.c); outv(u, v) = tang(g.b .+ u .* g.c, g.a .+ v .* g.c)
+        specs = Tuple{Float64, Float64, NTuple{3, Float64}}[]
+        for h in (1e-3, 1e-12, 1e-17, -1e-12)
+            push!(specs, (0.3, 0.7, h .* pnw_n(g, 0.3, 0.7)))                                   # above the interior
+            push!(specs, (1.0, 0.4, abs(h) .* outu(1.0, 0.4) .+ h .* pnw_n(g, 1.0, 0.4)))      # beside the side u = 1
+            push!(specs, (1.0, 1.0, abs(h) .* (outu(1.0, 1.0) .+ outv(1.0, 1.0)) .+ h .* pnw_n(g, 1.0, 1.0)))  # past a corner
+        end
+        push!(specs, (0.5, 0.5, 3.0 .* pnw_n(g, 0.5, 0.5)))                                     # far
+        for (u0, v0, off) in specs
+            x = pnw_y(g, u0, v0) .+ off
+            ur, vr, w = DB._near_point(P, g, x)
+            @test 0 <= ur <= 1 && 0 <= vr <= 1
+            @test norm(pnw_ybig(g, ur, vr) .+ pnw_big(w) .- pnw_big(x)) <= 2 * eps() * norm(w) + 16 * eps()^2 * norm(x)
+            @test norm(w) <= 1.01 * norm(off) + 4 * eps() * norm(x)                             # beside it
+        end
+    end
+end
+
+@testset "near_target_shared_corner: a node near a shared corner is placed beside it, its offset along the side kept" begin
+    gq = pnw_gcq(); gl = DB.gl_tensor_rule(6)
+    # P the rectangle A × B at C0, its side u = 0 (C0 + v B) on curve 7; Pt the face along C3 through that side, anchored
+    # at the side's far end C0 + B (u along C3, a GCQ direction; v along -B): Pt's corner (0, 0) is P's corner (0, 1)
+    P = pnw_poly(DB.BilinearQuad(PNW_C0, PNW_A, PNW_B, (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0, 1.0, false, gq, gl; c1 = 7)
+    Pt = pnw_poly(DB.BilinearQuad(PNW_C0 .+ PNW_B, PNW_C3, .-PNW_B, (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0, 1.0, false, gq, gl; c1 = 7)
+    g, gt = DB._near_geom(P), DB._near_geom(Pt)
+    at = Pt.anchor .- P.anchor
+    @test at == PNW_B                                                       # (exact: dyadic)
+    LB, LC = norm(collect(PNW_B)), norm(collect(PNW_C3))
+    for (ut, vt) in ((1e-20, 1e-20), (1e-17, 1e-20), (1e-20, 1e-12), (2e-17, 3e-17), (1e-12, 0.5), (1e-20, 0.5),
+                     (1e-17, 1 - 2.0^-30), (0.3, 1e-17))
+        node = pnw_big(at) .+ pnw_ybig(gt, ut, vt)                          # the node by Pt's map, exactly
+        ur, vr, w = DB._near_target(P, g, Pt, gt, at, ut, vt, Tuple(Float64.(node)))
+        @test ur == 0                                                       # on P's side u = 0
+        @test norm(pnw_ybig(g, ur, vr) .+ pnw_big(w) .- node) <= 2 * eps() * norm(w) + 16 * eps()^2 * norm(node)
+        # beside it: w the node's step from its own side, and its offset along the side when within the ulp of 1 - vt
+        # of P's corner (0, 1), the foot
+        @test norm(w) <= ut * LC * (1 + 1e-12) + (vt < 1e-12 ? vt * LB * (1 + 1e-12) : 0.0) + 2 * eps() * LB
+    end
 end
 
 @testset "walk_rows_match_planar: the planar leaf rule on the new walk gives the planar rows (transitional, Task 2.2)" begin

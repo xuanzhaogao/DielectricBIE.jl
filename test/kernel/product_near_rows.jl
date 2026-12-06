@@ -379,6 +379,93 @@ end
     end
 end
 
+# the orthonormal frame (â, b̂, n̂) of a rectangle panel's affine geometry (a ⊥ b exactly), its sides, in BigFloat; the
+# local coordinates (ξ, η, ζ) of a point p of its anchor frame (o = 0, a polyhedron panel's)
+function pnr_frame(g)
+    a = big.(collect(g.a)); b = big.(collect(g.b)); n = cross(a, b)
+    return (; ah = a ./ norm(a), bh = b ./ norm(b), nh = n ./ norm(n), La = norm(a), Lb = norm(b))
+end
+pnr_local(F, p) = (dot(F.ah, p), dot(F.bh, p), dot(F.nh, p))
+
+@testset "near_rows_constructors_subulp: _near_point and _near_target targets 1e-12 … 1e-20 from a rotated polyhedron panel" begin
+    # Codex 1: the production target constructors on polyhedron panels against the closed forms. The panel is the
+    # rectangle A × B of a rotated box (A, B, C3 orthogonal exactly, dyadic; A + B along the axis e1) at a translated
+    # corner C0; its unit normal (0, 2, -1)/√5 has no e1 part, so the anchor-frame points (X1, ε2, ε3) with tiny ε2, ε3
+    # lie at exact sub-ulp offsets from its diagonal u = v and its corner (1, 1), and the exact local coordinates of each
+    # Float64 target (BigFloat) give the reference. The neighbour Pt along C3 through the side u = 0, anchored at that
+    # side's far end C0 + B, puts its nodes at sub-ulp offsets from P's corner (0, 1) (_near_target). And Codex's own
+    # case: an axis-aligned unit square at (0.5, 0.625, 1e-17) (the old foot (0, 0) gave 14.19 for 0.5). The density
+    # metric |Δ| / (|row|·|σ|) (a target above the side u = 0 has the density u's Dᵀ near 0), 1e-13
+    A, B, C3, C0 = (0.5, 0.25, 0.5), (0.625, -0.25, -0.5), (0.0, 0.5, -0.25), (1.125, -2.375, 0.75)
+    gl = DB.gl_tensor_rule(8); gq = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-8))
+    poly(q, ru, rv) = CurvedPanel(q(0.0, 0.0), DB._BilinearMap(q, 0.0, 0.0, 1.0, 1.0, false, (7, 0, 0, 0), UInt(7)), ru, rv)
+    Psq = poly(DB.BilinearQuad(C0, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 0.0)), gl, gl)
+    P = poly(DB.BilinearQuad(C0, A, B, (0.0, 0.0, 0.0)), gl, gl)
+    Pt = poly(DB.BilinearQuad(C0 .+ B, C3, .-B, (0.0, 0.0, 0.0)), gq, gl)
+    s5 = sqrt(big(5))
+    xs = NTuple{3, Float64}[]
+    for h in (1e-12, 1e-17, 1e-20)
+        for u0 in (0.25, 0.5)                                    # above the diagonal point (u0, u0) = (9 u0 / 8, 0, 0)
+            push!(xs, (9 * u0 / 8, Float64(2h / s5), Float64(-h / s5)))
+        end
+        # beside the side u = 1 (h out of it, h above), 1e-9 from the corner along it: ε2, ε3 solved for ξ = |A| + h and
+        # ζ = h at X1 = 9/8 - 5δ/(3√5) (ξ = (2X1 + ε2 + 2ε3)/3, ζ = (2ε2 - ε3)/√5)
+        X1 = Float64(big(9) / 8 - 5 * big(1e-9) / (3 * s5))
+        R1 = big(9) / 4 + 3 * big(h) - 2 * big(X1); R2 = big(h) * s5
+        ε2 = (R1 + 2 * R2) / 5
+        push!(xs, (X1, Float64(ε2), Float64(2 * ε2 - R2)))
+        # the corner (1, 1) = (9/8, 0, 0): above it; out of u = 1 and above; out of v = 1 and below
+        append!(xs, [(9 / 8, Float64(2h / s5), Float64(-h / s5)), (9 / 8, h, 0.0), (9 / 8, -h, -h)])
+    end
+    g = DB._near_geom(P); F = pnr_frame(g)
+    gt = DB._near_geom(Pt); at = Pt.anchor .- P.anchor
+    # (panel, geometry, frame, targets: (ur, vr, w) and the exact local coordinates)
+    tg = Tuple{Float64, Float64, NTuple{3, Float64}, NTuple{3, BigFloat}}[]
+    for x in xs
+        push!(tg, (DB._near_point(P, g, x)..., pnr_local(F, big.(collect(x)))))
+    end
+    for (ut, vt) in ((1e-20, 1e-20), (1e-17, 1e-12), (1e-12, 1e-17), (2e-20, 3e-20), (1e-20, 0.5))
+        node = big.(collect(at)) .+ big(ut) .* big.(collect(gt.a)) .+ big(vt) .* big.(collect(gt.b))   # Pt's map, exactly
+        push!(tg, (DB._near_target(P, g, Pt, gt, at, ut, vt, Tuple(Float64.(node)))..., pnr_local(F, node)))
+    end
+    gsq = DB._near_geom(Psq)
+    cases = [("Codex's square", gsq, pnr_frame(gsq), [(DB._near_point(Psq, gsq, (0.5, 0.625, 1e-17))..., big.((0.5, 0.625, 1e-17)))]),
+             ("rotated rectangle", g, F, tg)]
+    # Codex's number: the constant density's Dᵀ row sum with the panel's normal, 1/2 to rounding
+    let (ur, vr, w, xl) = cases[1][4][1]
+        R = DB._near_rows!(zeros(8, 1, 8), gsq, gl, gl, DB._NearTargets([ur], [vr], reshape(collect(w), 3, 1),
+                                                                          reshape([0.0, 0.0, 1.0], 3, 1)), DB._NearWS(), Val(:dt))
+        @test abs(sum(R) - 0.5) <= 1e-15
+    end
+    dens = Dict(:one => ones(64), :u => [u for u in gl.x for v in gl.x], :v => [v for u in gl.x for v in gl.x])
+    worst = 0.0
+    for (name, gg, FF, T) in cases
+        nt = length(T)
+        ur = [t[1] for t in T]; vr = [t[2] for t in T]; W = reduce(hcat, [collect(t[3]) for t in T])
+        nrms = (Tuple(Float64.(FF.nh)), Tuple(normalize([0.3, -0.5, 0.8])))      # the panel's normal, a generic one
+        Rs = DB._near_rows!(zeros(8, nt, 8), gg, gl, gl, DB._NearTargets(ur, vr, W, nothing), DB._NearWS(), Val(:sl))
+        Rd = [DB._near_rows!(zeros(8, nt, 8), gg, gl, gl, DB._NearTargets(ur, vr, W, repeat(collect(n), 1, nt)), DB._NearWS(),
+                             Val(:dt)) for n in nrms]
+        for (t, tt) in enumerate(T), (σn, σ) in dens
+            xl = tt[4]
+            ref = rect_sl_big(xl, FF.La, FF.Lb, σn)
+            r = pnr_row(Rs, t)
+            e = abs(dot(r, σ) - ref) / dot(abs.(r), abs.(σ))
+            @test e <= 1e-13
+            worst = max(worst, Float64(e))
+            ∇ = rect_dt_big(xl, FF.La, FF.Lb, σn)
+            for (k, n) in enumerate(nrms)
+                ref = -sum(pnr_local(FF, big.(collect(n))) .* ∇)            # n·(x - y) / (4π r³) = -n·∇ 1/(4π r)
+                r = pnr_row(Rd[k], t)
+                e = abs(dot(r, σ) - ref) / dot(abs.(r), abs.(σ))
+                @test e <= 1e-13
+                worst = max(worst, Float64(e))
+            end
+        end
+    end
+    println("near_rows_constructors_subulp: worst relative error $worst")
+end
+
 @testset "near_rows_generic_kern: a callable kernel behind the function barrier; the separations of _near_sep" begin
     gq = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-8)); gl = DB.gl_tensor_rule(8)
     # a rectangle (constant J) and a bilinear panel (J and the term u v c at every point)

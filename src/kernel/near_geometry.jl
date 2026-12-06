@@ -49,17 +49,58 @@ end
 _near_geom(P::CurvedPanel) = _CurvedGeom(P, _corner_diam(P.lmap))
 
 # ---- Targets of the near traversal ----
-# A node of panel Pt as a target of P: x = y_P(ur, vr) + w. A node near a GCQ side of its own panel (u = 0 or v = 0,
-# where the rule's nodes crowd the edge) that lies on a side of P is placed through that side: its foot on Pt's side,
-# moved to P's side line (λ, by projection), and w its own step from the foot by Pt's map, so that its distance from the
-# shared edge is exact however small (the planar `_flat_target` construction). The two panels' versions of the side
-# differ by a residual r (rounding, or more if the sides only look alike); it is dropped (w = the step) only where the
-# geometry supplies one exact line [R5-3]: TensorPanel sides axis-aligned along the same axis, with the same two fixed
-# coordinates (==) and overlapping running intervals (a coarse side and a fine piece of it alike; equal endpoints are
-# the shortcut for one segment). Polyhedron panels keep it (w = step + r): their sides come from two faces' maps. A
-# geometry-scoped side id only locates the candidate side: (geom_id, curve id) for polyhedron panels, the sides of a
-# TensorPanel within the old line tolerance otherwise. Everything is formed in the panels' affine representations
-# (_AffineGeom), never from `lmap` (which _affine_coeffs reproduces to ~4 eps only), so an own node lies exactly on y.
+# A target of panel P is x = y_P(ur, vr) + w in P's anchor frame: a foot (ur, vr) beside it and its offset w, so that
+# the walk forms every separation x - y as w - (y(u, v) - y(ur, vr)) from parameter differences from the foot, which
+# cancel nothing of the frame's size (near_walk.jl). w is formed error-free from the foot (_point_dd: y(ur, vr) in
+# double-double): y(ur, vr) + w is the target to rounding of w's own size (and ~eps² of the frame's), so that a target
+# 1e-20 from P keeps that distance to relative precision wherever it lies in the frame.
+#
+# A node of panel Pt near a GCQ side of its own panel (u = 0 or v = 0, where the rule's nodes crowd the edge) that lies
+# on a side of P is placed through that side: its foot on Pt's side (at + o_t + s d_t, error-free), moved to P's side
+# line (λ, by projection; not clamped, so a node past P's corner gets the point of the line beside it), and w its own
+# step from the foot by Pt's map plus the foot's residual from P's point y(ur, vr) (the planar `_flat_target`
+# construction), so that its distance from the shared edge is exact however small. The residual's part along the line
+# is kept: the rounding of λ, and a node's offset from a shared corner below the ulp of λ (Pt's side starting at P's
+# far corner). Its part across the line, the two panels' versions of the side differing by rounding (or more if the
+# sides only look alike), is dropped only where the geometry supplies one exact line [R5-3]: TensorPanel sides
+# axis-aligned along the same axis, with the same two fixed coordinates (==) and overlapping running intervals (a
+# coarse side and a fine piece of it alike; equal endpoints are the shortcut for one segment). Polyhedron panels keep
+# it all: their sides come from two faces' maps. A geometry-scoped side id only locates the candidate side: (geom_id,
+# curve id) for polyhedron panels, the sides of a TensorPanel within the old line tolerance otherwise. Everything is
+# formed in the panels' affine representations (_AffineGeom), never from `lmap` (which _affine_coeffs reproduces to ~4
+# eps only), so an own node lies exactly on y.
+
+# (s, e) with s = fl(a + b) and s + e == a + b exactly (Knuth's two-sum)
+@inline function _two_sum(a::Float64, b::Float64)
+    s = a + b
+    bb = s - a
+    return s, (a - (s - bb)) + (b - bb)
+end
+
+# (p, e) with p = fl(a b) and p + e == a b exactly (by fma)
+@inline _two_prod(a::Float64, b::Float64) = (p = a * b; (p, fma(a, b, -p)))
+
+# y(u, v) = o + u a + v b + (u v) c of an affine panel as hi + lo per component, |hi + lo - y| ~ eps² |y|: the products
+# and the sum error-free, their errors summed (the error of u v enters as em c: eps² |u v c|)
+function _point_dd(g::_AffineGeom, u::Float64, v::Float64)
+    m, em = _two_prod(u, v)
+    hl = ntuple(Val(3)) do k
+        pa, ea = _two_prod(u, g.a[k]); pb, eb = _two_prod(v, g.b[k]); pc, ec = _two_prod(m, g.c[k])
+        s, e1 = _two_sum(g.o[k], pa); s, e2 = _two_sum(s, pb); s, e3 = _two_sum(s, pc)
+        _two_sum(s, ((e1 + e2) + e3) + ((ea + eb) + (ec + em * g.c[k])))
+    end
+    return map(first, hl), map(last, hl)
+end
+
+# p + q + s d per component as hi + lo, as _point_dd (a node's foot at + o_t + s d_t on its panel's side)
+function _side_point_dd(p, q, s::Float64, d)
+    hl = ntuple(Val(3)) do k
+        sd, e0 = _two_prod(s, Float64(d[k]))
+        h, e1 = _two_sum(Float64(p[k]), Float64(q[k])); h, e2 = _two_sum(h, sd)
+        _two_sum(h, (e1 + e2) + e0)
+    end
+    return map(first, hl), map(last, hl)
+end
 
 # side j of an affine panel as the line q0 + λ d, λ ∈ [0, 1] (j = 1..4: u = 0, v = 0, u = 1, v = 1, the order of
 # side_curves), and the parameters of its point λ
@@ -112,7 +153,8 @@ _shared_side(P, g, Pt, gt, at, jt, tol) = 0, false
 
 The node (ut, vt) of panel Pt (affine geometry gt, its anchor at `at` in P's anchor frame, its position `x` in that
 frame) as a target of P (geometry g): P's own node at its parameters (w = 0); through a shared side (see the section's
-header; `tol` the line tolerance that locates a TensorPanel's side); else _near_point.
+header; `tol` the line tolerance that locates a TensorPanel's side): the node by Pt's map, to rounding of w; else
+_near_point.
 """
 function _near_target(P, g::_AffineGeom, Pt, gt::_AffineGeom, at, ut::Float64, vt::Float64, x;
                       tol::Real = 1e-12 * (g.diam + _norm3(P.anchor)))
@@ -125,11 +167,14 @@ function _near_target(P, g::_AffineGeom, Pt, gt::_AffineGeom, at, ut::Float64, v
         gcq || continue
         j, exact = _shared_side(P, g, Pt, gt, at, jt, tol)
         j == 0 && continue
-        f = jt == 1 ? at .+ gt.o .+ vt .* gt.b : at .+ gt.o .+ ut .* gt.a     # the foot, in P's frame
+        fh, fl = jt == 1 ? _side_point_dd(at, gt.o, vt, gt.b) : _side_point_dd(at, gt.o, ut, gt.a)   # the foot, in P's frame
         q0, d = _affine_side_line(g, j)
-        ur, vr = _affine_side_uv(j, _dot3(f .- q0, d) / _dot3(d, d))
-        exact && return ur, vr, w
-        return ur, vr, w .+ (f .- _point(g, ur, vr))
+        dd = _dot3(d, d)
+        ur, vr = _affine_side_uv(j, _dot3((fh .- q0) .+ fl, d) / dd)
+        yh, yl = _point_dd(g, ur, vr)
+        r = (fh .- yh) .+ (fl .- yl)                 # the foot less P's point there, to rounding of its own size
+        exact && (r = (_dot3(r, d) / dd) .* d)       # one exact line: nothing across it
+        return ur, vr, w .+ r
     end
     return _near_point(P, g, x)
 end
@@ -137,9 +182,10 @@ end
 """
     _near_point(P, g, x) -> (ur, vr, w)
 
-Any other point x (P's anchor frame) as a target of P: on a TensorPanel its projection on the panel's plane clamped to
-the panel, w the rest (tensor_near_row's), keeping a target's height above the panel to relative precision; on a
-polyhedron panel the foot (0, 0) and w = x - y(0, 0) (the planar walk's).
+Any other point x (P's anchor frame) as a target of P. On a TensorPanel its projection on the panel's plane clamped to
+the panel, w the rest (tensor_near_row's, which the test reference copies: x to rounding of x's size, the height above
+the panel to relative precision in the panel's frame). On a polyhedron (affine) panel the foot by projection
+(_affine_foot: Gauss-Newton, clamped to the panel) and w = x - y(foot) error-free: x to rounding of w's size.
 """
 function _near_point(P::TensorPanel, g::_AffineGeom, x)
     r0 = x .- P.o
@@ -147,4 +193,28 @@ function _near_point(P::TensorPanel, g::_AffineGeom, x)
     cu = clamp(ut, 0.0, 1.0); cv = clamp(vt, 0.0, 1.0)
     return cu, cv, ((ut - cu) * P.Lu) .* P.eu .+ ((vt - cv) * P.Lv) .* P.ev .+ h .* P.normal
 end
-_near_point(P, g::_AffineGeom, x) = 0.0, 0.0, NTuple{3, Float64}(x) .- g.o
+
+function _near_point(P, g::_AffineGeom, x)
+    xt = NTuple{3, Float64}(x)
+    u, v = _affine_foot(g, xt)
+    yh, yl = _point_dd(g, u, v)
+    return u, v, (xt .- yh) .- yl
+end
+
+# The foot of x on an affine panel: Gauss-Newton on |x - y(u, v)|² from the centre (exact after one step on a
+# parallelogram, a few on a bilinear panel; kept within [-1, 2]² for a far target), clamped to [0, 1]²: the projection
+# on P, or for x beside P the point of P's boundary beside it
+function _affine_foot(g::_AffineGeom, x::NTuple{3, Float64})
+    u = 0.5; v = 0.5
+    for _ in 1:8
+        yu = g.a .+ v .* g.c; yv = g.b .+ u .* g.c
+        r = x .- _point(g, u, v)
+        E = _dot3(yu, yu); F = _dot3(yu, yv); G = _dot3(yv, yv)
+        p = _dot3(yu, r); q = _dot3(yv, r); D = E * G - F * F
+        du = (G * p - F * q) / D; dv = (E * q - F * p) / D
+        isfinite(du) && isfinite(dv) || break
+        u = clamp(u + du, -1.0, 2.0); v = clamp(v + dv, -1.0, 2.0)
+        abs(du) + abs(dv) <= 1e-14 && break
+    end
+    return clamp(u, 0.0, 1.0), clamp(v, 0.0, 1.0)
+end

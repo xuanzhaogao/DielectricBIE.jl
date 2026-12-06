@@ -52,12 +52,7 @@ struct _Origin
 end
 const _ORIGIN0 = _Origin(0.0, 0.0, 0.0, 0.0)
 
-# (s, e) with s = fl(a + b) and s + e == a + b exactly (Knuth's two-sum)
-@inline function _two_sum(a::Float64, b::Float64)
-    s = a + b
-    bb = s - a
-    return s, (a - (s - bb)) + (b - bb)
-end
+# (_two_sum: near_geometry.jl)
 
 # (o + x) - ur, the difference of the point at offset x from the origin o and the target's foot ur (see the header)
 @inline _foot_diff(o::_Origin, x::Float64, ur::Float64) = ((((o.t1 - ur) + o.t2) + o.t3) + o.t4) + x
