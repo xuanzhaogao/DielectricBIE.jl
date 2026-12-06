@@ -9,49 +9,104 @@ const TENSOR_GJ_LOCK = ReentrantLock()
 _tensor_gj(pw) = lock(() -> get!(() -> gaussjacobi(TENSOR_NEAR_M, 0.0, pw), TENSOR_GJ_CACHE, pw),
                       TENSOR_GJ_LOCK)
 
+# Double-double numbers hi + lo (|lo| ≤ ulp(hi)/2, ~106 bits: Hida, Li and Bailey's QD algorithms, products by fma),
+# for the Gauss-Jacobi refinement below: a working precision fixed by the type, independent of the caller and touching
+# no process-wide state (BigFloat's precision is global on Julia 1.10, task-local only from 1.11)
+struct _DD <: Real
+    hi::Float64
+    lo::Float64
+end
+_DD(x::Union{Float64, Int}) = _DD(Float64(x), 0.0)                  # (an Int of the recurrences: exact below 2^53)
+Base.convert(::Type{_DD}, x::Union{Float64, Int}) = _DD(x)
+Base.promote_rule(::Type{_DD}, ::Type{<:Union{Float64, Int}}) = _DD
+Base.Float64(x::_DD) = x.hi + x.lo
+Base.zero(::Type{_DD}) = _DD(0.0, 0.0)
+Base.one(::Type{_DD}) = _DD(1.0, 0.0)
+@inline function _dd_two_sum(a::Float64, b::Float64)               # s + e == a + b exactly
+    s = a + b; bb = s - a
+    return s, (a - (s - bb)) + (b - bb)
+end
+@inline _dd_fast(a::Float64, b::Float64) = (s = a + b; _DD(s, b - (s - a)))   # (|a| ≥ |b|)
+function Base.:+(x::_DD, y::_DD)
+    s, e = _dd_two_sum(x.hi, y.hi); t, f = _dd_two_sum(x.lo, y.lo)
+    u = _dd_fast(s, e + t)
+    return _dd_fast(u.hi, u.lo + f)
+end
+Base.:-(x::_DD) = _DD(-x.hi, -x.lo)
+Base.:-(x::_DD, y::_DD) = x + (-y)
+function Base.:*(x::_DD, y::_DD)
+    p = x.hi * y.hi
+    return _dd_fast(p, fma(x.hi, y.hi, -p) + (x.hi * y.lo + x.lo * y.hi))
+end
+function Base.:/(x::_DD, y::_DD)
+    q1 = x.hi / y.hi; r = x - q1 * y
+    q2 = r.hi / y.hi; r = r - q2 * y
+    return _dd_fast(q1, q2) + _DD(r.hi / y.hi)
+end
+Base.:<(x::_DD, y::_DD) = x.hi < y.hi || x.hi == y.hi && x.lo < y.lo
+Base.:<=(x::_DD, y::_DD) = !(y < x)
+Base.isless(x::_DD, y::_DD) = x < y
+Base.abs(x::_DD) = x.hi < 0 ? -x : x
+_dd_ldexp(x::_DD, m::Int) = _DD(ldexp(x.hi, m), ldexp(x.lo, m))
+
+# 2^y for y ≥ 0: 2^⌊y⌋ exp(f ln 2), f = y - ⌊y⌋, the exponential of the reduced argument t = f ln 2 / 2^10 by its Taylor
+# series to t^9/9! (below 1e-34) and squared ten times
+function _dd_exp2(y::_DD)
+    m = floor(Int, y.hi); f = y - m
+    f < _DD(0) && (m -= 1; f = f + 1)
+    t = _dd_ldexp(f * _DD(0.6931471805599453, 2.3190468138462996e-17), -10)
+    e = _DD(1)
+    for k in 9:-1:1
+        e = 1 + t * e / k
+    end
+    for _ in 1:10
+        e = e * e
+    end
+    return _dd_ldexp(e, m)
+end
+
 # Gauss-Jacobi for the weight (1 + x)^pw on [-1, 1], accurate to rounding, for the near tables: FastGaussQuadrature's
 # nodes are off by up to ~5e-13 relative to 1 + x and its weights by ~2e-13 for pw = -0.9 at 28 to 64 points (~1e-13
 # for pw = -0.13 at 64), which put errors of that size into the moments ∫ s^pw s^m of the weighted segment. Its nodes
-# refined by Newton's method on P_n^(0, pw) in BigFloat, the weights 2^(pw + 1) / ((1 - x²) P_n'(x)²) there (for the
-# weight (1 + x)^pw alone the constant is 2^(pw + 1)); cached per (n, pw). The refinement runs at the current BigFloat
-# precision and requires 128 bits or more (the default is 256): it never sets one, because `setprecision` changes the
-# process-wide precision on Julia 1.10 (task-local only from 1.11) and so every other task's BigFloat arithmetic.
+# refined by Newton's method on P_n^(0, pw) in double-double arithmetic (_DD), the weights 2^(pw + 1) / ((1 - x²)
+# P_n'(x)²) there (for the weight (1 + x)^pw alone the constant is 2^(pw + 1)); cached per (n, pw). The result is the
+# same whatever the caller's BigFloat precision or rounding, which no BigFloat arithmetic here reads or changes.
 const NEAR_GJ_CACHE = Dict{Tuple{Int, Float64}, Tuple{Vector{Float64}, Vector{Float64}}}()
 const NEAR_GJ_LOCK = ReentrantLock()
 _gauss_jacobi(n::Int, pw::Float64) = lock(() -> get!(() -> _gauss_jacobi_build(n, pw), NEAR_GJ_CACHE, (n, pw)), NEAR_GJ_LOCK)
 
 function _gauss_jacobi_build(n::Int, pw::Float64)
-    p = precision(BigFloat)
-    p >= 128 || throw(ErrorException("_gauss_jacobi: the refinement needs a BigFloat precision of at least 128 bits, " *
-                                     "the current one is $p"))
     t0, _ = gaussjacobi(n, 0.0, pw)
-    β = BigFloat(pw)
+    β = _DD(pw)
     # P_n^(0, β)(x) and its derivative by the three-term recurrence
-    function jac(x)
-        p0, d0 = one(x), zero(x)
+    function jac(x::_DD)
+        p0, d0 = _DD(1), _DD(0)
         p1, d1 = 1 + (β + 2) * (x - 1) / 2, (β + 2) / 2
         for k in 2:n
             a = 2k * (k + β) * (2k + β - 2)
             b0 = (2k + β - 1) * (2k + β) * (2k + β - 2)
             c = 2 * (k - 1) * (k + β - 1) * (2k + β)
-            b = (2k + β - 1) * (-β^2) + b0 * x
+            b = (2k + β - 1) * (-(β * β)) + b0 * x
             p0, p1, d0, d1 = p1, (b * p1 - c * p0) / a, d1, (b * d1 + b0 * p1 - c * d0) / a
         end
         return p1, d1
     end
-    x = BigFloat.(t0)
+    # Newton from FastGaussQuadrature's nodes (~1e-13), quadratic: to the double-double rounding of P_n near the root,
+    # ~1e-30 absolute, which leaves 1 + x to ~1e-26 relative at the nodes nearest -1 (1 + x ≳ 1e-4 for n ≤ 100)
+    x = _DD.(t0)
     for i in 1:n
-        for _ in 1:20
+        for _ in 1:8
             p, d = jac(x[i])
             δ = p / d
             x[i] -= δ
-            abs(δ) <= 2.0^-110 * (1 + x[i]) && break
+            abs(δ) <= 2.0^-95 * (1 + x[i]) && break
         end
     end
-    w = [2^(β + 1) / ((1 - xi^2) * jac(xi)[2]^2) for xi in x]
-    # the rule found is the Gauss rule: ordered nodes inside (-1, 1), weights summing to ∫ (1 + x)^β
+    c2 = _dd_exp2(β + 1)
+    w = [(d = jac(xi)[2]; c2 / ((1 - xi * xi) * (d * d))) for xi in x]
+    # the rule found is the Gauss rule: ordered nodes inside (-1, 1), weights summing to ∫ (1 + x)^β = 2^(β+1) / (β+1)
     issorted(x) && allunique(Float64.(x)) && all(xi -> -1 < xi < 1, x) &&
-        abs(sum(w) / (2^(β + 1) / (β + 1)) - 1) < 1e-25 ||
+        abs(Float64(sum(w) / (c2 / (β + 1)) - 1)) < 1e-26 ||
         throw(ErrorException("_gauss_jacobi: Newton's method did not refine the $n-point rule for the weight (1 + x)^$pw"))
     return Float64.(x), Float64.(w)
 end

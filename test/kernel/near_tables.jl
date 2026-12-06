@@ -78,14 +78,22 @@ end
     end
 end
 
-@testset "gauss_jacobi_precision: the refinement runs at the current BigFloat precision, which it leaves alone" begin
-    # (setprecision is process-wide on Julia 1.10: a refinement that set its own precision would change every other
-    # task's BigFloat arithmetic; it requires at least 128 bits instead)
+@testset "gauss_jacobi_precision: the rules do not depend on the caller's BigFloat precision, nor change it" begin
+    # (a refinement at the caller's precision would depend on it, and setprecision is process-wide on Julia 1.10: the
+    # rules are refined in double-double arithmetic, without BigFloat). Under a 64-bit ambient precision: a cold rule,
+    # a warm rule rebuilt, and a new rule's tables (their Gauss-Jacobi rules cold too) equal the default-precision ones
     p0 = precision(BigFloat)
-    @test DB._gauss_jacobi_build(12, -0.5) isa Tuple && precision(BigFloat) == p0
-    setprecision(BigFloat, 64) do
-        @test_throws ErrorException DB._gauss_jacobi_build(12, -0.5)
+    warm = DB._gauss_jacobi(28, -0.4321)                                # cached at the default precision
+    r = ntb_rule(ntb_nondyadic(2, 1e-3); nz = 9, pw = -0.2468)         # (pw values used by no other test)
+    cold, rebuilt, cached, tb = setprecision(BigFloat, 64) do
+        (DB._gauss_jacobi(40, -0.3579), DB._gauss_jacobi_build(28, -0.4321), DB._gauss_jacobi(28, -0.4321),
+         DB._tensor_near_tables(r))
     end
+    @test precision(BigFloat) == p0
+    @test cold == DB._gauss_jacobi_build(40, -0.3579)
+    @test rebuilt == warm && cached === warm
+    ts = DB._tensor_near_tables_build(r)
+    @test all(f -> getfield(tb, f) == getfield(ts, f), fieldnames(DB._TensorNearTables))
 end
 
 @testset "near_tables_cold_concurrent: Gauss-Jacobi rules and tables built by several tasks at once" begin
