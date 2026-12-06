@@ -395,7 +395,8 @@ pnr_local(F, p) = (dot(F.ah, p), dot(F.bh, p), dot(F.nh, p))
     # Float64 target (BigFloat) give the reference. The neighbour Pt along C3 through the side u = 0, anchored at that
     # side's far end C0 + B, puts its nodes at sub-ulp offsets from P's corner (0, 1) (_near_target). And Codex's own
     # case: an axis-aligned unit square at (0.5, 0.625, 1e-17) (the old foot (0, 0) gave 14.19 for 0.5). The density
-    # metric |Δ| / (|row|·|σ|) (a target above the side u = 0 has the density u's Dᵀ near 0), 1e-13
+    # metric |Δ| / (|row|·|σ|) (a target above the side u = 0 has the density u's Dᵀ near 0); 1e-13, but for the deep
+    # targets' Dᵀ along the panel 2e-12 (the tangential gradient gains O(1) at each of ~300 levels, and their rounding)
     A, B, C3, C0 = (0.5, 0.25, 0.5), (0.625, -0.25, -0.5), (0.0, 0.5, -0.25), (1.125, -2.375, 0.75)
     gl = DB.gl_tensor_rule(8); gq = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-8))
     poly(q, ru, rv) = CurvedPanel(q(0.0, 0.0), DB._BilinearMap(q, 0.0, 0.0, 1.0, 1.0, false, (7, 0, 0, 0), UInt(7)), ru, rv)
@@ -428,9 +429,15 @@ pnr_local(F, p) = (dot(F.ah, p), dot(F.bh, p), dot(F.nh, p))
         node = big.(collect(at)) .+ big(ut) .* big.(collect(gt.a)) .+ big(vt) .* big.(collect(gt.b))   # Pt's map, exactly
         push!(tg, (DB._near_target(P, g, Pt, gt, at, ut, vt, Tuple(Float64.(node)))..., pnr_local(F, node)))
     end
+    # deeper, walked to 360 halvings (more than four rebases; w has a part along the panel, the foot's rounding)
+    tgd = similar(tg, 0)
+    for h in (1e-60, 1e-90), u0 in (0.25, 0.5)
+        x = (9 * u0 / 8, Float64(2h / s5), Float64(-h / s5))
+        push!(tgd, (DB._near_point(P, g, x)..., pnr_local(F, big.(collect(x)))))
+    end
     gsq = DB._near_geom(Psq)
-    cases = [("Codex's square", gsq, pnr_frame(gsq), [(DB._near_point(Psq, gsq, (0.5, 0.625, 1e-17))..., big.((0.5, 0.625, 1e-17)))]),
-             ("rotated rectangle", g, F, tg)]
+    cases = [("Codex's square", gsq, pnr_frame(gsq), [(DB._near_point(Psq, gsq, (0.5, 0.625, 1e-17))..., big.((0.5, 0.625, 1e-17)))], 120),
+             ("rotated rectangle", g, F, tg, 120), ("rotated rectangle, deep", g, F, tgd, 360)]
     # Codex's number: the constant density's Dᵀ row sum with the panel's normal, 1/2 to rounding
     let (ur, vr, w, xl) = cases[1][4][1]
         R = DB._near_rows!(zeros(8, 1, 8), gsq, gl, gl, DB._NearTargets([ur], [vr], reshape(collect(w), 3, 1),
@@ -439,13 +446,14 @@ pnr_local(F, p) = (dot(F.ah, p), dot(F.bh, p), dot(F.nh, p))
     end
     dens = Dict(:one => ones(64), :u => [u for u in gl.x for v in gl.x], :v => [v for u in gl.x for v in gl.x])
     worst = 0.0
-    for (name, gg, FF, T) in cases
+    for (name, gg, FF, T, md) in cases
         nt = length(T)
         ur = [t[1] for t in T]; vr = [t[2] for t in T]; W = reduce(hcat, [collect(t[3]) for t in T])
         nrms = (Tuple(Float64.(FF.nh)), Tuple(normalize([0.3, -0.5, 0.8])))      # the panel's normal, a generic one
-        Rs = DB._near_rows!(zeros(8, nt, 8), gg, gl, gl, DB._NearTargets(ur, vr, W, nothing), DB._NearWS(), Val(:sl))
+        Rs = DB._near_rows!(zeros(8, nt, 8), gg, gl, gl, DB._NearTargets(ur, vr, W, nothing), DB._NearWS(), Val(:sl);
+                            max_depth = md)
         Rd = [DB._near_rows!(zeros(8, nt, 8), gg, gl, gl, DB._NearTargets(ur, vr, W, repeat(collect(n), 1, nt)), DB._NearWS(),
-                             Val(:dt)) for n in nrms]
+                             Val(:dt); max_depth = md) for n in nrms]
         for (t, tt) in enumerate(T), (σn, σ) in dens
             xl = tt[4]
             ref = rect_sl_big(xl, FF.La, FF.Lb, σn)
@@ -458,7 +466,7 @@ pnr_local(F, p) = (dot(F.ah, p), dot(F.bh, p), dot(F.nh, p))
                 ref = -sum(pnr_local(FF, big.(collect(n))) .* ∇)            # n·(x - y) / (4π r³) = -n·∇ 1/(4π r)
                 r = pnr_row(Rd[k], t)
                 e = abs(dot(r, σ) - ref) / dot(abs.(r), abs.(σ))
-                @test e <= 1e-13
+                @test e <= (md > 120 && k == 2 ? 2e-12 : 1e-13)
                 worst = max(worst, Float64(e))
             end
         end

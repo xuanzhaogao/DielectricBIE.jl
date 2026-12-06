@@ -26,8 +26,8 @@
 #   the v integral in closed form and the u integral by HCubature's hquadrature in BigFloat in the variable
 #   s = u^(p+1) (u^p du = ds / (p + 1)), where the density's singularity at the edge u = 0 is gone; for a target on the
 #   rectangle (ζ = 0) split at its s, where the v integral has a logarithmic singularity;
-# - pnw_q, pnw_rect, pnw_tiles: exact checks of the near traversal's leaves (rational arithmetic on the boxes' bounds),
-#   shared by the walk and self-row tests.
+# - pnw_q, pnw_terms, pnw_nterms, pnw_rect, pnw_tiles: exact checks of the near traversal's leaves (rational arithmetic
+#   on the boxes' bounds), shared by the walk and self-row tests.
 # Functions only: including the file twice is harmless.
 using DielectricBIE
 import DielectricBIE as DB
@@ -279,7 +279,9 @@ end
 # ---- exact checks of the near traversal's leaves ----
 # exact values: a Float64, an origin (the sum of its terms), a box's bounds (u lower, u upper, v lower, v upper)
 pnw_q(x::Float64) = Rational{BigInt}(x)
-pnw_q(o::DB._Origin) = pnw_q(o.t1) + pnw_q(o.t2) + pnw_q(o.t3) + pnw_q(o.t4)
+pnw_terms(o::DB._Origin) = [getfield(o, f) for f in fieldnames(DB._Origin)]
+pnw_q(o::DB._Origin) = sum(pnw_q, pnw_terms(o))
+pnw_nterms(o::DB._Origin) = count(!=(0), pnw_terms(o))
 pnw_rect(b::DB._NearBox) = (pnw_q(b.ou) + pnw_q(b.ua), pnw_q(b.ou) + pnw_q(b.ub), pnw_q(b.ov) + pnw_q(b.va), pnw_q(b.ov) + pnw_q(b.vb))
 
 # Whether the boxes tile the rectangle `dom` minus the rectangle e (NaNs: none) exactly: every box of positive widths

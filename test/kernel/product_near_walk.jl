@@ -13,12 +13,19 @@ include(joinpath(@__DIR__, "near_reference.jl"))
 
 const PNW_NOE = (NaN, NaN, NaN, NaN)
 
-# (the exact checks pnw_q, pnw_rect, pnw_tiles are near_reference.jl's, shared with the self-row tests)
+# (the exact checks pnw_q, pnw_terms, pnw_nterms, pnw_rect, pnw_tiles are near_reference.jl's, shared with the
+# self-row tests)
 
-# the leaves of every target: target => the boxes admitted for it, in the order of the walk
-function pnw_walk(g, ru, rv, T, tix; roots = DB._near_roots(ru, rv), kw...)
+# the leaves of every target: target => the boxes admitted for it, in the order of the walk (an error past `maxleaves`
+# leaves: a walk that loses its target splits to the depth cap everywhere, exponentially many)
+function pnw_walk(g, ru, rv, T, tix; roots = DB._near_roots(ru, rv), maxleaves = 10^6, kw...)
     L = Dict(t => DB._NearBox[] for t in eachindex(T.ur))
-    DB._near_walk!((b, far) -> foreach(t -> push!(L[t], b), far), g, ru, rv, T, DB._NearWS(), collect(tix), roots; kw...)
+    n = Ref(0)
+    function leaf!(b, far)
+        (n[] += length(far)) > maxleaves && error("pnw_walk: more than $maxleaves leaves")
+        foreach(t -> push!(L[t], b), far)
+    end
+    DB._near_walk!(leaf!, g, ru, rv, T, DB._NearWS(), collect(tix), roots; kw...)
     return L
 end
 
@@ -237,7 +244,7 @@ end
     for (a, foot) in ((0.25, 0.875), (0.5, 0.5))
         b = DB._NearBox(1, a, nextfloat(a), 1, 0.5, 0.75, DB._ORIGIN0, DB._ORIGIN0, 50, 0)
         @test DB._narrow(b.ou, b.ua, b.ub) && !DB._can_split(b.ku, b.ua, b.ub)   # no midpoint in absolute parameters
-        br = DB._rebase_box(b, 3, foot, 0.6, true, false)
+        br = DB._rebase_box(b, 3, true, false)
         @test br.ref == 3 && br.ku == b.ku && br.depth == b.depth
         @test br.ua == 0 && br.ub > 0 && br.ou.t1 == a
         @test pnw_rect(br)[1:2] == (pnw_q(a), pnw_q(nextfloat(a)))      # the same interval, exactly
@@ -267,19 +274,80 @@ end
     @test all(b -> b.depth < 120, L)
     # the leaf at the target: its closure holds the foot (0, vr)
     @test any(b -> (r = pnw_rect(b); r[1] == 0 && r[3] <= pnw_q(vr) <= r[4]), L)
-    # far deeper (a raised depth cap): four rebases of v, then a fifth that folds the four terms into two exactly
+    # far deeper (a raised depth cap): more than four rebases of v, each term appended
     T = pnw_targets([(0.0, vr, (0.0, 0.0, 1e-90), PNW_NOE)])
     L = pnw_walk(g, gl, gl, T, [1]; max_depth = 360)[1]
     @test pnw_tiles(L, PNW_NOE)
-    @test any(b -> b.ov.t4 != 0, L)                                       # four terms
-    @test any(b -> b.ov.t1 == vr && b.ov.t3 != 0, L)                      # folded: (vr, o - vr, a, 0)
+    @test any(b -> pnw_nterms(b.ov) > 4, L)
     @test all(b -> b.depth < 360, L)
     @test any(b -> (r = pnw_rect(b); r[1] == 0 && r[3] <= pnw_q(vr) <= r[4]), L)
-    # the fold itself: o = t1 + t2 + t3 + t4 + a exactly, when o - ur is exact (the target near the box)
-    ur = 0.6
-    o = DB._Origin(ur + 2.0^-50, -(2.0^-50) + 2.0^-100, -(2.0^-100) + 2.0^-150, -(2.0^-150) + 2.0^-200)
-    o5 = DB._origin_push(o, 3 * 2.0^-260, ur)
-    @test pnw_q(o5) == pnw_q(o) + pnw_q(3 * 2.0^-260) && o5.t4 == 0 && o5.t3 == 3 * 2.0^-260
+end
+
+@testset "walk_origin_exact: the origin is the exact sum of its rebases' offsets, however deep (Codex 1, second half)" begin
+    # deep walks (to 360 halvings) for targets h above the panel whose offset w has a part τ along it, below the ulp of
+    # the foot: the walk zooms on vr + τ, rebasing v five or six times, and every leaf lies in its exact place, the terms
+    # appended. (The old fold kept four terms, vr + fl(o - vr): exact in these walks, since o - vr fits 53 bits wherever
+    # the target is resolved (eps |τ| below the boxes' width at the fold); a target nearer the panel than eps |τ| is not
+    # resolved at all, the walk's precondition. Codex's case below breaks it.)
+    g = pnw_rect_geom(1.0, 1.0); gl = DB.gl_tensor_rule(8)
+    vr = 0.625 + 2.0^-48
+    for (τ, h) in ((-3e-71, 1e-80), (-3e-76, 1e-85), (1e-80, 1e-90), (-3e-81 + 1e-96, 1e-90))
+        T = pnw_targets([(0.0, vr, (0.0, τ, h), PNW_NOE)])
+        L = pnw_walk(g, gl, gl, T, [1]; max_depth = 360)[1]
+        @test pnw_tiles(L, PNW_NOE)
+        @test any(b -> pnw_nterms(b.ov) > 4, L)                               # beyond four rebases
+        @test any(b -> (r = pnw_rect(b); r[1] == 0 && r[3] <= pnw_q(vr) + pnw_q(τ) <= r[4]), L)   # the leaf at x
+    end
+    # the same through the constructor: targets 1e-60 and 1e-90 above the diagonal point (3/8, 3/8) of a rotated
+    # polyhedron rectangle (the anchor-frame point (27/64, ε2, ε3) beside its normal (0, 2, -1)/√5: the foot exact, w's
+    # part along the panel ~1e-9 h)
+    P = pnw_poly(DB.BilinearQuad(PNW_C0, PNW_A, PNW_B, (0.0, 0.0, 0.0)), 0.0, 0.0, 1.0, 1.0, false, gl, gl)
+    gp = DB._near_geom(P)
+    for h in (1e-60, 1e-90)
+        ur, vr, w = DB._near_point(P, gp, (27 / 64, Float64(2h / sqrt(big(5))), Float64(-h / sqrt(big(5))) * (1 + 2.0^-30)))
+        @test (ur, vr) == (0.375, 0.375)
+        @test DB._dot3(w, gp.a) != 0 || DB._dot3(w, gp.b) != 0
+        T = DB._NearTargets([ur], [vr], reshape(collect(w), 3, 1), nothing, [(0, 0)], [PNW_NOE])
+        L = pnw_walk(gp, gl, gl, T, [1]; max_depth = 360)[1]
+        @test pnw_tiles(L, PNW_NOE)
+        h == 1e-90 && @test any(b -> pnw_nterms(b.ou) > 4 || pnw_nterms(b.ov) > 4, L)   # beyond four rebases
+    end
+    # Codex's case: four positive terms whose difference from a foot is not a Float64 (o - 0.6 needs ~170 bits; the old
+    # fold kept 0.6 + fl(o - 0.6) and was off by 8.7e-19, by 1.2e-34 from the foot 0.625), a fifth appended: the sum
+    # exact, no term lost
+    o = DB._Origin((0.625, 3 * 2.0^-60, 5 * 2.0^-115, 7 * 2.0^-170))
+    a = 9 * 2.0^-225
+    o5 = DB._origin_push(o, a)
+    @test pnw_q(o5) == pnw_q(o) + pnw_q(a) && pnw_nterms(o5) == 5
+    @test pnw_terms(o5)[1:5] == [0.625, 3 * 2.0^-60, 5 * 2.0^-115, 7 * 2.0^-170, a]
+end
+
+@testset "walk_depth_guard: [0, b] is never narrow; the depth cap within the origin's terms (Task 1.3 review minors)" begin
+    # a direction [0, b] keeps its relative precision: no hand-off (whose rebase at a = 0 would change nothing, forever)
+    @test !DB._narrow(DB._ORIGIN0, 0.0, nextfloat(0.0)) && !DB._narrow(DB._ORIGIN0, 0.0, 1e-322)
+    @test DB._narrow(DB._ORIGIN0, 0.5, nextfloat(0.5)) && DB._narrow(DB._ORIGIN0, 2.0^-1000, nextfloat(2.0^-1000))
+    # a rebase per 51 halvings at most, one hand-off: from an absolute root at depth 0, max_depth ≤ 407 fits 8 terms
+    g = pnw_rect_geom(1.0, 1.0); gl = DB.gl_tensor_rule(8)
+    T = pnw_targets([(0.5, 0.5, (0.0, 0.0, 1.0), PNW_NOE)])
+    @test_throws ArgumentError pnw_walk(g, gl, gl, T, [1]; max_depth = 1100)
+    @test_throws ArgumentError pnw_walk(g, gl, gl, T, [1]; max_depth = 408)
+    @test length(pnw_walk(g, gl, gl, T, [1]; max_depth = 407)[1]) == length(pnw_walk(g, gl, gl, T, [1])[1])
+    # a relative root counts its terms: four, then at most one at once (a > 0: it may be stuck already) and one per 51
+    # halvings
+    o4 = DB._Origin((0.625, 2.0^-60, 2.0^-110, 2.0^-160))
+    root(a, depth) = DB._NearBox(1, 0.0, 0.5, 1, a, a + 2.0^-212, DB._ORIGIN0, o4, depth, 1)
+    @test length(pnw_walk(g, gl, gl, T, Int[]; roots = [root(0.0, 0)], max_depth = 254)[1]) == 1
+    @test_throws ArgumentError pnw_walk(g, gl, gl, T, Int[]; roots = [root(0.0, 0)], max_depth = 255)
+    @test length(pnw_walk(g, gl, gl, T, Int[]; roots = [root(2.0^-213, 0)], max_depth = 203)[1]) == 1
+    @test_throws ArgumentError pnw_walk(g, gl, gl, T, Int[]; roots = [root(2.0^-213, 0)], max_depth = 204)
+    @test length(pnw_walk(g, gl, gl, T, Int[]; roots = [root(2.0^-213, 50)], max_depth = 253)[1]) == 1
+    @test_throws ArgumentError pnw_walk(g, gl, gl, T, Int[]; roots = [root(2.0^-213, 50)], max_depth = 254)
+    # the deepest walks the guard admits stay within the terms: targets at sub-ulp offsets beside v = 0.625 + 2^-48
+    vr = 0.625 + 2.0^-48
+    for (τ, w3) in ((0.0, 1e-90), (0.0, 1e-120), (1e-110, 1e-120), (-1e-100, 1e-115))
+        L = pnw_walk(g, gl, gl, pnw_targets([(0.0, vr, (0.0, τ, w3), PNW_NOE)]), [1]; max_depth = 407)[1]
+        @test pnw_tiles(L, PNW_NOE) && maximum(b -> pnw_nterms(b.ov), L) <= 8
+    end
 end
 
 @testset "shared_side_verified: a residual line offset is dropped only on an exact common line" begin

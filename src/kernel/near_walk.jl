@@ -23,17 +23,22 @@ _NearDirWS() = _NearDirWS(Float64[], Float64[], zeros(0, 0), zeros(0, 0), zeros(
 #
 # A box is one part per direction (as the planar walk's): a cluster [0, s_k] of the fine segments 1..k (k = -kseg), a
 # part of segment k (kseg = k), or an interval across segments (kseg = 0). A direction's interval is [o + a, o + b], the
-# origin o the unevaluated sum of up to four terms (_Origin). An absolute box (ref = 0) has o = 0 and belongs to the
+# origin o the unevaluated sum of up to eight terms (_Origin). An absolute box (ref = 0) has o = 0 and belongs to the
 # batch. Halving a box near a target at an O(1) parameter, the absolute bounds run out of bits after ~50 levels, long
 # before the target is resolved (eps(0.625) ≈ 1.1e-16: a target 1e-20 from an edge needs leaves 1e-21 long). So before
 # an absolute box narrower than 64 ulps of its bounds in a direction is split or admitted, each of its targets continues
 # alone (ref = t) with the box rebased in that direction: its lower bound a appended to the origin and the bounds set to
-# [0, b - a] (exact: b ≤ 2a). A relative direction splits while its midpoint lies strictly between its bounds, and is
-# rebased again when none of the directions to split can; each rebase gains ~50 bits, so four terms cover the default
-# depth cap of 120 halvings from an O(1) parameter, and a fifth rebase first folds the four terms into two exactly
-# (_origin_push). A parameter difference from target t's foot is ((t1 - ur) + t2 + t3 + t4) + a (_foot_diff): the first
-# difference is exact by Sterbenz near the target (t1 was a bound of a box beside it), and each later sum cancels to the
-# next box's scale, exact for the same reason; a leaf point's offset from the box's lower bound is added last.
+# [0, b - a] (exact: b ≤ 2a). (A direction [0, b] is never narrow: its bounds keep their relative precision.) A
+# relative direction splits while its midpoint lies strictly between its bounds, and is rebased again when none of the
+# directions to split can. The terms are appended, never rounded, so an origin is its box's place exactly however
+# deep the walk and wherever the target's foot (its difference from the foot need not fit a Float64: a caller's
+# relative root, or a target's offset w along the panel, can make it longer). A relative direction is rebased again
+# only after 51 halvings at least (from [0, W] down to one ulp of a bound below W, < 2^-52 W), so below a box a
+# direction gains one term at once (a hand-off) and one per 51 halvings: eight terms hold the walk of an absolute root
+# to depth 407, and _near_walk! rejects a depth cap its roots cannot hold. A parameter difference from target t's foot is
+# ((t1 - ur) + t2 + …) + a (_foot_diff): the first difference is exact by Sterbenz near the target (t1 was a bound of a
+# box beside it), each later sum cancels to the next box's scale or rounds at the difference's own (the terms decrease,
+# each below the width of the box it rebased); a leaf point's offset from the box's lower bound is added last.
 #
 # Admission and splitting are geometry methods (_box_shape, _admit, _split_dirs; _AffineGeom here, _CurvedGeom with the
 # curved rows): on an affine panel the planar walk's rules, d ≥ (1 + 2 η_leaf) × the box's circumradius from the image of
@@ -43,39 +48,65 @@ _NearDirWS() = _NearDirWS(Float64[], Float64[], zeros(0, 0), zeros(0, 0), zeros(
 # the part that extends past e halved while longer than twice e's extent and cut at e's sides after (_near_held!). A
 # relative box descends from a box apart from e, so only absolute boxes meet it.
 
-# the origin t1 + t2 + t3 + t4 of a direction's interval, unevaluated; zero (t1 = 0) for an absolute direction
+# the origin t1 + t2 + … + t8 of a direction's interval, unevaluated: the lower bounds of its rebases in order, its
+# nonzero terms first (a rebase appends a ≠ 0), the rest 0; zero (t1 = 0) for an absolute direction
 struct _Origin
     t1::Float64
     t2::Float64
     t3::Float64
     t4::Float64
+    t5::Float64
+    t6::Float64
+    t7::Float64
+    t8::Float64
 end
-const _ORIGIN0 = _Origin(0.0, 0.0, 0.0, 0.0)
-
-# (_two_sum: near_geometry.jl)
+const _ORIGIN_N = 8
+# an origin of the given terms, the rest 0
+_Origin(t::NTuple{N, Float64}) where N = _Origin(ntuple(k -> k <= N ? t[k] : 0.0, Val(_ORIGIN_N))...)
+const _ORIGIN0 = _Origin(())
+_origin_terms(o::_Origin) = (o.t1, o.t2, o.t3, o.t4, o.t5, o.t6, o.t7, o.t8)
+_origin_nterms(o::_Origin) = (k = findfirst(iszero, _origin_terms(o)); k === nothing ? _ORIGIN_N : k - 1)
 
 # (o + x) - ur, the difference of the point at offset x from the origin o and the target's foot ur (see the header)
-@inline _foot_diff(o::_Origin, x::Float64, ur::Float64) = ((((o.t1 - ur) + o.t2) + o.t3) + o.t4) + x
+@inline function _foot_diff(o::_Origin, x::Float64, ur::Float64)
+    t = _origin_terms(o)
+    s = t[1] - ur
+    for k in 2:_ORIGIN_N
+        t[k] == 0 && break
+        s += t[k]
+    end
+    return s + x
+end
 
 # o rounded to a Float64: where a parameter's value matters and its last bits do not (the bilinear term, the basis)
-@inline _origin_value(o::_Origin) = ((o.t1 + o.t2) + o.t3) + o.t4
+@inline function _origin_value(o::_Origin)
+    t = _origin_terms(o)
+    s = t[1]
+    for k in 2:_ORIGIN_N
+        t[k] == 0 && break
+        s += t[k]
+    end
+    return s
+end
 
-# o + a as an origin (a ≠ 0), for the target whose foot is ur: a appended as the next term; with four terms already,
-# first folded into two by an error-free two-sum, ur + D with D = o - ur (exact, as _foot_diff is near the target)
-function _origin_push(o::_Origin, a::Float64, ur::Float64)
-    o.t1 == 0 && return _Origin(a, 0.0, 0.0, 0.0)
-    o.t2 == 0 && return _Origin(o.t1, a, 0.0, 0.0)
-    o.t3 == 0 && return _Origin(o.t1, o.t2, a, 0.0)
-    o.t4 == 0 && return _Origin(o.t1, o.t2, o.t3, a)
-    s, e = _two_sum(ur, _foot_diff(o, 0.0, ur))
-    s == 0 && return _Origin(a, 0.0, 0.0, 0.0)               # (then e = 0: a sum of two Float64 rounds to 0 only if 0)
-    return e == 0 ? _Origin(s, a, 0.0, 0.0) : _Origin(s, e, a, 0.0)
+# o + a as an origin (a ≠ 0): a appended as the next term, exactly. An error past the last term, which _near_walk!'s
+# check of the depth cap excludes
+function _origin_push(o::_Origin, a::Float64)
+    k = _origin_nterms(o) + 1
+    k <= _ORIGIN_N || throw(ErrorException("near walk: a rebase past the origin's $_ORIGIN_N terms"))
+    return _Origin(Base.setindex(_origin_terms(o), a, k))
 end
 
 # a direction (o, a, b) rebased: [o + a, o + b] as [o' + 0, o' + (b - a)], o' = o + a (b - a exact: b ≤ 2a; a = 0 is
 # already a rebased direction)
-@inline _rebase_dir(o::_Origin, a::Float64, b::Float64, ur::Float64) =
-    a == 0 ? (o, a, b) : (_origin_push(o, a, ur), 0.0, b - a)
+@inline _rebase_dir(o::_Origin, a::Float64, b::Float64) = a == 0 ? (o, a, b) : (_origin_push(o, a), 0.0, b - a)
+
+# A relative direction is rebased again only after this many halvings at least (see the header). The terms a walk from
+# a box at `depth` down to max_depth may hold in a direction (origin o, lower bound a): those it has, one at once (an
+# absolute direction's hand-off; a relative one with a > 0 may be stuck already) and one per _REBASE_HALVINGS halvings
+const _REBASE_HALVINGS = 51
+_origin_need(o::_Origin, a::Float64, depth::Int, max_depth::Int) =
+    _origin_nterms(o) + (o.t1 == 0 || a > 0) + max(0, fld(max_depth - depth, _REBASE_HALVINGS))
 
 """
     _NearBox(ku, ua, ub, kv, va, vb, ou, ov, depth, ref)
@@ -193,13 +224,14 @@ _near_peel(r::TensorRule1D, k::Int) =
 # strictly between its bounds in the box's representation
 @inline _can_split(k::Int, a::Float64, b::Float64) = k < 0 || (m = (a + b) / 2; a < m < b)
 
-# whether an absolute direction is too narrow for its bounds: its leaves and halves would lose the target's scale
-@inline _narrow(o::_Origin, a::Float64, b::Float64) = o.t1 == 0 && b - a < 64 * eps(max(abs(a), abs(b)))
+# whether an absolute direction is too narrow for its bounds: its leaves and halves would lose the target's scale. A
+# direction [0, b] never is (its bounds keep their relative precision; its rebase would change nothing)
+@inline _narrow(o::_Origin, a::Float64, b::Float64) = o.t1 == 0 && a > 0 && b - a < 64 * eps(max(abs(a), abs(b)))
 
-# the box with the directions du, dv rebased, for target t (foot (ur, vr)) alone
-function _rebase_box(b::_NearBox, t::Int, ur::Float64, vr::Float64, du::Bool, dv::Bool)
-    ou, ua, ub = du ? _rebase_dir(b.ou, b.ua, b.ub, ur) : (b.ou, b.ua, b.ub)
-    ov, va, vb = dv ? _rebase_dir(b.ov, b.va, b.vb, vr) : (b.ov, b.va, b.vb)
+# the box with the directions du, dv rebased, for target t alone
+function _rebase_box(b::_NearBox, t::Int, du::Bool, dv::Bool)
+    ou, ua, ub = du ? _rebase_dir(b.ou, b.ua, b.ub) : (b.ou, b.ua, b.ub)
+    ov, va, vb = dv ? _rebase_dir(b.ov, b.va, b.vb) : (b.ov, b.va, b.vb)
     return _NearBox(b.ku, ua, ub, b.kv, va, vb, ou, ov, b.depth, t)
 end
 
@@ -269,9 +301,27 @@ The near traversal of a panel (geometry `geom`, rules `ru`, `rv`) for the target
 targets it is admitted for (`far`, a pooled list: read it, do not keep it). A box is admitted for a target at
 `(1 + 2 η_leaf)` circumradii, or `max_depth` halvings deep; see the header of this section. `ws` holds the walk's
 lists (one per task).
+
+Preconditions. A root's origins are its box's place exactly: o = 0 for an absolute root (ref = 0); for a relative root
+(ref = t) the sum of its terms, nonzero terms first. Each must have room for the rebases below it: per direction its
+terms, one at once (the hand-off of an absolute direction; a relative one with a > 0 may be stuck already) and one per
+51 halvings down to `max_depth` make at most eight (an `ArgumentError` otherwise: `max_depth` ≤ 407 from an absolute
+root at depth 0, ≤ 254 from a relative root [0, b] of four terms). Beyond that the walk keeps the origins exact
+(appended, never rounded) and assumes nothing of the feet. A separation x - y = w - step cancels to rounding of |w| at
+most, so a target is resolved to ~eps |w|: to relative precision when its foot lies beside it, w its distance from the
+panel and a part along the panel no larger than the foot's rounding (_near_target, _near_point: down to ~eps² of the
+frame). A target nearer the panel than eps times w's part along it (a far foot such as the old (0, 0): eps of the frame)
+is not resolved, and the walk splits around it down to `max_depth`.
 """
 function _near_walk!(leaf!::F, g, ru::TensorRule1D, rv::TensorRule1D, T::_NearTargets, ws::_NearWS,
                      tix::Vector{Int}, roots::Vector{_NearBox}; η_leaf::Real = 1.0, max_depth::Int = 120) where F
+    for b in roots
+        max(_origin_need(b.ou, b.ua, b.depth, max_depth), _origin_need(b.ov, b.va, b.depth, max_depth)) <= _ORIGIN_N ||
+            throw(ArgumentError("near walk: max_depth = $max_depth may rebase a direction of the root at depth " *
+                                "$(b.depth) more often than its origin's $_ORIGIN_N terms hold (a rebase per " *
+                                "$_REBASE_HALVINGS halvings; from an absolute root at depth 0, max_depth ≤ " *
+                                "$(_ORIGIN_N * _REBASE_HALVINGS - 1))"))
+    end
     fac = 1 + 2 * Float64(η_leaf)
     for b in roots
         if b.ref == 0
@@ -325,7 +375,7 @@ function _near_handoff!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{In
     one = _near_take!(ws)
     for t in rest
         empty!(one); push!(one, t)
-        _near_box!(leaf!, g, ru, rv, T, ws, _rebase_box(b, t, T.ur[t], T.vr[t], nu, nv), one, fac, max_depth)
+        _near_box!(leaf!, g, ru, rv, T, ws, _rebase_box(b, t, nu, nv), one, fac, max_depth)
     end
     _near_give!(ws, one)
     return nothing
@@ -366,7 +416,7 @@ end
 
 # The children of the box in the chosen directions that can split in its representation. When none can, those
 # directions are rebased (again, in a relative box) and each target continues alone; a box that cannot change at all
-# (an empty relative interval: never, for a depth cap below ~1000) is admitted.
+# (each chosen direction [0, the smallest subnormal], ~1074 halvings deep: beyond _near_walk!'s cap) is admitted.
 function _near_split!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, grp::Vector{Int}, su::Bool, sv::Bool,
                       fac::Float64, max_depth::Int) where F
     cu = su && _can_split(b.ku, b.ua, b.ub); cv = sv && _can_split(b.kv, b.va, b.vb)
@@ -374,7 +424,7 @@ function _near_split!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, grp::Vector{Int},
         one = _near_take!(ws)
         for t in grp
             empty!(one); push!(one, t)
-            bt = _rebase_box(b, t, T.ur[t], T.vr[t], su, sv)
+            bt = _rebase_box(b, t, su, sv)
             bt == _NearBox(b.ku, b.ua, b.ub, b.kv, b.va, b.vb, b.ou, b.ov, b.depth, t) ? leaf!(b, one) :
                 _near_box!(leaf!, g, ru, rv, T, ws, bt, one, fac, max_depth)
         end
