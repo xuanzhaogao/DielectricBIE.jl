@@ -694,13 +694,22 @@ function pnr_cache_targets(P; n = 24)
 end
 pnr_cache_rows(P, g, T, kern, ws) = DB._near_rows!(zeros(size(P.ru.P, 2), length(T.ur), size(P.rv.P, 2)), g, P.ru, P.rv, T,
                                                   ws, kern)
-# the direction maps a walk of T looks up in the cache: an absolute part or interval (k ≥ 0, origin 0), u and v
+# whether a direction (k, a, b) with origin o of rule r looks the store up: absolute, a part or an interval, and not a
+# whole segment whose map is the tables' own
+pnr_cached(r, k, o, a, b) = o.t1 == 0 && k >= 0 && !(k > 0 && DB._near_part_tabled(r, DB._tensor_near_tables(r), k, a, b))
+# the direction maps a walk of T looks up in the store, u and v
 function pnr_cache_lookups(P, g, T)
     n = 0
     DB._near_walk!(g, P.ru, P.rv, T, DB._NearWS(), collect(eachindex(T.ur)), DB._near_roots(P.ru, P.rv)) do b, far
-        n += (b.ku >= 0 && b.ou.t1 == 0) + (b.kv >= 0 && b.ov.t1 == 0)
+        n += pnr_cached(P.ru, b.ku, b.ou, b.ua, b.ub) + pnr_cached(P.rv, b.kv, b.ov, b.va, b.vb)
     end
     return n
+end
+# the store's keys never hold a whole segment whose map is the tables' own (of the panel's rules)
+function pnr_no_tabled_keys(ws, P)
+    rs = Dict(objectid(DB._tensor_near_tables(r).pk) => r for r in (P.ru, P.rv))
+    return all(key -> key[2] == 0 || !DB._near_part_tabled(rs[key[1]], DB._tensor_near_tables(rs[key[1]]), key[2], key[3],
+                                                             key[4]), keys(ws.maps))
 end
 
 @testset "leaf_map_cache_bitwise: rows with the leaf-map cache disabled, cold and warm, bit for bit" begin
@@ -728,7 +737,52 @@ end
             @test n1[2] + n1[3] == nlook && n1[3] == length(cold.maps) > 0
             @test cold.mapstat[2] - n1[2] == nlook && cold.mapstat[3] == n1[3] && cold.mapstat[4] == 0
             @test cold.mapstat[1] == sum(e -> length(e[2]) + length(e[3]), values(cold.maps))
+            @test pnr_no_tabled_keys(cold, P)
         end
+    end
+    @test_throws ArgumentError DB._NearWS(map_cache = -1)
+end
+
+@testset "leaf_map_cache_collision: another tables' map under a live key is replaced, the rows unchanged" begin
+    # every entry of a warm store planted with another rule's tables (its pk) and NaN maps under its own key, as a hash
+    # shared by two tables' vectors would: each such entry is a miss, re-formed and replaced, and the rows are the same
+    wr = DB.gcq_tensor_rule(DB.edge_gcq_rule([-0.9]; tol = 1e-10)); gl = DB.gl_tensor_rule(12)
+    P = pnr_panel(wr, gl, 0.25, 0.5)
+    g, T = pnr_cache_targets(P)
+    R0 = pnr_cache_rows(P, g, T, Val(:sl), DB._NearWS(map_cache = 0))
+    ws = DB._NearWS()
+    @test pnr_cache_rows(P, g, T, Val(:sl), ws) == R0
+    other = DB._tensor_near_tables(DB.gl_tensor_rule(5)).pk
+    planted = collect(keys(ws.maps))
+    for key in planted
+        e = ws.maps[key]
+        ws.maps[key] = (other, fill(NaN, length(e[2])), fill(NaN, size(e[3])))
+    end
+    m0 = ws.mapstat[3]
+    @test pnr_cache_rows(P, g, T, Val(:sl), ws) == R0
+    @test ws.mapstat[3] - m0 == length(planted)                     # each planted entry a miss
+    owner = Dict(objectid(DB._tensor_near_tables(r).pk) => DB._tensor_near_tables(r).pk for r in (P.ru, P.rv))
+    @test all(key -> ws.maps[key][1] === owner[key[1]] && !any(isnan, ws.maps[key][3]), planted)
+    @test ws.mapstat[1] == sum(e -> length(e[2]) + length(e[3]), values(ws.maps))
+end
+
+@testset "leaf_map_cache_stats: the opt-in totals of a build sum the workspaces' hits, misses and flushes" begin
+    wr = DB.gcq_tensor_rule(DB.edge_gcq_rule([-0.9]; tol = 1e-10)); gl = DB.gl_tensor_rule(12)
+    P = pnr_panel(wr, gl, 0.25, 0.5)
+    g, T = pnr_cache_targets(P)
+    ws = DB._NearWS(); small = DB._NearWS(map_cache = 5000)
+    DB._near_map_stats_reset!()
+    pnr_cache_rows(P, g, T, Val(:sl), ws)                           # off: nothing summed
+    @test all(c -> c[] == 0, DB.NEAR_MAP_STATS)
+    DB.NEAR_MAP_STATS_ON[] = true
+    try
+        s0 = copy(ws.mapstat)
+        pnr_cache_rows(P, g, T, Val(:sl), ws); pnr_cache_rows(P, g, T, Val(:dt), small)
+        @test DB.NEAR_MAP_STATS.hits[] == ws.mapstat[2] - s0[2] + small.mapstat[2]
+        @test DB.NEAR_MAP_STATS.misses[] == ws.mapstat[3] - s0[3] + small.mapstat[3]
+        @test DB.NEAR_MAP_STATS.flushes[] == small.mapstat[4] > 0
+    finally
+        DB.NEAR_MAP_STATS_ON[] = false; DB._near_map_stats_reset!()
     end
 end
 

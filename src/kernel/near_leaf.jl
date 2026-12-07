@@ -184,15 +184,13 @@ function _near_part_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, 
     nz = length(r.z0); nb = size(tb.pk[k], 1); M = length(tb.pgl[1])
     r.pw != 0 && o.t1 == 0 && a > 0 && b > 2 * a &&
         return _moment_map!(view(d.G, 1:nb, 1:TENSOR_NEAR_Q), r, tb, a, 0.0, b - a, d)
-    if o.t1 == 0 && a == sa && b == sb
+    if o.t1 == 0 && _near_part_tabled(r, tb, k, a, b)
         r.pw != 0 && sa == 0 && return view(tb.wx, 1:2M), view(tb.wseg, 1:nb, 1:2M)
-        if nz >= M
-            pts = view(d.pts, 1:nz); fx = tb.fx[k]
-            @inbounds for i in 1:nz
-                pts[i] = fx[i] - sa
-            end
-            return pts, view(tb.seg[k], 1:nb, 1:nz)
+        pts = view(d.pts, 1:nz); fx = tb.fx[k]
+        @inbounds for i in 1:nz
+            pts[i] = fx[i] - sa
         end
+        return pts, view(tb.seg[k], 1:nb, 1:nz)
     end
     pts = view(d.pts, 1:M); wts = view(d.wts, 1:M)
     if r.pw != 0 && o.t1 == 0 && a == 0
@@ -224,19 +222,33 @@ function _near_part_map!(d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, 
 end
 
 # ---- The leaf-map cache ----
+# whether the map of the absolute part [a, b] of segment k is the tables' own (a view): the whole weighted edge segment
+# (by its cached halves), or a whole segment by its own nodes (nz ≥ the leaf order), unless the moment builder takes it
+# (a weighted part [a, b] with 0 < a and b > 2a)
+@inline function _near_part_tabled(r::TensorRule1D, tb::_TensorNearTables, k::Int, a::Float64, b::Float64)
+    (a, b) == r.segs[k] || return false
+    r.pw != 0 && a == 0 && return true
+    return length(r.z0) >= length(tb.pgl[1]) && !(r.pw != 0 && a > 0 && b > 2 * a)
+end
+
 # A direction's map of an absolute box, a part [a, b] of fine segment k (k > 0) or an interval [a, b] across segments
 # (k = 0) with origin 0, is the rule's alone: _near_dir_map! forms it from the rule's near tables and (k, a, b) only.
 # The walk meets the same parts over and over (the dyadic halves of a panel's segments, for every target, batch and
 # panel of one rule: on the cube nlev 4, ~6.5 thousand distinct maps against ~19 million looked up, their forming ~29 %
 # of the own-node self rows' time), so each task keeps them: `_NearWS.maps`, one store per workspace (one workspace
-# per task, never shared), keyed by the identity of the rule's near tables (their `pk`, checked against the entry's
-# own reference, so that a hash shared by two tables is a miss) and (k, a, b). A hit is the map that forming it again
-# gives, bit for bit: the rows do not change. Two kinds of directions bypass the store: clusters (k < 0), whose maps are
-# the tables' own, and relative directions (origin ≠ 0, a hand-off's box rebased for one target), whose maps depend on
-# that target's origin terms and which are not met again. The store is bounded: emptied whenever an entry would take
-# it past `mapcap` floats (NEAR_MAP_CACHE by default: 2^22, 32 MB per task, where the cube nlev 4 needs ~3 million), a
-# map larger than the cap is not kept, and `_NearWS(map_cache = 0)` disables it. `mapstat` counts (floats held, hits,
-# misses, times emptied).
+# per task, never shared), keyed by the identity of the rule's near tables and (k, a, b). The tables are named by their
+# `pk` vector (a cheap identity: an immutable struct's objectid hashes all its fields), checked against the entry's own
+# reference, so that a hash shared by two vectors is a miss. That rests on an invariant of _tensor_near_tables_build:
+# a `pk` vector is made once per build, and the only other tables holding it (the build's tables without clusters,
+# from which the clusters' maps are formed) carry the same leaf fields, which are all a part's or an interval's map
+# reads; a constructor that put one `pk` into tables of other leaf rules would break it. A hit is the map that forming
+# it again gives, bit for bit: the rows do not change. Three kinds of directions bypass the store: clusters (k < 0) and
+# whole segments whose maps are the tables' own (_near_part_tabled: views, nothing to keep), and relative directions
+# (origin ≠ 0, a hand-off's box rebased for one target), whose maps depend on that target's origin terms and which are
+# not met again. The store is bounded: emptied whenever an entry would take it past `mapcap` floats (NEAR_MAP_CACHE by
+# default: 2^22, 32 MB per task, where the cube nlev 4 needs ~3 million), a map larger than the cap is not kept, and
+# `_NearWS(map_cache = 0)` disables it. `mapstat` counts (floats held, hits, misses, times emptied); NEAR_MAP_STATS
+# sums the counts over a build when asked to (below).
 const NEAR_MAP_CACHE = 1 << 22
 
 """
@@ -247,7 +259,8 @@ the section's header), else formed (in `d`) and kept.
 """
 function _near_dir_map_cached!(ws::_NearWS, d::_NearDirWS, r::TensorRule1D, tb::_TensorNearTables, k::Int, o::_Origin,
                                a::Float64, b::Float64)
-    (ws.mapcap == 0 || k < 0 || o.t1 != 0) && return _near_dir_map!(d, r, tb, k, o, a, b)
+    (ws.mapcap == 0 || k < 0 || o.t1 != 0 || k > 0 && _near_part_tabled(r, tb, k, a, b)) &&
+        return _near_dir_map!(d, r, tb, k, o, a, b)
     st = ws.mapstat
     key = (objectid(tb.pk), k, a, b)
     e = get(ws.maps, key, nothing)
@@ -459,6 +472,13 @@ the node basis: R is nb_u × (all targets of T) × nb_v, the entry of node (i_u,
 _near_walk! from `roots` (default _near_roots(ru, rv)) with _near_leaf! at its leaves; `kern` Val(:dt), Val(:sl) or a
 callable (see _near_leaf!). `ws` one task's workspace.
 """
+# The leaf-map stores' hits, misses and flushes summed over a build (the gate runs record them): with
+# NEAR_MAP_STATS_ON[] set, every _near_rows! adds its workspace's counts of the call to NEAR_MAP_STATS (atomics: the
+# tasks add from the threads); off by default, one flag read per call. Reset with _near_map_stats_reset!().
+const NEAR_MAP_STATS_ON = Ref(false)
+const NEAR_MAP_STATS = (hits = Threads.Atomic{Int}(0), misses = Threads.Atomic{Int}(0), flushes = Threads.Atomic{Int}(0))
+_near_map_stats_reset!() = foreach(c -> c[] = 0, NEAR_MAP_STATS)
+
 function _near_rows!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, T::_NearTargets,
                      ws::_NearWS, kern::F; tix::Vector{Int} = collect(eachindex(T.ur)),
                      roots::Vector{_NearBox} = _near_roots(ru, rv), η_leaf::Real = 1.0, max_depth::Int = 120,
@@ -467,8 +487,13 @@ function _near_rows!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRul
         throw(DimensionMismatch("_near_rows!: R must be $((size(ru.P, 2), length(T.ur), size(rv.P, 2))), got $(size(R))"))
     kern isa Val{:dt} && T.nrm === nothing && throw(ArgumentError("_near_rows!: Dᵀ rows need the targets' normals"))
     tu, tv = _tensor_near_tables(ru), _tensor_near_tables(rv)
+    st = ws.mapstat; h0, m0, f0 = st[2], st[3], st[4]
     _near_walk!(g, ru, rv, T, ws, tix, roots; η_leaf, max_depth) do b, far
         _near_leaf!(R, g, kern, b, far, T, ws, ru, rv, tu, tv, panel)
+    end
+    if NEAR_MAP_STATS_ON[]
+        Threads.atomic_add!(NEAR_MAP_STATS.hits, st[2] - h0); Threads.atomic_add!(NEAR_MAP_STATS.misses, st[3] - m0)
+        Threads.atomic_add!(NEAR_MAP_STATS.flushes, st[4] - f0)
     end
     return R
 end

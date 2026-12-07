@@ -165,7 +165,7 @@ _NearTargets(ur, vr, w, nrm) = _NearTargets(ur, vr, w, nrm, fill((0, 0), length(
 # The workspace of one task's walks (one per _tforeach task, never shared): the pooled target lists, the leaf maps'
 # buffers of the two directions (u, v), the leaf contraction's: the Jacobian at the points (J), the kernel (K,
 # u points × targets × v points) and the two products (A1, A2), and the self rows' (near_self.jl): one point's basis
-# (du), the Duffy triangles' blocks of the two directions (Bu: nz_u × 4 nρ, Bv: nz_v × 4 nρ) and the products (M: nz_u ×
+# (ℓ), the Duffy triangles' blocks of the two directions (Bu: nz_u × 4 nρ, Bv: nz_v × 4 nρ) and the products (M: nz_u ×
 # nz_v, PM: nb_u × nz_v; the last in A2). All grow to the largest need and are reused. And the task's store of leaf maps
 # (maps, its cap in floats mapcap, and mapstat: floats held, hits, misses, times emptied; near_leaf.jl).
 struct _NearWS
@@ -176,7 +176,7 @@ struct _NearWS
     K::Vector{Float64}
     A1::Vector{Float64}
     A2::Vector{Float64}
-    du::Vector{Float64}
+    ℓ::Vector{Float64}
     Bu::Vector{Float64}
     Bv::Vector{Float64}
     M::Vector{Float64}
@@ -186,7 +186,8 @@ struct _NearWS
     mapstat::Vector{Int}
 end
 # (map_cache: the leaf-map store's cap in floats, 0 for none: near_leaf.jl's _near_dir_map_cached!)
-_NearWS(; map_cache::Integer = NEAR_MAP_CACHE) =
+_NearWS(; map_cache::Integer = NEAR_MAP_CACHE) = map_cache < 0 ?
+    throw(ArgumentError("_NearWS: map_cache is a number of floats, ≥ 0 (0: no leaf-map store), got $map_cache")) :
     _NearWS(Vector{Int}[], _NearDirWS(), _NearDirWS(), Float64[], Float64[], Float64[], Float64[], Float64[], Float64[],
             Float64[], Float64[], Float64[],
             Dict{Tuple{UInt, Int, Float64, Float64}, Tuple{Vector{Matrix{Float64}}, Vector{Float64}, Matrix{Float64}}}(),

@@ -128,34 +128,24 @@ function _self_duffy!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRu
                       tv::_TensorNearTables = _tensor_near_tables(rv)::_TensorNearTables)
     nzu, nzv = length(ru.z0), length(rv.z0); nbu, nbv = size(ru.P, 2), size(rv.P, 2)
     nρ = _self_nrho(ru, rv); nk = 4nρ
-    E, F, Gg = G
-    (E > 0 && E * Gg > F^2) || throw(ArgumentError("duffy_rule: the first fundamental form G must be positive definite"))
+    _duffy_check(G)
     ρs, wρ = _duffy_gl(nρ)
-    τ1, wτ1 = _duffy_gl(DUFFY_NSIDE); τ2, wτ2 = _duffy_gl(2DUFFY_NSIDE)
     (sa, sb), (ta, tb) = ru.segs[k], rv.segs[l]
     xu = u0 - sa; hu = sb - sa; xv = v0 - ta; hv = tb - ta     # the target in its segments' coordinates
     J0 = g.c == (0.0, 0.0, 0.0) ? _jac(g, 0.0, 0.0) : NaN      # a parallelogram's J is the same at every point
-    U = ws.Bu; V = ws.Bv; ℓ = ws.du
+    U = ws.Bu; V = ws.Bv; ℓ = ws.ℓ
     length(U) < nzu * nk && resize!(U, nzu * nk)
     length(V) < nzv * nk && resize!(V, nzv * nk)
     length(ℓ) < max(nzu, nzv) && resize!(ℓ, max(nzu, nzv))
     fill!(view(U, 1:nzu * nk), 0.0); fill!(view(V, 1:nzv * nk), 0.0)  # (a side through the target leaves its block 0)
-    ua, ub, va, vb = rect
-    corners = ((ua, va), (ub, va), (ub, vb), (ua, vb))
-    for i in 1:4
-        p = corners[i]; q = corners[mod1(i + 1, 4)]
-        p0 = (p[1] - u0, p[2] - v0); e = (q[1] - p[1], q[2] - p[2])
-        det = abs(p0[1] * e[2] - p0[2] * e[1])           # twice the triangle's area, the Jacobian of (ρ, t) ↦ c + ρ (p0 + t e)
+    for i in 1:4                                         # duffy_rule's triangles (kernel/duffy.jl)
+        p0, e, det, map, (τ, wτ) = _duffy_triangle((u0, v0), rect, G, i, DUFFY_NSIDE)
         det == 0 && continue
-        tstar, s, a, b, near = _duffy_side(p0, e, G, det)
-        τ, wτ = near ? (τ2, wτ2) : (τ1, wτ1)
         col = (i - 1) * nρ
         if e[2] == 0                                     # along u: v on the rays is v0 + ρ p0_v
-            _self_triangle!(U, V, col, ℓ, g, u0, v0, p0, e, det, true, ru, xu, hu, rv, xv, hv, ρs, wρ, τ, wτ,
-                            tstar, s, a, b, J0)
+            _self_triangle!(U, V, col, ℓ, g, u0, v0, p0, e, det, map, τ, wτ, true, ru, xu, hu, rv, xv, hv, ρs, wρ, J0)
         else                                             # along v: u on the rays is u0 + ρ p0_u
-            _self_triangle!(V, U, col, ℓ, g, u0, v0, p0, e, det, false, rv, xv, hv, ru, xu, hu, ρs, wρ, τ, wτ,
-                            tstar, s, a, b, J0)
+            _self_triangle!(V, U, col, ℓ, g, u0, v0, p0, e, det, map, τ, wτ, false, rv, xv, hv, ru, xu, hu, ρs, wρ, J0)
         end
     end
     # M = U Vᵀ (nz_u × nz_v), PM = P_kᵀ M (nb_u × nz_v), Q = PM P_lᵀ (nb_u × nb_v), into the task's buffers
@@ -172,19 +162,20 @@ function _self_duffy!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRu
     return R
 end
 
-# One triangle (the target, a side) of _self_duffy!: the side runs along the point direction p (rule rp, the target at
-# xp of a segment of length hp), and on every ray the radial direction q (rq, xq, hq) is the target's plus ρ p0_q.
-# Columns col + 1 … col + nρ: of Qm (nz_q × ·) the q basis at the radial points times q^pw, of Pm (nz_p × ·) the sums
-# over the side's points of the p basis times the rest of the integrand, f = w J s_p^pw / (4π r), w = wρ ρ wτ det (the
-# side's weights from duffy_rule's map: t = t* + s sinh(a + (b - a) τ)).
+# One triangle (the target, a side) of _self_duffy!, duffy_rule's (p0, e, det, the side's map and rule (τ, wτ), from
+# _duffy_triangle): the side runs along the point direction p (rule rp, the target at xp of a segment of length hp), and
+# on every ray the radial direction q (rq, xq, hq) is the target's plus ρ p0_q. Columns col + 1 … col + nρ: of Qm
+# (nz_q × ·) the q basis at the radial points times q^pw, of Pm (nz_p × ·) the sums over the side's points of the p basis
+# times the rest of the integrand, f = w J s_p^pw / (4π r), with the rule's points and weights w (_duffy_side_point,
+# _duffy_ray_point).
 function _self_triangle!(Pm::Vector{Float64}, Qm::Vector{Float64}, col::Int, ℓ::Vector{Float64}, g::_AffineGeom,
-                         u0::Float64, v0::Float64, p0, e, det::Float64, alongu::Bool, rp::TensorRule1D, xp::Float64,
-                         hp::Float64, rq::TensorRule1D, xq::Float64, hq::Float64, ρs, wρ, τ, wτ, tstar::Float64,
-                         s::Float64, a::Float64, b::Float64, J0::Float64)
+                         u0::Float64, v0::Float64, p0, e, det::Float64, map, τ, wτ, alongu::Bool, rp::TensorRule1D,
+                         xp::Float64, hp::Float64, rq::TensorRule1D, xq::Float64, hq::Float64, ρs, wρ, J0::Float64)
     nρ = length(ρs); nzp, nzq = length(rp.z0), length(rq.z0)
-    q0 = alongu ? p0[2] : p0[1]; qr = alongu ? v0 : u0; pr = alongu ? u0 : v0
+    qr = alongu ? v0 : u0; pr = alongu ? u0 : v0
     @inbounds for m in 1:nρ
-        dq = ρs[m] * q0
+        du, dv, _ = _duffy_ray_point(p0[1], p0[2], 0.0, det, ρs[m], wρ[m])   # (the q offset: ρ p0_q on every ray)
+        dq = alongu ? dv : du
         c0 = (col + m - 1) * nzq
         sm = _barycentric!(view(Qm, c0 + 1:c0 + nzq), rq.z0, rq.bw, 2 * (xq + dq) / hq - 1)
         f = (rq.pw == 0 ? 1.0 : (qr + dq)^rq.pw) / sm
@@ -194,15 +185,12 @@ function _self_triangle!(Pm::Vector{Float64}, Qm::Vector{Float64}, col::Int, ℓ
     end
     lp = view(ℓ, 1:nzp)
     @inbounds for j in eachindex(τ)
-        x = a + (b - a) * τ[j]
-        tj = tstar + s * sinh(x); wj = wτ[j] * (b - a) * s * cosh(x)
-        dzu = p0[1] + tj * e[1]; dzv = p0[2] + tj * e[2]
+        dzu, dzv, wj = _duffy_side_point(p0, e, map, τ[j], wτ[j])
         ray = !isnan(J0)                                 # c = 0: the kernel once per ray, the ρ's cancelled
         kq = ray ? wj * det * J0 / (4π * _norm3(_step(g, u0, v0, dzu, dzv))) : 0.0
         for m in 1:nρ
-            du = ρs[m] * dzu; dv = ρs[m] * dzv
-            f = ray ? wρ[m] * kq :
-                wρ[m] * wj * ρs[m] * det * _jac(g, u0 + du, v0 + dv) / (4π * _norm3(_step(g, u0, v0, du, dv)))
+            du, dv, w = _duffy_ray_point(dzu, dzv, wj, det, ρs[m], wρ[m])
+            f = ray ? wρ[m] * kq : w * _jac(g, u0 + du, v0 + dv) / (4π * _norm3(_step(g, u0, v0, du, dv)))
             dp = alongu ? du : dv
             rp.pw == 0 || (f *= (pr + dp)^rp.pw)
             f /= _barycentric!(lp, rp.z0, rp.bw, 2 * (xp + dp) / hp - 1)

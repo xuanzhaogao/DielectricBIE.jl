@@ -243,20 +243,65 @@ end
 
 # ---- tests ----
 
-@testset "duffy_rule_into_buffers: duffy_rule! fills the caller's vectors with duffy_rule's points, bit for bit" begin
-    # the buffer API only (the two are one implementation): the numbers are self_vs_converged_duffy's, against an
-    # independent graded-Duffy reference
-    du = rand(5000); dv = rand(3); w = Float64[]
+# duffy_rule as 84b58b1 wrote it out in one function (corners, det, the side's sinh map, the ray points), independently
+# of the pieces kernel/duffy.jl now shares with the self rows: the rule's points and weights before they were shared
+function pns_duffy_rule_ref(c, rect, G; nρ = DB.DUFFY_NRHO, nside = DB.DUFFY_NSIDE)
+    ua, ub, va, vb = rect; E, F, Gg = G
+    ρ, wρ = DB._duffy_gl(nρ); τ1, wτ1 = DB._duffy_gl(nside); τ2, wτ2 = DB._duffy_gl(2nside)
+    corners = ((ua, va), (ub, va), (ub, vb), (ua, vb))
+    du = Float64[]; dv = Float64[]; w = Float64[]
+    for i in 1:4
+        p = corners[i]; q = corners[mod1(i + 1, 4)]
+        p0 = (p[1] - c[1], p[2] - c[2]); e = (q[1] - p[1], q[2] - p[2])
+        det = abs(p0[1] * e[2] - p0[2] * e[1])
+        det == 0 && continue
+        A = E * e[1]^2 + 2F * e[1] * e[2] + Gg * e[2]^2
+        B = E * p0[1] * e[1] + F * (p0[1] * e[2] + p0[2] * e[1]) + Gg * p0[2] * e[2]
+        tstar = -B / A; s = sqrt(E * Gg - F^2) * det / A
+        τ, wτ = s < DB.DUFFY_NEAR && 0 < tstar < 1 ? (τ2, wτ2) : (τ1, wτ1)
+        a, b = asinh(-tstar / s), asinh((1 - tstar) / s)
+        for (τj, wτj) in zip(τ, wτ)
+            x = a + (b - a) * τj
+            tj = tstar + s * sinh(x); wj = wτj * (b - a) * s * cosh(x)
+            dzu = p0[1] + tj * e[1]; dzv = p0[2] + tj * e[2]
+            for (ρk, wk) in zip(ρ, wρ)
+                push!(du, ρk * dzu); push!(dv, ρk * dzv); push!(w, wk * wj * ρk * det)
+            end
+        end
+    end
+    return du, dv, w
+end
+
+@testset "duffy_rule_triangles: duffy_rule and the self rows' triangle-wise rule have the same points and weights" begin
+    # targets inside, near a side (2 nside points there), on a side (no triangle there), at a corner; metrics with F ≠ 0
     for (c, rect, G, kw) in (((0.3, 0.5), (0.0, 1.0, 0.0, 1.0), (1.0, 0.0, 1.0), (;)),
                              ((1e-9, 0.5), (0.0, 1.0, 0.25, 0.75), (4.0, 0.3, 1.0), (; nρ = 20)),
-                             ((0.7, 0.01), (0.6, 0.8, 0.0, 0.3), (2.0, -0.1, 0.5), (; nρ = 8, nside = 8)))
+                             ((0.7, 0.01), (0.6, 0.8, 0.0, 0.3), (2.0, -0.1, 0.5), (; nρ = 8, nside = 8)),
+                             ((0.0, 0.4), (0.0, 1.0, 0.0, 1.0), (1.0, 0.2, 2.0), (; nρ = 20)),
+                             ((0.6, 0.8), (0.6, 0.9, 0.8, 1.0), (1.0, 0.0, 1.0), (;)))
+        nρ = get(kw, :nρ, DB.DUFFY_NRHO); nside = get(kw, :nside, DB.DUFFY_NSIDE)
         r = DB.duffy_rule(c, rect, G; kw...)
-        r2 = DB.duffy_rule!(du, dv, w, c, rect, G; kw...)
-        @test r2[1] === du && r2[2] === dv && r2[3] === w
-        @test (du, dv, w) == r
+        @test r == pns_duffy_rule_ref(c, rect, G; nρ, nside)
+        # the rule as _self_duffy! and _self_triangle! form it, triangle by triangle: the radial direction's offset ρ p0_q
+        # (once per radial point), the side points and the ray points by the shared pieces
+        ρ, wρ = DB._duffy_gl(nρ)
+        du = Float64[]; dv = Float64[]; w = Float64[]; radial = true
+        for i in 1:4
+            p0, e, det, map, (τ, wτ) = DB._duffy_triangle(c, rect, G, i, nside)
+            det == 0 && continue
+            alongu = e[2] == 0
+            for j in eachindex(τ)
+                dzu, dzv, wj = DB._duffy_side_point(p0, e, map, τ[j], wτ[j])
+                for m in eachindex(ρ)
+                    x, y, wk = DB._duffy_ray_point(dzu, dzv, wj, det, ρ[m], wρ[m])
+                    qx, qy, _ = DB._duffy_ray_point(p0[1], p0[2], 0.0, det, ρ[m], wρ[m])
+                    radial &= alongu ? y == qy : x == qx
+                    push!(du, x); push!(dv, y); push!(w, wk)
+                end
+            end
+        end
+        @test radial && (du, dv, w) == r
     end
-    DB.duffy_rule!(du, dv, w, (0.3, 0.5), (0.0, 1.0, 0.0, 1.0), (1.0, 0.0, 1.0); nρ = 20)
-    @test @allocated(DB.duffy_rule!(du, dv, w, (0.3, 0.5), (0.0, 1.0, 0.0, 1.0), (1.0, 0.0, 1.0); nρ = 20)) == 0
 end
 
 @testset "self_region_contained: the rectangle in the owned cell; it and its complement's leaves tile [0, 1]²" begin
