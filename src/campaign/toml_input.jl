@@ -147,7 +147,7 @@ end
 manifest_path(c::CampaignInput)  = joinpath(c.root, "manifest.tsv")
 centers_path(c::CampaignInput)   = joinpath(c.root, "centers.tsv")
 targets_path(c::CampaignInput)   = joinpath(c.root, "targets.jls")
-rho_store_path(c::CampaignInput) = joinpath(c.root, "rho_store.jls")
+rho_path(c::CampaignInput, id::Int)    = joinpath(c.root, "rho", _b4("rho", id))
 logs_dir(c::CampaignInput)       = joinpath(c.root, "logs")
 batch_path(c::CampaignInput, id::Int) = joinpath(c.root, "batches", _b4("batch", id))
 v_path(c::CampaignInput, id::Int)     = joinpath(c.root, "V", _b4("V", id))

@@ -102,11 +102,11 @@ export BatchResult, save_batch_result, load_batch_result, is_complete_batch
 
 # campaign
 export CampaignInput, OrbitalSpec, load_campaign
-export manifest_path, centers_path, targets_path, rho_store_path, logs_dir, batch_path, v_path
+export manifest_path, centers_path, targets_path, rho_path, logs_dir, batch_path, v_path
 export snap_orbital
 export CenterInfo, BatchSpec, enumerate_centers, enumerate_pairs, build_batches
 export write_centers, read_centers, write_manifest, read_manifest
-export prepare, solve_batch, consolidate, eval_batch, assemble_v, pending_batches
+export prepare, solve_batch, eval_batch, assemble_v, pending_batches
 export gcq_four_index, run_gcq_campaign, gcq_pair_shapes
 export GCQNearFarV, nearfar_bytes
 export four_index_integrals

@@ -7,11 +7,10 @@ include("fixture_campaign.jl")
     mktempdir() do dir
         c = load_campaign(write_fixture_campaign(dir))
         prepare(c)
-        @test isfile(manifest_path(c)) && isfile(centers_path(c))
+        @test isfile(manifest_path(c)) && isfile(centers_path(c)) && isfile(targets_path(c))
         @test sort(pending_batches(c, :solve)) == [1, 2]
         for id in [1, 2]; solve_batch(c, id); end
         @test isempty(pending_batches(c, :solve))
-        consolidate(c)
         for id in [1, 2]; eval_batch(c, id); end
         rep = assemble_v(c)
         @test rep.max_rel_asym < 1e-2
@@ -20,8 +19,8 @@ include("fixture_campaign.jl")
         # in-memory path: same campaign (new dir so no files), compare to batched V files
         res = four_index_integrals(c)
         # rebuild dense V from the per-batch V files
-        store = open(deserialize, rho_store_path(c))
-        pid = store.pair_ids
+        pid = reduce(vcat, [DielectricBIE.load_rho_header(rho_path(c, b.batch_id)).pair_ids
+                            for b in read_manifest(manifest_path(c))])
         col = Dict(p => i for (i, p) in enumerate(pid))
         # V blocks are v2 and now cover EVERY row (the symmetry-restricted variant was removed
         # as a net loss), so placing by `rows` must fill the matrix outright. The mirror below
