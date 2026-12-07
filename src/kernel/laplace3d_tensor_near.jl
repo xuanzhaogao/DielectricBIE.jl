@@ -1,25 +1,18 @@
-# Near-singular D^T corrections for `TensorPanel` interfaces.
+# Product integration on `TensorPanel`s: tensor_near_row, the row of a target near a panel in the panel's node basis,
+# which the curved engine (gcq_curved_near.jl) and the TensorPanel potentials (potential_tensor, GCQPotential) use;
+# tensor_isfar, the complement of the near predicate gcq_near (solver/product_near.jl); laplace3d_DT_tensor_corrections,
+# the raw FMM3D pairing's Dᵀ correction, an adapter over the one near builder (solver/near_blocks.jl); the snapping of
+# potential targets onto GL nodes, and potential_tensor.
 #
-# D^T vanishes between coplanar points, so on box geometries only panels on
-# different planes interact. For a target near a source panel, the exact row
+# For a target near a source panel, the exact row
 #     ∫_panel K(x - y) σ(y) dA(y),   σ in the panel's tensor interpolation space,
 # is computed by product integration: every (fine u-segment, fine v-segment)
 # pair is subdivided (quadtree) until each leaf is farther than η·(its size)
 # from the target, and leaves use the segments' own nodes or 12-point
 # Gauss-Legendre (Gauss-Jacobi for the weight x^pw on a leaf touching an edge)
-# with the segments' Lagrange bases. The correction stored is
-#     exact row - plain row (absolute coordinates, exactly what FMM adds),
-# so that   FMM(D^T) + C   is the corrected operator.
-#
-# The entries are invariant under scaling, rotations and reflections of the
-# whole configuration, so rows are keyed by the target position and normal in
-# the source panel's normalized frame and computed once per distinct key; on
-# vertex-graded box meshes only a few percent of the near rows are distinct.
-#
-# The columns of Gauss-Legendre × Gauss-Legendre source panels in laplace3d_DT_tensor_corrections are SCTL's
-# (sctl_gl_corrections), and so are their single-layer corrections in potential_tensor (sctl_gl_potential_corrections);
-# the product integration serves the GCQ edge and corner panels. Which pairs are near is gcq_near's decision
-# (solver/product_near.jl).
+# with the segments' Lagrange bases. The single-layer corrections of Gauss-Legendre × Gauss-Legendre source panels in
+# potential_tensor are SCTL's (sctl_gl_potential_corrections); the product integration serves the GCQ edge and corner
+# panels.
 
 # points (as offsets from c), weights (with x^pw and length L) and basis for the leaf
 # [c + a, c + b] ⊂ segment k. Leaves are carried as offsets from the target's
@@ -191,32 +184,9 @@ Whether the panel's own rule may be used for target `xl` (in p's anchor frame): 
 tensor_isfar(p::TensorPanel, xl; quad_tol = 1e-12, η_gcq = 2.0, gcq_far::Symbol = :max) =
     !_gcq_isnear(p, xl; quad_tol, η_gcq, gcq_far)
 
-function _tensor_near_key(ps::TensorPanel, xl, nx)
-    r = xl .- ps.o
-    q(t) = round(t, sigdigits = 11) + 0.0
-    return (objectid(ps.ru), objectid(ps.rv), q(ps.Lv / ps.Lu),
-            q(dot(r, ps.eu) / ps.Lu), q(dot(r, ps.ev) / ps.Lu), q(dot(r, ps.normal) / ps.Lu),
-            q(dot(nx, ps.eu)), q(dot(nx, ps.ev)), q(dot(nx, ps.normal)))
-end
-
-# ∂_{n_x} G(x,y) for d = x - y, G = 1/(4π|d|)  (the negative of laplace3d_grad(y, x, n))
+# ∂_{n_x} G(x,y) for d = x - y, G = 1/(4π|d|)  (the negative of laplace3d_grad(y, x, n)): the Dᵀ kernel of a
+# tensor_near_row (the tests' references; the study harness's staged copy of the deleted box builder)
 _tensor_dnG(nx, d) = -(nx[1] * d[1] + nx[2] * d[2] + nx[3] * d[3]) / (4π * sqrt(d[1]^2 + d[2]^2 + d[3]^2)^3)
-
-# the distinct near rows: uid[k] is the row of pair k, reps[u] the first pair of row u
-function _tensor_near_unique(panels, pairs)
-    keys = Vector{Any}(undef, length(pairs))
-    Threads.@threads for k in eachindex(pairs)
-        _, js, xl, nx = pairs[k]
-        keys[k] = _tensor_near_key(panels[js], xl, nx)
-    end
-    first_of = Dict{Any, Int}()
-    uid = [get!(first_of, keys[k], length(first_of) + 1) for k in eachindex(pairs)]
-    reps = zeros(Int, length(first_of))
-    for k in eachindex(pairs)
-        reps[uid[k]] == 0 && (reps[uid[k]] = k)
-    end
-    return uid, reps
-end
 
 """
     laplace3d_DT_tensor_corrections(interface; reuse=true, quad_tol=1e-12, η_gcq=2.0, gcq_far=:max, sources=nothing)
@@ -262,92 +232,6 @@ function _band_pairs(tsl::Vector{Vector{Int}}, cols::Vector{UnitRange{Int}}, X::
         insorted(t, tsl[panel[j]]) && (cnt += 1)
     end
     return cnt
-end
-
-# The box builder the one builder replaces (the brute-force pair search, keyed rows and CSC assembly at 2e740d4), kept
-# for the in-suite comparison until its deletion
-function _tensor_dt_corrections_old(interface::DielectricInterface{TensorPanel{T}, T};
-                                    reuse::Bool = true, quad_tol = 1e-12, η_gcq = 2.0,
-                                    gcq_far::Symbol = :max, sources = nothing) where T
-    _check_gcq_far(gcq_far)                  # (here, not inside the threaded pair search)
-    panels = interface.panels
-    srcs = sources === nothing ? collect(eachindex(panels)) : collect(sources)
-    # GL×GL source panels: SCTL (first, so that a missing SCTL fails before the GCQ rows are computed)
-    gl = unique(filter(k -> is_gl_panel(panels[k]), srcs))
-    Cgl = isempty(gl) ? nothing : sctl_gl_corrections(interface, gl; tol = quad_tol)
-    counts = num_points.(panels)
-    offs = cumsum([0; counts])
-    rng = [offs[k]+1:offs[k+1] for k in eachindex(panels)]
-    Yl = [tensor_local_points(p) for p in panels]
-    near = [Tuple{Int, Int, NTuple{3, T}, NTuple{3, T}}[] for _ in panels]
-    # the GCQ source panels: product integration
-    is_src = falses(length(panels)); is_src[srcs] .= true; is_src[gl] .= false
-    Threads.@threads :dynamic for it in eachindex(panels)
-        pt = panels[it]
-        for (i, xo) in zip(rng[it], Yl[it])
-            for (js, ps) in enumerate(panels)
-                is_src[js] || continue
-                ps.plane == pt.plane && continue
-                xl = (pt.anchor .- ps.anchor) .+ xo
-                _gcq_isnear(ps, xl; quad_tol, η_gcq, gcq_far) && push!(near[it], (i, js, xl, pt.normal))
-            end
-        end
-    end
-    pairs = reduce(vcat, near)
-    uid, reps = reuse ? _tensor_near_unique(panels, pairs) : (collect(eachindex(pairs)), collect(eachindex(pairs)))
-    rows = Vector{Vector{T}}(undef, length(reps))
-    foreach(p -> (_tensor_near_tables(p.ru); _tensor_near_tables(p.rv)), panels)
-    chunks = collect(Iterators.partition(eachindex(reps), 256))
-    _blas_single() do
-        Threads.@threads :dynamic for ch in chunks
-            ws = _TensorRowWS(panels)
-            for u in ch
-                _, js, xl, nx = pairs[reps[u]]
-                rows[u] = tensor_near_row(d -> _tensor_dnG(nx, d), panels[js], xl; ws)
-            end
-        end
-    end
-    # correction = exact (BI sign: -row) - plain, plain in absolute coordinates as FMM; assembled column by column:
-    # every column of source panel js holds the panel's near targets, in increasing order
-    X = reduce(vcat, [p.points for p in panels])
-    # FMM3D skips pairs closer than ≈ 2^-51 × (box size); the plain term must skip the
-    # same pairs (GCQ rules for p1 → -1 put a node within ~1e-20 of the edge, which
-    # can meet its mirror node across the edge, or coincide with it in absolute
-    # coordinates). Pairs in the ambiguous band [2^-54, 2^-48] × box are counted.
-    box = maximum(maximum(x[d] for x in X) - minimum(x[d] for x in X) for d in 1:3)
-    rcut = 2.0^-54 * box
-    ambiguous = Threads.Atomic{Int}(0)
-    bysrc = [Int[] for _ in panels]
-    for k in eachindex(pairs)
-        push!(bysrc[pairs[k][2]], k)
-    end
-    N = offs[end]
-    colptr = Vector{Int}(undef, N + 1); colptr[1] = 1
-    for js in eachindex(panels), c in rng[js]
-        colptr[c + 1] = colptr[c] + length(bysrc[js])
-    end
-    rowval = Vector{Int}(undef, colptr[end] - 1); nzval = Vector{T}(undef, colptr[end] - 1)
-    Threads.@threads :dynamic for js in eachindex(panels)
-        ks = bysrc[js]
-        isempty(ks) && continue
-        sort!(ks; by = k -> pairs[k][1])
-        ps = panels[js]
-        for (t, k) in enumerate(ks)
-            i, _, _, ni = pairs[k]
-            xi = X[i]
-            row = rows[uid[k]]
-            for (jj, c) in enumerate(rng[js])
-                idx = colptr[c] + t - 1
-                dr = norm(xi .- ps.points[jj])
-                dr < 2.0^-48 * box && dr >= rcut && Threads.atomic_add!(ambiguous, 1)
-                plain = dr < rcut ? zero(T) : laplace3d_grad(ps.points[jj], xi, ni) * ps.weights[jj]
-                rowval[idx] = i; nzval[idx] = -row[jj] - plain
-            end
-        end
-    end
-    ambiguous[] > 0 && @warn "$(ambiguous[]) near pairs closer than 2^-48 × box size: FMM3D may or may not skip them"
-    C = SparseMatrixCSC(N, N, colptr, rowval, nzval)
-    return Cgl === nothing ? C : _add_corrections(C, Cgl), (pairs = length(pairs), unique = length(reps))
 end
 
 # The targets (3 × Nt) with every target within max(1e-13 × (node diameter), 2^-48 × box) of a node of a GL×GL panel
