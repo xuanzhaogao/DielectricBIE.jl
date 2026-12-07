@@ -9,8 +9,8 @@ include(joinpath(@__DIR__, "planar_test_helpers.jl"))       # ep_rule, ep_panel,
 # (GCQ × GL both ways, GCQ × GCQ with unequal rules, skew and rotated), through the public entry points and through
 # _self_rows! / _near_rows! on the builders' geometry (_pn_geom), against the independent references of
 # planar_test_helpers.jl (fine-grid boxes; a graded Duffy fan over the node's whole cell); the retired keywords and the
-# parameters that pass through; callable maps against the polyhedron's _BilinearMap; the blocks against
-# _near_pair_rows bit for bit; on-surface and near-contact targets of planar_slp_potential against closed forms.
+# parameters that pass through; callable maps against the polyhedron's _BilinearMap; on-surface and near-contact targets
+# of planar_slp_potential against closed forms. (The blocks against _near_pair_rows: product_near_build.jl.)
 
 const SP_ROT = let ax = normalize([0.3, -0.81, 0.47]), K = [0 -ax[3] ax[2]; ax[3] 0 -ax[1]; -ax[2] ax[1] 0]
     I + sin(0.7310281) * K + (1 - cos(0.7310281)) * K^2
@@ -246,6 +246,7 @@ end
     # the panel's row at the node (its own panel's self row) for those within η diameters, else the node rule
     offs, owner, loc = sp_owners(ps); n = offs[end]
     X = reduce(hcat, [collect(y) for P in ps for y in P.points]); gs = map(DB._pn_geom, ps)
+    owners = DB._node_owners(sub)
     near(k, t) = any(y -> norm(X[:, t] .- collect(y)) <= 1.5 * gs[k].diam, ps[k].points)
     targets = [offs[k] + 1 for k in eachindex(ps) if ps[k].kind != :gl][1:4]          # nodes nearest an edge or corner
     for σ in (ones(n), randn(MersenneTwister(5), n))
@@ -254,7 +255,7 @@ end
             terms = map(eachindex(ps)) do k
                 σk = σ[offs[k] + 1:offs[k + 1]]
                 near(k, t) || return sum(ps[k].weights[j] * σk[j] / (4π * norm(X[:, t] .- collect(ps[k].points[j]))) for j in eachindex(σk))
-                return dot(sp_rows(ps[k], DB._pn_targets(ps, gs, k, [t], owner, loc, zeros(3, n), :slp))[1, :], σk)
+                return dot(sp_rows(ps[k], DB._panel_targets(ps, gs, k, [t], X, nothing, owners, :sl))[1, :], σk)
             end
             @test abs(u[t] - sum(terms)) <= 1e-13 * sum(abs, terms)
         end
@@ -269,59 +270,12 @@ end
                 ref += sum(ps[k].weights[j] / (4π * norm(X[:, t] .- collect(ps[k].points[j]))) for j in eachindex(ps[k].points))
                 continue
             end
-            Tk = DB._pn_targets(ps, gs, k, [t], owner, loc, zeros(3, n), :slp)
+            Tk = DB._panel_targets(ps, gs, k, [t], X, nothing, owners, :sl)
             r, m = owner[t] == k ? sp_self_ref(ps[k], Tk.ur[1], Tk.vr[1], Tk.cell[1]...; g = gs[k]) : ep_ref_rows(ps[k], Tk; g = gs[k])
             ref += sum(r); mag += sum(m)
         end
         @test abs(u[t] - ref) <= 1e-13 * abs(ref) + 100eps() * mag
         @info "planar_slp_nodes vs reference, σ = 1" node = t err = abs(u[t] - ref) / abs(ref)
-    end
-end
-
-@testset "the blocks are the rows of _near_pair_rows, bit for bit, with the node rule subtracted" begin
-    sub = sp_two_faces(; tol = 1e-6, n_quad = 4); ps = sub.panels
-    offs, owner, loc = sp_owners(ps)
-    X0, N0 = DB._interface_targets_normals(sub); X = Matrix{Float64}(X0); Nrm = Matrix{Float64}(N0)
-    gs = map(DB._pn_geom, ps); frames = DB._pn_frame.(ps); cols = DB.panel_column_ranges(sub)
-    # the defaults, and a non-default η_leaf and max_depth, which must reach the traversal: the blocks differ from the
-    # defaults' (as rows, not only bits) and equal the rows _near_pair_rows computes with them
-    for kernel in (:slp, :dt), reuse in (true, false), (η_leaf, max_depth) in ((1.0, 80), (2.5, 3))
-        C = DB._pn_corrections(PlanarProductNearQuad(; symmetry = reuse, η_leaf, max_depth), sub, kernel)
-        η_leaf == 1.0 || @test norm(C - DB._pn_corrections(PlanarProductNearQuad(symmetry = reuse), sub, kernel), Inf) >
-                               1e-8 * norm(C, Inf)
-        tsl, inpl = DB._pn_lists(ps, X, Nrm, frames, [g.diam for g in gs], 1.5, kernel)
-        Ts = DB._pn_pairs(ps, gs, tsl, inpl, owner, loc, Nrm, kernel)
-        Rs, plan = DB._near_pair_rows(ps, gs, Ts, kernel == :dt ? :dt : :sl; reuse, η_leaf, max_depth)
-        same = true
-        for k in eachindex(ps)
-            E = zeros(length(tsl[k]), DB.num_points(ps[k]))
-            for (t, r) in enumerate(findall(.!inpl[k]))
-                E[r, :] .= vec(permutedims(Rs[k][:, t, :]))
-            end
-            DB._pn_sub_node_rule!(E, ps[k].points, ps[k].weights, tsl[k], X, Nrm, kernel == :dt)
-            same &= Matrix(C[tsl[k], cols[k]]) == E
-        end
-        @test same
-        @test reuse ? plan.computed < plan.eligible : plan.computed == plan.eligible
-        kernel == :dt && @test any(any, inpl)                                       # in-plane rows (exact zeros) present
-    end
-    # the node-rule pass (its targets gathered once, no branch per entry) against the scalar loop it replaced, bit for
-    # bit, with coincident pairs (skipped) among the targets
-    rng = MersenneTwister(11); Xr = randn(rng, 3, 400); Nr = randn(rng, 3, 400); ts = sort(randperm(rng, 400)[1:150])
-    pts = [Tuple(Xr[:, t]) for t in ts[1:7]]; append!(pts, [Tuple(randn(rng, 3)) for _ in 1:9]); wts = rand(rng, 16)
-    for dt in (false, true)
-        B0 = randn(MersenneTwister(12), 150, 16); B1 = copy(B0)
-        @inbounds for j in eachindex(pts)
-            y = pts[j]; wj = wts[j]
-            for (r, i) in enumerate(ts)
-                d1, d2, d3 = Xr[1, i] - y[1], Xr[2, i] - y[2], Xr[3, i] - y[3]
-                r2 = d1^2 + d2^2 + d3^2
-                r2 == 0 && continue
-                B0[r, j] -= dt ? wj * (Nr[1, i] * d1 + Nr[2, i] * d2 + Nr[3, i] * d3) / (4π * r2 * sqrt(r2)) : wj / (4π * sqrt(r2))
-            end
-        end
-        DB._pn_sub_node_rule!(B1, pts, wts, ts, Xr, Nr, dt)
-        @test reinterpret(UInt64, B1) == reinterpret(UInt64, B0)
     end
 end
 

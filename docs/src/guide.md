@@ -273,8 +273,12 @@ The 3D operator `τ I + Dᵀ` is assembled from two interchangeable parts:
   - [`GCQNearQuad`](@ref) is the default for GCQ `TensorPanel` and `CurvedPanel` interfaces: the GCQ rules for the
     edge and corner panels (product integration in Julia, [`DielectricBIE.gcq_curved_row`](@ref) on a curved panel's
     exact map), SCTL's quadrature for the Gauss–Legendre × Gauss–Legendre ones at its `quad_tol` (1e-12 by default;
-    the deprecated [`SCTLCurvedNearQuad`](@ref)`(tol = t)`, the former curved default at 1e-10, is
-    `GCQNearQuad(quad_tol = t)`);
+    `gl = :product` integrates them by the same product rule instead; the deprecated
+    [`SCTLCurvedNearQuad`](@ref)`(tol = t)`, the former curved default at 1e-10, is `GCQNearQuad(quad_tol = t)`).
+    On `TensorPanel` interfaces (and flat `CurvedPanel` ones with `admission = :planar`) the correction comes from
+    one builder of per-panel blocks: `dielectric_operator` keeps the blocks, and the far field and the correction
+    leave out the same node pairs (FMM3D's below 2^-54 × the extent of the nodes, SCTL's and direct sums' only
+    coincident ones); `near_corrections(q, interface)` subtracts the node rule as `default_far_field()` sums it;
   - [`SCTLNearQuad`](@ref) is SCTL's whole operator (its own FMM and singular quadrature), for `FlatPanel`
     interfaces with `n_quad` in 4, 8, 12, 16 or 20, combined with `SCTLFarField`;
   - your own quadrature works too, as described below.
@@ -441,7 +445,7 @@ tests and is a quick check of a new rule. For panels that are not `FlatPanel`s, 
 
 Every Gauss–Legendre × Gauss–Legendre panel ([`is_gl_panel`](@ref): a `FlatPanel`, or a `TensorPanel` or
 `CurvedPanel` without a GCQ rule) gets its near and self corrections from SCTL, in every near quadrature:
-[`SCTLNearCorrection`](@ref) and [`GCQNearQuad`](@ref) both call
+[`SCTLNearCorrection`](@ref) and [`GCQNearQuad`](@ref) (with its default `gl = :sctl`) both call
 [`sctl_gl_corrections`](@ref)`(interface, panels; tol)` for those panels, and `GCQNearQuad` keeps its own rules,
 in Julia, for the GCQ edge and corner panels, whose densities are singular (on `TensorPanel` and `CurvedPanel`
 interfaces alike: one path per panel family). The same holds for the single-layer potential

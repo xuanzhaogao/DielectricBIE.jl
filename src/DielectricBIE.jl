@@ -173,6 +173,7 @@ include("utils/xsf_reader.jl")
 include("solver/backends.jl") # operator backends: far field x near quadrature
 include("solver/product_near.jl") # the near builder's pairs: guarded reuse of rows (above kernel/product_near.jl)
 include("solver/planar_near.jl") # product-integration near quadrature for flat CurvedPanels
+include("solver/near_blocks.jl") # the one near builder: per-panel blocks of every near build, its entry points
 include("solver/dielectric_box2d.jl")
 include("solver/dielectric_box3d.jl")
 include("solver/dielectric_box3d_gcq.jl")

@@ -1,9 +1,10 @@
 # Near and self rows of flat panels: the CurvedPanels of planar polyhedra (polyhedron_mesh), bilinear maps with GCQ
 # rules in u, v or both (edge panels GCQ × GL, vertex corners GCQ × GCQ, the rest GL × GL). PlanarProductNearQuad gives
 # the near corrections of Dᵀ, planar_slp_corrections and planar_slp_nodes those of the single layer at the nodes, and
-# planar_slp_potential the single layer at any targets. The rows come from the one near traversal (kernel/near_walk.jl,
-# near_leaf.jl, near_self.jl) and the guarded reuse of solver/product_near.jl; this file chooses the pairs, places the
-# targets, and writes the rows into the panels' blocks of the correction, the node rule subtracted.
+# planar_slp_potential the single layer at any targets. The corrections are the one near builder's (solver/
+# near_blocks.jl: the pairs, the targets' placement, the rows of the near traversal with guarded reuse, the blocks with
+# the node rule subtracted) under the planar configuration; this file keeps the quadrature's type, its geometry checks
+# (_pn_geom) and the potentials (Task 4.2 moves them to the builder).
 #
 # A row is ∫_P K(x - y) φ_j(y) dA(y) over the basis φ_j of P's interpolation space (one per node: in a GCQ direction the
 # fine segments' Lagrange polynomials through the rule's matrix P, times s^pw), K = n_x·(x - y) / (4π |x - y|³) (Dᵀ)
@@ -120,58 +121,11 @@ function _pn_check_segs(P::CurvedPanel)
     return nothing
 end
 
-# frame of a flat panel: columns e1 along its side v = 0, e2, e3 the normal
-function _pn_frame(P)
-    e3 = collect(P.normals[1]); e1 = normalize(collect(curved_lpoint(P, 1.0, 0.0) .- curved_lpoint(P, 0.0, 0.0)))
-    return hcat(e1, cross(e3, e1), e3)
-end
-
-# The targets `ts` (interface nodes: owner panel and local index) of panel k's rows (geometries gs): P's own nodes at
-# their parameters (w = 0), in their owned cells for the single layer (_self_cell: an ArgumentError for a node in the
-# weighted edge segment of a GCQ rule, where no self row exists); any other node by _near_target; the normals
-# Nrm[:, ts] for Dᵀ. The nodes go by owner panel (a run of ts: a panel's nodes are consecutive) through _pn_place!, a
-# function barrier: the panels of a polyhedron mesh differ in their dmap closures, so a vector of them is abstract, and
-# placing each node through it dispatched dynamically (~700 ns and 12 allocations a target, against ~95 ns)
-function _pn_targets(ps, gs, k::Int, ts::Vector{Int}, owner::Vector{Int}, loc::Vector{Int}, Nrm::Matrix{Float64},
-                     kernel::Symbol)
-    nt = length(ts)
-    ur = zeros(nt); vr = zeros(nt); W = zeros(3, nt); cell = fill((0, 0), nt)
-    a = 1
-    while a <= nt
-        kt = owner[ts[a]]; b = a
-        while b < nt && owner[ts[b + 1]] == kt
-            b += 1
-        end
-        _pn_place!(ur, vr, W, cell, a:b, ps[k], gs[k], ps[kt], gs[kt], kt == k, kernel == :slp, ts, loc)
-        a = b + 1
-    end
-    return _NearTargets(ur, vr, W, kernel == :dt ? Nrm[:, ts] : nothing, cell, fill(_NO_EXCL, nt))
-end
-
-# the targets rr of _pn_targets, nodes of one panel Pt (geometry gt) placed on P (geometry g): own nodes (`own`, P === Pt)
-# at their parameters, in their cells for the single layer (`slp`); the others by _near_target
-function _pn_place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, cell::Vector{NTuple{2, Int}},
-                    rr::UnitRange{Int}, P, g::_AffineGeom, Pt, gt::_AffineGeom, own::Bool, slp::Bool, ts::Vector{Int},
-                    loc::Vector{Int})
-    nvt = length(Pt.rv.x); at = Pt.anchor .- P.anchor
-    @inbounds for r in rr
-        i = loc[ts[r]]
-        ut, vt = Pt.ru.x[(i - 1) ÷ nvt + 1], Pt.rv.x[(i - 1) % nvt + 1]
-        if own
-            ur[r], vr[r] = ut, vt
-            slp && (cell[r] = _self_cell(P, ut, vt))
-        else
-            ur[r], vr[r], w = _near_target(P, g, Pt, gt, at, ut, vt, at .+ Pt.lpoints[i])
-            W[1, r], W[2, r], W[3, r] = w
-        end
-    end
-    return nothing
-end
-
 near_corrections(q::PlanarProductNearQuad, interface::DielectricInterface) = _pn_corrections(q, interface, :dt)
-# dielectric_operator keeps the correction as per-panel blocks: assembled as blocks, without the sparse matrix
+# dielectric_operator keeps the correction as per-panel blocks: the builder's, as a BlockCorrection, added to the
+# matched far operator under its policy
 _dt_parts(far::FarField, near::PlanarProductNearQuad, interface::DielectricInterface) =
-    (far_field_operator(far, interface), _pn_corrections(near, interface, :dt; blocks = true))
+    _builder_dt_parts(far, near, interface)
 
 """
     planar_slp_corrections(interface; q = PlanarProductNearQuad()) -> SparseMatrixCSC
@@ -202,189 +156,17 @@ function planar_slp_nodes(interface::DielectricInterface, σ::AbstractVector; q:
     return u0 .+ _pn_corrections(q, interface, :slp; blocks = true) * σ
 end
 
-# B[r, j] -= the node rule from node j of a panel (its `points` and `weights`) at the node ts[r] (positions X, normals
-# Nrm): the Dᵀ term of dt_node_rule_block (`dt`) or the single-layer term w_j / (4π r), with their arithmetic, the
-# coincident node skipped; in place, without the block of node-rule values. The targets are gathered once and the
-# skip is an ifelse (B - 0.0 is B, bit for bit), so the inner loop has no branch: the same bits as the scalar loop with
-# `continue`, 2.6× (single layer) and 5.4× (Dᵀ) faster
-function _pn_sub_node_rule!(B::AbstractMatrix{Float64}, points::Vector{NTuple{3, Float64}}, weights::Vector{Float64},
-                            ts::Vector{Int}, X::Matrix{Float64}, Nrm::Matrix{Float64}, dt::Bool)
-    m = length(ts)
-    x1 = X[1, ts]; x2 = X[2, ts]; x3 = X[3, ts]
-    if dt
-        n1 = Nrm[1, ts]; n2 = Nrm[2, ts]; n3 = Nrm[3, ts]
-        @inbounds for j in eachindex(points)
-            y = points[j]; wj = weights[j]
-            @simd for r in 1:m
-                d1, d2, d3 = x1[r] - y[1], x2[r] - y[2], x3[r] - y[3]
-                r2 = d1^2 + d2^2 + d3^2
-                B[r, j] -= ifelse(r2 == 0, 0.0, wj * (n1[r] * d1 + n2[r] * d2 + n3[r] * d3) / (4π * r2 * sqrt(r2)))
-            end
-        end
-    else
-        @inbounds for j in eachindex(points)
-            y = points[j]; wj = weights[j]
-            @simd for r in 1:m
-                d1, d2, d3 = x1[r] - y[1], x2[r] - y[2], x3[r] - y[3]
-                r2 = d1^2 + d2^2 + d3^2
-                B[r, j] -= ifelse(r2 == 0, 0.0, wj / (4π * sqrt(r2)))
-            end
-        end
-    end
-    return B
-end
-
-# The near correction of Dᵀ (kernel = :dt; in a panel's plane, where Dᵀ vanishes, the exact row is 0 and the correction
-# cancels the node rule) or of the single layer (kernel = :slp: every near target, a panel's own nodes by their self
-# rows): the near pairs and their targets, the reuse plan (_reuse_plan, `q.symmetry`), the computed rows written into
-# each panel's block as their batches are produced (_near_pair_rows!: no store of all rows), the shared rows copied
-# from their representatives' blocks, then the node rule subtracted. The blocks are the CSC arrays' (the columns of
-# panel k, its nodes, are consecutive and share the sorted rows tsl[k], so its block is one column-major range), or
-# matrices of their own assembled as a BlockCorrection (`blocks`: no sparse matrix, which would take twice the memory
-# and a copy into blocks).
+# The planar builds on the one builder (solver/near_blocks.jl): Dᵀ (kernel = :dt) or the single layer (:slp) at the
+# nodes, as one CSC matrix or as a BlockCorrection (`blocks`). Dᵀ under the policy of default_far_field() (rcut = 0
+# with SCTL loaded, as before; the operator path, _dt_parts, takes its far operator's); the single layer under
+# rcut = 0, the coincident node only, as the direct node sum (_pn_direct_slp) and PVFMM skip it (the potentials'
+# far sums are matched in Task 4.2). The study harness (110_gates.jl, G3/G4) times this entry.
 function _pn_corrections(q::PlanarProductNearQuad, interface::DielectricInterface, kernel::Symbol; blocks::Bool = false)
     kernel in (:dt, :slp) || throw(ArgumentError("kernel must be :dt or :slp"))
-    ps = interface.panels
-    all(p -> p isa CurvedPanel, ps) || throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only"))
-    np = length(ps); n = num_points(interface)
-    offs = cumsum([0; [num_points(P) for P in ps]])
-    owner = zeros(Int, n); loc = zeros(Int, n)
-    for (k, P) in enumerate(ps), i in 1:num_points(P)
-        owner[offs[k] + i] = k; loc[offs[k] + i] = i
-    end
-    tstart = time()
-    X0, N0 = _interface_targets_normals(interface)
-    X = Matrix{Float64}(X0); Nrm = Matrix{Float64}(N0)        # new names: the threads' closures capture X and Nrm,
-    gs = map(_pn_geom, ps)                                     # and a captured variable that is reassigned is boxed
-    frames = _pn_frame.(ps)
-    for k in 1:np
-        maximum(norm(collect(v) - frames[k][:, 3]) for v in ps[k].normals) < 1e-12 || error("panel $k is not flat")
-    end
-    tsl, inpl = _pn_lists(ps, X, Nrm, frames, [g.diam for g in gs], q.η, kernel)
-    # the pairs: per panel its near targets off its plane (Dᵀ) or all of them (single layer), placed on the panel
-    Ts = _pn_pairs(ps, gs, tsl, inpl, owner, loc, Nrm, kernel)
-    t_list = time() - tstart
-    plan = _reuse_plan(ps, gs, Ts, kernel == :dt ? :dt : :sl; reuse = q.symmetry, η_leaf = q.η_leaf,
-                       max_depth = q.max_depth)
-    t_keys = time() - tstart - t_list
-    rpos = [findall(.!inpl[k]) for k in 1:np]                  # the block row of each pair
-    order = sortperm([length(tsl[k]) * num_points(ps[k]) for k in 1:np]; rev = true)
-    if blocks
-        # allocated here, then filled on the threads: hundreds of large allocations from all threads at once set off
-        # one stop-the-world collection after another
-        Bs = [Matrix{Float64}(undef, length(tsl[k]), num_points(ps[k])) for k in 1:np]
-        t_rows, t_asm = _pn_fill!(Bs, ps, gs, Ts, plan, tsl, inpl, rpos, X, Nrm, kernel, q, order)
-        nnz_ = sum(length, Bs)
-        C = _block_correction(n, n, tsl, panel_column_ranges(interface), Bs)
-    else
-        colptr = ones(Int, n + 1)
-        for k in 1:np, j in 1:num_points(ps[k])
-            colptr[offs[k] + j + 1] = colptr[offs[k] + j] + length(tsl[k])
-        end
-        nnz_ = colptr[end] - 1
-        rowval = Vector{Int}(undef, nnz_); nzval = Vector{Float64}(undef, nnz_)
-        Bv = [(o = colptr[offs[k] + 1]; m = length(tsl[k]); nk = num_points(ps[k]);
-               reshape(view(nzval, o:o + m * nk - 1), m, nk)) for k in 1:np]
-        t_rows, t_asm = _pn_fill!(Bv, ps, gs, Ts, plan, tsl, inpl, rpos, X, Nrm, kernel, q, order)
-        _tforeach(order) do k
-            ts = tsl[k]; m = length(ts); o = colptr[offs[k] + 1]
-            for j in 1:num_points(ps[k])
-                copyto!(rowval, o + (j - 1) * m, ts, 1, m)
-            end
-        end
-        C = SparseMatrixCSC(n, n, colptr, rowval, nzval)
-    end
-    q.verbose && @info "PlanarProductNearQuad" kernel near_rows = sum(length, tsl) in_plane = sum(sum, inpl) distinct = plan.computed exact = plan.exact gated = plan.gated uncertified = plan.uncertified keys = plan.keys entries = nnz_ t_lists = t_list t_keys t_rows t_assembly = t_asm t_total = time() - tstart
-    return C
-end
-
-# The near targets of every panel (sorted node indices): within η × its diameter of one of its nodes; and for Dᵀ those
-# in its plane (`inpl`, to the rounding of absolute positions as well as of the panel's size: a node of a panel 3e-4
-# across at an O(1) position with non-dyadic coordinates lies ~3e-17 off its own plane, 1.1e-13 of the diameter), whose
-# exact row is 0, not a product integral (its own row would put the target on the panel, study 73). Their correction
-# is then minus the node rule, which cancels the far field's term: Dᵀ vanishes in the plane, but the node rule does
-# not, as the nodes lie off it by rounding (~1e-17 / r³ for a pair r apart; study 80). The threads take the panels one
-# at a time, the largest first.
-function _pn_lists(ps, X::Matrix{Float64}, Nrm::Matrix{Float64}, frames, diams::Vector{Float64}, η::Float64,
-                   kernel::Symbol)
-    np = length(ps)
-    tree = KDTree(X)
-    tsl = Vector{Vector{Int}}(undef, np); inpl = Vector{BitVector}(undef, np)
-    _tforeach(sortperm(diams; rev = true)) do k
-        P = ps[k]; nP = frames[k][:, 3]; a0 = collect(P.anchor)
-        ctr = reduce(.+, P.points) ./ num_points(P)
-        rad = maximum(norm(collect(y .- ctr)) for y in P.points)
-        lim2 = (η * diams[k])^2
-        ts = sort(filter(inrange(tree, collect(ctr), rad + η * diams[k])) do t
-            @inbounds x1, x2, x3 = X[1, t], X[2, t], X[3, t]
-            any(y -> (x1 - y[1])^2 + (x2 - y[2])^2 + (x3 - y[3])^2 <= lim2, P.points)
-        end)
-        tsl[k] = ts
-        inpl[k] = BitVector(map(ts) do t
-            kernel == :dt || return false
-            @inbounds x1, x2, x3 = X[1, t], X[2, t], X[3, t]
-            @inbounds m1, m2, m3 = Nrm[1, t], Nrm[2, t], Nrm[3, t]
-            off = nP[1] * (x1 - a0[1]) + nP[2] * (x2 - a0[2]) + nP[3] * (x3 - a0[3])
-            c2 = (nP[2] * m3 - nP[3] * m2)^2 + (nP[3] * m1 - nP[1] * m3)^2 + (nP[1] * m2 - nP[2] * m1)^2
-            abs(off) <= 1e-13 * (diams[k] + norm(a0)) && c2 <= 1e-24
-        end)
-    end
-    return tsl, inpl
-end
-
-# the targets of every panel's pairs (_pn_targets): its near targets but those in its plane (Dᵀ)
-function _pn_pairs(ps, gs, tsl, inpl, owner, loc, Nrm, kernel::Symbol)
-    Ts = Vector{kernel == :dt ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}}(undef, length(ps))
-    _tforeach(sortperm(length.(tsl); rev = true)) do k
-        Ts[k] = _pn_targets(ps, gs, k, tsl[k][.!inpl[k]], owner, loc, Nrm, kernel)
-    end
-    return Ts
-end
-
-# The blocks Bv[k] (its near targets tsl[k] × its nodes) of every panel: the computed rows as their batches come
-# (_near_pair_rows!), the shared rows from their representatives' blocks once every computed row is in place, then in
-# the panel's plane 0 (Dᵀ) and the node rule subtracted (_pn_sub_node_rule!) once every copy is done. Returns the time
-# of the rows (with the copies) and of the assembly.
-function _pn_fill!(Bv::Vector{<:AbstractMatrix{Float64}}, ps, gs, Ts, plan::_ReusePlan, tsl, inpl, rpos, X, Nrm,
-                   kernel::Symbol, q::PlanarProductNearQuad, order)
-    t0 = time()
-    _near_pair_rows!(ps, gs, Ts, plan, kernel == :dt ? :dt : :sl; η_leaf = q.η_leaf, max_depth = q.max_depth) do k, ix, R
-        _pn_put_rows!(Bv[k], rpos[k], ix, R)
-    end
-    _tforeach(length(ps)) do k
-        B = Bv[k]; rk = rpos[k]
-        for (t, (k2, t2)) in enumerate(plan.src[k])
-            k2 == 0 && continue
-            B2 = Bv[k2]; r = rk[t]; r2 = rpos[k2][t2]
-            @inbounds for c in axes(B, 2)
-                B[r, c] = B2[r2, c]
-            end
-        end
-    end
-    t_rows = time() - t0
-    _tforeach(order) do k
-        B = Bv[k]; ip = inpl[k]
-        @inbounds for r in axes(B, 1)
-            ip[r] || continue
-            for c in axes(B, 2)
-                B[r, c] = 0.0
-            end
-        end
-        _pn_sub_node_rule!(B, ps[k].points, ps[k].weights, tsl[k], X, Nrm, kernel == :dt)
-    end
-    return t_rows, time() - t0 - t_rows
-end
-
-# B[rows[ix[b]], (i_u - 1) n_v + j_v] = R[i_u, b, j_v]: a batch's rows (R as _near_rows! writes them) into the block
-function _pn_put_rows!(B::AbstractMatrix{Float64}, rows::Vector{Int}, ix::Vector{Int}, R::AbstractArray{Float64, 3})
-    nbu, m, nbv = size(R)
-    @inbounds for iu in 1:nbu, jv in 1:nbv
-        c = (iu - 1) * nbv + jv
-        for b in 1:m
-            B[rows[ix[b]], c] = R[iu, b, jv]
-        end
-    end
-    return B
+    all(p -> p isa CurvedPanel, interface.panels) || throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only"))
+    k = kernel === :dt ? :dt : :sl
+    policy = k === :dt ? node_rule_policy(default_far_field(), first(_node_coords(interface))) : _NodeRulePolicy(0.0)
+    return blocks ? first(_near_block_correction(q, interface, k; policy)) : _near_csc(q, interface, k; policy)
 end
 
 # Σ_j c_j / (4π |t - x_j|) at every target t (threaded over targets), without the node a target lies on

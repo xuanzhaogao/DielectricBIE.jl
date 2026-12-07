@@ -444,8 +444,8 @@ end
         @test norm(tg.x .- tg.xt) <= 2 * eps() * scale
         @test abs(tg.w[2] - 1e-13) <= 1e-15                                # the 1e-13 is in the target's offset
     end
-    # the rows of the public builder against _near_row_ref on these geometries need the builder (Task 3.2, rerun there)
-    @test_skip false
+    # the rows of the builder on these geometries against _near_row_ref: test/solver/product_near_build.jl
+    # ("shared_side_verified through the builder")
 end
 
 @testset "near_point_local_foot: a polyhedron panel's target gets a foot beside it, x = y(foot) + w to rounding of w" begin

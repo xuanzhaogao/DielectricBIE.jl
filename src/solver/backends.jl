@@ -383,16 +383,26 @@ function _keep_source_columns(C::SparseMatrixCSC, interface::DielectricInterface
 end
 
 """
-    GCQNearQuad(; quad_tol = 1e-12, η_gcq = 2.0, reuse = true, gcq_far = :max)
+    GCQNearQuad(; quad_tol = 1e-12, η_gcq = 2.0, reuse = true, gcq_far = :max, gl = :sctl, admission = :tensor,
+                assume_flat = false, η_leaf = 1.0, max_depth = 120)
 
 Near corrections of GCQ interfaces, `TensorPanel` and `CurvedPanel` ones: DielectricBIE's product integration for
 the GCQ edge and corner panels, in Julia, and SCTL's quadrature ([`sctl_gl_corrections`](@ref) at `quad_tol`) for the
-Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref)), which needs `using SCTL` when the interface has any.
-`η_gcq`, `reuse` and `gcq_far` concern the GCQ panels.
+Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref); `gl = :sctl`, which needs `using SCTL` when the
+interface has any), or the same product integration for them too (`gl = :product`). `η_gcq`, `reuse` and `gcq_far`
+concern the product-integrated panels.
 
-- `TensorPanel`s: [`laplace3d_DT_tensor_corrections`](@ref). A pair is near when `DielectricBIE.gcq_near` says so at
-  `quad_tol`; `gcq_far = :direction` measures the near distance of edge panels against their GCQ direction instead
-  of their larger side; `reuse` computes equal rows (the same relative position) once.
+- `TensorPanel`s: the one near builder (`DielectricBIE._near_panel_blocks`; `near_corrections` keeps every entry of
+  its blocks, `dielectric_operator` takes them as a `BlockCorrection`). A pair is near when `DielectricBIE.gcq_near`
+  says so at `quad_tol` (`admission = :tensor`); `gcq_far = :direction` measures the near distance of edge panels
+  against their GCQ direction instead of their larger side; `reuse` shares the rows of congruent pairs (the guarded
+  reuse of `solver/product_near.jl`); targets on a source panel's plane get no row (Dᵀ vanishes there). The rows are
+  the near traversal's: a box of a panel is a leaf once the target is (1 + 2 `η_leaf`) circumradii from it, or after
+  `max_depth` halvings. The node rule is subtracted under the far field's pair decision (`node_rule_policy`).
+- `CurvedPanel`s with `admission = :planar`: the same builder with the planar rule (a target within `η_gcq` × a
+  panel's diameter of one of its nodes; a target in a panel's plane with a parallel normal gets a zero Dᵀ row), flat
+  panels only (polyhedron panels; any flat callable map with `assume_flat = true`): `PlanarProductNearQuad`'s
+  configuration.
 - `CurvedPanel`s (GCQ rule in u, the edge at u = 0): the rows of [`DielectricBIE.gcq_curved_row`](@ref) on the
   panel's exact map minus the node rule. A target is near a GCQ panel when it lies within `η_gcq` × L of one of its
   nodes, L the panel's larger mean chord (across u or across v; with `gcq_far = :direction` the one across u), and the
@@ -402,29 +412,41 @@ Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref)), which needs `us
   the rim have a floor from the rounding of the mesh's Float64 node positions, not from the quadrature: on the lens,
   1.7e-11 (n_quad 8) to 1.7e-10 (n_quad 12) of max|row|, and about 1.9e-9 at ~5e-7 × the diameter across the rim.
   `quad_tol` goes to the GL×GL panels only, and `reuse` is ignored. The GL×GL panels are SCTL elements of their own
-  order, whose geometry is SCTL's interpolant of the map (see [`sctl_gl_corrections`](@ref)).
+  order, whose geometry is SCTL's interpolant of the map (see [`sctl_gl_corrections`](@ref)). (Task 5.2 moves them to
+  the builder.)
+
+`gcq_far` other than `:max` and `:direction`, `gl` other than `:sctl` and `:product`, `admission` other than `:tensor`
+and `:planar`, `quad_tol` or `η_gcq` not positive, `η_leaf` < 0 and `max_depth` < 0 are `ArgumentError`s.
 """
-Base.@kwdef struct GCQNearQuad <: NearQuadrature
-    quad_tol::Float64 = 1e-12
-    η_gcq::Float64 = 2.0
-    reuse::Bool = true
-    gcq_far::Symbol = :max
+struct GCQNearQuad <: NearQuadrature
+    quad_tol::Float64
+    η_gcq::Float64
+    reuse::Bool
+    gcq_far::Symbol
+    gl::Symbol
+    admission::Symbol
+    assume_flat::Bool
+    η_leaf::Float64
+    max_depth::Int
 end
 
-near_corrections(q::GCQNearQuad, interface::DielectricInterface{<:TensorPanel}) =
-    SparseMatrixCSC{Float64, Int}(first(laplace3d_DT_tensor_corrections(interface;
-        reuse = q.reuse, quad_tol = q.quad_tol, η_gcq = q.η_gcq, gcq_far = q.gcq_far)))
-near_corrections(q::GCQNearQuad, interface::DielectricInterface{<:TensorPanel}, sources::AbstractVector{<:Integer}) =
-    SparseMatrixCSC{Float64, Int}(first(laplace3d_DT_tensor_corrections(interface;
-        reuse = q.reuse, quad_tol = q.quad_tol, η_gcq = q.η_gcq, gcq_far = q.gcq_far, sources = sources)))
+function GCQNearQuad(; quad_tol::Real = 1e-12, η_gcq::Real = 2.0, reuse::Bool = true, gcq_far::Symbol = :max,
+                     gl::Symbol = :sctl, admission::Symbol = :tensor, assume_flat::Bool = false, η_leaf::Real = 1.0,
+                     max_depth::Integer = 120)
+    _check_gcq_far(gcq_far); _check_admission(admission)
+    gl in (:sctl, :product) || throw(ArgumentError("GCQNearQuad: gl must be :sctl or :product, got :$gl"))
+    quad_tol > 0 && η_gcq > 0 || throw(ArgumentError("GCQNearQuad: quad_tol and η_gcq must be positive"))
+    η_leaf >= 0 || throw(ArgumentError("GCQNearQuad: η_leaf must be ≥ 0, got $η_leaf"))
+    max_depth >= 0 || throw(ArgumentError("GCQNearQuad: max_depth must be ≥ 0, got $max_depth"))
+    return GCQNearQuad(Float64(quad_tol), Float64(η_gcq), reuse, gcq_far, gl, admission, assume_flat, Float64(η_leaf),
+                       Int(max_depth))
+end
 
-near_corrections(q::GCQNearQuad, interface::DielectricInterface{<:CurvedPanel}) =
-    near_corrections(q, interface, eachindex(interface.panels))
-
-function near_corrections(q::GCQNearQuad, interface::DielectricInterface{<:CurvedPanel},
-                          sources::AbstractVector{<:Integer})
+# GCQNearQuad's near correction of CurvedPanel interfaces under admission = :tensor: the curved engine (gcq_curved_row)
+# for the GCQ panels, SCTL's for the GL×GL ones (Task 5.2 moves them to the builder)
+function _gcq_curved_near_corrections(q::GCQNearQuad, interface::DielectricInterface{<:CurvedPanel},
+                                      sources::AbstractVector{<:Integer})
     ps = interface.panels
-    q.gcq_far in (:max, :direction) || throw(ArgumentError("gcq_far must be :max or :direction, got :$(q.gcq_far)"))
     gcq = filter(k -> !is_gl_panel(ps[k]), unique(sources))
     foreach(k -> _gcq_check_vrule(ps[k], "GCQNearQuad"), gcq)          # (own nodes are targets on the panel)
     # and none of them in a weighted edge segment (the smallest u-node decides): a plain ArgumentError here, before the

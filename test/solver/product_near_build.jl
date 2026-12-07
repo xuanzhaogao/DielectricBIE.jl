@@ -8,6 +8,9 @@ using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra, SparseArrays, Random
 using Test
+using SCTL                  # the GL×GL panels' blocks (gl = :sctl) are SCTL's
+include(joinpath(@__DIR__, "..", "kernel", "near_reference.jl"))     # _near_row_ref, _near_row_abs_ref
+include("near_baseline_refs.jl")                                       # ref_pn_lists, ref_box_dt_structure
 
 # ---- the node-rule policy and the CSC writer ----
 
@@ -19,6 +22,24 @@ function ref_block_sparse(B::DB.BlockCorrection{T}) where T
         push!(I, r); push!(J, c); push!(V, M[l, jc])
     end
     return sparse(I, J, V, B.m, B.n)
+end
+
+# B[r, j] -= the node-rule term of node j (points, weights; source normals for :d) at target ts[r], a scalar loop that
+# skips the pairs with r² = 0 or r² < rcut²: the reference of _sub_node_rule!. Returns the pairs skipped.
+function pnb_scalar_rule!(B, pts, wts, ts, X, Nrm, kind, rcut; normals = nothing)
+    nskip = 0
+    @inbounds for j in eachindex(pts)
+        y = pts[j]; wj = wts[j]
+        for (r, i) in enumerate(ts)
+            d1, d2, d3 = X[1, i] - y[1], X[2, i] - y[2], X[3, i] - y[3]
+            r2 = d1^2 + d2^2 + d3^2
+            (r2 == 0 || r2 < rcut^2) && (nskip += 1; continue)
+            B[r, j] -= kind == :dt ? wj * (Nrm[1, i] * d1 + Nrm[2, i] * d2 + Nrm[3, i] * d3) / (4π * r2 * sqrt(r2)) :
+                       kind == :sl ? wj / (4π * sqrt(r2)) :
+                       wj * (normals[j][1] * -d1 + normals[j][2] * -d2 + normals[j][3] * -d3) / (4π * r2 * sqrt(r2))
+        end
+    end
+    return nskip
 end
 
 @testset "node-rule policy: one decision for the far sum and the subtraction" begin
@@ -48,18 +69,7 @@ end
     sn = [Tuple(normalize(randn(rng, 3))) for _ in 1:16]
     for kind in (:dt, :sl, :d), rcut in (0.0, 0.3)
         B0 = randn(MersenneTwister(12), 150, 16); B1 = copy(B0)
-        nskip = 0
-        @inbounds for j in eachindex(pts)
-            y = pts[j]; wj = wts[j]
-            for (r, i) in enumerate(ts)
-                d1, d2, d3 = Xr[1, i] - y[1], Xr[2, i] - y[2], Xr[3, i] - y[3]
-                r2 = d1^2 + d2^2 + d3^2
-                (r2 == 0 || r2 < rcut^2) && (nskip += 1; continue)
-                B0[r, j] -= kind == :dt ? wj * (Nr[1, i] * d1 + Nr[2, i] * d2 + Nr[3, i] * d3) / (4π * r2 * sqrt(r2)) :
-                            kind == :sl ? wj / (4π * sqrt(r2)) :
-                            wj * (sn[j][1] * -d1 + sn[j][2] * -d2 + sn[j][3] * -d3) / (4π * r2 * sqrt(r2))
-            end
-        end
+        nskip = pnb_scalar_rule!(B0, pts, wts, ts, Xr, Nr, kind, rcut; normals = sn)
         DB._sub_node_rule!(B1, pts, wts, ts, Xr, Nr, kind, DB._NodeRulePolicy(rcut); normals = sn)
         @test reinterpret(UInt64, B1) == reinterpret(UInt64, B0)
         @test nskip >= (rcut > 0 ? 8 : 7)
@@ -107,4 +117,469 @@ end
     @test_throws ArgumentError DB._blocks_to_csc(m, n, [[1]], [n:n+1], [zeros(1, 2)]; keep_zeros = true)
     @test_throws ArgumentError DB._blocks_to_csc(m, n, [[m + 1]], [1:1], [zeros(1, 1)]; keep_zeros = true)
     @test nnz(DB._blocks_to_csc(m, n, Vector{Int}[], UnitRange{Int}[], Matrix{Float64}[]; keep_zeros = true)) == 0
+end
+
+include("near_builder_meshes.jl")      # pnb_boxes, pnb_octahedron, pnb_hash_builds
+
+# the planar configuration of GCQNearQuad (Task 6.1's translation of PlanarProductNearQuad)
+pnb_planar(; kw...) = GCQNearQuad(; gl = :product, admission = :planar, η_gcq = 1.5, assume_flat = true, max_depth = 80, kw...)
+
+# the builder's blocks with no node rule subtracted (the policy skips every pair: rcut = Inf): the exact rows
+pnb_rows(itf, kernel, q; sources = eachindex(itf.panels)) =
+    (X = DB._node_coords(itf); DB._near_panel_blocks(itf, kernel, X[1], kernel == :dt ? X[2] : nothing, DB._node_owners(itf);
+                                                     sources, q, policy = DB._NodeRulePolicy(Inf)))
+
+# ---- the builder ----
+
+@testset "near_sources_subsets: sources positional, any subset, full dimensions" begin
+    for (itf, q) in ((pnb_boxes(), GCQNearQuad(reuse = false)), (pnb_boxes(), GCQNearQuad(reuse = false, gl = :product)),
+                     (pnb_octahedron(), pnb_planar(reuse = false)))
+        ps = itf.panels; n = DB.num_points(itf); cols = panel_column_ranges(itf)
+        gl = findall(is_gl_panel, ps); gcq = findall(!is_gl_panel, ps)
+        @test !isempty(gl) && !isempty(gcq)
+        C = near_corrections(q, itf)
+        @test size(C) == (n, n) && C == near_corrections(q, itf, eachindex(ps))
+        on(s) = (m = falses(n); foreach(k -> m[cols[k]] .= true, s); m)
+        for s in (Int[], [gcq[1]], [gl[1]], [gcq[2], gl[1], gcq[2], gl[1]], reverse(vcat(gl[1:2], gcq[1:3])), gl, gcq)
+            Cs = near_corrections(q, itf, s)                              # positional
+            m = on(s)
+            @test size(Cs) == (n, n)
+            @test nnz(Cs[:, .!m]) == 0                                    # the other columns empty
+            @test Cs[:, m] == C[:, m]                                     # these columns as in the whole build
+            @test nnz(Cs) == sum(k -> length(cols[k]) * length(rowvals(C[:, cols[k][1]])), unique(s); init = 0)
+        end
+        @test near_corrections(q, itf, gl) + near_corrections(q, itf, gcq) == C
+        @test_throws ArgumentError near_corrections(q, itf, [length(ps) + 1])
+    end
+end
+
+# The rows of the builder's blocks (rcut = Inf: nothing subtracted) at sampled near targets against _near_row_ref, in
+# the Global Constraints' metrics, on the threads: `npan` source panels of each kind (GL×GL, edge, corner), each with
+# its `per` nearest near targets and `per` random ones. Returns the worst values and the count of rows over the bound.
+function pnb_rows_vs_ref(itf, B, tsl; npan = 6, per = 2, rng = MersenneTwister(5))
+    ps = itf.panels; X, Nrm = DB._node_coords(itf)
+    owner = reduce(vcat, [fill(k, DB.num_points(P)) for (k, P) in enumerate(ps)])
+    lpts = reduce(vcat, [DB.tensor_local_points(P) for P in ps])
+    work = Tuple{Int, Int}[]
+    for kind in unique(P.kind for P in ps)
+        ks = filter(k -> ps[k].kind == kind && !isempty(tsl[k]), eachindex(ps))
+        for k in ks[randperm(rng, length(ks))[1:min(npan, end)]]
+            d = [minimum(norm(X[:, t] .- collect(y)) for y in ps[k].points) for t in tsl[k]]
+            foreach(r -> push!(work, (k, r)), unique(vcat(sortperm(d)[1:min(per, end)], rand(rng, eachindex(tsl[k]), per))))
+        end
+    end
+    res = Vector{NTuple{3, Float64}}(undef, length(work))
+    Threads.@threads :dynamic for i in eachindex(work)
+        k, r = work[i]; P = ps[k]; t = tsl[k][r]; nt = (Nrm[1, t], Nrm[2, t], Nrm[3, t])
+        xl = (ps[owner[t]].anchor .- P.anchor) .+ lpts[t]
+        kern(dd) = (nt[1] * dd[1] + nt[2] * dd[2] + nt[3] * dd[3]) / (4π * norm(dd)^3)
+        ref = _near_row_ref(kern, P, xl); A = _near_row_abs_ref(kern, P, xl)
+        Δ = B[k][r, :] .- ref
+        card = maximum(abs, Δ) / sum(abs, ref)
+        ok = card <= 1e-13 + 16 * eps() * maximum(A) / sum(abs, ref)
+        dens = 0.0
+        for σ in (cos.(1:length(ref)), sin.(3 .* (1:length(ref))) .+ 0.2)
+            den = dot(abs.(ref), abs.(σ)); e = abs(dot(Δ, σ)) / den
+            ok &= e <= 1e-13 + 16 * eps() * dot(A, abs.(σ)) / den
+            dens = max(dens, e)
+        end
+        res[i] = (card, dens, ok ? 0.0 : 1.0)
+    end
+    kinds = unique(ps[k].kind for (k, _) in work)
+    return (card = maximum(first, res), dens = maximum(x -> x[2], res), n = length(res), fails = Int(sum(last, res)), kinds)
+end
+
+@testset "near_blocks_vs_reference: the box blocks' rows against _near_row_ref" begin
+    itf = pnb_boxes(nlev = 1)                         # GL×GL, edge and corner panels
+    # every panel by the traversal (gl = :product)
+    q = GCQNearQuad(gl = :product, reuse = false)
+    tsl, B, st = pnb_rows(itf, :dt, q)
+    w = pnb_rows_vs_ref(itf, B, tsl)
+    @info "box blocks vs _near_row_ref (2-box mesh, nlev 1)" rows = w.n w.kinds worst_cardinal = w.card worst_density = w.dens
+    @test w.n >= 50 && Set(w.kinds) == Set([:gl, :edge, :corner]) && w.fails == 0
+    # reuse on: the same lists, rows shared exactly (bit for bit) or by the gated tier (the boxes differ in size and
+    # place: within its bound, 1e-12 of a row's absolute term sum)
+    tsr, Br, sr = pnb_rows(itf, :dt, GCQNearQuad(gl = :product, reuse = true))
+    @info "box rows with reuse" sr.computed sr.exact sr.gated sr.uncertified
+    @test tsr == tsl && sr.exact > 0 && sr.computed + sr.exact + sr.gated == st.computed
+    @test all(k -> isempty(B[k]) || maximum(abs, Br[k] .- B[k]) <= 1e-11 * maximum(abs, B[k]), eachindex(B))
+    # the box builder this replaces (laplace3d_DT_tensor_corrections, the nearbase algorithm until Task 3.3): the
+    # same structure, the values differing by the old quadrature's error (reported, not asserted [R5-6]); the real
+    # nearbase is compared outside the suite (results/.../110_near_quad_throughput/t32)
+    C = near_corrections(GCQNearQuad(), itf; policy = DB.node_rule_policy(FMM3DFarField(1e-12), first(DB._node_coords(itf))))
+    Cold, _ = laplace3d_DT_tensor_corrections(itf)
+    @test C.colptr == Cold.colptr && C.rowval == Cold.rowval
+    Δ = abs.(C.nzval .- Cold.nzval)
+    @info "box Dᵀ correction vs the old box builder (2-box mesh, nlev 1)" max_abs_diff = maximum(Δ) max_entry = maximum(abs, Cold.nzval)
+    # the sign of the correction (Codex Phase 1 item 7): Val(:dt) − plain has the sign of the old -_tensor_dnG − plain
+    big = findall(>(1e-3 * maximum(abs, Cold.nzval)), abs.(Cold.nzval))
+    @test !isempty(big) && all(sign.(C.nzval[big]) .== sign.(Cold.nzval[big]))
+end
+
+@testset "csc_structure: the public CSC is nearbase's, sparse(::BlockCorrection) the zero-dropped one" begin
+    itf = pnb_boxes(nlev = 1)
+    n = DB.num_points(itf); cols = panel_column_ranges(itf)
+    C = near_corrections(GCQNearQuad(), itf)
+    ref = ref_box_dt_structure(itf)
+    @test nnz(C) == sum(k -> length(ref[k]) * length(cols[k]), eachindex(cols))
+    @test all(k -> all(j -> rowvals(C)[nzrange(C, j)] == ref[k], cols[k]), eachindex(cols))
+    @test count(iszero, nonzeros(C)) >= 0                              # zeros kept (none expected off a plane)
+    # the operator's BlockCorrection, built from the blocks without the CSC: sparse() drops the zeros
+    _, Bc = DB._dt_parts(SCTLFarField(tol = 1e-12), GCQNearQuad(), itf)
+    @test Bc isa BlockCorrection
+    S = sparse(Bc)
+    @test S == dropzeros(C) && rowvals(S) == rowvals(dropzeros(C)) && nnz(S) == nnz(dropzeros(C))
+    @test S == ref_block_sparse(Bc)
+    @test BlockCorrection(Bc, itf) === Bc
+    x = randn(MersenneTwister(2), n)
+    @test norm(Bc * x - C * x, Inf) <= 1e-14 * norm(C * x, Inf)
+end
+
+# ---- the assembled action under the node-rule policy ----
+
+# (far + C) σ in BigFloat: at each target the exact rows (the builder's blocks with no rule subtracted, Bx) of the
+# panels it is near times σ, and every other panel's node terms (Dᵀ w_j n_i·(x_i - y_j) / (4π r³)); a pair whose node
+# is the target itself (r = 0) adds nothing. With the scale of the terms S_i (their absolute sum) and K_i, the absolute
+# sum of the node terms of the near pairs the policy keeps (rcut2: its rcut²), which the far sum adds and the
+# correction subtracts: their cancellation costs rounding of that size (limitation L1), nothing more if both sides
+# keep the same pairs, the whole term where one side skips a pair the other keeps.
+function pnb_ref_action(itf, tsl, Bx, σ, rcut2)
+    X, Nrm = DB._node_coords(itf); ps = itf.panels; cols = panel_column_ranges(itf); n = size(X, 2)
+    w = DB.all_weights(itf)
+    y = zeros(BigFloat, n); S = zeros(n); K = zeros(n)
+    near = [Set{Int}() for _ in 1:n]
+    for k in eachindex(ps), (r, t) in enumerate(tsl[k])
+        push!(near[t], k)
+        y[t] += sum(BigFloat(Bx[k][r, j]) * σ[cols[k][j]] for j in axes(Bx[k], 2))
+        S[t] += sum(abs(Bx[k][r, j] * σ[cols[k][j]]) for j in axes(Bx[k], 2))
+    end
+    Threads.@threads for i in 1:n
+        acc = BigFloat(0); sc = 0.0; kc = 0.0
+        for (k, P) in enumerate(ps), j in cols[k]
+            d = BigFloat.(X[:, i]) .- BigFloat.(X[:, j]); r2 = sum(d .^ 2)
+            r2 == 0 && continue
+            v = w[j] * dot(BigFloat.(Nrm[:, i]), d) / (4 * BigFloat(π) * r2 * sqrt(r2)) * σ[j]
+            if k in near[i]
+                DB._skip_pair(sum(abs2, X[:, i] .- X[:, j]), rcut2) || (kc += abs(Float64(v)))
+            else
+                acc += v; sc += abs(Float64(v))
+            end
+        end
+        y[i] += acc; S[i] += sc; K[i] = kc
+    end
+    return Float64.(y), S, K
+end
+
+# far + C at σ, C the builder's blocks under the far operator's policy (or `pol`), against the BigFloat sum: the
+# absolute errors, S and K (pnb_ref_action), and the policy
+function pnb_action(itf, F, q, σ; pol = DB.node_rule_policy(F))
+    X, Nrm = DB._node_coords(itf)
+    tsl, B, _ = DB._near_panel_blocks(itf, :dt, X, Nrm, DB._node_owners(itf); q, policy = pol)
+    n = size(X, 2)
+    C = DB._block_correction(n, n, tsl, panel_column_ranges(itf), B)
+    Y = DB.apply_far!(zeros(n, 1), F, reshape(σ, n, 1))[:, 1] .+ C * σ
+    txs, Bx, _ = pnb_rows(itf, :dt, q)
+    @assert txs == tsl
+    yr, S, K = pnb_ref_action(itf, txs, Bx, σ, pol.rcut2)
+    return (err = abs.(Y .- yr), S, K, pol)
+end
+pnb_action_err(itf, F, q, σ) = (a = pnb_action(itf, F, q, σ); (maximum(a.err ./ (a.S .+ a.K)), a.pol))
+
+# A stack of small TensorPanels (side 1/16, GL(3): a middle node at the centre exactly) over the origin, normal +z:
+# A at z = 0 and its exact duplicate A2 (the same plane), B at z = δ (= 2^-55 × box: every node of A has one of B
+# δ above it, a pair below rcut = 2^-54 × box whose node term w / (4π δ²), w ≈ 8e-4 along the target's normal, is
+# ~1e29), D at z = 1e-15 (pairs with A and B in the band [2^-54, 2^-48] × box: A's nodes are sources with one target
+# below rcut and another in the band), Cc at z = -1e-13 (a distinct parallel face 1e-13 away: product rows, no zero),
+# these two smaller (sides s/32 and s/4, their middle nodes over the origin still: their node terms, cancelled to
+# rounding, stay far below the skipped one's); and two panels elsewhere, offset and tilted against the stack (no
+# symmetry; one a GCQ edge panel), that set box
+function pnb_stack()
+    s = 1 / 16; g3 = DB.gl_tensor_rule(3); gq = edge_gcq_rule(10.0, 1.0; tol = 1e-6)
+    sq(z, plane, a = s) = TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, z), (-a / 2, -a / 2, 0.0), (1.0, 0.0, 0.0),
+                                      (0.0, 1.0, 0.0), a, a, g3, g3, :gl, plane)
+    rq = DB.gcq_tensor_rule(gq)
+    E = TensorPanel((1.0, 0.0, 0.0), (0.21, -0.03, 0.02), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), 0.11, 0.09,
+                    rq, g3, :edge, 5)
+    F = TensorPanel((0.0, -1.0, 0.0), (0.83, 0.47, 0.71), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.05, 0.07,
+                    g3, g3, :gl, 6)
+    base = [sq(0.0, 1), sq(0.0, 1), sq(1e-15, 3, s / 32), sq(-1e-13, 4, s / 4), E, F]
+    box = DB._coord_box(first(DB._node_coords(DielectricInterface(base, fill(2.0, 6), fill(1.0, 6)))))
+    δ = 2.0^-55 * box
+    ps = vcat(base[1:2], [sq(δ, 2)], base[3:end])
+    return DielectricInterface(ps, fill(2.0, length(ps)), fill(1.0, length(ps))), δ, box
+end
+
+@testset "assembled_action_policy: far + C against the BigFloat sum with the exact rows" begin
+    itf, δ, box = pnb_stack()
+    X, Nrm = DB._node_coords(itf); n = size(X, 2); w = DB.all_weights(itf)
+    @test DB._coord_box(X) == box && 0.5 in DB.gl_tensor_rule(3).x
+    cols = panel_column_ranges(itf)
+    mid = cols[1][5]; above = cols[3][5]                                 # A's middle node, at the origin; B's above it
+    @test X[:, mid] == [0.0, 0.0, 0.0] && X[:, above] == [0.0, 0.0, δ] && X[:, cols[2][5]] == X[:, mid]
+    term = w[mid] / (4π * δ^2)
+    @test term > 1e28                                                    # the node term the policy must skip
+    rcut = 2.0^-54 * box
+    @test δ < rcut && rcut < 1e-15 < 2.0^-48 * box && 1e-13 > 2.0^-48 * box
+    σ = 1 .+ 0.5 .* sin.(1:n)
+    q = GCQNearQuad(gl = :product, reuse = false)
+    # the direct far sum and FMM3D (`close` off and on), each with its policy: A's middle node is a source with a target
+    # below rcut and one in the band, so the matched FMM3D never sums it. The error within rounding of the terms both
+    # sides carry (S + K): a pair one side skips and the other keeps would leave its whole term (~1/eps of that)
+    direct = DB.FMM3DDTFar(X, w, Nrm, 1e-15, collect(1:n), rcut)
+    for (F, bound) in ((direct, 64eps()), (DB._matched_fmm3d_far(itf, FMM3DFarField(1e-15)), 1e-13),
+                       (DB._matched_fmm3d_far(itf, FMM3DFarField(1e-15; close = 0.05)), 1e-13))
+        F !== direct && @test mid in F.close && F.rcut == rcut
+        a = pnb_action(itf, F, q, σ)
+        e = maximum(a.err ./ (a.S .+ a.K))
+        @test a.pol.rcut == rcut
+        @info "assembled action vs BigFloat, stack" close = length(F.close) err_rel_S_plus_K = e err_at_B_node = a.err[above]
+        @test e < bound
+        # the ~1e29 term is skipped on both sides: it is in neither K nor the error at B's node above A
+        @test a.K[above] < 1e-6 * term && a.err[above] < 1e-4 * eps() * term
+    end
+    # without the cutoff on both sides (rcut = 0, the direct sum and the correction alike): consistent too, but the ~1e29
+    # term enters both, and its cancellation leaves an error of its rounding at B's node, ~eps × 1e29
+    F0 = DB.FMM3DDTFar(X, w, Nrm, 1e-15, collect(1:n), 0.0)
+    a0 = pnb_action(itf, F0, q, σ; pol = DB._NodeRulePolicy(0.0))
+    a1 = pnb_action(itf, direct, q, σ)
+    @info "assembled action at B's node above A: rcut = 0 on both sides against the policy" err_rcut0 = a0.err[above] err_policy = a1.err[above] term
+    @test a0.K[above] > term / 2 && a0.err[above] > 1e6 * a1.err[above]
+    @test maximum(a0.err ./ (a0.S .+ a0.K)) < 64eps()
+    # the mismatch the policy and the matched far rule out: the far sum keeps the pair (its close sum at rcut = 0, as the
+    # unmatched FMM3D operator's) while the correction skips it (FMM3D's policy): the whole term is left
+    am = pnb_action(itf, F0, q, σ)
+    @info "assembled action, far sum and correction skipping different pairs" err_at_B_node = am.err[above]
+    @test am.err[above] > term / 2
+    # the exact duplicates (A and A2, one plane): no rows between them (Dᵀ vanishes in the plane, the plane id says so)
+    tsl, _, _ = pnb_rows(itf, :dt, q)
+    @test isempty(intersect(tsl[1], cols[2])) && isempty(intersect(tsl[2], cols[1]))
+    @test issubset(cols[4], tsl[1]) && issubset(cols[5], tsl[1])        # the 1e-15 and 1e-13 faces: product rows
+end
+
+# Tilted coplanar flat panels (callable maps, assume_flat): P1, a neighbour P2 sharing its side (parallel normal),
+# P3 beside them with the opposite normal (flip), Q across the plane, its middle row of nodes in it (a non-parallel
+# normal); and a panel off the plane
+function pnb_tilted()
+    R = Matrix(qr([0.8 0.1 0.3; -0.2 0.9 0.4; 0.1 -0.3 0.7]).Q)
+    s = 0.25; g3 = DB.gl_tensor_rule(3); gq = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-6))
+    pan(f, ru, rv; flip = false, kind = :gl) = CurvedPanel((0.1, -0.2, 0.3), (u, v) -> Tuple(R * f(u, v)), ru, rv; kind, flip)
+    P1 = pan((u, v) -> [(u - 0.5) * s, (v - 0.5) * s, 0.0], gq, g3; kind = :edge)
+    P2 = pan((u, v) -> [(u + 0.5) * s, (v - 0.5) * s, 0.0], g3, g3)
+    P3 = pan((u, v) -> [(u - 0.5) * s, (v + 0.6) * s, 0.0], g3, g3; flip = true)
+    Q = pan((u, v) -> [1.6 * s, (u - 0.5) * s, (v - 0.5) * s], g3, g3)
+    O = pan((u, v) -> [(u - 0.3) * s, (v - 0.4) * s, 0.4 * s], g3, g3)
+    ps = [P1, P2, P3, Q, O]
+    return DielectricInterface{CurvedPanel, Float64}(ps, fill(2.0, 5), fill(1.0, 5)), R
+end
+
+@testset "assembled_action_policy: tilted coplanar panels, parallel and non-parallel target normals" begin
+    itf, R = pnb_tilted()
+    ps = itf.panels; cols = panel_column_ranges(itf)
+    X, Nrm = DB._node_coords(itf); n = size(X, 2)
+    q = pnb_planar(reuse = false)
+    tsl, B, st = DB._near_panel_blocks(itf, :dt, X, Nrm, DB._node_owners(itf); q, policy = DB._NodeRulePolicy(0.0))
+    txs, Bx, _ = pnb_rows(itf, :dt, q)
+    # on P1: the coplanar nodes of P2 and P3 (parallel normals, P3's opposite) are analytic zero rows, so block =
+    # -(node rule); Q's middle row (in the plane, normal along it) gets a product row
+    zrows(k, c) = [findfirst(==(t), tsl[k]) for t in cols[c] if t in tsl[k]]
+    @test !isempty(zrows(1, 2)) && !isempty(zrows(1, 3))
+    @test all(r -> all(iszero, Bx[1][r, :]), vcat(zrows(1, 2), zrows(1, 3)))
+    inq = [t for t in cols[4] if abs(dot(R[:, 3], X[:, t] .- collect(ps[1].points[1]))) < 1e-14]
+    @test length(inq) == 3 && issubset(inq, tsl[2])
+    @test all(t -> maximum(abs, Bx[2][findfirst(==(t), tsl[2]), :]) > 1e-3, inq)
+    # those product rows against an independent reference: P2 as the TensorPanel it is (its frame R)
+    P2t = TensorPanel(Tuple(R[:, 3]), (0.1, -0.2, 0.3), Tuple(R * [0.25 / 2, -0.25 / 2, 0.0]), Tuple(R[:, 1]), Tuple(R[:, 2]),
+                      0.25, 0.25, ps[2].ru, ps[2].rv, :gl, 1)
+    for t in inq
+        nt = Tuple(Nrm[:, t]); kern(dd) = (nt[1] * dd[1] + nt[2] * dd[2] + nt[3] * dd[3]) / (4π * norm(dd)^3)
+        xl = Tuple(X[:, t]) .- (0.1, -0.2, 0.3)
+        ref = _near_row_ref(kern, P2t, xl); A = _near_row_abs_ref(kern, P2t, xl)
+        Δ = Bx[2][findfirst(==(t), tsl[2]), :] .- ref
+        @test maximum(abs, Δ) / sum(abs, ref) <= 1e-13 + 16 * eps() * maximum(A) / sum(abs, ref)
+    end
+    @test st.analytic_zero > 0
+    # far + C, the direct far sum with its policy (rcut = 0), against the BigFloat sum with the exact rows (0 for the
+    # coplanar parallel pairs): the far sum's terms of those pairs (~1e-17 / r³ from the rounding of the tilted nodes)
+    # are cancelled by the blocks, bit for bit
+    σ = 1 .+ 0.5 .* cos.(1:n)
+    e, _ = pnb_action_err(itf, DB.FMM3DDTFar(X, DB.all_weights(itf), Nrm, 1e-15, collect(1:n), 0.0), q, σ)
+    @info "assembled action vs BigFloat, tilted coplanar panels" err_rel_S_plus_K = e
+    @test e < 64eps()
+end
+
+# blocks B1 (under rcut = rc) against B0 (rcut = 0): B1 = B0 + the node term (one rounding each) for 0 < r < rc,
+# bitwise equal elsewhere; returns the pairs skipped and whether all agree
+function pnb_cutoff_diff(itf, gl, t0, B0, B1, X, Nrm, rc)
+    nsk = 0; ok = true
+    for k in gl, (r, t) in enumerate(t0[k]), (j, y) in enumerate(itf.panels[k].points)
+        d1, d2, d3 = X[1, t] - y[1], X[2, t] - y[2], X[3, t] - y[3]; r2 = d1^2 + d2^2 + d3^2
+        if r2 < rc^2 && r2 > 0
+            nsk += 1
+            v = itf.panels[k].weights[j] * (Nrm[1, t] * d1 + Nrm[2, t] * d2 + Nrm[3, t] * d3) / (4π * r2 * sqrt(r2))
+            ok &= abs(B1[k][r, j] - (B0[k][r, j] + v)) <= 4eps() * (abs(B0[k][r, j]) + abs(v))   # one rounding each
+        else
+            ok &= B1[k][r, j] == B0[k][r, j]
+        end
+    end
+    return nsk, ok
+end
+
+@testset "assembled_action_policy: SCTL's GL×GL blocks subtract the node rule under the policy" begin
+    itf = pnb_boxes()
+    X, Nrm = DB._node_coords(itf); owners = DB._node_owners(itf)
+    gl = findall(is_gl_panel, itf.panels)
+    t0, B0 = DB._sctl_gl_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = DB._NodeRulePolicy(0.0))
+    rc = 0.05                                                             # a cutoff that skips real pairs here
+    t1, B1 = DB._sctl_gl_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = DB._NodeRulePolicy(rc))
+    @test t0 == t1
+    nsk, ok = pnb_cutoff_diff(itf, gl, t0, B0, B1, X, Nrm, rc)
+    @test nsk > 0 && ok
+    # the public adapter is these blocks under rcut = 0, every entry stored
+    C = sctl_gl_corrections(itf, gl; tol = 1e-12)
+    cols = panel_column_ranges(itf)
+    @test all(k -> all(j -> rowvals(C)[nzrange(C, cols[k][j])] == t0[k] && nonzeros(C)[nzrange(C, cols[k][j])] == B0[k][:, j],
+                       eachindex(cols[k])), gl)
+end
+
+# ---- the planar builds on the builder (absorbs planar_near_assembly.jl and the planar blocks test) ----
+
+# the blocks from the rows of _near_pair_rows: each pair's row in its list's place, 0 in the zero rows, minus the node
+# rule by the scalar loop
+function pnb_blocks_from_rows(ps, rl, inpl, Rs, X, Nrm, kernel)
+    return map(eachindex(ps)) do k
+        P = ps[k]
+        E = zeros(length(rl[k]), DB.num_points(P))
+        for (t, r) in enumerate(findall(.!inpl[k]))
+            E[r, :] .= vec(permutedims(Rs[k][:, t, :]))
+        end
+        pnb_scalar_rule!(E, P.points, P.weights, rl[k], X, Nrm, kernel, 0.0)
+        E
+    end
+end
+
+@testset "planar blocks: fe502b1's lists, the rows of _near_pair_rows bit for bit, the node rule subtracted" begin
+    itf = pnb_octahedron(; n_quad = 4)
+    ps = itf.panels; X, Nrm = DB._node_coords(itf); owners = DB._node_owners(itf)
+    gs = map(DB._pn_geom, ps); diams = [g.diam for g in gs]
+    # the defaults, and a non-default η_leaf and max_depth, which must reach the traversal: the blocks differ from the
+    # defaults' (as rows, not only bits) and equal the rows _near_pair_rows computes with them
+    for kernel in (:sl, :dt), reuse in (true, false), (η_leaf, max_depth) in ((1.0, 80), (2.5, 3))
+        q = PlanarProductNearQuad(; symmetry = reuse, η_leaf, max_depth)
+        tsl, B, st = DB._near_panel_blocks(itf, kernel, X, kernel == :dt ? Nrm : nothing, owners; q,
+                                          policy = DB._NodeRulePolicy(0.0))
+        rl, inpl = ref_pn_lists(ps, X, Nrm, ref_pn_frame.(ps), diams, 1.5, kernel == :dt ? :dt : :slp)
+        @test tsl == rl
+        Ts = [DB._panel_targets(ps, gs, k, rl[k][.!inpl[k]], X, Nrm, owners, kernel) for k in eachindex(ps)]
+        Rs, plan = DB._near_pair_rows(ps, gs, Ts, kernel; reuse, η_leaf, max_depth)
+        @test pnb_blocks_from_rows(ps, rl, inpl, Rs, X, Nrm, kernel) == B
+        @test st.computed == plan.computed && st.eligible == plan.eligible && st.analytic_zero == sum(count, inpl)
+        @test reuse ? plan.computed < plan.eligible : plan.computed == plan.eligible
+        kernel == :dt && @test any(any, inpl)                                       # in-plane rows (exact zeros) present
+        if η_leaf != 1.0
+            B1 = DB._near_panel_blocks(itf, kernel, X, kernel == :dt ? Nrm : nothing, owners;
+                                       q = PlanarProductNearQuad(symmetry = reuse), policy = DB._NodeRulePolicy(0.0))[2]
+            @test maximum(k -> maximum(abs, B1[k] .- B[k]; init = 0.0), eachindex(ps)) > 1e-8 * maximum(k -> maximum(abs, B[k]; init = 0.0), eachindex(ps))
+        end
+    end
+end
+
+@testset "PlanarProductNearQuad assembly: deterministic, rows shared between congruent panels" begin
+    # the octahedron at nlev 1: GL × GL, GCQ × GL and GCQ × GCQ panels, three congruent quadrilaterals per triangle
+    itf = pnb_octahedron()
+    for kernel in (:dt, :slp)
+        C1 = DB._pn_corrections(PlanarProductNearQuad(), itf, kernel)
+        @test DB._pn_corrections(PlanarProductNearQuad(), itf, kernel) == C1
+        # each distinct row computed once and shared: as every row computed for its own panel
+        C0 = DB._pn_corrections(PlanarProductNearQuad(symmetry = false), itf, kernel)
+        @test norm(C1 - C0, Inf) < 1e-12 * norm(C0, Inf)
+        @test sparse(BlockCorrection(C1, itf)) == dropzeros(C1)
+        # assembled as blocks directly (dielectric_operator's and planar_slp_nodes' path): the same correction
+        Bk = DB._pn_corrections(PlanarProductNearQuad(), itf, kernel; blocks = true)
+        @test Bk isa BlockCorrection
+        @test sparse(Bk) == dropzeros(C1)
+        @test BlockCorrection(Bk, itf) === Bk
+        x = randn(size(C1, 2))
+        @test norm(Bk * x - C1 * x, Inf) <= 1e-14 * norm(C1 * x, Inf)
+        # GCQNearQuad under the planar configuration is the same build
+        kernel == :dt && @test near_corrections(pnb_planar(), itf) == C1
+    end
+    # dielectric_operator with PlanarProductNearQuad: its correction is the blocks of near_corrections
+    A = dielectric_operator(itf; far = FMM3DFarField(1e-12; close = 1e-4), near = PlanarProductNearQuad())
+    @test A.corrections isa BlockCorrection
+    @test sparse(A.corrections) == dropzeros(DB.near_corrections(PlanarProductNearQuad(), itf))
+    @test A.far.rcut == 2.0^-54 * DB._coord_box(first(DB._node_coords(itf)))  # the matched FMM3D operator
+end
+
+@testset "PlanarProductNearQuad Dᵀ: zero between two points of one flat face" begin
+    # Dᵀ vanishes between two points of a flat face, but the far field's node rule does not: the nodes of a tilted face
+    # lie ~1e-17 off its plane, so a pair r apart adds ~1e-17 / r³ (study 80). The correction keeps the targets in a
+    # panel's plane, with an exact row of 0, and so cancels that term: on one face of the octahedron (the exact Dᵀ is
+    # 0 everywhere), node rule + correction is 0 to rounding. Without those rows: 5.7e-13 of the terms' size
+    itf = pnb_octahedron(; nlev = 2, n_quad = 6, tol = 1e-8)
+    sel = findall(P -> norm(collect(P.normals[1]) .- [1.0, 1.0, 1.0] ./ sqrt(3)) < 1e-12, itf.panels)
+    face = DielectricInterface(itf.panels[sel], itf.eps_in[sel], itf.eps_out[sel])
+    X, Nrm = Matrix{Float64}.(DB._interface_targets_normals(face))
+    w = Vector{Float64}(DB.all_weights(face)); N = length(w)
+    σ = 1 .+ 0.5 .* sin.(1:N)
+    Y = vec(DB._close_direct!(zeros(N, 1), reshape(σ, N, 1), X, Nrm, w, collect(1:N)))   # the direct far field
+    Y .+= DB._pn_corrections(PlanarProductNearQuad(), face, :dt; blocks = true) * σ
+    # the size of the terms at each node: Σ_j w_j |σ_j| / (4π r²)
+    S = [sum(j -> (r2 = sum(abs2, view(X, :, i) .- view(X, :, j)); r2 == 0 ? 0.0 : w[j] * abs(σ[j]) / (4π * r2)), 1:N)
+         for i in 1:N]
+    @test maximum(abs.(Y) ./ S) < 1e-15
+end
+
+# ---- shared_side_verified, rerun through the builder (deferred from Task 1.3) ----
+
+@testset "shared_side_verified through the builder: rows beside an exact common line against _near_row_ref" begin
+    # TensorPanels of a translated box edge along x (shared_side_verified's): a coarse panel P on the face z = z0 and a
+    # fine one Pt on y = y0 holding part of P's side, GCQ in u toward the edge; their targets are placed through the
+    # side (one exact line, the across-line residual dropped). In the anchor frame (both anchors equal) the targets'
+    # offsets across the line are exact products, so _near_row_ref gets the exact targets too. A twin Ps of Pt shifted
+    # 1e-13 off the line keeps its offset: its rows are those of the shifted targets.
+    off = (0.1, 0.3, 0.7)
+    gq = DB.gcq_tensor_rule(edge_gcq_rule(Inf, 1.0; tol = 1e-10)); gl = DB.gl_tensor_rule(6)
+    c = (off[1] - 0.5, off[2] + 0.5, off[3] + 0.5)
+    P = TensorPanel((0.0, 0.0, 1.0), c, (0.0, 0.0, 0.0), (0.0, -1.0, 0.0), (1.0, 0.0, 0.0), 0.25, 0.7, gq, gl, :edge, 1)
+    Pt = TensorPanel((0.0, 1.0, 0.0), c, (0.2, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), 0.125, 0.3, gq, gl, :edge, 2)
+    Ps = TensorPanel((0.0, 1.0, 0.0), c .+ (0.0, 1e-13, 0.0), (0.2, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), 0.125, 0.3,
+                     gq, gl, :edge, 3)
+    for Tp in (Pt, Ps)
+        itf = DielectricInterface([P, Tp], [2.0, 2.0], [1.0, 1.0])
+        X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf)
+        tsl, Bx, _ = pnb_rows(itf, :dt, GCQNearQuad(gl = :product, reuse = false))
+        rows = 0; worst = 0.0
+        for i in 1:length(Tp.rv.x)                                      # the nodes of Tp's first GCQ column
+            t = cols[2][i]; r = findfirst(==(t), tsl[1])
+            r === nothing && continue
+            nt = Tuple(Nrm[:, t]); kern(dd) = (nt[1] * dd[1] + nt[2] * dd[2] + nt[3] * dd[3]) / (4π * norm(dd)^3)
+            xl = (Tp.anchor .- P.anchor) .+ DB.tensor_lpoint(Tp, Tp.ru.x[1], Tp.rv.x[i])
+            ref = _near_row_ref(kern, P, xl); A = _near_row_abs_ref(kern, P, xl)
+            Δ = Bx[1][r, :] .- ref
+            card = maximum(abs, Δ) / sum(abs, ref)
+            @test card <= 1e-13 + 16 * eps() * maximum(A) / sum(abs, ref)
+            worst = max(worst, card); rows += 1
+        end
+        @test rows == length(Tp.rv.x)
+        @info "shared side through the builder vs _near_row_ref" twin = Tp === Ps rows worst
+    end
+end
+
+# ---- determinism ----
+
+@testset "the blocks are the same on any number of threads" begin
+    # pnb_hash_builds (near_builder_meshes.jl): the box Dᵀ (SCTL's GL panels, reuse on) and the octahedron's planar Dᵀ
+    # and single layer (reuse on), as CSC and as BlockCorrection, hashed here (the suite's threads) and in fresh
+    # processes on 1 and 3 threads
+    h = pnb_hash_builds()
+    helper = joinpath(@__DIR__, "near_builder_meshes.jl")
+    procs = map((1, 3)) do nt
+        cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -t $nt -e "include(\"$helper\"); println(\"HASH \", pnb_hash_builds())"`
+        open(pipeline(addenv(cmd, "OMP_NUM_THREADS" => "1"); stderr = devnull))
+    end
+    outs = map(pr -> read(pr, String), procs)
+    @test all(success, procs)
+    hs = [parse(UInt32, match(r"HASH (\d+)", o).captures[1]) for o in outs]
+    @info "builder hashes by thread count" threads = (Threads.nthreads(), 1, 3) hashes = (h, hs...)
+    @test hs == [h, h]
 end

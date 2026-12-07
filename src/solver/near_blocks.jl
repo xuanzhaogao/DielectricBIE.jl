@@ -1,0 +1,492 @@
+# The one near builder: for every source panel of a build its sorted near targets and its block, (exact row) - (node
+# rule) under the far sum's policy, for the Dᵀ corrections at the nodes (square: the targets are the interface's
+# nodes) and the single layer at the nodes or at any targets (rectangular). Every entry point of the planar quadrature
+# and GCQNearQuad's box Dᵀ build through it; the blocks become a BlockCorrection directly (dielectric_operator) or one
+# CSC matrix by the one writer (_blocks_to_csc, the near-correction APIs).
+#
+# Stages, each on the threads panel by panel (deterministic: a panel's list is sorted, its rows come in batches fixed
+# by the targets alone, its block is written by one task):
+# - geometry and selection: an affine geometry per panel (TensorPanels; polyhedron panels; other flat panels with
+#   `assume_flat`), the near rule of the admission (gcq_near's: the tensor rule of a TensorPanel, _CurvedNearSel of a
+#   CurvedPanel, formed once) and its enclosure, a KD search of the targets in it, each candidate decided by the rule;
+# - the analytic zero Dᵀ rows [R3-3]: a TensorPanel's targets on its plane (by the `plane` id of the target's panel)
+#   are no rows at all, as the box builder never had them (their node-rule terms are exactly zero: the coordinate
+#   across the plane is the same for every node of it); a flat CurvedPanel's targets in its plane with a parallel
+#   normal (to the rounding of absolute positions as well as of the panel's size: a node of a panel 3e-4 across at an
+#   O(1) position with non-dyadic coordinates lies ~3e-17 off its own plane) are rows whose exact value is 0, so that
+#   their correction cancels the far sum's node-rule term (~1e-17 / r³ for a pair r apart; study 80). Any other near
+#   target gets a product row;
+# - placement: a target on a panel node (its owner) as a node, its own panel's at its parameters (a self row for the
+#   single layer), another panel's through the side they share (_near_target), any other point by its foot
+#   (_near_point);
+# - rows: guarded reuse (_reuse_plan) and the traversal's rows (_near_pair_rows!), written into the blocks batch by
+#   batch, then the shared rows copied from their representatives' blocks;
+# - assembly: the zero rows, then the node rule subtracted under the policy (_sub_node_rule!, the decision of the far
+#   sum the blocks are added to). GL×GL source panels with gl = :sctl: SCTL's blocks (_sctl_gl_blocks).
+
+"""
+    _Owner(panel, node, u, v, local_x)
+
+A panel node that a target lies on: the panel, the node's index in it, the node's parameters and its coordinates in
+the panel's anchor frame (the exact local coordinates the placement and SCTL's self rows start from; NaN parameters
+for a panel without tensor rules). In a square build node t is target t, its own owner; Task 4.1's snapping gives
+potential targets theirs.
+"""
+struct _Owner
+    panel::Int
+    node::Int
+    u::Float64
+    v::Float64
+    local_x::NTuple{3, Float64}
+end
+
+_owner_of(P::TensorPanel, k::Int, i::Int, nv::Int) =
+    (u = P.ru.x[(i - 1) ÷ nv + 1]; v = P.rv.x[(i - 1) % nv + 1]; _Owner(k, i, u, v, NTuple{3, Float64}(tensor_lpoint(P, u, v))))
+_owner_of(P::CurvedPanel, k::Int, i::Int, nv::Int) =
+    _Owner(k, i, P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1], P.lpoints[i])
+_owner_of(P, k::Int, i::Int, nv::Int) = _Owner(k, i, NaN, NaN, NTuple{3, Float64}(P.points[i]))
+_nv(P::Union{TensorPanel, CurvedPanel}) = length(P.rv.x)
+_nv(P) = 1
+
+# each node of the interface as its own owner (a square build's owners), panel by panel on the threads
+function _node_owners(itf::DielectricInterface)
+    ps = itf.panels
+    offs = cumsum([0; [num_points(P) for P in ps]])
+    owners = Vector{Vector{_Owner}}(undef, offs[end])
+    _tforeach(length(ps)) do k
+        _node_owners!(owners, ps[k], k, offs[k])
+    end
+    return owners
+end
+function _node_owners!(owners, P, k::Int, off::Int)
+    nv = _nv(P)
+    for i in 1:num_points(P)
+        owners[off + i] = [_owner_of(P, k, i, nv)]
+    end
+    return nothing
+end
+
+# the nodes and their normals (3 × N each), panel by panel on the threads (behind _node_coords! the panel's type is
+# concrete: a polyhedron mesh's panels differ in their closures' types)
+function _node_coords(itf::DielectricInterface)
+    ps = itf.panels
+    offs = cumsum([0; [num_points(P) for P in ps]])
+    X = Matrix{Float64}(undef, 3, offs[end]); Nrm = Matrix{Float64}(undef, 3, offs[end])
+    _tforeach(length(ps)) do k
+        _node_coords!(X, Nrm, ps[k], offs[k])
+    end
+    return X, Nrm
+end
+function _node_coords!(X::Matrix{Float64}, Nrm::Matrix{Float64}, P, off::Int)
+    for i in 1:num_points(P)
+        y = P.points[i]; n = _node_normal(P, i)
+        @inbounds for d in 1:3
+            X[d, off + i] = y[d]; Nrm[d, off + i] = n[d]
+        end
+    end
+    return nothing
+end
+_node_normal(P::TensorPanel, i::Int) = P.normal
+_node_normal(P::CurvedPanel, i::Int) = P.normals[i]
+_node_normal(P, i::Int) = P.normal
+
+# ---- configuration ----
+
+"""
+    _NearConfig
+
+What the builder reads of a near quadrature: the admission (:tensor: gcq_near's tensor rule on TensorPanels,
+_gcq_curved_radius on CurvedPanels; :planar: η × the panel's diameter), quad_tol, η (η_gcq, or the planar η),
+gcq_far, gl (:sctl: GL×GL source panels by SCTL; :product: the traversal), reuse, assume_flat (a flat CurvedPanel
+with a callable map is taken as affine, probed as _pn_geom does), the traversal's η_leaf and max_depth, and verbose.
+`GCQNearQuad` gives its fields; `PlanarProductNearQuad` the planar configuration (admission :planar, gl :product,
+reuse = symmetry, assume_flat), Task 6.1's wrapper translation.
+"""
+struct _NearConfig
+    admission::Symbol
+    quad_tol::Float64
+    η::Float64
+    gcq_far::Symbol
+    gl::Symbol
+    reuse::Bool
+    assume_flat::Bool
+    η_leaf::Float64
+    max_depth::Int
+    verbose::Bool
+end
+_near_config(q::GCQNearQuad) =
+    _NearConfig(q.admission, q.quad_tol, q.η_gcq, q.gcq_far, q.gl, q.reuse, q.assume_flat, q.η_leaf, q.max_depth, false)
+_near_config(q::PlanarProductNearQuad) =
+    _NearConfig(:planar, 1e-12, q.η, :max, :product, q.symmetry, true, q.η_leaf, q.max_depth, q.verbose)
+_near_config(c::_NearConfig) = c
+
+# ---- geometry and selection ----
+
+# the builder's geometry of a source panel: affine, or an ArgumentError (a curved panel: the curved engine's until
+# Task 5.x). A flat CurvedPanel's normals must agree.
+_builder_geom(P::TensorPanel, c::_NearConfig) = _near_geom(P)
+function _builder_geom(P::CurvedPanel, c::_NearConfig)
+    P.lmap isa _BilinearMap || c.assume_flat ||
+        throw(ArgumentError("near builder: a CurvedPanel with a callable map is affine only with assume_flat = true " *
+                            "(its rows are the curved engine's otherwise)"))
+    g = _pn_geom(P)
+    n1 = P.normals[1]
+    maximum(n -> _norm3(n .- n1), P.normals) < 1e-12 ||
+        throw(ArgumentError("near builder: the panel is not flat (its normals differ by more than 1e-12)"))
+    return g
+end
+_builder_geom(P, c::_NearConfig) =
+    throw(ArgumentError("near builder: TensorPanels and CurvedPanels only, got a $(typeof(P).name.name)"))
+
+# The near rule of a source panel and its enclosure: a TensorPanel's gcq_near (admission :tensor; :planar is the rule
+# of flat CurvedPanels), a CurvedPanel's _CurvedNearSel of the admission
+function _builder_sel(P::TensorPanel, c::_NearConfig)
+    c.admission === :tensor ||
+        throw(ArgumentError("near builder: admission = :$(c.admission) on TensorPanels (their rule is :tensor)"))
+    return nothing, near_enclosure(P, c.quad_tol, c.η, c.gcq_far)
+end
+function _builder_sel(P::CurvedPanel, c::_NearConfig)
+    s = _curved_near_sel(P, c.η, c.gcq_far, c.admission)
+    return s, near_enclosure(s)
+end
+
+# target t (column of X, its owners `ow`) in P's anchor frame: through its first owner, (anchor_t - anchor_P) + the
+# owner's local coordinates, never by subtracting absolute positions; else x - anchor_P
+@inline function _target_local(ps, P, X::AbstractMatrix{Float64}, ow::Vector{_Owner}, t::Int)
+    isempty(ow) && return (X[1, t] - P.anchor[1], X[2, t] - P.anchor[2], X[3, t] - P.anchor[3])
+    o = ow[1]
+    return (ps[o.panel].anchor .- P.anchor) .+ o.local_x
+end
+
+_owns(ow::Vector{_Owner}, k::Int) = any(o -> o.panel == k, ow)
+
+# The near targets of source panel k (sorted) and which are analytic zero Dᵀ rows (`zero`), among the candidates of
+# the KD tree in the enclosure (c, R): see the file's header. Behind this function barrier P is concrete.
+function _panel_list(ps, P::TensorPanel, k::Int, sel, (c, R), tree, X::Matrix{Float64}, Nrm, owners, kernel::Symbol,
+                     cf::_NearConfig, g::_AffineGeom)
+    cand = sort!(inrange(tree, collect(c), R))
+    ts = Int[]
+    for t in cand
+        ow = owners[t]
+        if kernel === :dt                              # a target on P's plane: no row (the box builder's)
+            o = ow[1]
+            Pt = ps[o.panel]
+            Pt isa TensorPanel && Pt.plane == P.plane && continue
+        end
+        _gcq_isnear(P, _target_local(ps, P, X, ow, t); quad_tol = cf.quad_tol, η_gcq = cf.η, gcq_far = cf.gcq_far) &&
+            push!(ts, t)
+    end
+    return ts, falses(length(ts))
+end
+function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,
+                     kernel::Symbol, cf::_NearConfig, g::_AffineGeom)
+    cand = sort!(inrange(tree, collect(c), R))
+    ts = filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
+    zero = falses(length(ts))
+    kernel === :dt || return ts, zero
+    # the offset from the panel's own origin y(0, 0) = anchor + o (o = 0 for a polyhedron panel, whose anchor is its
+    # corner: the planar lists' test bit for bit; a callable map need not pass through its anchor)
+    nP = P.normals[1]; a0 = P.anchor .+ g.o; tol = 1e-13 * (g.diam + _norm3(a0))
+    @inbounds for (r, t) in enumerate(ts)
+        x1, x2, x3 = X[1, t], X[2, t], X[3, t]
+        m1, m2, m3 = Nrm[1, t], Nrm[2, t], Nrm[3, t]
+        off = nP[1] * (x1 - a0[1]) + nP[2] * (x2 - a0[2]) + nP[3] * (x3 - a0[3])
+        c2 = (nP[2] * m3 - nP[3] * m2)^2 + (nP[3] * m1 - nP[1] * m3)^2 + (nP[1] * m2 - nP[2] * m1)^2
+        zero[r] = abs(off) <= tol && c2 <= 1e-24
+    end
+    return ts, zero
+end
+
+"""
+    _panel_targets(ps, gs, k, ts, X, Nrm, owners, kernel) -> _NearTargets
+
+The targets ts (columns of X, their owners) of source panel k placed on it (gs: the panels' affine geometries): a
+target that P owns at its node's parameters (w = 0), in its owned cell for the single layer (_self_cell: an
+ArgumentError in the weighted edge segment of a polyhedron panel's GCQ rule); one on another panel's node through the
+side they share (_near_target); any other point by its foot (_near_point). The normals Nrm[:, ts] for Dᵀ. The targets
+go by runs of one owner panel through _place!, a function barrier: the panels of a polyhedron mesh differ in their
+closures' types, so a vector of them is abstract, and placing each target through it dispatched dynamically.
+"""
+function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm, owners, kernel::Symbol)
+    nt = length(ts)
+    ur = zeros(nt); vr = zeros(nt); W = zeros(3, nt); cell = fill((0, 0), nt)
+    P = ps[k]; g = gs[k]
+    a = 1
+    while a <= nt
+        ka = _placing_panel(owners[ts[a]], k); b = a
+        while b < nt && _placing_panel(owners[ts[b + 1]], k) == ka
+            b += 1
+        end
+        if ka == 0
+            _place_points!(ur, vr, W, a:b, P, g, X, ts)
+        else
+            _place!(ur, vr, W, cell, a:b, P, g, ps[ka], gs[ka]::_AffineGeom, ka == k, kernel === :sl, ts, owners, k)
+        end
+        a = b + 1
+    end
+    return _NearTargets(ur, vr, W, kernel === :dt ? Nrm[:, ts] : nothing, cell, fill(_NO_EXCL, nt))
+end
+
+# the panel whose node places a target on panel k: k when k owns it (its self row), else its first owner's; 0 for none
+_placing_panel(ow::Vector{_Owner}, k::Int) = isempty(ow) ? 0 : _owns(ow, k) ? k : ow[1].panel
+# and that node: the owner on panel k, else the first
+_placing_owner(ow::Vector{_Owner}, k::Int) = (i = findfirst(o -> o.panel == k, ow); ow[i === nothing ? 1 : i])
+
+# targets rr (owned; the placing owner, _placing_owner, on panel Pt of geometry gt) placed on P (geometry g); own
+# (P === Pt): a target of P's own node at its parameters, in its cell for the single layer
+function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, cell::Vector{NTuple{2, Int}},
+                 rr::UnitRange{Int}, P, g::_AffineGeom, Pt, gt::_AffineGeom, own::Bool, sl::Bool, ts::Vector{Int},
+                 owners, k::Int)
+    at = Pt.anchor .- P.anchor
+    @inbounds for r in rr
+        o = _placing_owner(owners[ts[r]], k)
+        if own
+            sl || throw(ArgumentError("near builder: target $(ts[r]), a node of panel $k, off its own plane in a Dᵀ " *
+                                      "build (its row would be on the panel)"))
+            ur[r], vr[r] = o.u, o.v
+            sl && (cell[r] = _self_cell(P, o.u, o.v))
+        else
+            ur[r], vr[r], w = _near_target(P, g, Pt, gt, at, o.u, o.v, at .+ o.local_x)
+            W[1, r], W[2, r], W[3, r] = w
+        end
+    end
+    return nothing
+end
+
+# targets rr without owners placed on P by their feet
+function _place_points!(ur, vr, W, rr::UnitRange{Int}, P, g::_AffineGeom, X::Matrix{Float64}, ts::Vector{Int})
+    @inbounds for r in rr
+        t = ts[r]
+        ur[r], vr[r], w = _near_point(P, g, (X[1, t] - P.anchor[1], X[2, t] - P.anchor[2], X[3, t] - P.anchor[3]))
+        W[1, r], W[2, r], W[3, r] = w
+    end
+    return nothing
+end
+
+# B[rows[ix[b]], (i_u - 1) n_v + j_v] = R[i_u, b, j_v]: a batch's rows (R as _near_rows! writes them) into the block
+function _put_rows!(B::AbstractMatrix{Float64}, rows::Vector{Int}, ix::Vector{Int}, R::AbstractArray{Float64, 3})
+    nbu, m, nbv = size(R)
+    @inbounds for iu in 1:nbu, jv in 1:nbv
+        c = (iu - 1) * nbv + jv
+        for b in 1:m
+            B[rows[ix[b]], c] = R[iu, b, jv]
+        end
+    end
+    return B
+end
+
+# ---- the builder ----
+
+"""
+    _sctl_gl_blocks(itf, gl, kernel, X, Nrm, owners; tol, policy) -> (tsl, blocks)
+
+SCTL's near and Duffy self rows of the GL×GL panels `gl` for the targets X (their normals Nrm for Dᵀ, their owners),
+minus the node rule under `policy`, as per-panel blocks (needs `using SCTL`: DielectricBIESCTLExt).
+"""
+function _sctl_gl_blocks end
+_sctl_gl_blocks(itf, gl, kernel, X, Nrm, owners; kw...) = isempty(gl) ?
+    ([Int[] for _ in itf.panels], [zeros(0, num_points(P)) for P in itf.panels]) :
+    error("the GL×GL panels' near rows are SCTL's (gl = :sctl): run `using SCTL` (it loads DielectricBIESCTLExt), " *
+          "or pass gl = :product")
+
+"""
+    _near_panel_blocks(itf, kernel, X, Nrm, owners; sources = eachindex(itf.panels), q, policy) -> (tsl, blocks, stats)
+
+The one near builder [R3-7]: for every panel k of `sources` (indices; repeats and order ignored) its near targets
+tsl[k] (sorted columns of X) and its block (tsl[k] × the panel's nodes) = exact row - node rule under `policy` (the
+decision of the far sum the blocks pair with, `node_rule_policy`); the panels not in `sources` empty. `kernel` :dt
+(Dᵀ at targets with the normals Nrm, on panel nodes: every target needs an owner) or :sl (the single layer, Nrm
+`nothing`); `owners[t]` the panel nodes target t lies on (_node_owners for a square build: the nodes). `q` a
+`GCQNearQuad` or `PlanarProductNearQuad` (or its _NearConfig). See the file's header for the stages. `stats`: targets,
+near rows (all of tsl), analytic zero rows, delegated rows (SCTL's), eligible rows (the rest), rows computed, shared
+exactly or by the gated tier, uncertified gated shares, keys, entries, and the stages' times (lists, keys, rows, sctl,
+assembly; `t_targets`, the caller's time to gather the targets and owners, counts in the lists). The blocks are the
+same on any number of threads.
+"""
+function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::AbstractMatrix, Nrm,
+                            owners::AbstractVector{Vector{_Owner}}; sources::AbstractVector{<:Integer} = eachindex(itf.panels),
+                            q, policy::_NodeRulePolicy, t_targets::Float64 = 0.0)
+    cf = _near_config(q)
+    _check_admission(cf.admission); _check_gcq_far(cf.gcq_far)
+    kernel in (:dt, :sl) || throw(ArgumentError("near builder: kernel must be :dt or :sl, got :$kernel"))
+    ps = itf.panels; np = length(ps)
+    X = Matrix{Float64}(X); m = size(X, 2)
+    size(X, 1) == 3 || throw(DimensionMismatch("near builder: the targets must be 3 × m, got $(size(X))"))
+    length(owners) == m || throw(DimensionMismatch("near builder: $(length(owners)) owner lists for $m targets"))
+    if kernel === :dt
+        (Nrm === nothing || size(Nrm) != size(X)) && throw(DimensionMismatch("near builder: Dᵀ needs a normal per target"))
+        any(isempty, owners) &&
+            throw(ArgumentError("near builder: Dᵀ rows at targets that lie on no panel node (Task 4.x); every Dᵀ " *
+                                "target must have an owner"))
+        Nrm = Matrix{Float64}(Nrm)
+    end
+    srcs = sort!(unique(Int.(collect(sources))))
+    isempty(srcs) || (1 <= first(srcs) && last(srcs) <= np) ||
+        throw(ArgumentError("near builder: sources must be panel indices in 1:$np"))
+    tstart = time()
+    # the GL×GL source panels by SCTL first, so that a missing SCTL fails before any product row
+    glp = cf.gl === :sctl ? filter(k -> is_gl_panel(ps[k]), srcs) : Int[]
+    cf.gl in (:sctl, :product) || throw(ArgumentError("near builder: gl must be :sctl or :product, got :$(cf.gl)"))
+    tsl, blocks = _sctl_gl_blocks(itf, glp, kernel, X, Nrm, owners; tol = cf.quad_tol, policy)
+    t_sctl = time() - tstart
+    prod = setdiff(srcs, glp)
+    stats0 = (delegated = sum(k -> length(tsl[k]), glp; init = 0),)
+    # geometry: every panel (an owner's geometry places its node on the others), on the threads
+    t1 = time()
+    gs = Vector{_AffineGeom}(undef, np)
+    _tforeach(np) do k
+        gs[k] = _builder_geom(ps[k], cf)
+    end
+    sels = Vector{Any}(undef, np); encl = Vector{Tuple{NTuple{3, Float64}, Float64}}(undef, np)
+    _tforeach(prod) do k
+        sels[k], encl[k] = _builder_sel(ps[k], cf)
+    end
+    # the lists and the placed targets of each product panel, the largest enclosure first
+    tree = KDTree(X)
+    zero = Vector{BitVector}(undef, np)
+    TT = kernel === :dt ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
+    Ts = Vector{TT}(undef, length(prod))
+    _tforeach(sortperm([encl[k][2] for k in prod]; rev = true)) do i
+        k = prod[i]
+        ts, z = _panel_list(ps, ps[k], k, sels[k], encl[k], tree, X, Nrm, owners, kernel, cf, gs[k])
+        tsl[k] = ts; zero[k] = z
+        Ts[i] = _panel_targets(ps, gs, k, ts[.!z], X, Nrm, owners, kernel)
+    end
+    t_lists = time() - t1 + t_targets                           # (with the caller's gathering of the targets)
+    # the reuse plan
+    t2 = time()
+    psub = ps[prod]; gsub = gs[prod]
+    plan = isempty(prod) ? _ReusePlan(Union{Nothing, _AffineGeom}[], Vector{UInt8}[], Vector{NTuple{2, Int}}[],
+                                      Vector{UInt8}[], Vector{Float64}[], Vector{Float64}[], Vector{Float64}[],
+                                      Vector{Int}[], 0, 0, 0, 0, 0, 0) :
+           _reuse_plan(psub, gsub, Ts, kernel; reuse = cf.reuse, η_leaf = cf.η_leaf, max_depth = cf.max_depth)
+    t_keys = time() - t2
+    # the blocks: allocated here, then filled on the threads (hundreds of large allocations from all threads at once set
+    # off one stop-the-world collection after another)
+    t3 = time()
+    for k in prod
+        blocks[k] = Matrix{Float64}(undef, length(tsl[k]), num_points(ps[k]))
+    end
+    rpos = [findall(.!zero[k]) for k in prod]                   # the block row of each pair
+    # BLAS at one thread while the rows run on Julia's tasks: several tasks calling a threaded BLAS at once oversubscribe
+    # the cores, and the leaf maps' products (mul!) are then the same whatever BLAS thread count the caller set
+    isempty(prod) || _blas_single() do
+        _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth) do i, ix, R
+            _put_rows!(blocks[prod[i]], rpos[i], ix, R)
+        end
+    end
+    _tforeach(length(prod)) do i
+        B = blocks[prod[i]]; rk = rpos[i]
+        for (t, (i2, t2)) in enumerate(plan.src[i])
+            i2 == 0 && continue
+            B2 = blocks[prod[i2]]; r = rk[t]; r2 = rpos[i2][t2]
+            @inbounds for c in axes(B, 2)
+                B[r, c] = B2[r2, c]
+            end
+        end
+    end
+    t_rows = time() - t3
+    # assembly: the analytic zero rows, then the node rule subtracted under the policy
+    t4 = time()
+    _tforeach(sortperm([length(blocks[k]) for k in prod]; rev = true)) do i
+        k = prod[i]
+        _assemble_block!(blocks[k], zero[k], ps[k], tsl[k], X, Nrm, kernel, policy)
+    end
+    t_asm = time() - t4
+    nzero = sum(k -> count(zero[k]), prod; init = 0)
+    nrows = sum(length, tsl)
+    stats = (targets = m, near_rows = nrows, analytic_zero = nzero, delegated = stats0.delegated,
+             eligible = plan.eligible, computed = plan.computed, exact = plan.exact, gated = plan.gated,
+             uncertified = plan.uncertified, keys = plan.keys, entries = sum(length, blocks; init = 0),
+             t_lists = t_lists, t_keys = t_keys, t_rows = t_rows, t_sctl = t_sctl, t_assembly = t_asm,
+             t_total = time() - tstart + t_targets)
+    # (the planar quadrature's log keys, which the study harness reads: near_rows, in_plane, distinct, ...)
+    cf.verbose && @info "near builder" kernel near_rows = nrows in_plane = nzero distinct = plan.computed exact = plan.exact gated = plan.gated uncertified = plan.uncertified keys = plan.keys entries = stats.entries delegated = stats.delegated t_lists t_keys t_rows t_sctl t_assembly = t_asm t_total = stats.t_total
+    return tsl, blocks, stats
+end
+
+# panel P's block: its analytic zero rows 0, then minus the node rule (behind this barrier P is concrete)
+function _assemble_block!(B::Matrix{Float64}, zero::BitVector, P, ts::Vector{Int}, X::Matrix{Float64}, Nrm,
+                          kernel::Symbol, policy::_NodeRulePolicy)
+    @inbounds for r in axes(B, 1)
+        zero[r] || continue
+        for c in axes(B, 2)
+            B[r, c] = 0.0
+        end
+    end
+    return _sub_node_rule!(B, P.points, P.weights, ts, X, Nrm, kernel, policy)
+end
+
+# ---- entry points ----
+
+# whether the builder serves q on this interface: TensorPanels, and CurvedPanels under the planar admission (GCQNearQuad's
+# curved panels with admission :tensor are the curved engine's until Task 5.2)
+_on_builder(q::PlanarProductNearQuad, itf::DielectricInterface) = true
+_on_builder(q::GCQNearQuad, itf::DielectricInterface{<:TensorPanel}) = true
+_on_builder(q::GCQNearQuad, itf::DielectricInterface) = q.admission === :planar
+
+"""
+    _near_block_correction(q, itf, kernel; policy, sources = eachindex(itf.panels)) -> (BlockCorrection, stats)
+
+The near correction of `kernel` (:dt or :sl) at the nodes as a BlockCorrection, built from the blocks directly (no
+sparse matrix: half the memory, no copy): the near part of the operator path, from the target lists to the finished
+BlockCorrection, without the far operator (the harness's timed boundary of G1 and G3). `policy` is the far sum's.
+"""
+function _near_block_correction(q, itf::DielectricInterface, kernel::Symbol; policy::_NodeRulePolicy,
+                                sources::AbstractVector{<:Integer} = eachindex(itf.panels))
+    t0 = time()
+    X, Nrm = _node_coords(itf); owners = _node_owners(itf)
+    n = size(X, 2)
+    tsl, blocks, stats = _near_panel_blocks(itf, kernel, X, kernel === :dt ? Nrm : nothing, owners;
+                                            sources, q, policy, t_targets = time() - t0)
+    t0 = time()
+    C = _block_correction(n, n, tsl, panel_column_ranges(itf), blocks)
+    return C, merge(stats, (t_blockcorr = time() - t0,))
+end
+
+# the near correction of `kernel` at the nodes as one CSC matrix (the near-correction APIs: every block entry stored)
+function _near_csc(q, itf::DielectricInterface, kernel::Symbol; policy::_NodeRulePolicy,
+                   sources::AbstractVector{<:Integer} = eachindex(itf.panels))
+    t0 = time()
+    X, Nrm = _node_coords(itf); owners = _node_owners(itf)
+    n = size(X, 2)
+    tsl, blocks, _ = _near_panel_blocks(itf, kernel, X, kernel === :dt ? Nrm : nothing, owners;
+                                        sources, q, policy, t_targets = time() - t0)
+    return _blocks_to_csc(n, n, tsl, panel_column_ranges(itf), blocks; keep_zeros = true)
+end
+
+# The far operator a matched build adds its blocks to, built for the same nodes: FMM3D matched (_matched_fmm3d_far),
+# any other backend's own
+_matched_far(far::FMM3DFarField, itf::DielectricInterface) = _matched_fmm3d_far(itf, far)
+_matched_far(far::FarField, itf::DielectricInterface) = far_field_operator(far, itf)
+
+# dielectric_operator's parts from the builder [R3-3]: the targets (the nodes), the far operator for them, its policy,
+# then the blocks as a BlockCorrection
+function _builder_dt_parts(far::FarField, q, itf::DielectricInterface)
+    F = _matched_far(far, itf)
+    C, _ = _near_block_correction(q, itf, :dt; policy = node_rule_policy(F))
+    return F, C
+end
+
+"""
+    near_corrections(q::GCQNearQuad, interface, sources = eachindex(interface.panels); policy = nothing)
+
+The near correction of Dᵀ at the nodes as an `N × N` sparse matrix, nonzero only in the columns of the panels
+`sources` (positional; repeats ignored; full dimensions): the one builder (`_near_panel_blocks`) for `TensorPanel`
+interfaces and for `CurvedPanel` ones under `admission = :planar`, every block entry stored (`_blocks_to_csc`). The
+node rule is subtracted under `policy`, by default that of `default_far_field()` on the nodes
+(`node_rule_policy(default_far_field(), X)`: rcut = 0 with SCTL loaded, 2^-54 × the nodes' extent for FMM3D): the far
+sum this correction is meant for. `CurvedPanel` interfaces under `admission = :tensor`: the curved engine
+(`gcq_curved_row`), unchanged until Task 5.2.
+"""
+function near_corrections(q::GCQNearQuad, interface::DielectricInterface,
+                          sources::AbstractVector{<:Integer} = eachindex(interface.panels);
+                          policy::Union{Nothing, _NodeRulePolicy} = nothing)
+    _on_builder(q, interface) || return _gcq_curved_near_corrections(q, interface, sources)
+    pol = policy === nothing ? node_rule_policy(default_far_field(), first(_node_coords(interface))) : policy
+    return _near_csc(q, interface, :dt; policy = pol, sources)
+end
+
+_dt_parts(far::FarField, near::GCQNearQuad, interface::DielectricInterface) =
+    _on_builder(near, interface) ? _builder_dt_parts(far, near, interface) :
+                                   (far_field_operator(far, interface), near_corrections(near, interface))

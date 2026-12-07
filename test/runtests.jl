@@ -46,7 +46,6 @@ using Test
     include("core/gl_panels.jl")
     include("shape/curved_geometry.jl")
     include("shape/polyhedron_mesh.jl")
-    include("solver/planar_near_assembly.jl")             # the assembly: deterministic on the threads, shared rows
     include("shape/volume_field.jl")
     include("shape/volume_field_window.jl")
 
@@ -64,6 +63,7 @@ using Test
     include("solver/product_near_reuse.jl")           # guarded reuse: the exact and the distance-gated tier
     include("solver/product_near_select.jl")          # the near predicate (gcq_near) and its enclosure, vs the baseline
     include("solver/product_near_build.jl")           # the one builder, the node-rule policy, the one CSC writer
+                                                      # (absorbs the planar assembly tests)
     include("solver/planar_near_rows.jl")             # the planar builders on the traversal: rows vs references, contact
 
     # shape functions
