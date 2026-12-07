@@ -12,19 +12,24 @@ contracts every pair against a shared target set.
 ## Pipeline
 
 ```
-prepare  →  solve_batch  →  consolidate  →  eval_batch  →  assemble_v
+prepare  →  solve_batch  →  eval_batch  →  assemble_v
 ```
 
-- **prepare** — enumerate centers, neighbor pairs, and batches; write the manifest.
-- **solve_batch** — per batch: assemble the shared interface, block-GMRES, store σ + screened ρ.
-- **consolidate** — build the shared evaluation target set and the contraction store.
-- **eval_batch** — per batch: evaluate Φ at the shared targets and contract all pairs into V columns.
+- **prepare** — everything that does not depend on a solve, on one process with threads: enumerate centers,
+  neighbor pairs, and batches and write the manifest; assemble every batch's pair densities (one batch per
+  thread) into `rho/rho_<id>.jls`; merge their supports into the shared evaluation target set, `targets.jls`.
+- **solve_batch** — per batch: read its pair densities, refine the shared interface, block-GMRES, store σ + ρ.
+- **eval_batch** — per batch: evaluate Φ at the shared targets and contract all pairs into V columns. Each
+  process reads the target set and the pair densities once, however many batches it evaluates.
 - **assemble_v** — gather all V columns into the dense matrix; write `V_full.tsv` + `report.txt`.
 
 Every phase writes its outputs atomically (temp file + rename), so a run is crash-safe and
 restartable: re-running a phase skips already-completed batches, and a killed job is
-recovered simply by rerunning the phase. `pending_batches(c, :solve | :eval)` reports
+recovered simply by rerunning the phase. `pending_batches(c, :prepare | :solve | :eval)` reports
 what is left to do.
+
+Only the density assembly in `prepare` costs much (about 13 s per 46-pair batch of the Sec. 5.3 campaign), so run
+`prepare` with as many threads as the node has cores (`julia -t <cores>`).
 
 ## Campaign TOML
 
@@ -72,7 +77,6 @@ using DielectricBIE, SCTL    # both phases need SCTL: the solve's near correctio
 c = load_campaign("campaign.toml")
 prepare(c)
 for id in pending_batches(c, :solve); solve_batch(c, id); end
-consolidate(c)
 for id in pending_batches(c, :eval); eval_batch(c, id); end
 assemble_v(c)
 ```
@@ -92,9 +96,8 @@ enable it. Spawning policy: inside a Slurm allocation with more than one task it
 using DielectricBIE, Distributed, SlurmClusterManager
 
 c = load_campaign("campaign.toml")
-prepare(c)
+prepare(c)                          # threads of this process
 run_phase(c, :solve; workers = 4)   # local workers (or SlurmManager inside an allocation)
-consolidate(c)
 run_phase(c, :eval; workers = 4)
 assemble_v(c)
 ```

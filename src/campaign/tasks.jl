@@ -1,5 +1,5 @@
 # src/campaign/tasks.jl
-# Campaign phase functions: prepare, solve_batch, consolidate, eval_batch, assemble_v,
+# Campaign phase functions: prepare, solve_batch, eval_batch, assemble_v,
 # pending_batches — plus *_core variants for in-memory reuse and four_index_integrals.
 # Adapted from CampaignLib/tasks.jl; uses CampaignInput from toml_input.jl.
 
@@ -29,13 +29,32 @@ end
 # ---------------------------------------------------------------------------
 
 """
-    prepare(c::CampaignInput)
+    prepare(c::CampaignInput) -> Vector{BatchSpec}
 
-Phase 1 (single process): enumerate centers/pairs/batches and write
-`centers.tsv` + `manifest.tsv` under `c.root`. Idempotent: existing files are kept
-(delete them to re-prepare). Guards against parameter drift via `manifest.params`.
+Phase 1 (one process, threaded): everything that does not depend on a solve.
+
+1. Enumerate centers, pairs and batches; write `centers.tsv` + `manifest.tsv`.
+2. Assemble every batch's pair densities, `Threads.nthreads()` batches at a time, into
+   `rho/rho_<id>.jls` ([`save_rho_batch`](@ref)). `solve_batch` and `eval_batch` read them
+   instead of assembling the densities again.
+3. Merge the batch supports into the shared eval target set, `targets.jls`:
+   `(; gidx, positions, batch_ids, rows)`, with `rows[k]` the rows of batch `batch_ids[k]`'s
+   support in `gidx`.
+
+Step 2 is the only costly one: run `prepare` with as many threads as the node has cores
+(`julia -t <cores>`). Idempotent: existing outputs are kept (delete them to re-prepare), and a
+killed run resumes at the batches without a density file. Guards against parameter drift via
+`manifest.params`.
 """
 function prepare(c::CampaignInput)
+    batches = _prepare_manifest(c)
+    _prepare_densities(c, batches)
+    _prepare_targets(c, batches)
+    return batches
+end
+
+# Step 1 of `prepare`: centers.tsv + manifest.tsv (kept if present, after the parameter check).
+function _prepare_manifest(c::CampaignInput)
     params_file = joinpath(c.root, "manifest.params")
     if isfile(manifest_path(c)) && isfile(centers_path(c))
         @info "prepare: manifest exists, skipping" manifest_path(c)
@@ -61,6 +80,132 @@ function prepare(c::CampaignInput)
     return batches
 end
 
+# Step 2 of `prepare`: the pair densities of every batch without a complete density file, one
+# batch per thread (assemble_lattice_batch only reads the shared templates).
+function _prepare_densities(c::CampaignInput, batches::Vector{BatchSpec})
+    todo = [b for b in batches if !is_complete_rho(rho_path(c, b.batch_id))]
+    isempty(todo) && return nothing
+    t0 = time()
+    grids = [t[2] for t in load_templates!(c)]   # fill the (unlocked) template cache before the threads
+    byid = Dict(ct.id => ct for ct in read_centers(centers_path(c)))
+    srtol = c.solve["support_rtol"]
+    Threads.@threads :dynamic for spec in todo
+        b = assemble_lattice_batch(grids, _insts_for(byid, spec), spec.pairs; support_rtol = srtol)
+        save_rho_batch(rho_path(c, spec.batch_id), spec.batch_id, b)
+    end
+    @info "prepare: wrote pair densities" n_batches=length(todo) nthreads=Threads.nthreads() t=time() - t0
+    return nothing
+end
+
+# Step 3 of `prepare`: targets.jls from the supports in the density-file headers. A targets.jls
+# without `rows` (written by the former consolidate phase) is rebuilt.
+function _prepare_targets(c::CampaignInput, batches::Vector{BatchSpec})
+    isfile(targets_path(c)) && haskey(open(deserialize, targets_path(c)), :rows) && return nothing
+    t0 = time()
+    hs = Vector{Any}(undef, length(batches))
+    Threads.@threads :dynamic for k in eachindex(batches)
+        hs[k] = load_rho_header(rho_path(c, batches[k].batch_id))
+    end
+    gidx, positions, rows = _merge_supports([h.gidx for h in hs], load_templates!(c)[1][2])
+    _atomic_serialize(targets_path(c),
+        (; gidx, positions, batch_ids = [b.batch_id for b in batches], rows))
+    @info "prepare: wrote the target set" n_targets=length(gidx) t=time() - t0
+    return nothing
+end
+
+# The shared eval target set: the sorted union of the batch supports, its Cartesian positions,
+# and the rows of each support in it.
+function _merge_supports(gidxs::AbstractVector, dg)
+    gidx = unique!(sort!(reduce(vcat, gidxs; init = NTuple{3,Int}[])))   # sorted input: unique! is one pass
+    positions = grid_positions(dg, gidx)
+    rows = Vector{Vector{Int}}(undef, length(gidxs))
+    Threads.@threads :dynamic for k in eachindex(gidxs)
+        rows[k] = [searchsortedfirst(gidx, g) for g in gidxs[k]]
+    end
+    return gidx, positions, rows
+end
+
+# ---------------------------------------------------------------------------
+# pair-density files (written by prepare; read by solve_batch, eval_batch, assemble_v)
+# ---------------------------------------------------------------------------
+
+const RHO_FORMAT_VERSION = 1
+
+"""
+    save_rho_batch(path, batch_id, b::LatticeBatch)
+
+Write one batch's assembled pair densities atomically, as two serialized objects: a header
+`(; version, batch_id, pair_ids, gidx, weights, tw_sum)`, with `tw_sum[k] = Σ w ρ_k`, then the
+`n × K` density matrix. The target-set merge and `assemble_v` need only the header, which
+[`load_rho_header`](@ref) reads without the densities.
+"""
+function save_rho_batch(path::AbstractString, batch_id::Int, b::LatticeBatch)
+    tw_sum = [sum(b.weights .* b.densities[:, k]) for k in 1:num_pairs(b)]
+    header = (; version = RHO_FORMAT_VERSION, batch_id, pair_ids = b.pair_ids, gidx = b.gidx,
+              weights = b.weights, tw_sum)
+    d = dirname(path)
+    isempty(d) || mkpath(d)
+    tmp = string(path, ".tmp.", getpid(), "_", rand(UInt32))
+    open(tmp, "w") do io
+        serialize(io, header)
+        serialize(io, b.densities)
+    end
+    mv(tmp, path; force = true)
+    return path
+end
+
+_rho_header_ok(h) = h isa NamedTuple && get(h, :version, 0) == RHO_FORMAT_VERSION
+
+"""
+    load_rho_header(path) -> (; version, batch_id, pair_ids, gidx, weights, tw_sum)
+
+The header of a pair-density file, without reading its densities.
+"""
+function load_rho_header(path::AbstractString)
+    h = open(deserialize, path)
+    _rho_header_ok(h) || error("$path: not a pair-density file of format version $RHO_FORMAT_VERSION")
+    return h
+end
+
+"""
+    load_rho_batch(path) -> (; version, batch_id, pair_ids, gidx, weights, tw_sum, densities)
+
+A pair-density file: its header fields plus the `n × K` densities.
+"""
+function load_rho_batch(path::AbstractString)
+    open(path) do io
+        h = deserialize(io)
+        _rho_header_ok(h) || error("$path: not a pair-density file of format version $RHO_FORMAT_VERSION")
+        D = deserialize(io)
+        size(D) == (length(h.gidx), length(h.pair_ids)) || error("$path: densities/support mismatch")
+        return merge(h, (; densities = D))
+    end
+end
+
+"True iff `path` holds a pair-density file of the current version (writes are atomic)."
+function is_complete_rho(path::AbstractString)
+    isfile(path) || return false
+    try
+        load_rho_header(path)
+        return true
+    catch
+        return false
+    end
+end
+
+# The primitive sampling-cell basis of datagrid `dg` (its cell vectors over the grid counts).
+function _lattice_basis(dg)
+    At, Bt, Ct = true_cell_vectors(dg)
+    return ((At[1] / dg.nx, At[2] / dg.nx, At[3] / dg.nx),
+            (Bt[1] / dg.ny, Bt[2] / dg.ny, Bt[3] / dg.ny),
+            (Ct[1] / dg.nz, Ct[2] / dg.nz, Ct[3] / dg.nz))
+end
+
+# The LatticeBatch of a pair-density file, as assemble_lattice_batch returns it (positions by
+# grid_point on the first template, `dg`).
+_lattice_batch(r, dg) = LatticeBatch(r.pair_ids, r.gidx, grid_positions(dg, r.gidx), r.weights,
+                                     r.densities, _lattice_basis(dg))
+
 # ---------------------------------------------------------------------------
 # pending_batches
 # ---------------------------------------------------------------------------
@@ -69,13 +214,16 @@ end
     pending_batches(c::CampaignInput, phase::Symbol) -> Vector{Int}
 
 Batch ids still to do, derived from files on disk.
-`:solve` → no complete batch file; `:eval` → no complete V file.
+`:prepare` → no complete pair-density file; `:solve` → no complete batch file;
+`:eval` → no complete V file.
 """
 function pending_batches(c::CampaignInput, phase::Symbol)
     isfile(manifest_path(c)) || error("manifest not found at $(manifest_path(c)); run prepare(c) first")
     batches = read_manifest(manifest_path(c))
     ids = getfield.(batches, :batch_id)
-    if phase === :solve
+    if phase === :prepare
+        return [id for id in ids if !is_complete_rho(rho_path(c, id))]
+    elseif phase === :solve
         return [id for id in ids if !is_complete_batch(batch_path(c, id))]
     elseif phase === :eval
         return [id for id in ids if !_is_complete_v(v_path(c, id))]
@@ -148,7 +296,8 @@ end
 # Cartesian coordinates (3 x length(gidx)) of integer grid points `gidx` on datagrid `dg`.
 function grid_positions(dg, gidx)
     positions = Matrix{Float64}(undef, 3, length(gidx))
-    for (r, g) in enumerate(gidx)
+    Threads.@threads :dynamic for r in eachindex(gidx)
+        g = gidx[r]
         p = grid_point(dg, g[1], g[2], g[3])
         positions[1, r] = p[1]; positions[2, r] = p[2]; positions[3, r] = p[3]
     end
@@ -187,6 +336,11 @@ function solve_batch_core(c::CampaignInput, spec::BatchSpec,
         grids::AbstractVector, insts::AbstractDict{Int,OrbitalInstance})
     b = assemble_lattice_batch(grids, insts, spec.pairs;
         support_rtol = c.solve["support_rtol"])
+    return _solve_assembled(c, spec, b)
+end
+
+# The solve of a batch whose pair densities `b` are assembled (or read from prepare's file).
+function _solve_assembled(c::CampaignInput, spec::BatchSpec, b::LatticeBatch)
     far, near = campaign_backend(c)
     res = solve_dielectric_lattice_batch(c.boxes, c.epses, c.eps_out, b;
         far = far, near = near,
@@ -208,9 +362,9 @@ end
 """
     solve_batch(c::CampaignInput, batch_id) -> path | nothing
 
-Solve phase for one batch: assemble pair densities, envelope-refine ONE shared
-interface, block-GMRES, write the BatchResult atomically. Skips if output already
-exists.
+Solve phase for one batch: read its pair densities from `prepare`'s file (or assemble
+them if there is none), envelope-refine ONE shared interface, block-GMRES, write the
+BatchResult atomically. Skips if output already exists.
 """
 function solve_batch(c::CampaignInput, batch_id::Int)
     out = batch_path(c, batch_id)
@@ -224,11 +378,16 @@ function solve_batch(c::CampaignInput, batch_id::Int)
     spec = only(found)
     temps = load_templates!(c)
     grids = [t[2] for t in temps]
-    insts = _batch_instances(c, spec)
+    rp = rho_path(c, batch_id)
+    cached = is_complete_rho(rp)
+    b = cached ? _lattice_batch(load_rho_batch(rp), grids[1]) :
+        assemble_lattice_batch(grids, _batch_instances(c, spec), spec.pairs;
+                               support_rtol = c.solve["support_rtol"])
     t_setup = time() - t0
 
-    br = solve_batch_core(c, spec, grids, insts)
+    br = _solve_assembled(c, spec, b)
     # patch timing into stats
+    br.stats["densities"] = cached ? "prepare" : "assembled"
     br.stats["t_setup"] = t_setup
     br.stats["t_total"] = time() - t0
 
@@ -238,68 +397,68 @@ function solve_batch(c::CampaignInput, batch_id::Int)
 end
 
 # ---------------------------------------------------------------------------
-# consolidate_core  (in-memory: build targets + rho_store from a vector of BatchResults)
+# the contraction store (in memory, or from prepare's files)
 # ---------------------------------------------------------------------------
 
-"""
-    consolidate_core(brs, dg, c) -> (targets, store)
-
-Build the shared eval target set and the contraction store from a vector of
-BatchResults. `targets = (; gidx, positions)`, `store = (; pair_ids, t_idx, tw)`.
-No file IO.
-"""
-function consolidate_core(brs::Vector{BatchResult}, dg, c::CampaignInput)
-    gset = Set{NTuple{3,Int}}()
-    for br in brs
-        union!(gset, br.gidx)
-    end
-    gidx = sort!(collect(gset))
-    rowofg = Dict(g => r for (r, g) in enumerate(gidx))
-
-    targets = (; gidx, positions = grid_positions(dg, gidx))
-
+# Per pair, in batch order: its id, the rows of its batch's support in the target set (one
+# vector shared by the batch's pairs) and the contraction vector `w .* ρ`. `parts` have fields
+# `pair_ids` and `tw` (one vector per pair); `rows[k]` belongs to `parts[k]`.
+function _store_from(parts::AbstractVector, rows::AbstractVector)
     pair_ids = Tuple{Int,Int}[]
     t_idx    = Vector{Vector{Int}}()
     tw       = Vector{Vector{Float64}}()
-    for br in brs
-        rows = [rowofg[g] for g in br.gidx]
-        for k in 1:length(br.pair_ids)
-            push!(pair_ids, br.pair_ids[k])
-            push!(t_idx, copy(rows))
-            push!(tw, br.weights .* br.densities[:, k])
-        end
+    for (p, r) in zip(parts, rows), k in eachindex(p.pair_ids)
+        push!(pair_ids, p.pair_ids[k])
+        push!(t_idx, r)
+        push!(tw, p.tw[k])
     end
-    store = (; pair_ids, t_idx, tw)
-    return targets, store
+    return (; pair_ids, t_idx, tw)
 end
 
-# ---------------------------------------------------------------------------
-# consolidate  (file-based wrapper around consolidate_core)
-# ---------------------------------------------------------------------------
+_contraction_vectors(p) = [p.weights .* p.densities[:, k] for k in eachindex(p.pair_ids)]
 
 """
-    consolidate(c::CampaignInput)
+    _targets_and_store(parts, dg) -> (targets, store)
 
-Between solve and eval (single process): build
-- `targets.jls`: `(; gidx, positions)` — the sorted union of ALL stored batch supports;
-- `rho_store.jls`: `(; pair_ids, t_idx, tw)` — per pair, its support's row indices in T
-  and the contraction vector `w .* ρ`, in manifest batch order.
-Errors if any batch is missing. Idempotent.
+The shared eval target set `(; gidx, positions, rows)` and the contraction store
+`(; pair_ids, t_idx, tw)` from per-batch parts in batch order, each with fields
+`pair_ids, gidx, weights, densities` (BatchResults or LatticeBatches). The in-memory
+counterpart of `prepare`'s files; no file IO.
 """
-function consolidate(c::CampaignInput)
+function _targets_and_store(parts::AbstractVector, dg)
+    gidx, positions, rows = _merge_supports([p.gidx for p in parts], dg)
+    store = _store_from([(; p.pair_ids, tw = _contraction_vectors(p)) for p in parts], rows)
+    return (; gidx, positions, rows), store
+end
+
+# process-local cache of the target set and the store, so a worker evaluating several batches
+# reads them once: root => ((targets mtime, manifest mtime), targets, store)
+const STORE_CACHE = Dict{String,Any}()
+
+"""
+    _load_targets_store(c) -> (targets, store)
+
+`prepare`'s target set and the contraction store `(; pair_ids, t_idx, tw)` of every pair, in
+manifest batch order, from its density files (read on all threads). Cached per process.
+"""
+function _load_targets_store(c::CampaignInput)
+    isfile(targets_path(c)) || error("$(targets_path(c)) not found; run prepare(c) first")
+    key = (mtime(targets_path(c)), mtime(manifest_path(c)))
+    hit = get(STORE_CACHE, c.root, nothing)
+    hit !== nothing && hit[1] == key && return hit[2], hit[3]
+    targets = open(deserialize, targets_path(c))
     batches = read_manifest(manifest_path(c))
-    missing_ids = [b.batch_id for b in batches if !is_complete_batch(batch_path(c, b.batch_id))]
-    isempty(missing_ids) || error("consolidate: unsolved batches: $missing_ids")
-
-    brs  = [load_batch_result(batch_path(c, b.batch_id)) for b in batches]
-    temps = load_templates!(c)
-    dg   = temps[1][2]
-
-    targets, store = consolidate_core(brs, dg, c)
-    _atomic_serialize(targets_path(c), targets)
-    _atomic_serialize(rho_store_path(c), store)
-    @info "consolidate: done" n_targets=length(targets.gidx) n_pairs=length(store.pair_ids)
-    return nothing
+    haskey(targets, :rows) && targets.batch_ids == [b.batch_id for b in batches] ||
+        error("$(targets_path(c)) is not prepare's target set for this manifest; delete it and re-run prepare(c)")
+    parts = Vector{Any}(undef, length(batches))
+    Threads.@threads :dynamic for k in eachindex(batches)
+        r = load_rho_batch(rho_path(c, batches[k].batch_id))
+        parts[k] = (; r.pair_ids, tw = _contraction_vectors(r))
+    end
+    store = _store_from(parts, targets.rows)
+    empty!(STORE_CACHE)                     # one campaign at a time: the store can be tens of GB
+    STORE_CACHE[c.root] = (key, targets, store)
+    return targets, store
 end
 
 # ---------------------------------------------------------------------------
@@ -373,8 +532,9 @@ end
     eval_batch(c::CampaignInput, batch_id) -> path | nothing
 
 Post-eval phase for one batch: rebuild K sources from the BatchResult, evaluate
-Φ_a at the shared target set T, contract against every stored pair density, write
-K columns of V atomically. Skips if V file already complete.
+Φ_a at the shared target set T, contract against every pair density of `prepare`'s
+files, write K columns of V atomically. Skips if V file already complete. The target
+set and the contraction store are read once per process.
 """
 function eval_batch(c::CampaignInput, batch_id::Int)
     out = v_path(c, batch_id)
@@ -385,11 +545,7 @@ function eval_batch(c::CampaignInput, batch_id::Int)
     t0 = time()
     br = load_batch_result(batch_path(c, batch_id))
 
-    isfile(targets_path(c)) && isfile(rho_store_path(c)) ||
-        error("eval_batch: targets.jls / rho_store.jls not found under $(c.root); run consolidate(c) first")
-
-    targets = open(deserialize, targets_path(c))
-    store   = open(deserialize, rho_store_path(c))
+    targets, store = _load_targets_store(c)
     temps   = load_templates!(c)
     dg      = temps[1][2]
 
@@ -422,8 +578,10 @@ function assemble_v(c::CampaignInput)
     missing_ids = [b.batch_id for b in batches if !_is_complete_v(v_path(c, b.batch_id))]
     isempty(missing_ids) || error("assemble_v: unevaluated batches: $missing_ids — run eval_batch for each first")
 
-    store    = open(deserialize, rho_store_path(c))
-    pair_ids = store.pair_ids
+    # pair ids and charges Σ w ρ from the density-file headers (manifest batch order)
+    hs       = [load_rho_header(rho_path(c, b.batch_id)) for b in batches]
+    pair_ids = reduce(vcat, [h.pair_ids for h in hs])
+    tw_sum   = reduce(vcat, [h.tw_sum for h in hs])
     col      = Dict(p => i for (i, p) in enumerate(pair_ids))
     n        = length(pair_ids)
     V        = fill(NaN, n, n)
@@ -456,12 +614,12 @@ function assemble_v(c::CampaignInput)
 
     # eV-unit tensor: V_eV[a,b] = V_raw[a,b] * 4π * E2 / (‖φ_i‖‖φ_j‖ · ‖φ_k‖‖φ_l‖), where
     # pair a=(i,j), b=(k,l), E2 = e^2/(4πε0) = 14.3996 eV·Å, and ‖φ_i‖² = ∫φ_i² is the orbital
-    # norm taken from the onsite pair (i,i) density norm (sum(store.tw)). NOTE: normalize by the
+    # norm taken from the onsite pair (i,i) density norm (Σ w ρ_ii). NOTE: normalize by the
     # ORBITAL norms, NOT the per-pair density norm ∫ρ_ij — the latter is the orbital OVERLAP,
     # which →0 (and can be negative) for distant pairs and blows up the off-diagonal eV values.
     E2 = 14.3996
     orbn2 = Dict{Int,Float64}()
-    for (a, p) in enumerate(pair_ids); p[1] == p[2] && (orbn2[p[1]] = sum(store.tw[a])); end
+    for (a, p) in enumerate(pair_ids); p[1] == p[2] && (orbn2[p[1]] = tw_sum[a]); end
     all(haskey(orbn2, p[1]) && haskey(orbn2, p[2]) for p in pair_ids) ||
         error("assemble_v: eV normalization needs an onsite (i,i) pair for every orbital")
     nrm = [sqrt(orbn2[p[1]] * orbn2[p[2]]) for p in pair_ids]   # ‖φ_i‖‖φ_j‖ for pair (i,j)
@@ -507,7 +665,7 @@ function four_index_integrals(c::CampaignInput)
     dg      = grids[1]
 
     brs = [solve_batch_core(c, spec, grids, _insts_for(byid, spec)) for spec in batches]
-    targets, store = consolidate_core(brs, dg, c)
+    targets, store = _targets_and_store(brs, dg)
 
     pid = store.pair_ids
     col = Dict(p => i for (i, p) in enumerate(pid))
