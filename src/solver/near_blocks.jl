@@ -278,12 +278,13 @@ _near_config(q::PlanarProductNearQuad) =
     _NearConfig(:planar, 1e-12, q.η, :max, :product, q.symmetry, true, q.η_leaf, q.max_depth, q.verbose)
 _near_config(c::_NearConfig) = c
 # GCQPotential: its fields, no reuse (every row of arbitrary targets computed, as the potentials always did), the
-# traversal's defaults (GCQNearQuad's η_leaf and depth cap)
+# traversal's parameters GCQNearQuad's defaults (η_leaf, max_depth: read from them, not copied)
 _near_config(q::GCQPotential) =
-    _NearConfig(q.admission, q.quad_tol, q.η_gcq, q.gcq_far, q.gl, false, q.assume_flat, 1.0, 120, false)
-# a configuration with its reuse switched
-_with_reuse(c::_NearConfig, reuse::Bool) =
-    _NearConfig(c.admission, c.quad_tol, c.η, c.gcq_far, c.gl, reuse, c.assume_flat, c.η_leaf, c.max_depth, c.verbose)
+    _with(_near_config(GCQNearQuad()); admission = q.admission, quad_tol = q.quad_tol, η = q.η_gcq, gcq_far = q.gcq_far,
+          gl = q.gl, reuse = false, assume_flat = q.assume_flat)
+# a configuration with the given fields replaced, the others kept
+_with(c::_NearConfig; kw...) = _NearConfig((get(kw, f, getfield(c, f)) for f in fieldnames(_NearConfig))...)
+_with_reuse(c::_NearConfig, reuse::Bool) = _with(c; reuse)
 
 # ---- geometry and selection ----
 
@@ -774,7 +775,9 @@ end
 """
     near_potential_blocks(itf, X; q::GCQPotential) -> (Xs, owners, tsl, blocks)
 
-The near part of GCQPotential `q`'s single layer at the targets X (3 × m), built in the order of a matched build [R3-3,
+The near part of GCQPotential `q`'s single layer at the targets X (3 × m) on the interfaces whose potential is the one
+builder's (TensorPanels; flat CurvedPanels under `admission = :planar`: an ArgumentError for CurvedPanels under
+`admission = :tensor`, the curved engine's, as potential_operator routes them), built in the order of a matched build [R3-3,
 R5-2]: the targets snapped onto the nodes they lie on (_snap_targets, `q.scope`'s panels: Xs, the one coordinate the
 far sum and the node rule see, and each target's owners), the far operator at Xs (`q.far`: _matched_pottrg_far), its
 pair decision, then the blocks (_near_panel_blocks, :sl): per source panel its near targets tsl[k] (sorted columns of
@@ -784,6 +787,10 @@ row at its own element's copy of the node; every other source panel its near row
 target on a TensorPanel but on no node, the panel's row at its foot (_place_points!).
 """
 function near_potential_blocks(itf::DielectricInterface, X::AbstractMatrix; q::GCQPotential)
+    _on_builder(q, itf) ||
+        throw(ArgumentError("near_potential_blocks: GCQPotential's potential of CurvedPanels under admission = :tensor " *
+                            "is the curved engine's (gcq_curved_row; potential_operator routes it there), not the one " *
+                            "builder's: pass admission = :planar for flat panels"))
     p = _near_potential(itf, X, q)
     return p.Xs, p.owners, p.tsl, p.blocks
 end

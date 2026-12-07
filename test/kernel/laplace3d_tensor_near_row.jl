@@ -53,7 +53,7 @@ include("near_reference.jl")                   # _near_row_ref: the fine-grid pr
         end
     end
     @test wg < 1e-12
-    @info "tensor_near_row against the reference" clustered = worst without_clusters = wg
+    (worst < 1e-12 && wg < 1e-12) || @info "tensor_near_row against the reference" clustered = worst without_clusters = wg
 
     # the corrections convert to blocks by the equal-rows fast path; the general path agrees
     C, _ = laplace3d_DT_tensor_corrections(itf; quad_tol = 1e-8)

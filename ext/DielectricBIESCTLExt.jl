@@ -318,12 +318,13 @@ function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::Abstr
     quad = ElemQuadrature(kernel === :dt ? Laplace3D_FxdU() : kernel === :d ? Laplace3D_DxU() : Laplace3D_FxU())
     try
         # the single layer at a node of a proxy element: no self row (checked before any row)
-        for t in 1:m, o in owners[t]
-            kernel === :sl || break
-            hit = get(elem, o.panel, nothing)
-            (hit === nothing || groups[hit[1]].direct[hit[2]]) && continue
-            throw(ArgumentError("$what: target $t lies on node $(o.node) of panel $(o.panel), a proxy element (its " *
-                                "node count is not an SCTL order): SCTL has no self row there"))
+        if kernel === :sl
+            for t in 1:m, o in owners[t]
+                hit = get(elem, o.panel, nothing)
+                (hit === nothing || groups[hit[1]].direct[hit[2]]) && continue
+                throw(ArgumentError("$what: target $t lies on node $(o.node) of panel $(o.panel), a proxy element (its " *
+                                    "node count is not an SCTL order): SCTL has no self row there"))
+            end
         end
         m == 0 && return tsl, blks
         for g in groups

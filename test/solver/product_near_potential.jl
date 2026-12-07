@@ -129,6 +129,14 @@ pp_okey(ow) = [(o.panel, o.node) for o in ow]
     end
     # no targets: an empty operator
     @test isempty(potential_operator(GCQPotential(), itf, zeros(3, 0)) * randn(DB.num_points(itf)))
+    # CurvedPanels under admission = :tensor are the curved engine's (potential_operator routes them there):
+    # near_potential_blocks, the builder's near part, refuses them rather than give other rows than the operator uses;
+    # and that engine's FMM3D far sum is unmatched, so it refuses a `close` it would ignore
+    oct = pp_octahedron(nlev = 0, n_quad = 4, tol = 1e-8)
+    To = reshape([0.2, 0.3, 1.1], 3, 1)
+    @test_throws "curved engine" DB.near_potential_blocks(oct, To; q = GCQPotential())
+    @test size(DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :planar, gl = :product))[1]) == (3, 1)
+    @test_throws "close = 0 only" potential_operator(GCQPotential(far = FMM3DFarField(1e-12; close = 1e-3)), oct, To)
 end
 
 @testset "pot_owner_frames: an owner's anchor-frame coordinates and its element copy are two fields" begin
@@ -222,6 +230,43 @@ end
     # (the node rule's term of node 10 itself, w / (4π δ), cancels the far sum's at the same target: its rounding aside,
     # the row is the element's self row; SCTL's off-node rule this close is off by far more than 1e-12 of it)
     @test all(j -> abs(Cq[1, cols[j]] - (S[10, j] - nr[j])) <= 1e-12 * maximum(abs, S) + 4eps() * abs(nr[j]), 1:n1)
+end
+
+@testset "pot_sctl_owner_order_polyhedron: the same on flat CurvedPanels (an octahedron's GL panel and a re-split twin)" begin
+    # P: a GL(4) × GL(4) panel of the octahedron (a bilinear map, its own SCTL element of order 4); Q: the same surface
+    # with its anchor moved by d and its map by -d (a callable map), its stored nodes P's, so that SCTL's element nodes
+    # (anchor + map at SCTL's parameters) differ from P's by rounding at some nodes. A target on a stored node owns
+    # both; each element gets its own copy, whatever the owners' order, and its rows are its own self rows (_owner_of's
+    # and _panel_param's CurvedPanel methods: other code than the TensorPanel case)
+    oct = pp_octahedron(nlev = 1, n_quad = 4, tol = 1e-8)
+    P = first(p for p in oct.panels if p.kind == :gl)
+    d = (0.1, 0.1, 0.1)
+    Q0 = CurvedPanel(P.anchor .+ d, (u, v) -> P.lmap(u, v) .- d, P.ru, P.rv; kind = :gl, flip = P.flip)
+    Q = CurvedPanel(Q0.anchor, Q0.lmap, Q0.dmap, Q0.ru, Q0.rv, Q0.kind, Q0.flip, Q0.lpoints, P.points, P.normals, P.weights)
+    itf = DB.DielectricInterface{CurvedPanel, Float64}([P, Q], [2.0, 2.0], [1.0, 1.0])
+    XP, XQ = pp_elem_nodes(P, 4), pp_elem_nodes(Q, 4)
+    @test count(j -> XP[:, j] != XQ[:, j], 1:16) > 0
+    @test maximum(j -> norm(XQ[:, j] .- collect(P.points[j])), 1:16) <= 1e-13 * DB._gl_diam(P)
+    T = hcat(reduce(hcat, collect.(P.points)), collect(P.points[6]) .+ 0.3 .* collect(P.normals[6]))
+    Xs, owners = DB._snap_targets(itf.panels, :all, T)
+    @test Xs == T && all(t -> pp_okey(owners[t]) == [(1, t), (2, t)], 1:16) && isempty(owners[17])
+    @test owners[3][1].local_x == P.lpoints[3] && owners[3][2].local_x == Q.lpoints[3] && owners[3][2].elem_x == P.points[3]
+    tol = 1e-10
+    blk(ow, src) = DB._sctl_gl_blocks(itf, src, :sl, Xs, nothing, ow; tol, policy = PP_NR0)
+    t12, b12 = blk(owners, [1, 2])
+    t21, b21 = blk([reverse(ow) for ow in owners], [1, 2])
+    @test t12 == t21 && b12 == b21
+    q = ElemQuadrature(Laplace3D_FxU())
+    for (k, R) in enumerate((P, Q))
+        el = QuadElemList(4, 1) do e, u, v
+            Base.get_extension(DielectricBIE, :DielectricBIESCTLExt)._panel_param(R)[1](u, v)
+        end
+        S = self_matrices(q, el; tol)[:, :, 1]; close(el)
+        nr = [i == j ? 0.0 : R.weights[j] / (4π * norm(collect(R.points[i] .- R.points[j]))) for i in 1:16, j in 1:16]
+        @test t12[k][1:16] == 1:16
+        @test maximum(abs, b12[k][1:16, :] .- (S .- nr)) <= 1e-13 * maximum(abs, S)
+    end
+    close(q)
 end
 
 # ---- the integrated rows of the snapping [R4-6] ----
@@ -328,7 +373,7 @@ end
     ref = [pp_polygon_sl(c, T[:, t]) for t in axes(T, 2)]
     e = maximum(abs.(u .- ref) ./ abs.(ref))
     @test e <= 1e-13
-    @info "pot_vs_reference: worst relative error" rectangles = worst polyhedron = e
+    (worst <= 1e-13 && e <= 1e-13) || @info "pot_vs_reference: worst relative error" rectangles = worst polyhedron = e
 end
 
 @testset "pot_weighted_region: the single layer inside a weighted edge segment and at its endpoint" begin
@@ -357,13 +402,16 @@ end
             ref = [Float64(weighted_sl_big(T[:, t], Lu, Lv, pw; q = qv)) for t in axes(T, 2)]
             e = abs.(val .- ref) ./ abs.(ref)
             @test maximum(e[1:3]) <= 1e-12
-            # the endpoint: the depth-capped tail, ~(2^-120)^(1 + pw) of the integral below the last box (L3)
-            @test e[4] <= max(1e-12, 100 * 2.0^(-120 * (1 + pw)))
+            # the endpoint: the depth-capped tail, ~(2^-120)^(1 + pw) of the integral below the last box (L3), bounded by
+            # 4 × that estimate (pw = -0.9: 1.43e-4 measured against the estimate 2.4e-4) plus the rounding of the sums
+            @test e[4] <= 4 * 2.0^(-120 * (1 + pw)) + 1e-14
             append!(errs, e)
         end
         worst[pw] = errs
     end
-    @info "pot_weighted_region: relative errors (u = s1/4, 3s1/4, s1/4 at v = 0.5, the endpoint; σ = u^pw, u^pw v)" worst
+    all(pw -> maximum(worst[pw][[1, 2, 3, 5, 6, 7]]) <= 1e-12 && max(worst[pw][4], worst[pw][8]) <= 4 * 2.0^(-120 * (1 + pw)) + 1e-14,
+        keys(worst)) ||
+        @info "pot_weighted_region: relative errors (u = s1/4, 3s1/4, s1/4 at v = 0.5, the endpoint; σ = u^pw, u^pw v)" worst
     # the corner: pw = -0.6 in u and v; the edge u = 0 at v = 0.37 is finite (p = -0.6 > -1), its vertex (0, 0) not
     rc = pp_rule(pp_dyadic(30); pw = -0.6)
     C = pp_rect(rc, rc, Lu, Lv; kind = :corner)
@@ -403,40 +451,45 @@ end
             @test e <= 1e-12
         end
     end
-    @info "pot_on_surface: worst relative error" worst
+    worst <= 1e-12 || @info "pot_on_surface: worst relative error" worst
 end
 
 @testset "pot_direct_close_probes: the direct and the FMM3D far sums near nodes" begin
-    # Off-surface probes 1e-6 … 1e-3 of a panel's size from nodes of edge, corner and GL panels (both sides): FMM3D's
-    # far sum with its `close` set (the nodes with a probe closer than close summed directly, exactly as the subtraction)
-    # against the direct sum ≤ 1e-11 of max |u| plus the floor of far + correction, 16 eps of the probe's node-term sum
-    # Σ_j w_j |σ_j| / (4π r_j) (the near node's term cancels between the two: L1; 1.6e4 against |u| ~ 0.05 at 1e-6 of
-    # a panel's size here). FMM3D's term of a node at distance δ is off by ~3e-18 wσ / δ² (its frame's rounding, also
-    # L1); without `close` that reaches ~1e-5 of max |u| at 1e-6 of a panel's size here and ~1e-11 at 1e-3 (reported;
-    # the brief's 1e-11 at 1e-6 holds only with `close`). Closer probes (1e-9, 1e-12) only with the direct sum, there
-    # against the closed form on a single panel, to the cancellation of the node's own term
+    # Off-surface probes 1e-6 … 1e-3 of a panel's size from nodes of edge, corner and GL panels (both sides).
+    # (1) FMM3D with its `close` set (the nodes with a probe closer than close summed directly, exactly as the
+    # subtraction) against the direct sum ≤ 1e-11 of max |u| plus the floor of far + correction, 16 eps of the probe's
+    # node-term sum Σ_j w_j |σ_j| / (4π r_j) (the near node's term cancels between the two: L1; 1.6e4 against |u| ~ 0.05
+    # at 1e-6 of a panel's size here).
+    # (2) GCQPotential()'s own far sum, FMM3DFarField(1e-12) without close, pinned at every probe to 4 × a model (ruling
+    # R-kk: the plan's L1 boundary restated as FMM3D's near-source error): the δ⁻² model 3e-18 Σ_j w_j |σ_j| / r_j² (its
+    # frame's rounding of every source's term) plus the cancellation floor 16 eps Σ_j w_j |σ_j| / (4π r_j). Measured
+    # |Δu| / model 0.15 … 1.32 here (its maxima per kind and distance 0.33 … 1.32), so a regression of an order of
+    # magnitude fails; the error itself reaches ~2e-5 of max |u| at 1e-6 of a panel's size and ~1e-11 at 1e-3 (the
+    # brief's 1e-11 down to 1e-6 holds only with `close`).
+    # (3) Closer probes (1e-9, 1e-12) only with the direct sum, against the closed form on a single panel, to the
+    # cancellation of the node's own term
     itf = pp_box(4)
     ps = itf.panels
     X, Nn = DB._interface_targets_normals(itf); X = Matrix{Float64}(X); Nn = Matrix{Float64}(Nn)
-    cols = panel_column_ranges(itf)
+    cols = panel_column_ranges(itf); w = DB.all_weights(itf)
     σ = randn(MersenneTwister(2), DB.num_points(itf))
-    rep = Dict{Tuple{Symbol, Float64}, Float64}()
-    worst = 0.0
+    @test GCQPotential().far == FMM3DFarField(1e-12)
+    worst = 0.0; ratio = Dict{Tuple{Symbol, Float64}, Float64}()
     for kd in (:edge, :corner, :gl)
         k = findfirst(p -> p.kind == kd, ps); L = max(ps[k].Lu, ps[k].Lv)
         for δ in (1e-6, 1e-5, 1e-4, 1e-3)
             T = reduce(hcat, [X[:, t] .+ (s * δ * L) .* Nn[:, t] for t in cols[k][[1, 7, 13]] for s in (1, -1)])
             ud = potential_operator(GCQPotential(far = :direct), itf, T) * σ
             uc = potential_operator(GCQPotential(far = FMM3DFarField(1e-14; close = 1e-2)), itf, T) * σ
-            uf = potential_operator(GCQPotential(far = FMM3DFarField(1e-14)), itf, T) * σ
-            fl = DB._pn_direct_slp(X, DB.all_weights(itf) .* abs.(σ), Matrix{Float64}(T))     # Σ_j w_j |σ_j| / (4π r_j)
+            uf = potential_operator(GCQPotential(), itf, T) * σ
+            fl = DB._pn_direct_slp(X, w .* abs.(σ), Matrix{Float64}(T))                  # Σ_j w_j |σ_j| / (4π r_j)
+            m2 = [sum(j -> w[j] * abs(σ[j]) / sum(abs2, T[:, t] .- X[:, j]), axes(X, 2)) for t in axes(T, 2)]
             worst = max(worst, maximum(abs.(uc .- ud) ./ (1e-11 * maximum(abs, ud) .+ 16eps() .* fl)))
-            rep[(kd, δ)] = maximum(abs, uf .- ud) / maximum(abs, ud)
+            ratio[(kd, δ)] = maximum(abs.(uf .- ud) ./ (3e-18 .* m2 .+ 16eps() .* fl))
         end
     end
     @test worst <= 1
-    # without close: FMM3D's scaling error, ~δ^-2 (L1)
-    @test all(kd -> rep[(kd, 1e-3)] <= 1e-10 && rep[(kd, 1e-6)] <= 1e-4, (:edge, :corner, :gl))
+    @test all(<=(4), values(ratio))
     # closer: one GL × GL rectangle, σ = 1, the direct sum against rect_sl_big, to the cancellation of the node's own term
     # w / (4π δ) in (far sum) + (row − node rule) (L1: ~eps of it)
     P = pp_rect(DB.gl_tensor_rule(8), DB.gl_tensor_rule(8), 0.25, 0.5; kind = :gl)
@@ -446,7 +499,8 @@ end
     floor_l1 = [sum(j -> P.weights[j] / (4π * norm(Tc[:, t] .- collect(P.points[j]))), 1:64) for t in axes(Tc, 2)]
     ec = maximum(abs.(uc .- ref) ./ (1e-13 .* ref .+ 16eps() .* floor_l1))
     @test ec <= 1
-    @info "pot_direct_close_probes" fmm3d_close_vs_direct_in_floors = worst fmm3d_plain_vs_direct = sort(collect(rep)) direct_close_vs_closed_form_in_floors = ec max_rel = maximum(abs.(uc .- ref) ./ ref)
+    (worst <= 1 && ec <= 1 && all(<=(4), values(ratio))) ||
+        @info "pot_direct_close_probes" fmm3d_close_vs_direct_in_floors = worst default_fmm3d_over_model = sort(collect(ratio)) direct_close_vs_closed_form_in_floors = ec
 end
 
 @testset "pot_matched_fmm: targets in FMM3D's undecided band and below its cutoff, unsnapped" begin
@@ -506,6 +560,11 @@ end
     @test u == p.F * σ .+ C * σ
     # at the nodes: the direct sum and SCTL's PVFMM far field; with and without reuse (symmetry)
     un = planar_slp_nodes(itf, σ)
+    # the old composition: the direct node sum without the coincident node plus planar_slp_corrections (the same
+    # builder's blocks at the nodes, as a CSC matrix), to the rounding of the two summations
+    w = DB.all_weights(itf)
+    uo = DB._pn_direct_slp(X, w .* σ, X) .+ planar_slp_corrections(itf; q = PlanarProductNearQuad()) * σ
+    @test maximum(abs, un .- uo) <= 1e-13 * maximum(abs, un)
     us = planar_slp_nodes(itf, σ; far = SCTLFarField(tol = 1e-13))
     u0 = planar_slp_nodes(itf, σ; q = PlanarProductNearQuad(symmetry = false))
     @test maximum(abs, us .- un) <= 1e-11 * maximum(abs, un) && maximum(abs, u0 .- un) <= 1e-12 * maximum(abs, un)

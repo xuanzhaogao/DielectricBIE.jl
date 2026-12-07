@@ -41,6 +41,13 @@ coordinates by 1/(their largest extent), which rounds them unless that extent is
 1e-4), where the near correction must cancel that term to many digits. With `close` > 0 the nodes that have another
 node closer than `close` are no FMM sources: their contributions are summed directly, with the same arithmetic as the
 node-rule term the near corrections subtract (`dt_node_rule_block`), so the cancellation is exact up to rounding.
+
+As the far field of a single-layer potential at targets ([`GCQPotential`](@ref) on `TensorPanel` and flat panels,
+`planar_slp_potential`, `planar_slp_nodes`), `close` means the targets: the nodes with a target closer than `close`
+are no FMM sources, and are summed directly at every target. FMM3D's term of a node a distance δ from a target errs by
+~3e-18 wσ / δ² (w its weight, σ the density there: its frame's rounding), which the near correction does not cancel;
+a `close` above the targets' distances from the nodes removes it. The curved `GCQPotential` (`CurvedPanel`s under
+`admission = :tensor`) has no matched FMM3D far sum and takes `close = 0` only.
 """
 struct FMM3DFarField <: FarField
     tol::Float64
@@ -940,7 +947,8 @@ as the coincident ones always are).
   panel's on-surface row at those parameters (the Duffy region around it), from every panel it lies on (a boundary
   shared by panels). A target on a GCQ panel in its weighted edge segment [0, 2^-K] (`ru.pw ≠ 0`; the edge u = 0
   included) is an `ArgumentError`, raised before any row is computed. `gl = :sctl` and `scope = :all` only; FMM3D's far
-  sum unmatched (the curved engine's, until it moves to the builder).
+  sum unmatched (the curved engine's, until it moves to the builder), and with `close = 0` only (an `ArgumentError`
+  otherwise: its far sum would ignore it).
 
 A target off the surface near a node, but outside the snap radius, loses accuracy through the FMM far field, whose
 term of the node is off by ~3e-18 · wσ / δ² at distance δ (w the node's weight, σ the density there: ~1e-5 of the
@@ -1056,6 +1064,12 @@ function _fmm3d_sl_apply(σ::AbstractVector, S::Matrix{Float64}, w::Vector{Float
     return u
 end
 
+# whether GCQPotential's potential is the one builder's on this interface (as _on_builder for GCQNearQuad's Dᵀ):
+# TensorPanels, and CurvedPanels under the planar admission; CurvedPanels under admission = :tensor are the curved
+# engine's (until Task 5.2)
+_on_builder(ev::GCQPotential, itf::DielectricInterface{<:TensorPanel}) = true
+_on_builder(ev::GCQPotential, itf::DielectricInterface) = ev.admission === :planar
+
 function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:TensorPanel}, targets::AbstractMatrix)
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
     return _builder_potential_operator(interface, targets; cf = _near_config(ev), scope = ev.scope, far = ev.far)
@@ -1063,11 +1077,14 @@ end
 
 function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:CurvedPanel}, targets::AbstractMatrix)
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
-    ev.admission === :planar &&
+    _on_builder(ev, interface) &&
         return _builder_potential_operator(interface, targets; cf = _near_config(ev), scope = ev.scope, far = ev.far)
     ev.gl === :sctl && ev.scope === :all ||
         throw(ArgumentError("GCQPotential on CurvedPanels under admission = :tensor (the curved rows): gl = :sctl and " *
                             "scope = :all only, got gl = :$(ev.gl), scope = :$(ev.scope)"))
+    ev.far isa FMM3DFarField && ev.far.close > 0 &&
+        throw(ArgumentError("GCQPotential on CurvedPanels under admission = :tensor (the curved rows): its FMM3D far " *
+                            "sum is not matched and takes close = 0 only, got close = $(ev.far.close)"))
     ps = interface.panels
     gl = findall(is_gl_panel, ps); gcq = findall(!is_gl_panel, ps)
     foreach(k -> _gcq_check_vrule(ps[k], "GCQPotential"), gcq)
