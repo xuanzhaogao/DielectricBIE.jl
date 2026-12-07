@@ -491,16 +491,24 @@ function DielectricBIE.potential_operator(ev::DielectricBIE.SCTLPotential, inter
     end
     Pm = sparse(I, J, V, row, offs[end])                    # interface nodes -> SCTL proxy nodes
     nt = size(targets, 2)
-    # SCTL matches a target to an element node by exact equality (then the Duffy self row): a target on a node of a
-    # panel that is its own element, or within max(1e-13 × its size, 2^-48 × box) of one, is moved onto the element's
-    # node (as potential_tensor's targets are for sctl_gl_potential_corrections), which the panel's node is only to
-    # rounding; off it SCTL's near rule leaves the node rule's 1/r uncancelled (0.5 off). A proxy's nodes are not the
-    # panel's: its targets stay, and SCTL's off-node rule is accurate there (the single layer is continuous).
-    Xt = DielectricBIE._snap_to_gl_nodes(ps, sort!(collect(keys(own))), targets; node = (k, j) -> view(own[k], :, j))
+    Xt = _sctl_potential_targets(ps, own, targets)
     nt == 0 || set_target_coord!(op, Xt)
     nt == 0 || setup!(op)
     apply = σ -> nt == 0 ? Float64[] : compute_potential(op, Pm * σ)
     return DielectricBIE.LinearMap{Float64}(apply, nt, offs[end])
+end
+
+# SCTLPotential's targets (3 × Nt) for its monolithic evaluator. SCTL matches a target to an element node by exact
+# equality (then the Duffy self row): a target on a node of a panel that is its own element (`own`: panel => the
+# element's node coordinates), or within max(1e-13 × its size, 2^-48 × box) of one, is snapped onto it
+# (DielectricBIE._snap_targets, the own elements eligible) and given the element's node (its first owner's
+# element-local copy), which the panel's stored node equals only to rounding; off it SCTL's near rule leaves the node
+# rule's 1/r uncancelled (0.5 off). A proxy's nodes are not the panel's: its targets stay, and SCTL's off-node rule is
+# accurate there (the single layer is continuous).
+function _sctl_potential_targets(ps, own::Dict{Int, Matrix{Float64}}, targets::AbstractMatrix)
+    Xs, owners = DielectricBIE._snap_targets(ps, :all, targets; eligible = sort!(collect(keys(own))),
+                                             node = (k, j) -> view(own[k], :, j))
+    return DielectricBIE._owner_local_coords(Xs, owners)
 end
 
 # point charges -> targets (volume sources: right-hand sides, the far part of PrecomputedVolumeField)

@@ -1,7 +1,7 @@
-# Test-local verbatim copies of the baseline's near selection, for the tests that compare the near predicate and the
-# builder with it (product_near_select.jl, product_near_build.jl): the package tests cannot load the baseline
-# checkouts. nearbase 2e740d4 (tensor_isfar and the refiner's directions) and fe502b1 (the planar builder's lists).
-# Functions only: including the file twice is harmless.
+# Test-local verbatim copies of the baseline's near selection, for the tests that compare the near predicate, the
+# builder and snapping with it (product_near_select.jl, product_near_build.jl, product_near_snap.jl): the package tests
+# cannot load the baseline checkouts. nearbase 2e740d4 (tensor_isfar, the refiner's directions, snapping) and fe502b1
+# (the planar builder's lists). Functions only: including the file twice is harmless.
 using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra
@@ -217,4 +217,34 @@ function ref_box_dt_structure(interface; quad_tol = 1e-12, η_gcq = 2.0, gcq_far
         foreach(g -> close(g.elist), groups)
     end
     return rows
+end
+
+# ---- snapping at 2e740d4 (src/kernel/laplace3d_tensor_near.jl:516-541), verbatim but for the names (ref_ prefix) and
+# the DB. of package functions: the reference of the forwarding adapters _snap_to_gl_nodes and _snap_hbox
+# (product_near_snap.jl) and of SCTLPotential's unmigrated targets ----
+
+function ref_snap_to_gl_nodes(panels, gl, targets::AbstractMatrix; node = (k, j) -> panels[k].points[j], hit = nothing,
+                              hbox = nothing)
+    Xs = Matrix{Float64}(targets)
+    (isempty(gl) || size(Xs, 2) == 0) && return Xs
+    hb = hbox === nothing ? ref_snap_hbox(panels, Xs) : hbox
+    tree = DB.NearestNeighbors.KDTree(Matrix{Float64}(targets))
+    for k in gl
+        P = panels[k]
+        h = max(1e-13 * DB._gl_diam(P), hb)
+        for (j, y) in enumerate(P.points), t in DB.NearestNeighbors.inrange(tree, collect(y), h)
+            Xs[:, t] .= node(k, j)
+            hit === nothing || (hit[t] = (k, j))
+        end
+    end
+    return Xs
+end
+
+function ref_snap_hbox(panels, targets::AbstractMatrix)
+    size(targets, 2) == 0 && return 0.0
+    lo = vec(minimum(targets; dims = 2)); hi = vec(maximum(targets; dims = 2))
+    for P in panels, y in P.points
+        lo .= min.(lo, y); hi .= max.(hi, y)
+    end
+    return 2.0^-48 * maximum(hi .- lo)
 end

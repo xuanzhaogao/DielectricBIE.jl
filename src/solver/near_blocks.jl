@@ -4,6 +4,10 @@
 # and GCQNearQuad's box Dᵀ build through it; the blocks become a BlockCorrection directly (dielectric_operator) or one
 # CSC matrix by the one writer (_blocks_to_csc, the near-correction APIs).
 #
+# The targets come with their owners, the panel nodes each lies on: in a square build each node is its own
+# (_node_owners); a potential target is snapped first onto the node it lies on to rounding, if any, and owns every node
+# at that coordinate (_snap_targets [R2-4]).
+#
 # Stages, each on the threads panel by panel (deterministic: a panel's list is sorted, its rows come in batches fixed
 # by the targets alone, its block is written by one task):
 # - geometry and selection: an affine geometry per panel (TensorPanels; polyhedron panels; other flat panels with
@@ -29,8 +33,11 @@
 
 A panel node that a target lies on: the panel, the node's index in it, the node's parameters and its coordinates in
 the panel's anchor frame (the exact local coordinates the placement and SCTL's self rows start from; NaN parameters
-for a panel without tensor rules). In a square build node t is target t, its own owner; Task 4.1's snapping gives
-potential targets theirs.
+for a panel without tensor rules, whose local_x is the stored node, _owner_of). In a square build node t is target t,
+its own owner; _snap_targets gives potential targets theirs. The target's common far coordinate, which the far sum and
+the node rule see, is kept apart (a column of the targets): the owners of one target may hold different local copies
+of it. A snapping with an element-local lookup (`node` of _snap_targets: SCTLPotential's SCTL element nodes, absolute)
+puts that copy in local_x instead, for its own caller only; the builder takes _owner_of's.
 """
 struct _Owner
     panel::Int
@@ -64,6 +71,146 @@ function _node_owners!(owners, P, k::Int, off::Int)
         owners[off + i] = [_owner_of(P, k, i, nv)]
     end
     return nothing
+end
+
+# ---- snapping: potential targets onto the nodes they lie on [R2-4] ----
+
+"""
+    _snap_targets(panels, scope, X; eligible = nothing, node = nothing, hbox = nothing) -> (Xs, owners)
+
+The targets X (3 × m) of a potential moved onto the panel nodes they lie on to rounding, and the nodes each then lies
+on. The far sum and the node rule skip a target's pair with a node only at r = 0, and SCTL gives its Duffy self row
+only to a target equal to its element's node: a target a rounding error off a node would keep the node rule's
+uncancelled ~1/r in one of them. Moved onto the node, all of them skip the same pairs, and its rows are the node's.
+
+A node may be snapped to when its panel is eligible: `scope` :all every panel, :gl the GL×GL ones (`is_gl_panel`;
+the legacy potential_tensor), :none none (the planar probes, evaluated where they are); `eligible` (panel ids, any
+order, repeats ignored) restricts that further (SCTLPotential: its own SCTL elements, never a proxy, whose nodes are
+not the panel's). A target equal to an eligible node's stored coordinate (`points[j]`) is kept; otherwise it moves
+onto the nearest eligible node within that node's snap radius, max(1e-13 × its panel's size (_gl_diam), `hbox`),
+`hbox` = 2^-48 × the extent of all panels' nodes and the targets (_snap_floor; FMM3D's skip band is ~2^-51 × its box)
+unless the caller passes it; two equally near nodes go to the lower (panel, node). Xs[:, t] is the common far
+coordinate: the node's stored coordinate, or the target's own if it lies within no radius.
+
+`owners[t]`: every eligible (panel, node) whose stored coordinate equals Xs[:, t] exactly, ordered by (panel, node):
+the pairs the far sum skips. A node shared by panels has an owner on each; nodes of one panel that round to one
+coordinate are all owners, and that panel's row is integrated once, at the parameters of the lowest node index
+(_placing_owner), every coincident node term skipped; a target on no node owns none. Each owner is _owner_of's record
+(parameters, coordinates in the panel's anchor frame), with local_x = `node(k, j)` when `node` is given: an
+element-local copy of the node, which may differ from the stored one by rounding (SCTLPotential: SCTL's element
+nodes), passed to a monolithic evaluator by _owner_local_coords. A target's result depends only on its coordinate, the
+eligible nodes and `hbox`: not on the order of `eligible` or of the targets, nor on the threads.
+"""
+function _snap_targets(panels, scope::Symbol, X::AbstractMatrix; eligible = nothing, node = nothing,
+                       hbox::Union{Nothing, Real} = nothing)
+    scope in (:all, :gl, :none) || throw(ArgumentError("_snap_targets: scope must be :all, :gl or :none, got :$scope"))
+    size(X, 1) == 3 || throw(DimensionMismatch("_snap_targets: the targets must be 3 × m, got $(size(X))"))
+    np = length(panels)
+    ks = scope === :all ? collect(1:np) : scope === :gl ? findall(is_gl_panel, panels) : Int[]
+    if eligible !== nothing
+        el = Int[k for k in eligible]
+        all(k -> 1 <= k <= np, el) || throw(ArgumentError("_snap_targets: eligible must hold panel ids in 1:$np"))
+        ks = sort!(intersect(ks, el))
+    end
+    Xs = Matrix{Float64}(X); m = size(Xs, 2)
+    owners = [_Owner[] for _ in 1:m]
+    (isempty(ks) || m == 0) && return Xs, owners
+    hb = hbox === nothing ? _snap_floor(panels, Xs) : Float64(hbox)
+    # the eligible nodes in (panel, node) order, each with its panel's snap radius
+    nn = sum(k -> length(panels[k].points), ks)
+    Y = Matrix{Float64}(undef, 3, nn); id = Vector{NTuple{2, Int}}(undef, nn); h = Vector{Float64}(undef, nn)
+    i = 0
+    for k in ks
+        i = _snap_nodes!(Y, id, h, i, panels[k], k, hb)
+    end
+    tree = KDTree(Y)
+    # the KD search reaches twice the largest radius, so that its rounding never decides: each candidate's own test does
+    reach = 2 * maximum(h)
+    _tforeach(cld(m, 256)) do c
+        for t in 256 * (c - 1) + 1:min(256 * c, m)
+            _snap_one!(Xs, owners, t, tree, Y, id, h, reach, panels, node)
+        end
+    end
+    return Xs, owners
+end
+
+# panel k's nodes (from column i + 1 of Y), with its snap radius (a function barrier: the panels of a polyhedron mesh
+# differ in their closures' types). Returns the last column written.
+function _snap_nodes!(Y::Matrix{Float64}, id::Vector{NTuple{2, Int}}, h::Vector{Float64}, i::Int, P, k::Int,
+                      hb::Float64)
+    hk = max(1e-13 * _gl_diam(P), hb)
+    for (j, y) in enumerate(P.points)
+        i += 1
+        Y[1, i], Y[2, i], Y[3, i] = y[1], y[2], y[3]
+        id[i] = (k, j); h[i] = hk
+    end
+    return i
+end
+
+# target t of _snap_targets: kept on an eligible node it equals (the first in (panel, node) order), else moved onto the
+# nearest candidate within its own radius (strictly nearer replaces: a tie stays with the lower (panel, node)); then
+# every candidate at that coordinate an owner (all are candidates: their distance is the chosen one's, within reach)
+function _snap_one!(Xs::Matrix{Float64}, owners::Vector{Vector{_Owner}}, t::Int, tree, Y::Matrix{Float64},
+                    id::Vector{NTuple{2, Int}}, h::Vector{Float64}, reach::Float64, panels, node)
+    x1, x2, x3 = Xs[1, t], Xs[2, t], Xs[3, t]
+    cand = sort!(inrange(tree, SVector(x1, x2, x3), reach))
+    best = 0
+    for c in cand
+        if Y[1, c] == x1 && Y[2, c] == x2 && Y[3, c] == x3
+            best = c
+            break
+        end
+    end
+    if best == 0
+        d2best = Inf
+        for c in cand
+            d2 = (x1 - Y[1, c])^2 + (x2 - Y[2, c])^2 + (x3 - Y[3, c])^2
+            if d2 <= h[c]^2 && d2 < d2best
+                best = c; d2best = d2
+            end
+        end
+        best == 0 && return nothing
+        Xs[1, t], Xs[2, t], Xs[3, t] = Y[1, best], Y[2, best], Y[3, best]
+    end
+    y1, y2, y3 = Y[1, best], Y[2, best], Y[3, best]
+    for c in cand
+        (Y[1, c] == y1 && Y[2, c] == y2 && Y[3, c] == y3) || continue
+        k, j = id[c]
+        push!(owners[t], _snap_owner(panels[k], k, j, node))
+    end
+    return nothing
+end
+
+function _snap_owner(P, k::Int, j::Int, node)
+    o = _owner_of(P, k, j, _nv(P))
+    node === nothing && return o
+    y = node(k, j)
+    return _Owner(k, j, o.u, o.v, (Float64(y[1]), Float64(y[2]), Float64(y[3])))
+end
+
+# the snap radius's floor: 2^-48 × the largest coordinate extent of all panels' nodes and the targets X (3 × m). FMM3D
+# skips the pairs closer than ~2^-51 × its box: the floor covers that band on panels smaller than ~4e-3 × box, where
+# 1e-13 × the panel's size would not
+function _snap_floor(panels, X::AbstractMatrix)
+    size(X, 2) == 0 && return 0.0
+    lo = vec(minimum(X; dims = 2)); hi = vec(maximum(X; dims = 2))
+    for P in panels, y in P.points
+        lo .= min.(lo, y); hi .= max.(hi, y)
+    end
+    return 2.0^-48 * maximum(hi .- lo)
+end
+
+# the targets of an evaluator that matches a target to its element's node by equality (SCTLPotential's monolithic
+# one): an owned target at its first owner's local_x (from a snapping with `node`: that element's copy of the node; the
+# first, the lowest (panel, node), stands for all, as one coordinate per target is all such an evaluator takes), the
+# others at Xs
+function _owner_local_coords(Xs::AbstractMatrix, owners::AbstractVector{Vector{_Owner}})
+    Xe = Matrix{Float64}(Xs)
+    for (t, ow) in enumerate(owners)
+        isempty(ow) && continue
+        Xe[1, t], Xe[2, t], Xe[3, t] = ow[1].local_x
+    end
+    return Xe
 end
 
 # the nodes and their normals (3 × N each), panel by panel on the threads (behind _node_coords! the panel's type is

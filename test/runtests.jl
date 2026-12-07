@@ -64,6 +64,7 @@ using Test
     include("solver/product_near_select.jl")          # the near predicate (gcq_near) and its enclosure, vs the baseline
     include("solver/product_near_build.jl")           # the one builder, the node-rule policy, the one CSC writer
                                                       # (absorbs the planar assembly tests)
+    include("solver/product_near_snap.jl")            # snapping: potential targets onto nodes, their owners
     include("solver/planar_near_rows.jl")             # the planar builders on the traversal: rows vs references, contact
 
     # shape functions

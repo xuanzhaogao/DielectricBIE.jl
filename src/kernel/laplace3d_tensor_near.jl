@@ -234,42 +234,27 @@ function _band_pairs(tsl::Vector{Vector{Int}}, cols::Vector{UnitRange{Int}}, X::
     return cnt
 end
 
-# The targets (3 × Nt) with every target within max(1e-13 × (node diameter), 2^-48 × box) of a node of a GL×GL panel
-# `gl` moved onto that node (its `points` entry: SCTL's node coordinates when the panel is its own SCTL element); box is
-# the largest coordinate extent of all interface nodes and the targets. The node rule of the single layer is skipped at
-# r = 0 by the direct sums, below ~2^-51 × box by FMM3D, and at r² = 0 by the subtraction in
-# sctl_gl_potential_corrections: a target a rounding error off a node would keep an uncancelled ~1/r term in one of
-# them (2^-48 × box covers FMM3D's band on panels smaller than ~4e-3 × box). On the node all of them skip it, and
-# SCTL's correction is the Duffy self row. `node(k, j)`: the coordinates that node j of panel k is moved to
-# (SCTLPotential passes its SCTL elements' node coordinates). `hit` (a vector of (k, j), one per target), when given,
-# records the node each target was moved onto; `hbox`, when given, is _snap_hbox(panels, targets), computed by the
-# caller. GCQPotential passes all panels as `gl`, GL and GCQ.
-function _snap_to_gl_nodes(panels, gl, targets::AbstractMatrix; node = (k, j) -> panels[k].points[j], hit = nothing,
-                           hbox = nothing)
-    Xs = Matrix{Float64}(targets)
-    (isempty(gl) || size(Xs, 2) == 0) && return Xs
-    hb = hbox === nothing ? _snap_hbox(panels, Xs) : hbox
-    tree = KDTree(Matrix{Float64}(targets))
-    for k in gl
-        P = panels[k]
-        h = max(1e-13 * _gl_diam(P), hb)
-        for (j, y) in enumerate(P.points), t in inrange(tree, collect(y), h)
-            Xs[:, t] .= node(k, j)
-            hit === nothing || (hit[t] = (k, j))
+# Forwarding adapters over _snap_targets (solver/near_blocks.jl) for the callers not yet on the one builder
+# (GCQPotential's TensorPanel and CurvedPanel methods, potential_tensor), deleted with the last of them (Tasks 4.2,
+# 5.2). The targets (3 × Nt) moved onto the nodes of the panels `gl` they lie on to rounding (all panels for
+# GCQPotential, the GL×GL ones for potential_tensor): see _snap_targets. `node(k, j)`, when given: the coordinates a
+# target on node j of panel k is given (that owner's element-local copy), else the stored node. `hit` (a vector of
+# (k, j), one per target), when given, records the node each target was moved onto (its first owner, the lowest
+# (panel, node) at its coordinate); `hbox`, when given, is _snap_hbox(panels, targets), computed by the caller. The
+# same as 2e740d4's but where snap balls overlap: there the nearest node, not the last in `gl` order.
+function _snap_to_gl_nodes(panels, gl, targets::AbstractMatrix; node = nothing, hit = nothing, hbox = nothing)
+    Xs, owners = _snap_targets(panels, :all, targets; eligible = gl, node, hbox)
+    node === nothing || (Xs = _owner_local_coords(Xs, owners))
+    if hit !== nothing
+        for (t, ow) in enumerate(owners)
+            isempty(ow) || (hit[t] = (ow[1].panel, ow[1].node))
         end
     end
     return Xs
 end
 
 # the snap radius's floor: 2^-48 × the largest coordinate extent of the panels' nodes and the targets (3 × Nt)
-function _snap_hbox(panels, targets::AbstractMatrix)
-    size(targets, 2) == 0 && return 0.0
-    lo = vec(minimum(targets; dims = 2)); hi = vec(maximum(targets; dims = 2))
-    for P in panels, y in P.points
-        lo .= min.(lo, y); hi .= max.(hi, y)
-    end
-    return 2.0^-48 * maximum(hi .- lo)
-end
+_snap_hbox(panels, targets::AbstractMatrix) = _snap_floor(panels, targets)
 
 """
     potential_tensor(interface, σ, targets; quad_tol=1e-12, η_gcq=2.0, gcq_far=:max)

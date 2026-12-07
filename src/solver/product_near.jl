@@ -1,8 +1,8 @@
 # The near builder's pairs: which (panel, target) rows a build computes, and in which frame. Not to be confused with
 # src/kernel/product_near.jl, the product-integration tables and leaf maps of the one traversal, below the walk and one
 # row at a time; this file works a level up, on the (panel, target) pairs of a whole build, over _near_rows! and
-# _self_rows!. It grows into the one near builder (node-rule policy, snapping and panel blocks come with the later
-# cutovers); so far it holds the near predicate with its enclosure, and guarded reuse.
+# _self_rows!: the near predicate with its enclosure, and guarded reuse. The rest of the one near builder is beside it:
+# the node-rule policy in backends.jl, snapping and the panel blocks in near_blocks.jl.
 
 # ---- The near predicate ----
 # One decision per (panel, target) pair, gcq_near's, for every build that asks which pairs are near (the Dᵀ
