@@ -19,11 +19,15 @@ Available: [`FMM3DFarField`](@ref) (default) and [`SCTLFarField`](@ref) (needs `
 implements `far_field_operator(far, interface)`, returning an object `F` with
 `apply_far!(Y, F, X)` (`Y = D^T_nodes X`, both `N × K`).
 
-The near corrections a build adds to `F` leave out the node-rule term of exactly the pairs `F` leaves out, its pair
-decision `DielectricBIE.node_rule_policy(F)`. By default that is coincident pairs only (`r = 0`: a plain direct sum
-that skips `i == j`). An evaluator that skips other close pairs, e.g. those closer than a cutoff `rcut`, says so with a
-method `DielectricBIE.node_rule_policy(F::MyEvaluator) = DielectricBIE._NodeRulePolicy(rcut)` (pairs with
-`r² < rcut²` or `r² = 0` skipped, `r²` the sum of the squared coordinate differences).
+The near corrections the package builds for `F` (`dielectric_operator` with [`GCQNearQuad`](@ref),
+[`PlanarProductNearQuad`](@ref) or [`SCTLNearCorrection`](@ref)) leave out the node-rule term of exactly the pairs `F`
+leaves out, its pair decision `DielectricBIE.node_rule_policy(F)`. By default that is the pairs at zero separation
+(`r² = 0`, `r²` the sum of the squared coordinate differences), including distinct nodes at the same position: what a
+direct sum that skips zero separation leaves out. An evaluator that skips other close pairs, e.g. those closer than a
+cutoff `rcut`, says so with a method `DielectricBIE.node_rule_policy(F::MyEvaluator) = DielectricBIE._NodeRulePolicy(rcut)`
+(pairs with `r² < rcut²` or `r² = 0` skipped). A correction supplied by the caller (a matrix, a function, a
+self-defined `NearQuadrature`) carries no pair decision: the caller matches it to the evaluator (see
+[`NearQuadrature`](@ref)).
 """
 abstract type FarField end
 
@@ -207,8 +211,8 @@ node_rule_policy(::SCTLFarField, X::AbstractMatrix) = _NodeRulePolicy(0.0)
 node_rule_policy(far::Symbol, X::AbstractMatrix) = far === :direct ? _NodeRulePolicy(0.0) :
     throw(ArgumentError("node_rule_policy: a far field is a FarField or :direct, got :$far"))
 node_rule_policy(F, X::AbstractMatrix) = node_rule_policy(F)
-# any other evaluator (a self-defined FarField's far_field_operator): coincident pairs only, a plain direct sum's that
-# skips i == j (the FarField contract); one that skips other pairs overrides this method
+# any other evaluator (a self-defined FarField's far_field_operator): the pairs at zero separation (r² = 0), distinct
+# nodes at the same position included (the FarField contract); one that skips other pairs overrides this method
 node_rule_policy(F) = _NodeRulePolicy(0.0)
 # (a built-in backend, not its evaluator: its decision depends on the nodes)
 node_rule_policy(far::Union{FMM3DFarField, SCTLFarField}) =
@@ -379,6 +383,24 @@ DielectricBIE.near_corrections(q::MyQuad, interface) = my_sparse_correction(inte
 
 and is used as `dielectric_operator(interface; near = MyQuad(1e-10))`. Rows of `C` are targets, columns sources,
 in the node order of `interface`; entries follow `laplace3d_DT`'s sign convention.
+
+**Which far field a self-defined correction pairs with.** `dielectric_operator` adds a self-defined correction (a
+`NearQuadrature` of the caller's, a [`CorrectionMatrix`](@ref), a [`FunctionNearQuad`](@ref), or a matrix or function
+given as `near`) to the far evaluator `far_field_operator(far, interface)` as it is; the correction carries no pair
+decision of its own. So `C` must leave out the node-rule term of exactly the pairs the selected evaluator leaves out:
+
+- `SCTLFarField`, and a direct evaluator (`node_rule_policy`'s default), leave out only the pairs at zero separation
+  (`r = 0`, distinct nodes at one position included): a coincident-only correction, one that subtracts the node-rule
+  term of every other near pair (as [`dt_node_rule_block`](@ref), [`sctl_gl_corrections`](@ref) and
+  `near_corrections` of the built-in quadratures under SCTL's far field do), pairs with them safely;
+- `FMM3DFarField` (FMM3D, without `close` nodes) leaves out the pairs closer than about 2^-51 × the largest extent of
+  the nodes, and decides the pairs in the band [2^-54, 2^-48] × that extent either way: a correction for it must have
+  no near pair in that band, and leave out the pairs below it (as `laplace3d_DT_tensor_corrections`' legacy cutoff
+  does, warning about the band).
+
+The built-in quadratures (`GCQNearQuad`, `PlanarProductNearQuad`, `SCTLNearCorrection`) need none of this:
+`dielectric_operator` builds their far operator and their correction together, under one pair decision
+(`node_rule_policy`; FMM3D's operator matched).
 """
 abstract type NearQuadrature end
 
@@ -709,7 +731,8 @@ sctl_gl_potential_corrections(interface, sources, targets; kwargs...) =
 """
     CorrectionMatrix(C)
 
-A precomputed near correction `C` (sparse `N × N`), e.g. from a quadrature computed elsewhere.
+A precomputed near correction `C` (sparse `N × N`), e.g. from a quadrature computed elsewhere. It is added to the far
+evaluator as it is: `C` must leave out the node-rule pairs that evaluator leaves out (see [`NearQuadrature`](@ref)).
 """
 struct CorrectionMatrix <: NearQuadrature
     C::SparseMatrixCSC{Float64, Int}
@@ -725,7 +748,8 @@ end
 """
     FunctionNearQuad(f)
 
-Near correction computed by `f(interface)` (returning a sparse `N × N` matrix).
+Near correction computed by `f(interface)` (returning a sparse `N × N` matrix). It is added to the far evaluator as
+it is: the matrix must leave out the node-rule pairs that evaluator leaves out (see [`NearQuadrature`](@ref)).
 """
 struct FunctionNearQuad{F} <: NearQuadrature
     f::F
@@ -759,7 +783,9 @@ default_far_field() =
     Base.get_extension(@__MODULE__, :DielectricBIESCTLExt) === nothing ? FMM3DFarField(1e-9) : SCTLFarField()
 
 # The two operator parts (far-field evaluator, correction or `nothing`); a backend that computes the whole D^T
-# (SCTL's operator for SCTLNearQuad) overrides this for its (far, near) pair.
+# (SCTL's operator for SCTLNearQuad) overrides this for its (far, near) pair, and the built-in quadratures build a
+# matched pair. A self-defined correction is paired with the evaluator as it is: it carries no pair decision, and its
+# caller matches it to the evaluator's (NearQuadrature's docstring).
 _dt_parts(far::FarField, near::NearQuadrature, interface) =
     (far_field_operator(far, interface), near_corrections(near, interface))
 
@@ -784,7 +810,10 @@ end
     dielectric_operator(interface; far = default_far_field(), near = default_near_quadrature(interface))
 
 The dielectric BIE operator `τ I + D^T` of `interface` from a far-field backend ([`FarField`](@ref)) and a near
-quadrature ([`NearQuadrature`](@ref), or a sparse correction matrix, or a function `interface -> C`). Examples:
+quadrature ([`NearQuadrature`](@ref), or a sparse correction matrix, or a function `interface -> C`). A built-in
+quadrature is built with its far operator under one pair decision; a self-defined correction is added to the far
+evaluator as it is, and must leave out the node-rule pairs that evaluator leaves out (see [`NearQuadrature`](@ref)).
+Examples:
 
 ```julia
 A = dielectric_operator(interface)                                     # default far field and near quadrature

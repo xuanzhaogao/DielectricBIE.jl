@@ -673,7 +673,7 @@ end
 end
 
 # A self-defined far field with the two hooks of the FarField contract only (far_field_operator, apply_far!): the node
-# rule summed directly over j ≠ i
+# rule summed directly over the pairs at nonzero separation (distinct nodes at one position skipped too)
 struct PnbDirectFar <: DB.FarField end
 struct PnbDirectOp
     X::Matrix{Float64}
@@ -684,26 +684,37 @@ DB.far_field_operator(::PnbDirectFar, itf) = (c = DB._node_coords(itf); PnbDirec
 function DB.apply_far!(Y::AbstractMatrix, F::PnbDirectOp, Xd::AbstractMatrix)
     fill!(Y, 0.0)
     for k in axes(Xd, 2), i in axes(F.X, 2), j in axes(F.X, 2)
-        j == i && continue
         d = F.X[:, i] .- F.X[:, j]
+        sum(abs2, d) == 0 && continue
         Y[i, k] += F.w[j] * dot(F.Nrm[:, i], d) / (4π * norm(d)^3) * Xd[j, k]
     end
     return Y
 end
 
 @testset "a self-defined FarField (the two hooks only): the operator builds, far + C against BigFloat" begin
-    # its pair decision is the documented default, coincident pairs only (rcut = 0), which the blocks then subtract
-    itf, δ, _, _ = pnb_gcq_stack(eps_in = -1.0)
-    F = DB.far_field_operator(PnbDirectFar(), itf)
-    @test DB.node_rule_policy(F).rcut == 0
-    q = GCQNearQuad(reuse = false)
-    Aop = dielectric_operator(itf; far = PnbDirectFar(), near = q)
-    n = size(Aop, 1); σ = 1 .+ 0.5 .* sin.(1:n)
-    tsl, Bx, _ = pnb_rows(itf, :dt, q)
-    yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, 0.0)
-    r = abs.(Aop * σ .- yr) ./ (S .+ K)
-    @info "assembled action vs BigFloat, a self-defined direct far field" err_rel_S_plus_K = maximum(r)
-    @test maximum(r) < 64eps()
+    # its pair decision is the documented default, the pairs at zero separation (rcut = 0), which the blocks leave out
+    # too; the stack, and the stack with an alias of A (A2: its exact duplicate, one plane: each node of A2 at the
+    # position of A's, a distinct node at zero separation, left out by the far sum, the blocks and the exact sum alike)
+    for alias in (false, true)
+        itf, _, _, _ = pnb_gcq_stack(eps_in = -1.0)
+        if alias
+            ps = itf.panels
+            itf = DielectricInterface([ps[1]; ps], fill(-1.0, length(ps) + 1), fill(1.0, length(ps) + 1))
+            X = first(DB._node_coords(itf)); cols = panel_column_ranges(itf)
+            @test X[:, cols[1]] == X[:, cols[2]]
+        end
+        F = DB.far_field_operator(PnbDirectFar(), itf)
+        @test DB.node_rule_policy(F).rcut == 0
+        q = GCQNearQuad(reuse = false)
+        Aop = dielectric_operator(itf; far = PnbDirectFar(), near = q)
+        n = size(Aop, 1); σ = 1 .+ 0.5 .* sin.(1:n)
+        tsl, Bx, _ = pnb_rows(itf, :dt, q)
+        yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, 0.0)
+        y = Aop * σ
+        r = abs.(y .- yr) ./ (S .+ K)
+        @info "assembled action vs BigFloat, a self-defined direct far field" alias err_rel_S_plus_K = maximum(r)
+        @test all(isfinite, y) && maximum(r) < 64eps()
+    end
 end
 
 # ---- the planar builds on the builder (absorbs planar_near_assembly.jl and the planar blocks test) ----
