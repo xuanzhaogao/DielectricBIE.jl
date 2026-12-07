@@ -41,8 +41,8 @@ both (GCQ × GCQ vertex corners), by product integration on the one near travers
 `planar_near.jl`. A target within `η` panel diameters of one of a panel's nodes (for Dᵀ: off the panel's plane) gets
 the exact row; a box of the panel is a leaf once the target is `η_leaf` box diameters from it, or after `max_depth`
 halvings. `symmetry` reuses rows between congruent pairs (the guarded reuse of solver/product_near.jl: bitwise
-equal inputs in a canonical frame, or rotated pairs at least 1e-2 diameters apart whose rows a conservative bound keeps
-within 1e-12 of ∫|K φ_j|); `verbose` logs the counts and timings.
+equal inputs in a canonical frame, or rotated pairs at least 1e-2 diameters apart whose walks provably take the same
+leaves and whose rows a conservative bound keeps within 1e-12 of ∫|K φ_j|); `verbose` logs the counts and timings.
 
 One rule, exact for every density of the panel's span: clusters and intervals across fine segments by the moment
 builder, parts of one segment by max(16, ⌈(nz + 18)/2⌉) Gauss points (nz its interpolation nodes), the single layer
@@ -293,7 +293,7 @@ function _pn_corrections(q::PlanarProductNearQuad, interface::DielectricInterfac
         end
         C = SparseMatrixCSC(n, n, colptr, rowval, nzval)
     end
-    q.verbose && @info "PlanarProductNearQuad" kernel near_rows = sum(length, tsl) in_plane = sum(sum, inpl) distinct = plan.computed exact = plan.exact gated = plan.gated keys = plan.keys entries = nnz_ t_lists = t_list t_keys t_rows t_assembly = t_asm t_total = time() - tstart
+    q.verbose && @info "PlanarProductNearQuad" kernel near_rows = sum(length, tsl) in_plane = sum(sum, inpl) distinct = plan.computed exact = plan.exact gated = plan.gated uncertified = plan.uncertified keys = plan.keys entries = nnz_ t_lists = t_list t_keys t_rows t_assembly = t_asm t_total = time() - tstart
     return C
 end
 

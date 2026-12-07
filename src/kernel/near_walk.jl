@@ -48,6 +48,12 @@ _NearDirWS() = _NearDirWS(Float64[], Float64[], zeros(0, 0), zeros(0, 0), zeros(
 # boxes inside e, and a box overlapping e splits for that target alone: its clusters peeled one segment at a time, then
 # the part that extends past e halved while longer than twice e's extent and cut at e's sides after (_near_held!). A
 # relative box descends from a box apart from e, so only absolute boxes meet it.
+#
+# The gated tier's record (T.gap, when not empty; src/solver/product_near.jl): per target, the least |gap| of the
+# decisions on its path, the admission's d - fac R (_admit_gap) at every box it is tested at, and at a box split for it
+# the split rule's |lv - 2 lu|, |lu - 2 lv| (_split_gap): the margins by which its configuration may move and leave
+# every decision, and so its leaves, as they are. A target admitted at the depth cap, or tested in a relative box (its
+# separation formed from origin terms), gets -Inf: no record.
 
 # the origin t1 + t2 + … + t8 of a direction's interval, unevaluated: the lower bounds of its rebases in order, its
 # nonzero terms first (a rebase appends a ≠ 0), the rest 0; zero (t1 = 0) for an absolute direction
@@ -134,13 +140,14 @@ struct _NearBox
 end
 
 """
-    _NearTargets(ur, vr, w, nrm, cell, excl)
+    _NearTargets(ur, vr, w, nrm, cell, excl[, gap])
 
 The targets of a panel's walk: target t is x = y(ur[t], vr[t]) + w[:, t] in the panel's anchor frame (_near_target:
 for a node near a shared side, the foot on that side and the node's own step from it, so its distance from the side is
 exact however small); `nrm` the target normals (Dᵀ, 3 × nt) or nothing (single layer); `cell` the fine (u, v) segments
 of an own node with a self row, (0, 0) for the others; `excl` its exclusion rectangle (u0, u1, v0, v1) in the panel's
-parameters (a self row's Duffy rectangle), NaNs for none.
+parameters (a self row's Duffy rectangle), NaNs for none; `gap` the walks' record of each target's least decision gap
+(see the walk's header), Inf to start, or empty (the default) for none.
 """
 struct _NearTargets{N <: Union{Nothing, Matrix{Float64}}}
     ur::Vector{Float64}
@@ -149,8 +156,10 @@ struct _NearTargets{N <: Union{Nothing, Matrix{Float64}}}
     nrm::N
     cell::Vector{NTuple{2, Int}}
     excl::Vector{NTuple{4, Float64}}
+    gap::Vector{Float64}
 end
 const _NO_EXCL = (NaN, NaN, NaN, NaN)
+_NearTargets(ur, vr, w, nrm, cell, excl) = _NearTargets(ur, vr, w, nrm, cell, excl, Float64[])
 _NearTargets(ur, vr, w, nrm) = _NearTargets(ur, vr, w, nrm, fill((0, 0), length(ur)), fill(_NO_EXCL, length(ur)))
 
 # The workspace of one task's walks (one per _tforeach task, never shared): the pooled target lists, the leaf maps'
@@ -279,15 +288,21 @@ end
 
 """
     _admit(geom, box, T, t[, shape, fac]; η_leaf = 1) -> Bool
+    _admit_gap(geom, box, T, t, shape, fac) -> Float64
 
 Whether the box is a leaf for target t: on an affine panel, the target is (1 + 2 η_leaf) = `fac` times the box's
 circumradius from the image of its centre (the planar walk's rule), the distance formed from parameter differences.
+_admit_gap is the rule's gap d - fac R in its arithmetic, admitted iff ≥ 0 (d ≥ p iff fl(d - p) ≥ 0); ±Inf from _admit
+for a geometry without one.
 """
-function _admit(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int, sh::_BoxShape, fac::Float64)
+@inline function _admit_gap(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int, sh::_BoxShape, fac::Float64)
     ur = T.ur[t]; vr = T.vr[t]
     s = _step(g, ur, vr, _foot_diff(b.ou, sh.mu, ur), _foot_diff(b.ov, sh.mv, vr))
-    return _norm3((T.w[1, t] - s[1], T.w[2, t] - s[2], T.w[3, t] - s[3])) >= fac * sh.rad
+    return _norm3((T.w[1, t] - s[1], T.w[2, t] - s[2], T.w[3, t] - s[3])) - fac * sh.rad
 end
+_admit_gap(g, b::_NearBox, T::_NearTargets, t::Int, sh, fac::Float64) = _admit(g, b, T, t, sh, fac) ? Inf : -Inf
+_admit(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int, sh::_BoxShape, fac::Float64) =
+    _admit_gap(g, b, T, t, sh, fac) >= 0
 _admit(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int; η_leaf::Real = 1.0) =
     _admit(g, b, T, t, _box_shape(g, b), 1 + 2 * Float64(η_leaf))
 
@@ -299,6 +314,9 @@ other physically (the planar walk's rule; the same for every target).
 """
 _split_dirs(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int, sh::_BoxShape) = (!(sh.lv > 2 * sh.lu), !(sh.lu > 2 * sh.lv))
 _split_dirs(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int) = _split_dirs(g, b, T, t, _box_shape(g, b))
+# the split rule's gap: how far the sides are from its ties (the same for every target), -Inf for per-target splits
+_split_gap(g::_AffineGeom, sh::_BoxShape) = min(abs(sh.lv - 2 * sh.lu), abs(sh.lu - 2 * sh.lv))
+_split_gap(g, sh) = -Inf
 
 """
     _near_walk!(leaf!, geom, ru, rv, T, ws, tix, roots; η_leaf = 1, max_depth = 120)
@@ -391,8 +409,15 @@ _split_per_target(g::_AffineGeom) = false
 function _near_admit!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{Int}, fac::Float64, max_depth::Int) where F
     sh = _box_shape(g, b)
     far = _near_take!(ws); near = _near_take!(ws)
+    cap = b.depth >= max_depth; rec = !isempty(T.gap); off = cap || b.ref != 0        # (the record: see the header)
     for t in rest
-        (b.depth >= max_depth || _admit(g, b, T, t, sh, fac)) ? push!(far, t) : push!(near, t)
+        q = cap ? Inf : _admit_gap(g, b, T, t, sh, fac)
+        rec && (T.gap[t] = off ? -Inf : min(T.gap[t], abs(q)))
+        q >= 0 ? push!(far, t) : push!(near, t)
+    end
+    if rec && !isempty(near)
+        m = _split_gap(g, sh)
+        foreach(t -> T.gap[t] = min(T.gap[t], m), near)
     end
     isempty(far) || leaf!(b, far)
     if !isempty(near) && !_split_per_target(g)

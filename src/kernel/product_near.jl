@@ -13,7 +13,7 @@ const TENSOR_NEAR_GL = gausslegendre(TENSOR_NEAR_M)      # (the old engines' lea
 # of ∫|K φ_j| in one leaf, 20 points 2e-15; a whole GL(16) segment by its 16 own nodes (ρ^-17) 1.1e-12 of A_j at
 # η_leaf = 0.77 (ρ = 4.9), by 17 points (ρ^-19) 5e-14. So nz ≤ 14 takes 16 points, nz = 16 17, nz = 20 19, and a whole
 # segment keeps its own nodes (ρ^-(nz + 1)) only when nz reaches the order (nz ≥ 18). The order is set here and in the
-# tables' rules (pgl, pgj, wx) only: the leaves read it from those rules (and the gated reuse's allowance, solver/
+# tables' rules (pgl, pgj, wx) only: the leaves read it from those rules (and the gated reuse's leaf figure, solver/
 # product_near.jl, from this function).
 const NEAR_PART_M = 16
 _near_part_order(nz::Int) = max(NEAR_PART_M, cld(nz + 18, 2))

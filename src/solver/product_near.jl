@@ -32,20 +32,50 @@
 # own orthonormal frame (_GatedPanel, from its coefficients a and b), whose rounding is ≤ δ = REUSE_DELTA × diam =
 # 1.5e-15 diam on coordinates up to 2.5 diam (2 eps per product; the near region reaches 1.5 diam past the panel). A
 # candidate must have the same rule objects, diameters within 4 eps (a single-layer row scales with the size), shapes
-# (a, b, c), targets and normals within δ (normals within δ / diam), neither an own-node row, and both targets at least
-# REUSE_GATE × diam = 1e-2 diam from their panels (a lower bound: to the box of the panel's corners in its frame, which
-# holds the bilinear quadrilateral). The δ and the gate are filters, not the guarantee: a pair shares only when a
-# conservative bound β of max_j |Δrow_j| / A_j (A_j = ∫ |K φ_j|) between the two exact rows, formed from their actual
-# differences and each side's rounding (_gated_bound: the kernel, the Dᵀ numerator n·(x - y) and the Jacobian), stays
-# within REUSE_TOL = 1e-12 less the allowance for the leaf rules (_gated_budget: two pairs within δ may lie on either
-# side of a leaf's admission, so their rows differ by a leaf's quadrature error there, from the panel's actual leaf
-# rules; no gated tier where that exceeds REUSE_TOL / 2, as at η_leaf = 0, or under a low depth cap).
+# (a, b, c), targets and normals within δ (normals within δ / diam), neither an own-node row nor an exclusion, and both
+# targets at least REUSE_GATE × diam = 1e-2 diam from their panels (a lower bound: to the box of the panel's corners in
+# its frame, which holds the bilinear quadrilateral). The δ and the gate are filters; the guarantee has two parts.
+#
+# The same leaves (a certificate). The representative's walk records its target's least decision gap g
+# (src/kernel/near_walk.jl): at every box the target is tested at, the admission's d - fac R (d its distance from the
+# image of the box's centre, R the box's circumradius, fac = 1 + 2 η_leaf), and at every box split for it the split
+# rule's |l_v - 2 l_u| and |l_u - 2 l_v| (l_u, l_v the box's sides; on an affine panel the split depends on the box
+# alone, not the target, but on the panel's shape, which a rotation rounds). Between the two pairs' exact configurations
+# x - y(u, v) moves by at most e on [0, 1]² (_gated_bound), so d moves by ≤ e, and R, l_u and l_v (differences of two
+# of the panel's points) by ≤ ΔA + ΔB + ΔC ≤ e: an admission's gap by ≤ (1 + fac) e, a split's by ≤ 3 e. Each walk
+# rounds a gap by ≤ rw (_walk_round). So where g > (2 + fac) e + rw_a + rw_r, the recipient's walk, from the same roots
+# by the same rule objects (the clusters' splits, the halvings and the hand-off tests are the rules' and the parametric
+# bounds'), makes every decision as the representative's did: by induction from the root, the same boxes and the same
+# leaves. The record is -Inf, and the pair computed, for a target admitted at the depth cap (its leaf's error is not
+# the admission's) or tested in a relative box (handed off: its separations formed from origin terms, which rw does not
+# cover). Gated targets meet neither at the defaults: a box is handed off after ~50 halvings, a target 1e-2 diam away is
+# resolved ~20 deep; the record makes this a check, not an assumption. (A box that cannot split at all, ~1074 halvings
+# deep, is a leaf untested, alike in both walks, far past any gated target's depth.) The plan precedes the rows, so
+# its gated shares are provisional: _near_pair_rows! records the representatives' gaps while it computes their rows,
+# then computes the rows whose certificate fails (`uncertified`).
+#
+# The rows. With the same leaves, a computed row is Q_j[f] = Σ_i c_ij f(p_i), f = K J at the leaves' points p_i, with
+# coefficients c_ij of the rules and the boxes alone (the leaf maps, the moment tables), the same for both pairs. So
+# Q_j[f_a] - Q_j[f_r] = I_j[f_a - f_r] + (E_j[f_a] - E_j[f_r]), E_j = Q_j - I_j the leaves' quadrature error:
+# - |I_j[f_a - f_r]| ≤ β A_j (A_j = ∫ |K φ_j|), β a conservative bound from the two pairs' actual differences and each
+#   side's rounding (_gated_bound: the kernel, the Dᵀ numerator n·(x - y) and the Jacobian, pointwise);
+# - E_j[f_a] - E_j[f_r] is the change of the leaves' error between the configurations c_r and c_a. Along
+#   c(s) = c_r + s (c_a - c_r), E_j(c(s)) is analytic in s for |s| < 1/τ, τ = max(4 e / d, 2 eN / h, 2 εJ)
+#   (_gated_bound: the separation moves by < d / 4, the numerator by < h / 2, the Jacobian by < J / 2, so none
+#   vanishes), where |f| < 8 times its real size (|1/r| ≤ 1.52 / r, so 3.5 for its cube; N and J ≤ 1.5 times theirs)
+#   and the leaves' error is that of a target at 3/4 of its distance, ≤ 8 L A_j (_gated_leaf). Cauchy's estimate on
+#   |s| ≤ 1/τ:
+#   |E_j[f_a] - E_j[f_r]| ≤ 8 L τ / (1 - τ) A_j = D. As τ ≤ 4 β, D ≤ 32 L β / (1 - τ): at the defaults L ≤ 1e-7, so D is
+#   a few millionths of β, and the leaf rules' error no longer enters as an allowance of its own.
+# A pair shares only where β + D ≤ REUSE_TOL - 2 REUSE_ROUND (REUSE_TOL = 1e-12; REUSE_ROUND per computed row, their
+# rounding: a floor ~1.2e-14 of A_j) and its representative's gap certifies the leaves.
 # Distance alone bounds neither the numerator nor the admission: targets 1e-12 and 1.001e-12 above a square's plane,
-# 0.03 beside it, have Dᵀ rows 1e-3 apart (the numerator is the height), and at η_leaf = 0 two targets 1e-16 apart
-# across the root box's admission have single-layer rows 7e-4 of A_j apart. Below the gate the rows' sensitivity has
-# no useful bound: a target 1.4e-8 diam from a square moved 4e-14 along it changes its Dᵀ row by 2e-6 relative, and
-# rectangles of sides (1, nextfloat(1)) and (nextfloat(1), 1), 2.2e-16 apart in shape, differ by 1e-4 at a target
-# 2e-12 from an edge.
+# 0.03 beside it, have Dᵀ rows 1e-3 apart (the numerator is the height); two targets 4.4e-16 apart across the root
+# box's admission of a 1 × 1e-4 GCQ × GL(4) panel at the default η_leaf have Dᵀ rows 1.7e-11 of A_j apart (the root
+# leaf's error), and at η_leaf = 0 single-layer rows 7e-4 apart. Below the gate the rows' sensitivity has no useful
+# bound: a target 1.4e-8 diam from a square moved 4e-14 along it changes its Dᵀ row by 2e-6 relative, and rectangles
+# of sides (1, nextfloat(1)) and (nextfloat(1), 1), 2.2e-16 apart in shape, differ by 1e-4 at a target 2e-12 from an
+# edge.
 #
 # Curved panels never share. reuse = false computes no key, and every pair its own row (in the canonical frame still).
 
@@ -157,16 +187,16 @@ _same_inputs(a::_RowInputs, b::_RowInputs) =
 
 # ---- The gated tier ----
 
-const REUSE_TOL = 1e-12        # the gated tier's bound on max_j |Δrow_j| / A_j: a pair shares only below it
-const REUSE_MIN_DEPTH = 40     # the gated tier's least depth cap (a target 1e-2 diam away resolves ~20 halvings deep)
-
-const REUSE_QUAD_SAFETY = 4.0  # the leaf rules' allowance over its estimate ρ^-p (measured at most 3.2: see below)
+const REUSE_TOL = 1e-12          # the gated tier's bound on max_j |Δrow_j| / A_j: a pair shares only below it
+const REUSE_ROUND = 64 * eps()   # a computed row's rounding, / A_j (its floor ~1.2e-14 = 54 eps): two rows, twice this
+const REUSE_LEAF_SAFETY = 1e4    # the leaf rules' error over its estimate ρ^-p, in the derivative term (_gated_leaf)
 
 # The exponent p of a rule's leaves in one direction, a leaf erring by ~ρ^-p (ρ the Bernstein parameter of its target):
 # a part of one segment (and each half of the weighted segment at the edge) by m = _near_part_order(nz) Gauss points
 # against the segment's basis of degree nz - 1, 2m - nz + 1; a whole segment by its own nz nodes where the leaf order
 # takes them (nz ≥ m), nz + 1; a cluster or an interval across segment ends (a rule of several segments) by the kernel
-# interpolated at TENSOR_NEAR_Q points, the basis's moments exact, TENSOR_NEAR_Q. The least of the kinds the rule has.
+# interpolated at TENSOR_NEAR_Q points, the basis's moments exact, TENSOR_NEAR_Q. The least of the kinds the rule has
+# (at least 18 for every rule).
 function _leaf_exponent(r::TensorRule1D)
     nz = length(r.z0); m = _near_part_order(nz)
     p = 2m - nz + 1
@@ -176,28 +206,22 @@ function _leaf_exponent(r::TensorRule1D)
 end
 
 """
-    _gated_budget(ru, rv, η_leaf, max_depth) -> Float64
+    _gated_leaf(ru, rv, η_leaf) -> L
 
-The gated tier's budget for its perturbation bound (_gated_bound) on a panel of rules ru, rv under the traversal's
-settings, or a negative number when they rule the tier out. The bound covers the exact rows; each computed row adds its
-quadrature error, and two pairs within δ may lie on either side of a leaf's admission (a box admitted for one, split for
-the other), so their rows can differ by a leaf's error at the admission: ~ρ^-p in each direction, for p the direction's
-leaf exponent (_leaf_exponent) and ρ = f + √(f² - 1) the Bernstein parameter of a target f = 1 + 2 η_leaf circumradii
-from the leaf. The allowance is q = 2 (REUSE_QUAD_SAFETY (ρ^-p_u + ρ^-p_v) + 64 eps): the 2 for the two pairs, the
-safety factor over the estimate's constant (the root leaf of panels 1 × 1 and 1 × 1e-4, GL(4 … 20) and GCQ rules, at
-its admission over 48 directions: at most 3.2 ρ^-p, the clusters of a GCQ rule on the thin panel; 0.6 for GL rules),
-64 eps for the rows' rounding (their floor there, ~1.2e-14 of A_j). The budget is REUSE_TOL - q, none (-1) where q
-exceeds REUSE_TOL / 2 (η_leaf = 0, ρ = 1: two targets 1e-16 apart across the root's admission had rows 7e-4 of A_j
-apart; at η_leaf = 0.77, ρ = 4.9: a whole GL(16) segment by its own nodes 1.1e-12, a GCQ cluster on a thin panel
-1.3e-12), or where the depth cap is below REUSE_MIN_DEPTH (a box near a gated target admitted before its distance is).
+The leaf rules' error figure in the gated tier's derivative term D = 8 L τ / (1 - τ) (see the header), relative to A_j:
+the error of the leaves of a target at f' = 3 fac / 4 circumradii from them (fac = 1 + 2 η_leaf, the admission's; 3/4
+of it for the complex configurations of D's estimate), L = REUSE_LEAF_SAFETY (ρ^-p_u + ρ^-p_v) for ρ = f' + √(f'² - 1)
+and p each direction's leaf exponent (_leaf_exponent); -1, no gated tier, where f' ≤ 1 (η_leaf ≤ 1/6: no ellipse).
+The constant over ρ^-p, at a leaf's admission: at most 3.2 measured for the single layer (the root leaf, GL(4 … 20) and
+GCQ rules on square and 1 × 1e-4 panels), ~1e3 for Dᵀ (Codex's straddle on the 1 × 1e-4 GCQ × GL(4) panel: 1.74e-11
+of A_j at ρ^-18 = 1.7e-14), so REUSE_LEAF_SAFETY = 1e4. At the defaults (f' = 2.25, p ≥ 18) L ≤ 1e-7, and D is
+≤ 32 L β: a constant a thousand times larger still would move no share.
 """
-function _gated_budget(ru::TensorRule1D, rv::TensorRule1D, η_leaf::Real, max_depth::Int)
-    max_depth >= REUSE_MIN_DEPTH || return -1.0
-    f = 1 + 2 * Float64(η_leaf)
-    ρ = f + sqrt(max(f^2 - 1, 0.0))
-    ρ > 1 || return -1.0
-    q = 2 * (REUSE_QUAD_SAFETY * (ρ^(-_leaf_exponent(ru)) + ρ^(-_leaf_exponent(rv))) + 64 * eps())
-    return q <= REUSE_TOL / 2 ? REUSE_TOL - q : -1.0
+function _gated_leaf(ru::TensorRule1D, rv::TensorRule1D, η_leaf::Real)
+    f = 0.75 * (1 + 2 * Float64(η_leaf))
+    f > 1 || return -1.0
+    ρ = f + sqrt(f^2 - 1)
+    return REUSE_LEAF_SAFETY * (ρ^(-_leaf_exponent(ru)) + ρ^(-_leaf_exponent(rv)))
 end
 
 """
@@ -274,7 +298,9 @@ The gated tier's inputs of a pair: its panel (_GatedPanel) and its target in the
 x - y(0, 0), the normal ((0, 0, 0) for the single layer) and `dist`, the distance to the box of the corners; and for the
 bound: `rx`, x's rounding (its frame coordinates against the exact frame's, and x - y(0, 0)'s own formation), `dlb` a
 lower bound of the target's distance from the panel, `rmax` an upper one, `hmin` a lower bound of the Dᵀ numerator
-|n·(x - y)| over the panel (Inf for the single layer, 0 where it may vanish) and |n|.
+|n·(x - y)| over the panel (Inf for the single layer, 0 where it may vanish) and |n|; and the parts of the walk's
+rounding of its gaps (_walk_round), `rw0` = 8 eps fu² (|a| + |b| + 2 |c|), fu = (1 + |ur|)(1 + |vr|), and
+`rw1` = 8 eps rmax.
 """
 struct _GatedInputs
     gp::_GatedPanel
@@ -287,6 +313,8 @@ struct _GatedInputs
     hmin::Float64
     nn::Float64
     dt::Bool
+    rw0::Float64
+    rw1::Float64
 end
 
 # pair t of T on the panel gp (affine geometry g)
@@ -309,8 +337,17 @@ function _gated_inputs(gp::_GatedPanel, g::_AffineGeom, T::_NearTargets, t::Int)
         mN = nn * (e0 + 4 * eps() * (nx + gp.na + gp.nb + gp.nc))
         hmin = all(>(mN), N) || all(<(-mN), N) ? minimum(abs, N) - mN : 0.0
     end
-    return _GatedInputs(gp, x, _in_frame(gp, n), dist, rx, dlb, rmax, hmin, nn, dt)
+    fu = (1 + abs(ur)) * (1 + abs(vr))
+    return _GatedInputs(gp, x, _in_frame(gp, n), dist, rx, dlb, rmax, hmin, nn, dt,
+                        8 * eps() * fu^2 * (gp.na + gp.nb + 2 * gp.nc), 8 * eps() * rmax)
 end
+
+# The rounding of a gap in one walk of pair a's target (_admit_gap, _split_gap; the walk's step from the foot
+# (ur, vr) ∈ [0, 1]², |du| ≤ 1 + |ur| and |dv| ≤ 1 + |vr|): the step's products and sums ≤ 3 u per term and its
+# coefficient's (ur dv + vr du + du dv) ≤ 3 u · 3 fu, the parameter difference's u, w - step's and the norm's ≤ 3.5 u d
+# (d ≤ rmax), the circumradius's and the sides' alike, times fac: ≤ u fu² (4 (|a| + |b|) + 20 |c|) + 3.5 u rmax +
+# fac u (3 (|a| + |b| + 2 |c|) + 3.5 diam), u = eps / 2, within rw = (1 + fac) rw0 + rw1 + 8 eps fac diam
+_walk_round(a::_GatedInputs, fac::Float64) = (1 + fac) * a.rw0 + a.rw1 + 8 * eps() * fac * a.gp.diam
 
 # whether a pair at the gate: its target at least REUSE_GATE diam from its panel (a lower bound of the distance)
 _gated(a::_GatedInputs) = a.dlb >= REUSE_GATE * a.gp.diam
@@ -325,13 +362,14 @@ _dist3(a::NTuple{9, Float64}, b::NTuple{9, Float64}, i::Int) =
     hypot(a[i] - b[i], a[i + 1] - b[i + 1], a[i + 2] - b[i + 2])
 
 """
-    _gated_bound(a, r) -> β
+    _gated_bound(a, r) -> (β, e, τ)
 
 A bound β on max_j |row_j(a) - row_j(r)| / A_j (A_j = ∫ |K φ_j| on r's pair) between the exact rows of two gated
-pairs, Inf where none can be established. In exactly orthonormal frames F*_a, F*_r the two configurations differ by
-Δx in the target, Δa, Δb, Δc in the panel's coefficients and ν in the normal: their computed frame coordinates' 2-norm
-differences plus each side's rounding (rx; ρs |v|). Then x - y(u, v) moves by at most e = Δx + Δa + Δb + Δc on the
-panel, its length r ≥ d (the lower of dlb, e < d / 2) changes by e, and the kernel by
+pairs, Inf where none can be established; with the configurations' distance e and the relative size τ of their
+difference (the derivative term's, see the header). In exactly orthonormal frames F*_a, F*_r the two configurations
+differ by Δx in the target, Δa, Δb, Δc in the panel's coefficients and ν in the normal: their computed frame
+coordinates' 2-norm differences plus each side's rounding (rx; ρs |v|). Then x - y(u, v) moves by at most
+e = Δx + Δa + Δb + Δc on [0, 1]², its length r ≥ d (the lower of dlb, e < d / 2) changes by e, and the kernel by
 - single layer: |Δ(1/r)| ≤ e / (r (r - e)) ≤ e / (d - e) · 1/r, so εK = e / (d - e);
 - Dᵀ, N / r³ with N = n·(x - y): |ΔN| ≤ ν (r + e) + |n| e = eN (r ≤ rmax), and with |N| ≥ h (hmin) on the panel,
   γ = (d / (d - e))³ ≥ (r / r')³: |ΔK| ≤ |K| (γ eN / h + γ - 1) = εK |K|. The numerator is what the distance alone does
@@ -341,7 +379,7 @@ panel, its length r ≥ d (the lower of dlb, e < d / 2) changes by e, and the ke
 - Jacobian, J = |y_u × y_v| with y_u × y_v = a × b + u a × c + v c × b: |ΔJ| ≤ Σ |Δ(p × q)| ≤ Σ (Δp |q| + |p| Δq +
   Δp Δq) over the three products, εJ = that / jmin.
 So |Δ(K J)| ≤ (εK + εJ + εK εJ) |K| J pointwise and |Δrow_j| ≤ β A_j, β = εK + εJ (1 + εK); the basis φ_j and the
-parameter domain are the same for both (the rules are the same objects).
+parameter domain are the same for both (the rules are the same objects). τ = max(4 e / d, 2 eN / h, 2 εJ) ≤ 4 β.
 """
 function _gated_bound(a::_GatedInputs, r::_GatedInputs)
     pa, pr = a.gp, r.gp
@@ -351,30 +389,38 @@ function _gated_bound(a::_GatedInputs, r::_GatedInputs)
     ΔC = _dist3(pa.shape, pr.shape, 7) + pa.ρs * pa.nc + pr.ρs * pr.nc
     e = Δx + ΔA + ΔB + ΔC
     d = min(a.dlb, r.dlb)
-    d > 0 && e < d / 2 || return Inf
+    d > 0 && e < d / 2 || return (β = Inf, e = e, τ = Inf)
     na, nb, nc = max(pa.na, pr.na), max(pa.nb, pr.nb), max(pa.nc, pr.nc)
     εJ = (ΔA * (nb + nc) + ΔB * (na + nc) + ΔC * (na + nb) + ΔA * ΔB + ΔA * ΔC + ΔC * ΔB) / min(pa.jmin, pr.jmin)
+    τ = max(4 * e / d, 2 * εJ)
     if a.dt || r.dt
         h = min(a.hmin, r.hmin)
-        h > 0 || return Inf
+        h > 0 || return (β = Inf, e = e, τ = Inf)
         ν = _dist3(a.nrm, r.nrm) + pa.ρs * a.nn + pr.ρs * r.nn
         γ = (d / (d - e))^3
-        εK = γ * (ν * (max(a.rmax, r.rmax) + e) + max(a.nn, r.nn) * e) / h + (γ - 1)
+        eN = ν * (max(a.rmax, r.rmax) + e) + max(a.nn, r.nn) * e
+        εK = γ * eN / h + (γ - 1)
+        τ = max(τ, 2 * eN / h)
     else
         εK = e / (d - e)
     end
-    return εK + εJ * (1 + εK)
+    return (β = εK + εJ * (1 + εK), e = e, τ = τ)
 end
 
-# The gated tier's test of a pair (inputs a) against a representative (r) under the budget (_gated_budget): the
-# targets, normals and shapes within δ (normals δ / diam; the targets first, which tell most pairs apart), the diameters
-# within 4 eps, the rules the same objects, both at the gate, and the bound _gated_bound within the budget
-function _gated_match(a::_GatedInputs, r::_GatedInputs, budget::Float64)
+# The gated tier's test of a pair (inputs a) against a representative (r), at fac = 1 + 2 η_leaf and the leaf figure L
+# (_gated_leaf): the targets, normals and shapes within δ (normals δ / diam; the targets first, which tell most pairs
+# apart), the diameters within 4 eps, the rules the same objects, both at the gate, and β + D within
+# REUSE_TOL - 2 REUSE_ROUND (see the header). Returns the gap the representative's walk must exceed for the share to
+# stand, (2 + fac) e + rw_a + rw_r (_walk_round), or -1 for no match.
+function _gated_match(a::_GatedInputs, r::_GatedInputs, fac::Float64, L::Float64)
     pa, pr = a.gp, r.gp
     δ = REUSE_DELTA * pr.diam
-    return _within(a.x, r.x, δ) && _within(a.nrm, r.nrm, REUSE_DELTA) && _within(pa.shape, pr.shape, δ) &&
-           abs(pa.diam - pr.diam) <= 4 * eps() * max(pa.diam, pr.diam) && pa.ru === pr.ru && pa.rv === pr.rv &&
-           a.dt == r.dt && _gated(a) && _gated(r) && _gated_bound(a, r) <= budget
+    (_within(a.x, r.x, δ) && _within(a.nrm, r.nrm, REUSE_DELTA) && _within(pa.shape, pr.shape, δ) &&
+     abs(pa.diam - pr.diam) <= 4 * eps() * max(pa.diam, pr.diam) && pa.ru === pr.ru && pa.rv === pr.rv &&
+     a.dt == r.dt && _gated(a) && _gated(r)) || return -1.0
+    b = _gated_bound(a, r)
+    b.τ < 1 && b.β + 8 * L * b.τ / (1 - b.τ) <= REUSE_TOL - 2 * REUSE_ROUND || return -1.0
+    return (2 + fac) * b.e + _walk_round(a, fac) + _walk_round(r, fac)
 end
 
 # ---- Keys and the plan ----
@@ -401,19 +447,25 @@ Which pairs of a build compute their rows and which take another's. Per panel k 
 `src[k][t]` = (0, 0) for a computed row, else the representative (k', t') whose computed row it takes; `tier[k][t]` 0,
 1 (exact) or 2 (gated); `perm[k][t]` the signed permutation of the pair's canonical frame (_canon_targets). `geom[k]`
 is the canonical frame panel k's rows are evaluated in when it is affine, `nothing` for a curved panel (its rows in
-its own geometry). Counters: `keys` computed, `eligible` pairs (all given), rows `computed`, rows shared by the `exact`
-and the `gated` tier.
+its own geometry). A gated share is provisional until _near_pair_rows! has checked its certificate: `need[k][t]` the
+gap its representative's walk must exceed (_gated_match), `gap[k']` the gaps panel k''s walks recorded (empty but for
+the panels of representatives; NaN for a pair not walked). Counters: `keys` computed, `eligible` pairs (all given),
+rows `computed`, rows shared by the `exact` and the `gated` tier, and gated shares whose certificate failed, computed
+after all (`uncertified`; _near_pair_rows! moves them from `gated` to `computed`).
 """
-struct _ReusePlan
+mutable struct _ReusePlan
     geom::Vector{Union{Nothing, _AffineGeom}}
     perm::Vector{Vector{UInt8}}
     src::Vector{Vector{NTuple{2, Int}}}
     tier::Vector{Vector{UInt8}}
+    need::Vector{Vector{Float64}}
+    gap::Vector{Vector{Float64}}
     keys::Int
     eligible::Int
     computed::Int
     exact::Int
     gated::Int
+    uncertified::Int
 end
 
 """
@@ -426,9 +478,10 @@ panel gets its canonical frame. With `reuse`, the pairs are grouped by class (th
 (_group_cells), so that a class spreads over the threads; each group in its panels' order and their pairs' order: a
 pair takes the first representative of its exact key whose inputs are equal (_same_inputs), else, at the gate and not
 owned, the first of its gated key that passes _gated_match, else it is computed and becomes a representative of both.
-The gated tier only under traversal settings that bound its comparison (`η_leaf`, `max_depth`: the build's, see
-_gated_budget). A pair with a caller's exclusion (T.excl) is computed. The plan is the same on any number of threads.
-Without `reuse`, no key: every pair is computed.
+A gated share is provisional: it stands when the representative's walk certifies the leaves (_near_pair_rows!). The
+gated tier needs the build's `η_leaf` (its admission, and the leaf figure of _gated_leaf: none for η_leaf ≤ 1/6);
+`max_depth` is the walk's (a target admitted at the cap gets no certificate). A pair with a caller's exclusion
+(T.excl) is computed. The plan is the same on any number of threads. Without `reuse`, no key: every pair is computed.
 """
 function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets}, kernel::Symbol;
                      reuse::Bool = true, η_leaf::Real = 1.0, max_depth::Int = 120)
@@ -444,7 +497,7 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
     end
     geom = Vector{Union{Nothing, _AffineGeom}}(nothing, np); perm = Vector{Vector{UInt8}}(undef, np)
     gps = Vector{Union{Nothing, _GatedPanel}}(nothing, np); cells = Vector{Vector{UInt8}}(undef, np)
-    budget = fill(-1.0, np)                                    # the gated tier's, per panel (_gated_budget)
+    fac = 1 + 2 * Float64(η_leaf); L = fill(-1.0, np)          # the gated tier's leaf figure per panel (_gated_leaf)
     src = [fill((0, 0), length(T.ur)) for T in Ts]; tier = [zeros(UInt8, length(T.ur)) for T in Ts]
     _tforeach(np) do k
         g = gs[k]; T = Ts[k]
@@ -453,8 +506,8 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
             geom[k] = gc
             perm[k] = _canon_perms(sp, T)
             if reuse
-                budget[k] = _gated_budget(ps[k].ru, ps[k].rv, η_leaf, max_depth)
-                budget[k] > 0 && (gps[k] = _gated_panel(ps[k], g))
+                L[k] = _gated_leaf(ps[k].ru, ps[k].rv, η_leaf)
+                L[k] >= 0 && (gps[k] = _gated_panel(ps[k], g))
                 cells[k] = _group_cells(gc, T, perm[k])
             end
         else
@@ -462,7 +515,9 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
         end
     end
     n = sum(T -> length(T.ur), Ts; init = 0)
-    reuse || return _ReusePlan(geom, perm, src, tier, 0, n, n, 0, 0)
+    gap = [Float64[] for _ in 1:np]
+    reuse || return _ReusePlan(geom, perm, src, tier, [Float64[] for _ in 1:np], gap, 0, n, n, 0, 0, 0)
+    need = [gps[k] === nothing ? Float64[] : fill(NaN, length(Ts[k].ur)) for k in 1:np]
     # the classes: the rules and the canonical diameter (exact tier: equal; gated: within 4 eps, so a class rounds
     # it to 2^-30), each class's panels in order
     cls = Dict{Tuple{UInt, UInt, Int, Float64}, Vector{Int}}()
@@ -492,13 +547,13 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
         tb = _RepTables()
         for (k, tix) in groups[c]
             P = ps[k]
-            r = _plan_panel!(tb, src[k], tier[k], k, P.ru, P.rv, gs[k]::_AffineGeom, geom[k]::_AffineGeom, gps[k],
-                             Ts[k], perm[k], tix, budget[k])
+            r = _plan_panel!(tb, src[k], tier[k], need[k], k, P.ru, P.rv, gs[k]::_AffineGeom, geom[k]::_AffineGeom,
+                             gps[k], Ts[k], perm[k], tix, fac, L[k])
             counts[c, 1] += r[1]; counts[c, 2] += r[2]; counts[c, 3] += r[3]
         end
     end
     ne, ng = sum(counts[:, 2]), sum(counts[:, 3])
-    return _ReusePlan(geom, perm, src, tier, sum(counts[:, 1]), n, n - ne - ng, ne, ng)
+    return _ReusePlan(geom, perm, src, tier, need, gap, sum(counts[:, 1]), n, n - ne - ng, ne, ng, 0)
 end
 
 # The group cells of a panel's pairs (canonical frame gc, the targets T moved by perm): the target's distance r from
@@ -539,22 +594,24 @@ function _find_rep(tab::Dict{UInt, Vector{Int}}, key::UInt, reps::Vector{_RowInp
     return 0
 end
 function _find_rep(tab::Dict{UInt, Vector{Int}}, key::UInt, reps::Vector{_GatedInputs}, gi::_GatedInputs,
-                   budget::Float64)
+                   fac::Float64, L::Float64)
     ids = get(tab, key, nothing)
-    ids === nothing && return 0
+    ids === nothing && return 0, -1.0
     for i in ids
-        _gated_match(gi, reps[i], budget) && return i
+        nd = _gated_match(gi, reps[i], fac, L)
+        nd >= 0 && return i, nd
     end
-    return 0
+    return 0, -1.0
 end
 
 # The pairs tix of panel k, in order, against the group's representatives tb (behind this function barrier the panel's
 # and the targets' types are concrete): a pair takes the first representative of its exact key with equal inputs, else
-# (at the gate, not owned) the first of its gated key that passes _gated_match, else it is computed and becomes a
-# representative of both tiers. Returns (keys, exact shares, gated shares).
-function _plan_panel!(tb::_RepTables, src::Vector{NTuple{2, Int}}, tier::Vector{UInt8}, k::Int, ru::TensorRule1D,
-                      rv::TensorRule1D, g::_AffineGeom, gc::_AffineGeom, gp::Union{Nothing, _GatedPanel},
-                      T::_NearTargets, perm::Vector{UInt8}, tix::Vector{Int}, budget::Float64)
+# (at the gate, not owned) the first of its gated key that passes _gated_match (its need into `need`), else it is
+# computed and becomes a representative of both tiers. Returns (keys, exact shares, gated shares).
+function _plan_panel!(tb::_RepTables, src::Vector{NTuple{2, Int}}, tier::Vector{UInt8}, need::Vector{Float64}, k::Int,
+                      ru::TensorRule1D, rv::TensorRule1D, g::_AffineGeom, gc::_AffineGeom,
+                      gp::Union{Nothing, _GatedPanel}, T::_NearTargets, perm::Vector{UInt8}, tix::Vector{Int},
+                      fac::Float64, L::Float64)
     nkeys = 0; ne = 0; ng = 0
     e = exponent(gc.diam); ue = ldexp(1.0, e - 50); ug = ldexp(1.0, e - 30)
     he = hash((gc.a, gc.b, gc.c))                                         # the panel's canonical shape
@@ -574,9 +631,9 @@ function _plan_panel!(tb::_RepTables, src::Vector{NTuple{2, Int}}, tier::Vector{
             if _gated(gi)
                 gkey = _row_key(_row_key(hg, gi.x, ug), gi.nrm, 2.0^-30)
                 nkeys += 1
-                r = _find_rep(tb.gated, gkey, tb.rg, gi, budget)
+                r, nd = _find_rep(tb.gated, gkey, tb.rg, gi, fac, L)
                 if r != 0
-                    src[t] = tb.wg[r]; tier[t] = 0x02; ng += 1
+                    src[t] = tb.wg[r]; tier[t] = 0x02; need[t] = nd; ng += 1
                     continue
                 end
                 push!(tb.rg, gi); push!(tb.wg, (k, t)); push!(get!(() -> Int[], tb.gated, gkey), length(tb.rg))
@@ -600,18 +657,51 @@ SELF_BATCH at a time by _self_rows!, then the others NEAR_BATCH at a time by _ne
 plan.geom[k] (_canon_targets), a curved panel's in its own geometry gs[k]. The batches go over the threads, the owned
 ones (the Duffy rules) first, one workspace and row buffer per task; sink! is called from the threads, never twice for
 one pair. The rows do not depend on the number of threads: a batch is the same targets in the same order on any.
+
+The gated shares' certificates (see the header): the walks of the panels that hold representatives record their gaps
+(plan.gap) while their rows are computed; then every gated share stands iff its representative's gap exceeds its need
+(plan.need), and those that fail are computed in a second round of batches, their plan entries turned to computed
+rows (plan.src, plan.tier and the counters; `uncertified` counts them). The caller copies the shared rows after this
+returns, from plan.src as it then stands. A plan's rows computed once more find every certificate standing.
 """
 function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                           plan::_ReusePlan, kernel::Symbol; η_leaf::Real = 1.0, max_depth::Int = 120) where F
     kernel in (:dt, :sl) || throw(ArgumentError("_near_pair_rows!: kernel must be :dt or :sl, got :$kernel"))
+    for k in eachindex(ps), t in eachindex(plan.tier[k])          # the panels of gated representatives record
+        plan.tier[k][t] == 0x02 || continue
+        k2 = plan.src[k][t][1]
+        isempty(plan.gap[k2]) && (plan.gap[k2] = fill(NaN, length(Ts[k2].ur)))
+    end
+    _pair_batches!(sink!, ps, gs, Ts, plan, [findall(==((0, 0)), s) for s in plan.src], kernel, true; η_leaf, max_depth)
+    redo = [Int[] for _ in ps]
+    for k in eachindex(ps), t in eachindex(plan.tier[k])
+        plan.tier[k][t] == 0x02 || continue
+        k2, t2 = plan.src[k][t]
+        plan.gap[k2][t2] > plan.need[k][t] && continue             # (NaN, -Inf: no certificate)
+        plan.src[k][t] = (0, 0); plan.tier[k][t] = 0x00; push!(redo[k], t)
+    end
+    nr = sum(length, redo)
+    if nr > 0
+        _pair_batches!(sink!, ps, gs, Ts, plan, redo, kernel, false; η_leaf, max_depth)
+        plan.computed += nr; plan.gated -= nr; plan.uncertified += nr
+    end
+    return nothing
+end
+
+# The batches of the pairs sel[k] of every panel k (sorted), on the threads (see _near_pair_rows!); with `record`, the
+# walks of a panel with a gap vector (plan.gap[k] not empty) record into it
+function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
+                        plan::_ReusePlan, sel::Vector{Vector{Int}}, kernel::Symbol, record::Bool; η_leaf,
+                        max_depth) where F
     items = Tuple{Int, Vector{Int}, Bool}[]                     # (panel, targets, owned)
     for k in eachindex(ps)
-        src = plan.src[k]; cell = Ts[k].cell
-        own = [t for t in eachindex(src) if src[t] == (0, 0) && cell[t] != (0, 0)]
-        rest = [t for t in eachindex(src) if src[t] == (0, 0) && cell[t] == (0, 0)]
+        cell = Ts[k].cell
+        own = [t for t in sel[k] if cell[t] != (0, 0)]
+        rest = [t for t in sel[k] if cell[t] == (0, 0)]
         foreach(c -> push!(items, (k, collect(c), true)), Iterators.partition(own, SELF_BATCH))
         foreach(c -> push!(items, (k, collect(c), false)), Iterators.partition(rest, NEAR_BATCH))
     end
+    isempty(items) && return nothing
     order = sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)])
     nt = Threads.nthreads()
     pool = Channel{Tuple{_NearWS, Vector{Float64}}}(nt)
@@ -620,7 +710,8 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
         k, ix, own = items[i]
         ws, buf = take!(pool)
         try
-            _pair_batch!(sink!, ps[k], gs[k], plan.geom[k], plan.perm[k], Ts[k], k, ix, own, kernel, ws, buf;
+            gap = record && !own && !isempty(plan.gap[k]) ? plan.gap[k] : nothing
+            _pair_batch!(sink!, ps[k], gs[k], plan.geom[k], plan.perm[k], Ts[k], k, ix, own, kernel, ws, buf, gap;
                          η_leaf, max_depth)
         finally
             put!(pool, (ws, buf))
@@ -630,11 +721,14 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
 end
 
 # One batch of _near_pair_rows! (behind this function barrier the panel's, geometry's and targets' types are concrete):
-# the targets ix of T0, moved to the canonical frame gc (unless nothing), their rows into the task's buffer, then sink!
+# the targets ix of T0, moved to the canonical frame gc (unless nothing), their rows into the task's buffer, then sink!;
+# with a gap vector, the walk records the targets' gaps into it (gap[ix])
 function _pair_batch!(sink!::F, P, g0, gc, perm::Vector{UInt8}, T0::_NearTargets, k::Int, ix::Vector{Int}, own::Bool,
-                      kernel::Symbol, ws::_NearWS, buf::Vector{Float64}; η_leaf, max_depth) where F
+                      kernel::Symbol, ws::_NearWS, buf::Vector{Float64}, gap::Union{Nothing, Vector{Float64}};
+                      η_leaf, max_depth) where F
     T = _sub_targets(T0, ix)
     gc === nothing || (T = _canon_targets(T, perm[ix]))
+    gap === nothing || (T = _NearTargets(T.ur, T.vr, T.w, T.nrm, T.cell, T.excl, fill(Inf, length(ix))))
     nbu, nbv = size(P.ru.P, 2), size(P.rv.P, 2)
     R = _near_buf(buf, nbu, length(ix), nbv)
     fill!(R, 0.0)
@@ -644,6 +738,7 @@ function _pair_batch!(sink!::F, P, g0, gc, perm::Vector{UInt8}, T0::_NearTargets
     else
         _near_rows!(R, g, P.ru, P.rv, T, ws, kernel == :dt ? Val(:dt) : Val(:sl); η_leaf, max_depth, panel = k)
     end
+    gap === nothing || (gap[ix] .= T.gap)
     sink!(k, ix, R)
     return nothing
 end
