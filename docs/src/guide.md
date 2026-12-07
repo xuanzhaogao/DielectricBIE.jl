@@ -361,14 +361,16 @@ A near quadrature only has to produce the sparse correction. Any of these work a
 
 The rows of `C` are targets and the columns are sources, both in the node order of the interface.
 `C[i, j]` is the accurate value of `Dᵀ[i, j]` minus the node-rule value
-`w_j n_i·(x_i − y_j) / (4π|x_i − y_j|³)`. Pairs that are not near get no entry.
+`w_j n_i·(x_i − y_j) / (4π|x_i − y_j|³)`, for the pairs the far field sums (a pair it skips, such as coincident
+nodes, keeps no node-rule term on either side). Pairs that are not near get no entry. `GCQNearQuad`'s correction,
+which the example below wraps, follows the pair decision of `default_far_field()`: SCTL's, as the example's far field.
 
 ```julia
 struct MyGCQ <: DielectricBIE.NearQuadrature
     quad_tol::Float64
 end
 DielectricBIE.near_corrections(q::MyGCQ, interface) =
-    first(laplace3d_DT_tensor_corrections(interface; quad_tol = q.quad_tol))   # or your own rule
+    near_corrections(GCQNearQuad(; quad_tol = q.quad_tol), interface)   # or your own rule
 
 interface = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 2, n_quad = 6)
 A = dielectric_operator(interface; far = SCTLFarField(tol = 1e-12), near = MyGCQ(1e-12))

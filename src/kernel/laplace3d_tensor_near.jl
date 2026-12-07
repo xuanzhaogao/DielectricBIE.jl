@@ -219,14 +219,14 @@ end
 
 # The near pairs (target t of tsl[k], node j of panel k: cols[k]) closer than `band` whose node-rule term the policy (a
 # _NodeRulePolicy, solver/backends.jl) keeps: those FMM3D may or may not skip. Only node pairs within `band` can be such,
-# so they are found by a KD search
+# so they are found by a KD search within 2 band (a superset whatever rounding the tree's distances carry), decided on r²
 function _band_pairs(tsl::Vector{Vector{Int}}, cols::Vector{UnitRange{Int}}, X::Matrix{Float64}, policy, band::Float64)
     panel = zeros(Int, size(X, 2))
     for (k, c) in enumerate(cols), j in c
         panel[j] = k
     end
     cnt = 0
-    for (t, nb) in enumerate(inrange(KDTree(X), X, band)), j in nb
+    for (t, nb) in enumerate(inrange(KDTree(X), X, 2 * band)), j in nb
         r2 = (X[1, t] - X[1, j])^2 + (X[2, t] - X[2, j])^2 + (X[3, t] - X[3, j])^2
         (_skip_pair(r2, policy.rcut2) || r2 >= band^2) && continue
         insorted(t, tsl[panel[j]]) && (cnt += 1)

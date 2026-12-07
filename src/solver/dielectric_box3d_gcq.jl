@@ -47,8 +47,9 @@ function lhs_dielectric_box3d_gcq_dense(interface::DielectricInterface{TensorPan
     X = first(_node_coords(interface))
     policy = _box_direct_policy(X)
     A = laplace3d_DT(interface)
-    # the pairs the policy skips (laplace3d_DT skips only the diagonal), found among the nodes within rcut
-    for (t, nb) in enumerate(inrange(KDTree(X), X, policy.rcut)), j in nb
+    # the pairs the policy skips (laplace3d_DT skips only the diagonal): a KD search within 2 rcut (a superset whatever
+    # rounding the tree's distances carry), then the policy's own decision on the r² the subtraction forms
+    for (t, nb) in enumerate(inrange(KDTree(X), X, 2 * policy.rcut)), j in nb
         r2 = (X[1, t] - X[1, j])^2 + (X[2, t] - X[2, j])^2 + (X[3, t] - X[3, j])^2
         _skip_pair(r2, policy.rcut2) && (A[t, j] = 0.0)
     end

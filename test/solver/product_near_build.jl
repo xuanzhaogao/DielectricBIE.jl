@@ -477,8 +477,8 @@ end
 # [2^-54, 2^-48] × box, and below FMM3D's own cutoff, 2^-51 × its box: FMM3D skips the pair, which a correction that
 # keeps it must not meet unmatched): each node of A is a source with one target below rcut and another in the band.
 # pnb_stack's GCQ edge panel (here its GCQ side the shorter, so that gcq_far = :direction measures another length than
-# :max) and GL panel elsewhere, offset and tilted against the stack, set box.
-function pnb_gcq_stack()
+# :max) and GL panel elsewhere, offset and tilted against the stack, set box. Every panel ε_in inside, ε_out = 1 outside.
+function pnb_gcq_stack(; eps_in = 2.0)
     s = 1 / 16; g3 = DB.gl_tensor_rule(3); rq = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-6))
     sq(z, plane) = TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, z), (-s / 2, -s / 2, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
                                s, s, rq, g3, :edge, plane)
@@ -490,11 +490,14 @@ function pnb_gcq_stack()
     box = DB._coord_box(first(DB._node_coords(DielectricInterface([A, E, F], fill(2.0, 3), fill(1.0, 3)))))
     δ = 2.0^-55 * box; h = 2.0^-52 * box                       # (B and D, inside A's z extent, leave box as it is)
     ps = [A, sq(δ, 2), sq(h, 3), E, F]
-    return DielectricInterface(ps, fill(2.0, length(ps)), fill(1.0, length(ps))), δ, h, box
+    return DielectricInterface(ps, fill(Float64(eps_in), length(ps)), fill(1.0, length(ps))), δ, h, box
 end
 
-@testset "matched_fmm_pairing: lhs_dielectric_box3d_gcq_fmm3d and dielectric_operator(FMM3DFarField) against BigFloat" begin
-    itf, δ, h, box = pnb_gcq_stack()
+@testset "matched_fmm_pairing: the box operators (FMM3D and dense) and dielectric_operator(FMM3DFarField) against BigFloat" begin
+    # ε_in = -1, ε_out = 1: τ = 0 (-0.0), so A σ is (far + C) σ itself, with no rounding of a diagonal term (|τ σ| ~ 1
+    # against S + K ~ 1e-3 at F's nodes would hide the far sum's accuracy there)
+    itf, δ, h, box = pnb_gcq_stack(eps_in = -1.0)
+    @test all(iszero, DB._tensor_tau(itf))
     X, _ = DB._node_coords(itf); n = size(X, 2); cols = panel_column_ranges(itf); w = DB.all_weights(itf)
     rcut = 2.0^-54 * box
     @test DB._coord_box(X) == box && δ < rcut < h < 2.0^-48 * box
@@ -502,24 +505,31 @@ end
               eachindex(cols[1]))
     @test !any(k -> is_gl_panel(itf.panels[k]), 1:3) && is_gl_panel(itf.panels[5])
     term = minimum(j -> w[j] / (4π * δ^2), cols[1])           # A's node terms at B's nodes, the least of them
-    σ = 1 .+ 0.5 .* sin.(1:n); τ = DB._tensor_tau(itf)
+    σ = 1 .+ 0.5 .* sin.(1:n)
+    # the references: the exact rows without and with reuse (symmetric_dense_operator's GCQNearQuad shares rows)
     q = GCQNearQuad(reuse = false)                             # gl = :sctl: F's columns SCTL's, A's, B's, D's the traversal's
     tsl, Bx, _ = pnb_rows(itf, :dt, q)
-    yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, rcut^2)
+    ref = pnb_ref_action(itf, tsl, Bx, σ, rcut^2)
+    tsr, Bxr, _ = pnb_rows(itf, :dt, GCQNearQuad())
+    refr = pnb_ref_action(itf, tsr, Bxr, σ, rcut^2)
     A, st = lhs_dielectric_box3d_gcq_fmm3d(itf, 1e-15; reuse = false)
     Aop = dielectric_operator(itf; far = FMM3DFarField(1e-15), near = q)
+    Ad = lhs_dielectric_box3d_gcq_dense(itf; reuse = false)
+    M = symmetric_dense_operator(itf, 1:n, 1:n)                # every node its own orbit: the dense operator itself
     # the statistics kept: the near pairs of the GCQ source panels, every row computed
     np = sum(k -> length(tsl[k]), findall(!is_gl_panel, itf.panels))
     @test st == (pairs = np, unique = np)
-    # (far + C) σ within rounding of the terms both sides carry (S + K) at the stack's nodes, the ≥ 2e25 terms of the pairs
-    # below rcut in neither: the matched far operator sums A's, B's and D's nodes directly under the policy, as the blocks
-    # subtract. Elsewhere FMM3D's own accuracy (1.3e-13 of S + K at F's nodes, the same at tol 1e-14 … 1e-16)
-    stack = vcat(cols[1], cols[2], cols[3])
-    for (what, y) in (("lhs_dielectric_box3d_gcq_fmm3d", A * σ .- τ .* σ), ("dielectric_operator", Aop * σ .- τ .* σ))
-        r = abs.(y .- yr) ./ (S .+ K)
-        @info "assembled action vs BigFloat, GCQ stack: $what" err_rel_S_plus_K_stack = maximum(r[stack]) err_rel_S_plus_K = maximum(r) err_at_B = maximum(abs.(y .- yr)[cols[2]]) term
-        @test maximum(r[stack]) < 1e-13 && maximum(r) < 1e-12
-        @test maximum(abs.(y .- yr)[cols[2]]) < 1e-6 * term
+    # (far + C) σ within rounding of the terms both sides carry (S + K), the ≥ 2e25 terms of the pairs below rcut in
+    # neither: the matched FMM3D operator sums A's, B's and D's nodes directly under the policy, as the blocks subtract;
+    # the dense sums leave those pairs out of the node rule as their corrections do (without that, the whole term at B's
+    # nodes: 5.0e28)
+    for (what, y, (yr, S, K)) in (("lhs_dielectric_box3d_gcq_fmm3d", A * σ, ref), ("dielectric_operator", Aop * σ, ref),
+                                  ("lhs_dielectric_box3d_gcq_dense", Ad * σ, ref), ("symmetric_dense_operator", M * σ, refr))
+        err = abs.(y .- yr)
+        r = err ./ (S .+ K)
+        @info "assembled action vs BigFloat, GCQ stack: $what" err_rel_S_plus_K = maximum(r) err_at_B = maximum(err[cols[2]]) term
+        @test maximum(r) < 64eps()
+        @test maximum(err[cols[2]]) < 1e-6 * term
     end
 end
 
@@ -563,15 +573,15 @@ end
         @test Ck.colptr == ref.colptr && Ck.rowval == ref.rowval && reinterpret(UInt64, Ck.nzval) == reinterpret(UInt64, ref.nzval)
         @test k == :reuse || Ck != legacy_csc(base)
     end
-    # the raw pairing's action: at the nodes without band pairs (E's and F's) the BigFloat sum within FMM3D's accuracy;
-    # at the stack's, the band's hazard the warning names: FMM3D skips D's pairs (below its 2^-51 × box), C subtracts
-    # their node terms, and the whole term is left (what the matched build of the test above rules out)
+    # the raw pairing's action: at the nodes without band pairs (E's and F's) the BigFloat sum within FMM3D's accuracy.
+    # At the stack's, the band's hazard the warning names, reported, not asserted: it rests on FMM3D's internal cutoff
+    # (~2^-51 × its box in FMM3D 1.0.1), below which it skips D's pairs while C subtracts their node terms, leaving the
+    # whole term (1.0 of S + K at A's nodes with 1.0.1; the matched build of the test above rules it out)
     σ = 1 .+ 0.5 .* sin.(1:n)
     yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, rcut^2)
     r = abs.(laplace3d_DT_fmm3d(itf, 1e-15) * σ .+ C * σ .- yr) ./ (S .+ K)
     @info "raw pairing vs BigFloat, GCQ stack" err_rel_S_plus_K_EF = maximum(r[vcat(cols[4], cols[5])]) err_rel_S_plus_K_A = maximum(r[cols[1]])
-    @test maximum(r[vcat(cols[4], cols[5])]) < 1e-12
-    @test maximum(r[cols[1]]) > 1e-3
+    @test maximum(r[vcat(cols[4], cols[5])]) < 64eps()
 end
 
 # ---- the planar builds on the builder (absorbs planar_near_assembly.jl and the planar blocks test) ----
