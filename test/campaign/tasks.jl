@@ -1,4 +1,4 @@
-using DielectricBIE, Test, LinearAlgebra
+using DielectricBIE, Test, LinearAlgebra, Serialization
 # the default potential evaluator (SCTLPotential) needs SCTL.jl
 using SCTL
 
@@ -63,7 +63,7 @@ using SCTL
         eps_out_hex, boxes_hex, epses_hex,
         Dict("lhs_tol" => 1e-6, "volume_tol" => 1e-8), 1, 5.0, "")
 
-    targets_hex, store_hex = DielectricBIE.consolidate_core([br_hex], dg_hex, c_hex)
+    targets_hex, store_hex = DielectricBIE._targets_and_store([br_hex], dg_hex)
     pair_ids_out, V_hex = DielectricBIE.eval_batch_core(br_hex, targets_hex, store_hex, dg_hex, c_hex)
 
     # Reference: hand-build the VolumeSources with the SAME correctly-derived
@@ -89,4 +89,56 @@ using SCTL
 
     @test pair_ids_out == br_hex.pair_ids
     @test maximum(abs.(V_hex .- V_ref)) < 1e-9 * maximum(abs.(V_ref))
+end
+
+include("fixture_campaign.jl")
+
+@testset "prepare: pair-density files and the target set" begin
+    mktempdir() do dir
+        c = load_campaign(write_fixture_campaign(dir))
+        batches = prepare(c)
+        @test isempty(pending_batches(c, :prepare))
+        @test all(b -> isfile(rho_path(c, b.batch_id)), batches)
+        @test isfile(targets_path(c))
+        targets = open(deserialize, targets_path(c))
+        @test targets.batch_ids == [b.batch_id for b in batches]
+
+        # the files equal the in-memory target set and store of the batches assembled directly
+        grids = [t[2] for t in DielectricBIE.load_templates!(c)]
+        byid = Dict(ct.id => ct for ct in read_centers(centers_path(c)))
+        bs = [assemble_lattice_batch(grids, DielectricBIE._insts_for(byid, s), s.pairs;
+                                     support_rtol = c.solve["support_rtol"]) for s in batches]
+        t_ref, s_ref = DielectricBIE._targets_and_store(bs, grids[1])
+        @test targets.gidx == t_ref.gidx
+        @test targets.positions == t_ref.positions
+        @test targets.rows == t_ref.rows
+        @test issorted(targets.gidx) && allunique(targets.gidx)
+        for (k, b) in enumerate(bs)
+            @test targets.gidx[targets.rows[k]] == b.gidx            # every row is its grid point
+        end
+        t2, store = DielectricBIE._load_targets_store(c)
+        @test store.pair_ids == s_ref.pair_ids
+        @test store.t_idx == s_ref.t_idx
+        @test store.tw == s_ref.tw
+        @test DielectricBIE._load_targets_store(c)[2] === store        # cached per process
+
+        # a density file rebuilds the assembled batch exactly; its header alone gives the charges
+        r = DielectricBIE.load_rho_batch(rho_path(c, batches[1].batch_id))
+        lb = DielectricBIE._lattice_batch(r, grids[1])
+        for f in (:pair_ids, :gidx, :positions, :weights, :densities, :lattice_basis)
+            @test getfield(lb, f) == getfield(bs[1], f)
+        end
+        h = DielectricBIE.load_rho_header(rho_path(c, batches[1].batch_id))
+        @test !haskey(h, :densities)
+        @test h.tw_sum == [sum(r.weights .* r.densities[:, k]) for k in eachindex(h.pair_ids)]
+
+        # idempotent; a missing density file is rewritten, the rest kept
+        m = mtime(targets_path(c)); m2 = mtime(rho_path(c, batches[2].batch_id))
+        rm(rho_path(c, batches[1].batch_id))
+        @test pending_batches(c, :prepare) == [batches[1].batch_id]
+        prepare(c)
+        @test isempty(pending_batches(c, :prepare))
+        @test mtime(targets_path(c)) == m && mtime(rho_path(c, batches[2].batch_id)) == m2
+        @test DielectricBIE.load_rho_batch(rho_path(c, batches[1].batch_id)).densities == r.densities
+    end
 end
