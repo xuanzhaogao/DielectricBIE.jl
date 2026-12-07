@@ -263,7 +263,7 @@ the GCQ edge and corner panels, in Julia, and SCTL's quadrature ([`sctl_gl_corre
 Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref)), which needs `using SCTL` when the interface has any.
 `η_gcq`, `reuse` and `gcq_far` concern the GCQ panels.
 
-- `TensorPanel`s: [`laplace3d_DT_tensor_corrections`](@ref). A pair is near when `tensor_isfar` rejects it at
+- `TensorPanel`s: [`laplace3d_DT_tensor_corrections`](@ref). A pair is near when `DielectricBIE.gcq_near` says so at
   `quad_tol`; `gcq_far = :direction` measures the near distance of edge panels against their GCQ direction instead
   of their larger side; `reuse` computes equal rows (the same relative position) once.
 - `CurvedPanel`s (GCQ rule in u, the edge at u = 0): the rows of [`DielectricBIE.gcq_curved_row`](@ref) on the
@@ -696,8 +696,9 @@ A target off the surface within ~1e-6 of a node, but outside that snap radius, l
 field, whose term of the node is off by ~3e-18 · wσ / δ² at distance δ (w the node's weight, σ the density there).
 
 - `TensorPanel`s: the GCQ edge and corner panels' rows are `tensor_near_row`'s product integration, for every
-  (panel, target) pair that `tensor_isfar` rejects at `quad_tol`; candidate pairs are found with a KD tree, `gcq_far`
-  as for [`GCQNearQuad`](@ref). The same quadrature as [`potential_tensor`](@ref), which sums directly over all pairs.
+  (panel, target) pair that `DielectricBIE.gcq_near` calls near at `quad_tol`; candidates are found with a KD tree in
+  the panel's `DielectricBIE.near_enclosure`, `gcq_far` as for [`GCQNearQuad`](@ref). The same quadrature as
+  [`potential_tensor`](@ref), which sums directly over all pairs.
 - `CurvedPanel`s (GCQ rule in u, the edge at u = 0): the GCQ panels' rows are
   [`DielectricBIE.gcq_curved_row`](@ref)'s on the panel's exact map, for the targets within `η_gcq` × L of one of a
   panel's nodes (L and `gcq_far` as for [`GCQNearQuad`](@ref)) and those on it. A target lies on a GCQ panel within
@@ -741,19 +742,12 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{Ten
     Threads.@threads :dynamic for k in gcq
         ps = panels[k]
         ws = _TensorRowWS([ps])
-        L = max(ps.Lu, ps.Lv)
-        cc = ps.anchor .+ ps.o .+ (ps.Lu / 2) .* ps.eu .+ (ps.Lv / 2) .* ps.ev
-        half_diag = hypot(ps.Lu, ps.Lv) / 2
-        # every target that tensor_isfar can reject: within η L of a GCQ panel, or inside the Bernstein ellipse of
-        # the Gauss-Legendre directions at quad_tol (ρ = quad_tol^(-1/2n), semi-axes A⋆, B⋆ in units of L/2)
-        n = min(length(ps.ru.x), length(ps.rv.x))
-        ρs = ev.quad_tol^(-1 / (2n))
-        As = (ρs + 1 / ρs) / 2; Bs = (ρs - 1 / ρs) / 2
-        R = 1.05 * max(ev.η_gcq * L + half_diag, L / 2 * sqrt(As^2 + (1 + Bs)^2 + Bs^2))
-        for t in inrange(tree, collect(cc), R)
+        # every target that gcq_near can call near lies in the panel's near enclosure
+        c, R = near_enclosure(ps, ev.quad_tol, ev.η_gcq, ev.gcq_far)
+        for t in inrange(tree, collect(c), R)
             x = (Xt[1, t], Xt[2, t], Xt[3, t])
             xl = x .- ps.anchor
-            tensor_isfar(ps, xl; quad_tol = ev.quad_tol, η_gcq = ev.η_gcq, gcq_far = ev.gcq_far) && continue
+            gcq_near(ps, xl; quad_tol = ev.quad_tol, η_gcq = ev.η_gcq, gcq_far = ev.gcq_far)[1] || continue
             row = tensor_near_row(G, ps, xl; ws)
             for (j, y) in enumerate(ps.points)
                 push!(rows[k], t); push!(cols[k], offs[k] + j)

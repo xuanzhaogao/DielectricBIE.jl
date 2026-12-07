@@ -1,9 +1,154 @@
 # The near builder's pairs: which (panel, target) rows a build computes, and in which frame. Not to be confused with
 # src/kernel/product_near.jl, the product-integration tables and leaf maps of the one traversal, below the walk and one
 # row at a time; this file works a level up, on the (panel, target) pairs of a whole build, over _near_rows! and
-# _self_rows!. It grows into the one near builder (predicate, node-rule policy, snapping and panel blocks come with the
-# later cutovers); so far it holds guarded reuse.
-#
+# _self_rows!. It grows into the one near builder (node-rule policy, snapping and panel blocks come with the later
+# cutovers); so far it holds the near predicate with its enclosure, and guarded reuse.
+
+# ---- The near predicate ----
+# One decision per (panel, target) pair, gcq_near's, for every build that asks which pairs are near (the Dᵀ
+# corrections and potentials of TensorPanels, the target-driven refinement, potential_tensor), and one enclosure,
+# near_enclosure: a ball that holds every target gcq_near can call near, so that the targets a KD tree finds in it are
+# a superset of the panel's near targets, each then decided by gcq_near.
+
+_check_gcq_far(gcq_far::Symbol) = gcq_far === :max || gcq_far === :direction ||
+    throw(ArgumentError("gcq_far must be :max or :direction, got :$gcq_far"))
+
+# distance from local point xl to the sub-rectangle [ua,ub]×[va,vb] of p
+function _tensor_rect_dist(p::TensorPanel, xl, ua = 0.0, ub = 1.0, va = 0.0, vb = 1.0)
+    r = xl .- p.o
+    u = dot(r, p.eu) / p.Lu; v = dot(r, p.ev) / p.Lv
+    uc = clamp(u, ua, ub); vc = clamp(v, va, vb)
+    return norm(r .- (uc * p.Lu) .* p.eu .- (vc * p.Lv) .* p.ev)
+end
+
+# Bernstein-ellipse parameter of a target at reference coordinate t ∈ R and
+# scaled perpendicular distance δ from the segment [-1, 1]
+function _bernstein_rho(t, δ)
+    z = complex(t, δ)
+    w = abs(z + sqrt(z - 1) * sqrt(z + 1))
+    return max(w, 1 / w)
+end
+
+# the length that the near distance of p's GCQ directions is measured in: its larger side (gcq_far = :max), or the GCQ
+# direction's own (:direction; the larger side for a corner panel, GCQ in both)
+_gcq_length(p::TensorPanel, gcq_far::Symbol) =
+    gcq_far === :max || (is_gcq(p.ru) && is_gcq(p.rv)) ? max(p.Lu, p.Lv) : is_gcq(p.ru) ? p.Lu : p.Lv
+
+"""
+    gcq_near(p::TensorPanel, xl; quad_tol, η_gcq, gcq_far) -> (near::Bool, su::Bool, sv::Bool)
+
+Whether the target `xl` (in p's anchor frame) is near the panel `p`, whose own rule is then not accurate to `quad_tol`,
+and in which directions (`su` along u, `sv` along v: the directions the target-driven refinement splits);
+`near == su || sv`. A Gauss-Legendre direction with n points has error ≈ ρ^{-2n}, with ρ the Bernstein-ellipse
+parameter of the target for that direction (its distance from the panel in the other two directions counted as the
+ellipse's minor axis): the pair is near when the sum over the GL directions is ≥ `quad_tol`, and then each GL direction
+whose own term is ≥ `quad_tol / 2` is near. A GCQ direction (span of polynomial degree ≈ 20 times the edge powers)
+requires a distance of at least `η_gcq` lengths: of the panel's larger side (`gcq_far = :max`; within it the larger
+side is the near direction, both when they are equal), or of the GCQ direction itself (`gcq_far = :direction`, the
+near direction; for a corner panel, GCQ in both directions, the larger side as with `:max`). The node rule of an edge or
+corner panel, for a density s^pw × smooth, is accurate to about 5e-10 at 1, and 1e-10 at 2, lengths of its GCQ
+direction once the GL direction is resolved, so `:direction` with η_gcq = 2 keeps quad_tol ≥ 1e-10 while skipping the
+long sides of edge panels. `gcq_far` other than `:max` and `:direction` is an `ArgumentError`, on any panel.
+"""
+function gcq_near(p::TensorPanel, xl; quad_tol::Real, η_gcq::Real, gcq_far::Symbol)
+    _check_gcq_far(gcq_far)
+    gu = is_gcq(p.ru); gv = is_gcq(p.rv)
+    su = sv = false
+    if (gu || gv) && _tensor_rect_dist(p, xl) <= η_gcq * _gcq_length(p, gcq_far)
+        if gcq_far === :max || (gu && gv)
+            su = p.Lu >= p.Lv; sv = p.Lv >= p.Lu
+        else
+            su = gu; sv = gv
+        end
+    end
+    r = xl .- p.o
+    u = dot(r, p.eu) / p.Lu; v = dot(r, p.ev) / p.Lv; h = abs(dot(r, p.normal))
+    du = max(0.0, -u, u - 1) * p.Lu; dv = max(0.0, -v, v - 1) * p.Lv
+    eu = gu ? 0.0 : _bernstein_rho(2u - 1, 2 * hypot(h, dv) / p.Lu)^(-2 * length(p.ru.x))
+    ev = gv ? 0.0 : _bernstein_rho(2v - 1, 2 * hypot(h, du) / p.Lv)^(-2 * length(p.rv.x))
+    # (eu + ev ≥ quad_tol makes one of them ≥ quad_tol / 2, in floating point too: two floats below quad_tol / 2 sum
+    # to at most prevfloat(quad_tol), and rounding is monotone)
+    if eu + ev >= quad_tol
+        eu >= quad_tol / 2 && (su = true)
+        ev >= quad_tol / 2 && (sv = true)
+    end
+    return (su || sv, su, sv)
+end
+
+# the near radius of a CurvedPanel: a polyhedron panel's (flat, its map a _BilinearMap) η_gcq × its corners' diameter,
+# the planar builder's; any other's _gcq_curved_radius, the curved builder's
+_curved_near_radius(P::CurvedPanel{<:_BilinearMap}, η_gcq::Real, gcq_far::Symbol) = η_gcq * _corner_diam(P.lmap)
+_curved_near_radius(P::CurvedPanel, η_gcq::Real, gcq_far::Symbol) = _gcq_curved_radius(P, η_gcq, gcq_far)
+
+"""
+    gcq_near(P::CurvedPanel, x; η_gcq, gcq_far) -> (near, near, near)
+
+Whether the target `x` (absolute coordinates, as the nodes `P.points`) is near the panel `P`: within a radius of one of
+its nodes. A polyhedron panel (flat: its map a `_BilinearMap`) by the flat rule, `η_gcq` × the diameter of its corners
+(the planar builder's admission, whose η is 1.5 by default), compared in squares as the planar lists compare them; any
+other panel by `_gcq_curved_radius` (`η_gcq` × its larger mean chord, or with `gcq_far = :direction` the one across u),
+as the curved builder's lists. The Gauss-Legendre × Gauss-Legendre panels and the GCQ panels alike, whoever computes
+their rows. The rule has no direction: a near pair is near in both. `gcq_far` other than `:max` and `:direction` is an
+`ArgumentError`.
+"""
+function gcq_near(P::CurvedPanel{<:_BilinearMap}, x; η_gcq::Real, gcq_far::Symbol)
+    _check_gcq_far(gcq_far)
+    lim2 = _curved_near_radius(P, η_gcq, gcq_far)^2
+    x1, x2, x3 = x
+    near = any(y -> (x1 - y[1])^2 + (x2 - y[2])^2 + (x3 - y[3])^2 <= lim2, P.points)
+    return (near, near, near)
+end
+function gcq_near(P::CurvedPanel, x; η_gcq::Real, gcq_far::Symbol)
+    _check_gcq_far(gcq_far)
+    R = _curved_near_radius(P, η_gcq, gcq_far)
+    x1, x2, x3 = x
+    near = any(y -> sqrt((x1 - y[1])^2 + (x2 - y[2])^2 + (x3 - y[3])^2) <= R, P.points)
+    return (near, near, near)
+end
+
+# The farthest from a panel's centre that a target can be with a Gauss-Legendre direction's term ρ^{-2n} ≥ q (n points,
+# side L along the direction, M across it): inside the Bernstein ellipse ρ⋆ = q^{-1/2n}, of semi-axes a = (ρ⋆ + 1/ρ⋆)/2
+# along the direction and b = (ρ⋆ - 1/ρ⋆)/2 across it in units of L/2, the target is within a L/2 of the centre along
+# the direction, and hypot(h, d_across) ≤ b L/2 with its offset across counted from the panel's side, M/2 from the
+# centre, so |x - c|² ≤ (a L/2)² + (M/2 + b L/2)²
+function _bernstein_reach(q::Real, n::Integer, L::Real, M::Real)
+    ρ = q > 0 ? max(1.0, Float64(q)^(-1 / (2n))) : Inf
+    a = (ρ + 1 / ρ) / 2; b = (ρ - 1 / ρ) / 2
+    return hypot(a * L / 2, M / 2 + b * L / 2)
+end
+
+# The enclosure's allowance for rounding: gcq_near decides on rounded local coordinates (the target less the anchor,
+# its projections, the power of ρ: relative errors of a few hundred eps at most), a KD tree on rounded absolute ones
+_enclosure_pad(c::NTuple{3, Float64}, R::Real) = R + 1e-6 * R + 64 * eps() * (_norm3(c) + R)
+
+"""
+    near_enclosure(p, quad_tol, η_gcq, gcq_far) -> (centre::NTuple{3,Float64}, radius::Float64)
+
+A ball in absolute coordinates that holds every target `gcq_near` can call near the panel `p` with these parameters:
+the targets a KD tree finds within it are a superset of p's near targets.
+`TensorPanel`: centred at the panel's centre, the larger of η_gcq × the GCQ length plus the half diagonal (a panel with
+a GCQ direction) and, per Gauss-Legendre direction, the reach of its Bernstein ellipse at quad_tol / k (k the number of
+GL directions: their terms sum to at least quad_tol, so one of them is at least quad_tol / k; `_bernstein_reach`).
+`CurvedPanel`: centred at the mean of its nodes, their largest distance from it plus the near radius (`quad_tol` not
+used). Both padded for rounding (`_enclosure_pad`).
+"""
+function near_enclosure(p::TensorPanel, quad_tol::Real, η_gcq::Real, gcq_far::Symbol)
+    _check_gcq_far(gcq_far)
+    c = NTuple{3, Float64}(p.anchor .+ p.o .+ (p.Lu / 2) .* p.eu .+ (p.Lv / 2) .* p.ev)
+    gu = is_gcq(p.ru); gv = is_gcq(p.rv)
+    R = gu || gv ? η_gcq * _gcq_length(p, gcq_far) + hypot(p.Lu, p.Lv) / 2 : 0.0
+    k = !gu + !gv
+    gu || (R = max(R, _bernstein_reach(quad_tol / k, length(p.ru.x), p.Lu, p.Lv)))
+    gv || (R = max(R, _bernstein_reach(quad_tol / k, length(p.rv.x), p.Lv, p.Lu)))
+    return c, Float64(_enclosure_pad(c, R))
+end
+function near_enclosure(P::CurvedPanel, quad_tol::Real, η_gcq::Real, gcq_far::Symbol)
+    _check_gcq_far(gcq_far)
+    c = NTuple{3, Float64}(reduce(.+, P.points) ./ num_points(P))
+    rad = maximum(_norm3(y .- c) for y in P.points)
+    return c, Float64(_enclosure_pad(c, rad + _curved_near_radius(P, η_gcq, gcq_far)))
+end
+
 # ---- Guarded reuse ----
 # Congruent pairs have the same row in the panel's node basis: ∫ K(x - y(u, v)) φ_j(u, v) |y_u × y_v| du dv, with
 # K = 1 / (4π r) or n·(x - y) / (4π r³), is unchanged when the panel, the target and its normal move by one isometry (a

@@ -263,48 +263,19 @@ function _gcq_rhs_split(p::TensorPanel{T}, eu, ev, atol, gq::TensorRule1D, glc::
         return kids
 end
 
-# Target-driven refinement: split every panel that some target is near (`tensor_isfar` false) in the direction(s)
-# that make it near, until each target is far from every panel, so that the off-surface potential needs no near
-# corrections. A Gauss-Legendre direction is near when its Bernstein estimate is ≥ quad_tol / 2; a GCQ direction
-# when the target is within η_gcq lengths (`gcq_far` as in `tensor_isfar`; with `:max`, the panel's longer side).
-function _tensor_near_dirs(p::TensorPanel, xl; quad_tol, η_gcq, gcq_far)
-    nu = nv = false
-    if is_gcq(p.ru) || is_gcq(p.rv)
-        both = is_gcq(p.ru) && is_gcq(p.rv)
-        Lg = gcq_far === :max || both ? max(p.Lu, p.Lv) : is_gcq(p.ru) ? p.Lu : p.Lv
-        if _tensor_rect_dist(p, xl) <= η_gcq * Lg
-            if gcq_far === :max || both
-                nu = p.Lu >= p.Lv; nv = p.Lv >= p.Lu
-            else
-                nu = is_gcq(p.ru); nv = is_gcq(p.rv)
-            end
-        end
-    end
-    r = xl .- p.o
-    u = dot(r, p.eu) / p.Lu; v = dot(r, p.ev) / p.Lv; h = abs(dot(r, p.normal))
-    du = max(0.0, -u, u - 1) * p.Lu; dv = max(0.0, -v, v - 1) * p.Lv
-    eu = is_gcq(p.ru) ? 0.0 : _bernstein_rho(2u - 1, 2 * hypot(h, dv) / p.Lu)^(-2 * length(p.ru.x))
-    ev = is_gcq(p.rv) ? 0.0 : _bernstein_rho(2v - 1, 2 * hypot(h, du) / p.Lv)^(-2 * length(p.rv.x))
-    if eu + ev >= quad_tol
-        eu >= quad_tol / 2 && (nu = true)
-        ev >= quad_tol / 2 && (nv = true)
-    end
-    return nu, nv
-end
+# Target-driven refinement: split every panel that some target is near (gcq_near) in the direction(s) that make it
+# near (gcq_near's su, sv), until each target is far from every panel, so that the off-surface potential needs no near
+# corrections.
 
-# the directions of p to split for the targets in `tree` (columns of X): every candidate within the radius that
-# tensor_isfar can reject (as in GCQPotential) is tested; directions shorter than min_size are not split
+# the directions of p to split for the targets in `tree` (columns of X): every candidate in p's near enclosure (the
+# targets gcq_near can call near, as in GCQPotential) is tested; directions shorter than min_size are not split
 function _tensor_target_dirs(p::TensorPanel, X, tree; quad_tol, η_gcq, gcq_far, min_size)
-    L = max(p.Lu, p.Lv)
-    cc = p.anchor .+ p.o .+ (p.Lu / 2) .* p.eu .+ (p.Lv / 2) .* p.ev
-    n = min(length(p.ru.x), length(p.rv.x))
-    ρs = quad_tol^(-1 / (2n)); As = (ρs + 1 / ρs) / 2; Bs = (ρs - 1 / ρs) / 2
-    R = 1.05 * max(η_gcq * L + hypot(p.Lu, p.Lv) / 2, L / 2 * sqrt(As^2 + (1 + Bs)^2 + Bs^2))
+    c, R = near_enclosure(p, quad_tol, η_gcq, gcq_far)
     ok_u = p.Lu >= 2min_size; ok_v = p.Lv >= 2min_size
     nu = nv = false
-    for t in inrange(tree, collect(cc), R)
+    for t in inrange(tree, collect(c), R)
         xl = (X[1, t], X[2, t], X[3, t]) .- p.anchor
-        a, b = _tensor_near_dirs(p, xl; quad_tol, η_gcq, gcq_far)
+        _, a, b = gcq_near(p, xl; quad_tol, η_gcq, gcq_far)
         nu |= a & ok_u; nv |= b & ok_v
         (nu || !ok_u) && (nv || !ok_v) && break
     end

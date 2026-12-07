@@ -18,15 +18,8 @@
 #
 # The columns of Gauss-Legendre × Gauss-Legendre source panels in laplace3d_DT_tensor_corrections are SCTL's
 # (sctl_gl_corrections), and so are their single-layer corrections in potential_tensor (sctl_gl_potential_corrections);
-# the product integration serves the GCQ edge and corner panels.
-
-# distance from local point xl to the sub-rectangle [ua,ub]×[va,vb] of p
-function _tensor_rect_dist(p::TensorPanel, xl, ua = 0.0, ub = 1.0, va = 0.0, vb = 1.0)
-    r = xl .- p.o
-    u = dot(r, p.eu) / p.Lu; v = dot(r, p.ev) / p.Lv
-    uc = clamp(u, ua, ub); vc = clamp(v, va, vb)
-    return norm(r .- (uc * p.Lu) .* p.eu .- (vc * p.Lv) .* p.ev)
-end
+# the product integration serves the GCQ edge and corner panels. Which pairs are near is gcq_near's decision
+# (solver/product_near.jl).
 
 # points (as offsets from c), weights (with x^pw and length L) and basis for the leaf
 # [c + a, c + b] ⊂ segment k. Leaves are carried as offsets from the target's
@@ -188,45 +181,15 @@ function tensor_near_row(kern::F, p::TensorPanel, xl; η = 1.5, maxdepth = 120, 
     return vec(permutedims(M))
 end
 
-# Bernstein-ellipse parameter of a target at reference coordinate t ∈ R and
-# scaled perpendicular distance δ from the segment [-1, 1]
-function _bernstein_rho(t, δ)
-    z = complex(t, δ)
-    w = abs(z + sqrt(z - 1) * sqrt(z + 1))
-    return max(w, 1 / w)
-end
-
 """
     tensor_isfar(p, xl; quad_tol=1e-12, η_gcq=2.0, gcq_far=:max)
 
-Whether the panel's own rule may be used for target `xl` (in p's anchor frame).
-A Gauss-Legendre direction with n points has error ≈ ρ^{-2n}, with ρ the
-Bernstein-ellipse parameter of the target for that direction (its distance from
-the panel in the other two directions counted as the ellipse's minor axis); the
-sum over the GL directions must be below `quad_tol`. A GCQ direction (span of
-polynomial degree ≈ 20 times the edge powers) requires a distance of at least
-`η_gcq` lengths: of the panel's larger side (`gcq_far = :max`, the default), or of
-the GCQ direction itself (`gcq_far = :direction`; for a corner panel, GCQ in both
-directions, the larger side). The node rule of an edge or corner panel, for a
-density s^pw × smooth, is accurate to about 5e-10 at 1, and 1e-10 at 2, lengths of
-its GCQ direction once the GL direction is resolved, so `:direction` with
-η_gcq = 2 keeps quad_tol ≥ 1e-10 while skipping the long sides of edge panels.
+Whether the panel's own rule may be used for target `xl` (in p's anchor frame): the complement of the near predicate,
+`!DielectricBIE.gcq_near(p, xl; quad_tol, η_gcq, gcq_far)[1]` (its rule there), with these defaults. Module-qualified,
+not exported.
 """
-function tensor_isfar(p::TensorPanel, xl; quad_tol = 1e-12, η_gcq = 2.0, gcq_far::Symbol = :max)
-    if is_gcq(p.ru) || is_gcq(p.rv)
-        Lg = gcq_far === :max ? max(p.Lu, p.Lv) :
-             gcq_far === :direction ? (is_gcq(p.ru) && is_gcq(p.rv) ? max(p.Lu, p.Lv) : is_gcq(p.ru) ? p.Lu : p.Lv) :
-             throw(ArgumentError("gcq_far must be :max or :direction, got :$gcq_far"))
-        _tensor_rect_dist(p, xl) <= η_gcq * Lg && return false
-    end
-    r = xl .- p.o
-    u = dot(r, p.eu) / p.Lu; v = dot(r, p.ev) / p.Lv; h = abs(dot(r, p.normal))
-    du = max(0.0, -u, u - 1) * p.Lu; dv = max(0.0, -v, v - 1) * p.Lv
-    est = 0.0
-    is_gcq(p.ru) || (est += _bernstein_rho(2u - 1, 2 * hypot(h, dv) / p.Lu)^(-2 * length(p.ru.x)))
-    is_gcq(p.rv) || (est += _bernstein_rho(2v - 1, 2 * hypot(h, du) / p.Lv)^(-2 * length(p.rv.x)))
-    return est < quad_tol
-end
+tensor_isfar(p::TensorPanel, xl; quad_tol = 1e-12, η_gcq = 2.0, gcq_far::Symbol = :max) =
+    !gcq_near(p, xl; quad_tol, η_gcq, gcq_far)[1]
 
 function _tensor_near_key(ps::TensorPanel, xl, nx)
     r = xl .- ps.o
@@ -261,8 +224,8 @@ end
 Sparse correction C such that `laplace3d_DT_fmm3d(interface, tol) + C` is the
 near-corrected D^T operator in DielectricBIE's sign convention
 (entries laplace3d_grad(y_j, x_i, n_i) w_j). The columns of the GCQ source panels (edge and corner panels): pairs
-that `tensor_isfar` rejects at `quad_tol` (and `η_gcq`, `gcq_far`) get the product-integration row. The columns of
-the Gauss-Legendre × Gauss-Legendre source panels ([`is_gl_panel`](@ref)) are SCTL's,
+that `DielectricBIE.gcq_near` calls near at `quad_tol` (and `η_gcq`, `gcq_far`) get the product-integration row. The
+columns of the Gauss-Legendre × Gauss-Legendre source panels ([`is_gl_panel`](@ref)) are SCTL's,
 [`sctl_gl_corrections`](@ref)`(interface, panels; tol = quad_tol)`, so an interface with such panels needs
 `using SCTL`. With `sources` (panel indices) only the columns of those source panels are computed, the others are
 zero. Returns (C, stats), `stats = (pairs, unique)` the near pairs and distinct rows of the GCQ source panels.
@@ -289,7 +252,7 @@ function laplace3d_DT_tensor_corrections(interface::DielectricInterface{TensorPa
                 is_src[js] || continue
                 ps.plane == pt.plane && continue
                 xl = (pt.anchor .- ps.anchor) .+ xo
-                tensor_isfar(ps, xl; quad_tol, η_gcq, gcq_far) || push!(near[it], (i, js, xl, pt.normal))
+                gcq_near(ps, xl; quad_tol, η_gcq, gcq_far)[1] && push!(near[it], (i, js, xl, pt.normal))
             end
         end
     end
@@ -396,9 +359,9 @@ plus SCTL's correction, [`sctl_gl_potential_corrections`](@ref)`(interface, gl, 
 rows, and SCTL's Duffy self row for a target on a node), so an interface with such panels needs `using SCTL`. A target
 within max(1e-13 × the GL panel's size, 2^-48 × the extent of nodes and targets) of one of its nodes is moved onto the
 node first. On a node of a GL panel whose `n_quad` is not one of SCTL's orders (4, 8, 12, 16, 20) there is no self
-row: an `ArgumentError`. The GCQ edge and corner panels: their own rule where `tensor_isfar` accepts the pair, else
-the product-integration row of `tensor_near_row` (accurate for targets close to edges and corners, down to the
-floating-point resolution of the target position).
+row: an `ArgumentError`. The GCQ edge and corner panels: their own rule where `DielectricBIE.gcq_near` calls the pair
+far, else the product-integration row of `tensor_near_row` (accurate for targets close to edges and corners, down to
+the floating-point resolution of the target position).
 """
 function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ::AbstractVector,
                           targets::AbstractVector; quad_tol = 1e-12, η_gcq = 2.0,
@@ -430,7 +393,7 @@ function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ:
                 continue
             end
             xl = x .- ps.anchor
-            if tensor_isfar(ps, xl; quad_tol, η_gcq, gcq_far)
+            if !gcq_near(ps, xl; quad_tol, η_gcq, gcq_far)[1]
                 for (j, y) in enumerate(ps.points)
                     acc += G(x .- y) * ps.weights[j] * σk[j]
                 end

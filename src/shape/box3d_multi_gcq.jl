@@ -98,14 +98,14 @@ coordinates of all boxes define the grid, so boxes that are offset against each 
 smaller rectangles. Solve with `solve_dielectric_boxes_gcq(mesh, sources)`.
 
 `targets` (3 × M, points off the interface where the potential will be evaluated) switches on a
-target-driven refinement after the RHS one: every panel that a target is near (`tensor_isfar` with
+target-driven refinement after the RHS one: every panel that a target is near (`DielectricBIE.gcq_near` with
 `quad_tol = target_tol`, `η_gcq = target_eta`, `gcq_far = target_far`) is split in the near direction(s),
 up to `target_depth` levels and down to sides of `target_min_size`. For many targets (e.g. millions of
 density points), `target_skin = δ` refines for the targets closest to the interface planes only (per cell of side
 δ across each plane, the nearest one on each side): a target left near is corrected exactly by `GCQPotential`. Every target is then far from every
 panel, so `GCQPotential` with the same three parameters needs no near corrections for the GCQ panels (their node
 rule, i.e. the FMM, is their potential); its Gauss-Legendre × Gauss-Legendre panels still get SCTL's corrections,
-whose near radius is not `tensor_isfar`'s, of the size of `target_tol`.
+whose near radius is not `gcq_near`'s, of the size of `target_tol`.
 
 Last, Gauss-Legendre × Gauss-Legendre panels are cut along their longer side to aspect ratio ≤ `GL_MAX_ASPECT`.
 """

@@ -62,6 +62,7 @@ using Test
     include("kernel/product_near_rows.jl")            # the moment builder and the leaf contraction: rows vs references
     include("kernel/product_near_self.jl")            # self rows: the owned-cell Duffy rectangle and its complement's walk
     include("solver/product_near_reuse.jl")           # guarded reuse: the exact and the distance-gated tier
+    include("solver/product_near_select.jl")          # the near predicate (gcq_near) and its enclosure, vs the baseline
     include("solver/planar_near_rows.jl")             # the planar builders on the traversal: rows vs references, contact
 
     # shape functions
