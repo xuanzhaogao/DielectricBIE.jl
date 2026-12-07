@@ -42,7 +42,8 @@ both (GCQ × GCQ vertex corners), by product integration on the one near travers
 the exact row; a box of the panel is a leaf once the target is `η_leaf` box diameters from it, or after `max_depth`
 halvings. `symmetry` reuses rows between congruent pairs (the guarded reuse of solver/product_near.jl: bitwise
 equal inputs in a canonical frame, or rotated pairs at least 1e-2 diameters apart whose walks provably take the same
-leaves and whose rows a conservative bound keeps within 1e-12 of ∫|K φ_j|); `verbose` logs the counts and timings.
+leaves and whose computed rows a rigorous bound keeps within 1e-12 of the row's absolute term sum); `verbose` logs the
+counts and timings.
 
 One rule, exact for every density of the panel's span: clusters and intervals across fine segments by the moment
 builder, parts of one segment by max(16, ⌈(nz + 18)/2⌉) Gauss points (nz its interpolation nodes), the single layer

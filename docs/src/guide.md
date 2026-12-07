@@ -529,8 +529,9 @@ product integration, so it also handles GCQ in both directions.
 - Rows are shared between congruent pairs (`symmetry = true`): pairs whose inputs are equal bit for bit in a
   canonical frame (a signed permutation of the axes), or rotated pairs at least 1e-2 panel diameters apart whose
   inputs agree to rounding, whose traversals provably take the same leaves (the representative's walk records how
-  far each of its decisions was from its threshold), and whose rows a conservative bound keeps within 1e-12 of
-  ∫|K φ_j| (the kernel, the Dᵀ numerator, the Jacobian), so a symmetric polyhedron costs about one symmetry orbit.
+  far each of its decisions was from its threshold), and whose computed rows a rigorous bound keeps within 1e-12 of
+  the row's absolute term sum Σ|terms| (the kernel, the Dᵀ numerator, the Jacobian, and the rounding of both rows),
+  within a floating-point range that excludes overflow, so a symmetric polyhedron costs about one symmetry orbit.
 
 **One rule.** Every near row integrates the panel's interpolation space, not only the densities of the GCQ family:
 cardinal rows, densities of the family and random densities of the span alike (the package tests assert 1e-13 of

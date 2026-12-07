@@ -464,14 +464,6 @@ function _near_leaf!(R::AbstractArray{Float64, 3}, g::_AffineGeom, kern::F, b::_
     return nothing
 end
 
-"""
-    _near_rows!(R, geom, ru, rv, T, ws, kern; tix, roots, η_leaf = 1, max_depth = 120, panel = 0) -> R
-
-R[:, t, :] += the near rows of the panel (geometry `geom`, rules ru, rv) at the targets `tix` of T (default all), in
-the node basis: R is nb_u × (all targets of T) × nb_v, the entry of node (i_u, j_v) at R[i_u, t, j_v]. The walk
-_near_walk! from `roots` (default _near_roots(ru, rv)) with _near_leaf! at its leaves; `kern` Val(:dt), Val(:sl) or a
-callable (see _near_leaf!). `ws` one task's workspace.
-"""
 # The leaf-map stores' hits, misses and flushes summed over a build (the gate runs record them): with
 # NEAR_MAP_STATS_ON[] set, every _near_rows! adds its workspace's counts of the call to NEAR_MAP_STATS (atomics: the
 # tasks add from the threads); off by default, one flag read per call. Reset with _near_map_stats_reset!().
@@ -479,16 +471,26 @@ const NEAR_MAP_STATS_ON = Ref(false)
 const NEAR_MAP_STATS = (hits = Threads.Atomic{Int}(0), misses = Threads.Atomic{Int}(0), flushes = Threads.Atomic{Int}(0))
 _near_map_stats_reset!() = foreach(c -> c[] = 0, NEAR_MAP_STATS)
 
+"""
+    _near_rows!(R, geom, ru, rv, T, ws, kern; tix, roots, η_leaf = 1, max_depth = 120, panel = 0, nleaf = nothing) -> R
+
+R[:, t, :] += the near rows of the panel (geometry `geom`, rules ru, rv) at the targets `tix` of T (default all), in
+the node basis: R is nb_u × (all targets of T) × nb_v, the entry of node (i_u, j_v) at R[i_u, t, j_v]. The walk
+_near_walk! from `roots` (default _near_roots(ru, rv)) with _near_leaf! at its leaves; `kern` Val(:dt), Val(:sl) or a
+callable (see _near_leaf!). `ws` one task's workspace. With a vector `nleaf`, nleaf[t] += the number of leaves target
+t gets, i.e. of the additions into its row (the gated reuse's rounding bound counts them, solver/product_near.jl).
+"""
 function _near_rows!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, T::_NearTargets,
                      ws::_NearWS, kern::F; tix::Vector{Int} = collect(eachindex(T.ur)),
                      roots::Vector{_NearBox} = _near_roots(ru, rv), η_leaf::Real = 1.0, max_depth::Int = 120,
-                     panel::Int = 0) where F
+                     panel::Int = 0, nleaf::Union{Nothing, Vector{Int}} = nothing) where F
     size(R) == (size(ru.P, 2), length(T.ur), size(rv.P, 2)) ||
         throw(DimensionMismatch("_near_rows!: R must be $((size(ru.P, 2), length(T.ur), size(rv.P, 2))), got $(size(R))"))
     kern isa Val{:dt} && T.nrm === nothing && throw(ArgumentError("_near_rows!: Dᵀ rows need the targets' normals"))
     tu, tv = _tensor_near_tables(ru), _tensor_near_tables(rv)
     st = ws.mapstat; h0, m0, f0 = st[2], st[3], st[4]
     _near_walk!(g, ru, rv, T, ws, tix, roots; η_leaf, max_depth) do b, far
+        nleaf === nothing || foreach(t -> nleaf[t] += 1, far)
         _near_leaf!(R, g, kern, b, far, T, ws, ru, rv, tu, tv, panel)
     end
     if NEAR_MAP_STATS_ON[]
