@@ -185,11 +185,11 @@ end
     tensor_isfar(p, xl; quad_tol=1e-12, η_gcq=2.0, gcq_far=:max)
 
 Whether the panel's own rule may be used for target `xl` (in p's anchor frame): the complement of the near predicate,
-`!DielectricBIE.gcq_near(p, xl; quad_tol, η_gcq, gcq_far)[1]` (its rule there), with these defaults. Module-qualified,
-not exported.
+`!DielectricBIE.gcq_near(p, xl; quad_tol, η_gcq, gcq_far)[1]` (its rule there; computed by its flag alone,
+`_gcq_isnear`), with these defaults. Module-qualified, not exported.
 """
 tensor_isfar(p::TensorPanel, xl; quad_tol = 1e-12, η_gcq = 2.0, gcq_far::Symbol = :max) =
-    !gcq_near(p, xl; quad_tol, η_gcq, gcq_far)[1]
+    !_gcq_isnear(p, xl; quad_tol, η_gcq, gcq_far)
 
 function _tensor_near_key(ps::TensorPanel, xl, nx)
     r = xl .- ps.o
@@ -233,6 +233,7 @@ zero. Returns (C, stats), `stats = (pairs, unique)` the near pairs and distinct 
 function laplace3d_DT_tensor_corrections(interface::DielectricInterface{TensorPanel{T}, T};
                                          reuse::Bool = true, quad_tol = 1e-12, η_gcq = 2.0,
                                          gcq_far::Symbol = :max, sources = nothing) where T
+    _check_gcq_far(gcq_far)                  # (here, not inside the threaded pair search)
     panels = interface.panels
     srcs = sources === nothing ? collect(eachindex(panels)) : collect(sources)
     # GL×GL source panels: SCTL (first, so that a missing SCTL fails before the GCQ rows are computed)
@@ -252,7 +253,7 @@ function laplace3d_DT_tensor_corrections(interface::DielectricInterface{TensorPa
                 is_src[js] || continue
                 ps.plane == pt.plane && continue
                 xl = (pt.anchor .- ps.anchor) .+ xo
-                gcq_near(ps, xl; quad_tol, η_gcq, gcq_far)[1] && push!(near[it], (i, js, xl, pt.normal))
+                _gcq_isnear(ps, xl; quad_tol, η_gcq, gcq_far) && push!(near[it], (i, js, xl, pt.normal))
             end
         end
     end
@@ -366,6 +367,7 @@ the floating-point resolution of the target position).
 function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ::AbstractVector,
                           targets::AbstractVector; quad_tol = 1e-12, η_gcq = 2.0,
                           gcq_far::Symbol = :max) where T
+    _check_gcq_far(gcq_far)                  # (here, not inside the threaded sum)
     panels = interface.panels
     offs = cumsum([0; num_points.(panels)])
     G(d) = 1 / (4π * sqrt(d[1]^2 + d[2]^2 + d[3]^2))
@@ -393,7 +395,7 @@ function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ:
                 continue
             end
             xl = x .- ps.anchor
-            if !gcq_near(ps, xl; quad_tol, η_gcq, gcq_far)[1]
+            if !_gcq_isnear(ps, xl; quad_tol, η_gcq, gcq_far)
                 for (j, y) in enumerate(ps.points)
                     acc += G(x .- y) * ps.weights[j] * σk[j]
                 end

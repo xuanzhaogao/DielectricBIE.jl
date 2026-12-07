@@ -158,7 +158,7 @@ function _gcq_near_pairs(itf, X; quad_tol, nsample = 20_000)
     ts = size(X, 2) <= nsample ? collect(axes(X, 2)) : round.(Int, range(1, size(X, 2), length = nsample))
     cnt = Threads.Atomic{Int}(0)
     Threads.@threads for p in itf.panels
-        near(t) = gcq_near(p, Tuple(view(X, :, t)) .- p.anchor; quad_tol, η_gcq = 2.0, gcq_far = :direction)[1]
+        near(t) = _gcq_isnear(p, Tuple(view(X, :, t)) .- p.anchor; quad_tol, η_gcq = 2.0, gcq_far = :direction)
         n = count(near, ts)
         Threads.atomic_add!(cnt, n)
     end

@@ -723,6 +723,7 @@ _pottrg_far(far::SCTLFarField, interface, targets) =
 function potential_operator(ev::GCQPotential, interface::DielectricInterface{TensorPanel{T}, T},
                             targets::AbstractMatrix) where T
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
+    _check_gcq_far(ev.gcq_far)               # (here, not inside the threaded rows)
     panels = interface.panels
     gl = findall(is_gl_panel, panels)
     # every target within the snap radius of a node, GL or GCQ, moved onto it: the far field, SCTL's correction and the
@@ -747,7 +748,7 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{Ten
         for t in inrange(tree, collect(c), R)
             x = (Xt[1, t], Xt[2, t], Xt[3, t])
             xl = x .- ps.anchor
-            gcq_near(ps, xl; quad_tol = ev.quad_tol, η_gcq = ev.η_gcq, gcq_far = ev.gcq_far)[1] || continue
+            _gcq_isnear(ps, xl; quad_tol = ev.quad_tol, η_gcq = ev.η_gcq, gcq_far = ev.gcq_far) || continue
             row = tensor_near_row(G, ps, xl; ws)
             for (j, y) in enumerate(ps.points)
                 push!(rows[k], t); push!(cols[k], offs[k] + j)

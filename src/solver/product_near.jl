@@ -75,34 +75,82 @@ function gcq_near(p::TensorPanel, xl; quad_tol::Real, η_gcq::Real, gcq_far::Sym
     return (su || sv, su, sv)
 end
 
-# the near radius of a CurvedPanel: a polyhedron panel's (flat, its map a _BilinearMap) η_gcq × its corners' diameter,
-# the planar builder's; any other's _gcq_curved_radius, the curved builder's
-_curved_near_radius(P::CurvedPanel{<:_BilinearMap}, η_gcq::Real, gcq_far::Symbol) = η_gcq * _corner_diam(P.lmap)
-_curved_near_radius(P::CurvedPanel, η_gcq::Real, gcq_far::Symbol) = _gcq_curved_radius(P, η_gcq, gcq_far)
+"""
+    _gcq_isnear(p::TensorPanel, xl; quad_tol, η_gcq, gcq_far) -> Bool
+
+gcq_near's near flag alone, `gcq_near(p, xl; ...)[1]` exactly (in floating point too: see there), for the callers that
+need no directions (the builder's lists, potential_tensor, the campaign's count): the GCQ distance first, which decides
+most near pairs of an edge panel without the Bernstein terms (~90 ns a candidate less).
+"""
+function _gcq_isnear(p::TensorPanel, xl; quad_tol::Real, η_gcq::Real, gcq_far::Symbol)
+    _check_gcq_far(gcq_far)
+    gu = is_gcq(p.ru); gv = is_gcq(p.rv)
+    (gu || gv) && _tensor_rect_dist(p, xl) <= η_gcq * _gcq_length(p, gcq_far) && return true
+    r = xl .- p.o
+    u = dot(r, p.eu) / p.Lu; v = dot(r, p.ev) / p.Lv; h = abs(dot(r, p.normal))
+    du = max(0.0, -u, u - 1) * p.Lu; dv = max(0.0, -v, v - 1) * p.Lv
+    eu = gu ? 0.0 : _bernstein_rho(2u - 1, 2 * hypot(h, dv) / p.Lu)^(-2 * length(p.ru.x))
+    ev = gv ? 0.0 : _bernstein_rho(2v - 1, 2 * hypot(h, du) / p.Lv)^(-2 * length(p.rv.x))
+    return eu + ev >= quad_tol
+end
+
+_check_admission(admission::Symbol) = admission === :tensor || admission === :planar ||
+    throw(ArgumentError("admission must be :tensor or :planar, got :$admission"))
+
+# the planar rule's diameter of a flat panel: a polyhedron panel's corners' (its map's data), any other's by its
+# callable map, as _pn_geom measures them (the planar lists compared with that diameter)
+_planar_diam(P::CurvedPanel{<:_BilinearMap}) = _corner_diam(P.lmap)
+_planar_diam(P::CurvedPanel) = _curved_diam(P, 0.0, 1.0, 0.0, 1.0)
 
 """
-    gcq_near(P::CurvedPanel, x; η_gcq, gcq_far) -> (near, near, near)
+    _CurvedNearSel
+
+The near rule of one CurvedPanel under an admission, formed once per panel (its radius costs 32 map evaluations for
+the planar diameter, or a pass of _mean_chords for the curved one) and then asked per target (`_isnear`): its nodes,
+the radius R, and `planar` with lim = R² (the planar rule compares squared distances, as the planar lists did) or
+lim = R (the curved rule compares distances, as _gcq_curved_nearest's dmin ≤ R).
+"""
+struct _CurvedNearSel
+    points::Vector{NTuple{3, Float64}}
+    R::Float64
+    lim::Float64
+    planar::Bool
+end
+
+# admission = :planar: η_gcq × the planar diameter (PlanarProductNearQuad's η × diameter); :tensor: _gcq_curved_radius
+# (η_gcq × the larger mean chord, or the one across u with gcq_far = :direction), GCQNearQuad's on CurvedPanels
+function _curved_near_sel(P::CurvedPanel, η_gcq::Real, gcq_far::Symbol, admission::Symbol)
+    _check_gcq_far(gcq_far); _check_admission(admission)
+    if admission === :planar
+        R = η_gcq * _planar_diam(P)
+        return _CurvedNearSel(P.points, R, R^2, true)
+    end
+    R = Float64(_gcq_curved_radius(P, η_gcq, gcq_far))
+    return _CurvedNearSel(P.points, R, R, false)
+end
+
+# whether x (absolute coordinates, as the nodes) is near: within R of one of the panel's nodes
+function _isnear(s::_CurvedNearSel, x)
+    x1, x2, x3 = x
+    s.planar && return any(y -> (x1 - y[1])^2 + (x2 - y[2])^2 + (x3 - y[3])^2 <= s.lim, s.points)
+    return any(y -> sqrt((x1 - y[1])^2 + (x2 - y[2])^2 + (x3 - y[3])^2) <= s.lim, s.points)
+end
+
+"""
+    gcq_near(P::CurvedPanel, x; η_gcq, gcq_far, admission) -> (near, near, near)
 
 Whether the target `x` (absolute coordinates, as the nodes `P.points`) is near the panel `P`: within a radius of one of
-its nodes. A polyhedron panel (flat: its map a `_BilinearMap`) by the flat rule, `η_gcq` × the diameter of its corners
-(the planar builder's admission, whose η is 1.5 by default), compared in squares as the planar lists compare them; any
-other panel by `_gcq_curved_radius` (`η_gcq` × its larger mean chord, or with `gcq_far = :direction` the one across u),
-as the curved builder's lists. The Gauss-Legendre × Gauss-Legendre panels and the GCQ panels alike, whoever computes
-their rows. The rule has no direction: a near pair is near in both. `gcq_far` other than `:max` and `:direction` is an
-`ArgumentError`.
+its nodes, the radius chosen by the build's `admission` (ruling R-bb: the entry point's own rule, never the panel's map
+type). `admission = :planar`, `PlanarProductNearQuad`'s: `η_gcq` × the panel's diameter (of its corners for a
+polyhedron panel, of its callable map otherwise), compared in squares; `admission = :tensor`, `GCQNearQuad`'s on
+CurvedPanels: `_gcq_curved_radius` (`η_gcq` × the larger mean chord, or with `gcq_far = :direction` the one across u).
+The Gauss-Legendre × Gauss-Legendre panels and the GCQ panels alike, whoever computes their rows. The rule has no
+direction: a near pair is near in both. One call forms the panel's radius; a build forms it once per panel
+(`_curved_near_sel`). `gcq_far` other than `:max` and `:direction`, and `admission` other than `:tensor` and
+`:planar`, are `ArgumentError`s.
 """
-function gcq_near(P::CurvedPanel{<:_BilinearMap}, x; η_gcq::Real, gcq_far::Symbol)
-    _check_gcq_far(gcq_far)
-    lim2 = _curved_near_radius(P, η_gcq, gcq_far)^2
-    x1, x2, x3 = x
-    near = any(y -> (x1 - y[1])^2 + (x2 - y[2])^2 + (x3 - y[3])^2 <= lim2, P.points)
-    return (near, near, near)
-end
-function gcq_near(P::CurvedPanel, x; η_gcq::Real, gcq_far::Symbol)
-    _check_gcq_far(gcq_far)
-    R = _curved_near_radius(P, η_gcq, gcq_far)
-    x1, x2, x3 = x
-    near = any(y -> sqrt((x1 - y[1])^2 + (x2 - y[2])^2 + (x3 - y[3])^2) <= R, P.points)
+function gcq_near(P::CurvedPanel, x; η_gcq::Real, gcq_far::Symbol, admission::Symbol)
+    near = _isnear(_curved_near_sel(P, η_gcq, gcq_far, admission), x)
     return (near, near, near)
 end
 
@@ -122,15 +170,16 @@ end
 _enclosure_pad(c::NTuple{3, Float64}, R::Real) = R + 1e-6 * R + 64 * eps() * (_norm3(c) + R)
 
 """
-    near_enclosure(p, quad_tol, η_gcq, gcq_far) -> (centre::NTuple{3,Float64}, radius::Float64)
+    near_enclosure(p::TensorPanel, quad_tol, η_gcq, gcq_far) -> (centre::NTuple{3,Float64}, radius::Float64)
+    near_enclosure(P::CurvedPanel, quad_tol, η_gcq, gcq_far; admission) -> (centre, radius)
 
 A ball in absolute coordinates that holds every target `gcq_near` can call near the panel `p` with these parameters:
 the targets a KD tree finds within it are a superset of p's near targets.
 `TensorPanel`: centred at the panel's centre, the larger of η_gcq × the GCQ length plus the half diagonal (a panel with
 a GCQ direction) and, per Gauss-Legendre direction, the reach of its Bernstein ellipse at quad_tol / k (k the number of
 GL directions: their terms sum to at least quad_tol, so one of them is at least quad_tol / k; `_bernstein_reach`).
-`CurvedPanel`: centred at the mean of its nodes, their largest distance from it plus the near radius (`quad_tol` not
-used). Both padded for rounding (`_enclosure_pad`).
+`CurvedPanel`: centred at the mean of its nodes, their largest distance from it plus the near radius of the admission
+(`quad_tol` not used). Both padded for rounding (`_enclosure_pad`).
 """
 function near_enclosure(p::TensorPanel, quad_tol::Real, η_gcq::Real, gcq_far::Symbol)
     _check_gcq_far(gcq_far)
@@ -142,11 +191,14 @@ function near_enclosure(p::TensorPanel, quad_tol::Real, η_gcq::Real, gcq_far::S
     gv || (R = max(R, _bernstein_reach(quad_tol / k, length(p.rv.x), p.Lv, p.Lu)))
     return c, Float64(_enclosure_pad(c, R))
 end
-function near_enclosure(P::CurvedPanel, quad_tol::Real, η_gcq::Real, gcq_far::Symbol)
-    _check_gcq_far(gcq_far)
-    c = NTuple{3, Float64}(reduce(.+, P.points) ./ num_points(P))
-    rad = maximum(_norm3(y .- c) for y in P.points)
-    return c, Float64(_enclosure_pad(c, rad + _curved_near_radius(P, η_gcq, gcq_far)))
+near_enclosure(P::CurvedPanel, quad_tol::Real, η_gcq::Real, gcq_far::Symbol; admission::Symbol) =
+    near_enclosure(_curved_near_sel(P, η_gcq, gcq_far, admission))
+
+# the enclosure of a panel's near rule, its radius formed once (the builder's)
+function near_enclosure(s::_CurvedNearSel)
+    c = NTuple{3, Float64}(reduce(.+, s.points) ./ length(s.points))
+    rad = maximum(_norm3(y .- c) for y in s.points)
+    return c, Float64(_enclosure_pad(c, rad + s.R))
 end
 
 # ---- Guarded reuse ----

@@ -119,6 +119,7 @@ function multi_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVector
     length(boxes) == length(epses) || throw(ArgumentError("boxes and epses must have equal length"))
     isempty(boxes) && throw(ArgumentError("no boxes"))
     isinf(eps_out) && throw(ArgumentError("eps_out must be finite"))
+    _check_gcq_far(target_far)               # here, not late inside the refinement's threaded loop
     T = Float64
     epses = Float64.(collect(epses)); eps_out = Float64(eps_out)
     lo = [ntuple(k -> T(b.center[k]) - T((b.Lx, b.Ly, b.Lz)[k]) / 2, 3) for b in boxes]
