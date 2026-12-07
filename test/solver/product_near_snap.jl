@@ -1,6 +1,7 @@
 # Snapping (src/solver/near_blocks.jl: _snap_targets) [R2-4]: the node a potential target is moved onto, and the panel
 # nodes it then lies on (its owners). Selection and ownership only: the integrated rows (one row per target and source
-# panel, every coincident node term skipped, SCTL's element-local self rows) are Tasks 4.2 and 5.2's. The old helpers,
+# panel, every coincident node term skipped, SCTL's element-local self rows) are product_near_potential.jl's (and Task
+# 5.2's for curved panels). The old helpers,
 # now forwarding adapters (_snap_to_gl_nodes, _snap_hbox), against test-local verbatim copies of 2e740d4's on that
 # commit's test cases; the migrated public SCTLPotential on its own SCTL elements and proxy elements.
 using DielectricBIE
@@ -129,15 +130,16 @@ end
     Xs, owners = DB._snap_targets(ps, :all, X)
     @test Xs == X && okey.(owners) == [[(2, 1)], NTuple{2, Int}[]]
     # an element-local lookup (`node`: SCTLPotential's element nodes) that differs from the stored node by rounding:
-    # the common coordinate stays the stored one, the copy goes to the owner, and _owner_local_coords to the evaluator
+    # the common coordinate stays the stored one, the copy goes to the owner (elem_x), and _owner_elem_coords to the evaluator
     # that matches targets to element nodes by equality; a target on the copy itself moves onto the stored node
     cp = (h + 2.0^-97, 2.0^-90, 0.0)
     node(k, j) = (k, j) == (2, 1) ? cp : ps[k].points[j]
     Xc = hcat(X, collect(cp))
     Xs, owners = DB._snap_targets(ps, :all, Xc; node)
     @test Xs == [X [h, 0.0, 0.0]]
-    @test okey.(owners) == [[(2, 1)], NTuple{2, Int}[], [(2, 1)]] && owners[1][1].local_x == cp
-    @test DB._owner_local_coords(Xs, owners) == [collect(cp) X[:, 2] collect(cp)]
+    @test okey.(owners) == [[(2, 1)], NTuple{2, Int}[], [(2, 1)]] && owners[1][1].elem_x == cp
+    @test owners[1][1].local_x == DB._owner_of(ps[2], 2, 1, 1).local_x       # (the anchor frame's, whatever `node` says)
+    @test DB._owner_elem_coords(Xs, owners) == [collect(cp) X[:, 2] collect(cp)]
     # scope :none (planar probes): nothing moves and nothing is owned, not even a target on a node
     Xn, own = DB._snap_targets(ps, :none, Xc)
     @test Xn == Xc && all(isempty, own)
@@ -179,9 +181,9 @@ end
         @test Xs == [y y y y]
         for ow in owners
             @test okey(ow) == [(1, 2), (2, 1)]
-            @test ow[1].local_x == c1 && ow[2].local_x == c2
+            @test ow[1].elem_x == c1 && ow[2].elem_x == c2
         end
-        @test DB._owner_local_coords(Xs, owners) == repeat(collect(c1), 1, 4)
+        @test DB._owner_elem_coords(Xs, owners) == repeat(collect(c1), 1, 4)
     end
 end
 
@@ -279,9 +281,10 @@ end
     P = TensorPanel((0.0, 0.0, 1.0), (0.2, -0.1, 0.4), (0.0, 0.0, 0.0), Tuple(normalize([1.0, 0.2, 0.0])),
                     Tuple(normalize([-0.2, 1.0, 0.0])), 0.3, 0.2, DB.gl_tensor_rule(6), DB.gl_tensor_rule(5), :gl, 1)
     same([P], reduce(hcat, collect.(P.points)); name = "TensorPanel nodes")
-    # the cases do snap targets: onto nodes they were off, and onto the nodes they are on
-    @info "snap_adapters: targets moved $(nmoved[]), snapped $(nhit[]) (both gl sets)"
-    @test nmoved[] >= 30 && nhit[] >= 1000
+    # the cases do snap targets: onto nodes they were off, and onto the nodes they are on (the counts printed only if not)
+    ok = nmoved[] >= 30 && nhit[] >= 1000
+    ok || @info "snap_adapters: targets moved $(nmoved[]), snapped $(nhit[]) (both gl sets)"
+    @test ok
 end
 
 @testset "snap_sctl_public: SCTLPotential on own and proxy elements" begin
@@ -320,6 +323,10 @@ end
     @test Xt[:, 3m+1:end] == T[:, 3m+1:end]                 # proxies never snapped to
     _, owners = DB._snap_targets(ps, :all, T; eligible = sort!(collect(keys(own))), node = (k, j) -> view(own[k], :, j))
     @test all(ow -> all(o -> o.panel <= n8, ow), owners) && all(isempty, owners[3m+1:end])
+    # what set_target_coord! receives: _sctl_potential_op returns the very array it passed to it (and the operator's
+    # target count), the public operator is that operator applied
+    op, Pm, Xop = ext._sctl_potential_op(SCTLPotential(tol = 1e-10), itf, T)
+    @test Xop == Xt && op.ntrg == size(T, 2)
     # the public operator: on own nodes, off them by 2e-15 and on the element nodes the same values (the same targets,
     # to SCTL's rounding: 1 ulp measured, its sums depend on a target's place in its tree), all of them the limit from
     # inside (SCTL's self row: 0.53 off before the element node was passed); the proxies' targets their off-node
@@ -329,7 +336,8 @@ end
     u = potential_operator(SCTLPotential(tol = 1e-10), itf, T) * σ
     uo = potential_operator(SCTLPotential(tol = 1e-10), itf, hcat(X[:, ids] .- 1e-7 .* Nn[:, ids],
                                                                     X[:, pids] .- 1e-7 .* Nn[:, pids])) * σ
-    @test all(isfinite, u)
+    @test all(isfinite, u) && compute_potential(op, Pm * σ) == u
+    close(op)
     @test maximum(abs, u[1:m] .- u[m+1:2m]) <= 4eps() * maximum(abs, u)
     @test maximum(abs, u[1:m] .- u[2m+1:3m]) <= 4eps() * maximum(abs, u)
     @test maximum(abs, u[1:m] .- uo[1:m]) < 3e-7              # 6.0e-8 measured on b8 alone (sctl_rounding.jl)

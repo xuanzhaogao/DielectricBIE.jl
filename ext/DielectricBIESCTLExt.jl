@@ -293,10 +293,12 @@ for Dᵀ, `nothing` otherwise), minus DielectricBIE's node rule under `policy` (
 tsl[k] the targets near panel k (sorted, SCTL's near list), blocks[k] = tsl[k] × its nodes; the other panels empty.
 `kernel = :dt` (Dᵀ at the nodes), `:d` (the double layer at the nodes, `laplace3d_D_fmm3d`'s sign) or `:sl` (the single
 layer at any targets). `owners[t]`: the panel nodes target t lies on (DielectricBIE._Owner). SCTL matches a target to
-an element node by exact equality, so a target on a node of a panel that is its own SCTL element is passed with the
-element node's coordinates (equal to rounding; its Duffy self row); on a node of a proxy element (whose nodes are not
-the panel's) the single layer has no self row (an ArgumentError), while Dᵀ and D leave a flat panel's own nodes out
-(the kernel vanishes in its plane). The node rule is formed at the original targets X.
+an element node by exact equality, so a target on a node of a panel that is its own SCTL element is passed to that
+element with the element's node coordinates (equal to rounding; its Duffy self row), each element its own copy: the
+owners of one target (a coordinate shared by panels) may have different copies, and their order does not matter
+(_gl_elem_targets); every other element near it sees the target's common coordinate X, at which the node rule is
+formed too. On a node of a proxy element (whose nodes are not the panel's) the single layer has no self row (an
+ArgumentError, before any row), while Dᵀ and D leave a flat panel's own nodes out (the kernel vanishes in its plane).
 """
 function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::AbstractVector{<:Integer}, kernel::Symbol,
                                        X::AbstractMatrix, Nrm, owners::AbstractVector; tol::Real,
@@ -311,27 +313,24 @@ function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::Abstr
     kernel === :dt && (Nrm === nothing || size(Nrm) != size(X)) &&
         throw(DimensionMismatch("_sctl_gl_blocks: Dᵀ needs a normal per target"))
     groups = _gl_elements(interface, gl, tol, what)
-    # the targets for SCTL: on a node of a panel that is its own element, the element node's coordinates
     elem = Dict(k => (gi, e) for (gi, g) in enumerate(groups) for (e, k) in enumerate(g.ids))
-    Xs = copy(X)
-    for t in 1:m, o in owners[t]
-        hit = get(elem, o.panel, nothing)
-        hit === nothing && continue
-        g = groups[hit[1]]; e = hit[2]
-        if g.direct[e]
-            Xs[:, t] .= g.X[:, (e - 1) * g.order^2 + o.node]
-        elseif kernel === :sl
-            throw(ArgumentError("$what: target $t lies on node $(o.node) of panel $(o.panel), a proxy element (its " *
-                                "node count is not an SCTL order): SCTL has no self row there"))
-        end
-    end
     owns(t, k) = DielectricBIE._owns(owners[t], k)
     quad = ElemQuadrature(kernel === :dt ? Laplace3D_FxdU() : kernel === :d ? Laplace3D_DxU() : Laplace3D_FxU())
     try
+        # the single layer at a node of a proxy element: no self row (checked before any row)
+        for t in 1:m, o in owners[t]
+            kernel === :sl || break
+            hit = get(elem, o.panel, nothing)
+            (hit === nothing || groups[hit[1]].direct[hit[2]]) && continue
+            throw(ArgumentError("$what: target $t lies on node $(o.node) of panel $(o.panel), a proxy element (its " *
+                                "node count is not an SCTL order): SCTL has no self row there"))
+        end
+        m == 0 && return tsl, blks
         for g in groups
             if kernel === :sl
-                nl = _gl_near_list(g, Xs)
-                blocks = near_blocks(quad, g.elist, nl, Xs; tol)
+                nl = _gl_near_list(g, X)
+                Xa, _, nla = _gl_elem_targets(g, nl, X, nothing, owners)
+                blocks = near_blocks(quad, g.elist, nla, Xa; tol)
                 sign_row = (e, t) -> 1.0
             else
                 # flat panels: no rows for the targets in the panel's plane (with its normal, for Dᵀ), where the kernel
@@ -344,7 +343,7 @@ function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::Abstr
                     y1 = collect(P.points[1])
                     (collect(P.normal), y1, 1e-12 * _gl_diam(P) + 8eps() * norm(y1), k)
                 end
-                nl = _gl_near_list(g, Xs, (e, t) -> begin
+                nl = _gl_near_list(g, X, (e, t) -> begin
                     plane[e] === nothing && return true
                     pn, y1, h, k = plane[e]
                     owns(t, k) && return false
@@ -353,8 +352,9 @@ function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::Abstr
                         h + 8eps() * sqrt(x1^2 + x2^2 + x3^2) || return true
                     kernel === :dt && abs(pn[1] * Nrm[1, t] + pn[2] * Nrm[2, t] + pn[3] * Nrm[3, t]) < 1 - 1e-12
                 end)
-                blocks = kernel === :dt ? near_blocks(quad, g.elist, nl, Xs; normals = Nrm, tol) :
-                                          near_blocks(quad, g.elist, nl, Xs; tol)
+                Xa, Na, nla = _gl_elem_targets(g, nl, X, kernel === :dt ? Nrm : nothing, owners)
+                blocks = kernel === :dt ? near_blocks(quad, g.elist, nla, Xa; normals = Na, tol) :
+                                          near_blocks(quad, g.elist, nla, Xa; tol)
                 # SCTL's rows are -Dᵀ (Laplace3D_FxdU dotted with the target normal) and -D with the element's normal
                 # as source normal; a self row (a panel's own node) is dotted with the element's normal too
                 sign_row = kernel === :d ? (e, t) -> -g.sgn[e] :
@@ -372,6 +372,30 @@ function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::Abstr
         foreach(g -> close(g.elist), groups)
     end
     return tsl, blks
+end
+
+# SCTL's targets of a group (its near list nl over the targets X, the common coordinates; their normals Nrm for Dᵀ): X,
+# and for each (element, near target) pair whose target lies on a node of the element, the element being the panel
+# itself, one more column with that element's own node (its first owner on the panel: the lowest node index at the
+# coordinate), so that each element gets its own copy of a shared coordinate and its Duffy self row. Returns the
+# columns, their normals and the near list over them, in nl's order per element (SCTL's blocks follow it)
+function _gl_elem_targets(g, nl, X::Matrix{Float64}, Nrm, owners)
+    m = size(X, 2); p2 = g.order^2
+    trg = copy(nl.trg); extra = Int[]; xe = Float64[]
+    for e in eachindex(g.ids)
+        g.direct[e] || continue
+        k = g.ids[e]
+        for i in nl.ptr[e]:nl.ptr[e + 1] - 1
+            t = nl.trg[i]
+            j = findfirst(o -> o.panel == k, owners[t])
+            j === nothing && continue
+            push!(extra, t); append!(xe, view(g.X, :, (e - 1) * p2 + owners[t][j].node))
+            trg[i] = m + length(extra)
+        end
+    end
+    isempty(extra) && return X, Nrm, nl
+    return hcat(X, reshape(xe, 3, :)), Nrm === nothing ? nothing : hcat(Nrm, Nrm[:, extra]),
+           NearList(nl.ptr, trg, m + length(extra))
 end
 
 # the near-correction APIs over _sctl_gl_blocks: every entry of the blocks in one CSC matrix (the one writer), the node
@@ -394,19 +418,11 @@ function DielectricBIE.sctl_gl_potential_corrections(interface::DielectricInterf
     n = num_points(interface)
     X = Matrix{Float64}(targets)
     nt = size(X, 2)
-    # a target within 1e-13 of the panel's size of a node of a source panel lies on it (its owner): SCTL's self row at
-    # the element node, or an error on a proxy element
-    owners = [DielectricBIE._Owner[] for _ in 1:nt]
-    if nt > 0
-        tree = DielectricBIE.NearestNeighbors.KDTree(X)
-        for k in unique(sources)
-            P = ps[k]; h = 1e-13 * _gl_diam(P)
-            nv = DielectricBIE._nv(P)
-            for (j, y) in enumerate(P.points), t in DielectricBIE.NearestNeighbors.inrange(tree, collect(y), h)
-                push!(owners[t], DielectricBIE._owner_of(P, k, j, nv))
-            end
-        end
-    end
+    # a target within the snap radius of a node of a source panel (max(1e-13 × its size, 2^-48 × the extent of nodes
+    # and targets): _snap_targets, the potentials' snapping) lies on it, its owners every source node at that node's
+    # coordinate: SCTL's self rows of their elements, or an error on a proxy element. The target is not moved: the node
+    # rule is formed at the caller's coordinate, where the caller's far sum is
+    _, owners = DielectricBIE._snap_targets(ps, :all, X; eligible = sources)
     tsl, blocks = DielectricBIE._sctl_gl_blocks(interface, sources, :sl, X, nothing, owners; tol,
                                                 policy = DielectricBIE._NodeRulePolicy(0.0))
     return DielectricBIE._blocks_to_csc(nt, n, tsl, DielectricBIE.panel_column_ranges(interface), blocks; keep_zeros = true)
@@ -444,6 +460,16 @@ end
 
 function DielectricBIE.potential_operator(ev::DielectricBIE.SCTLPotential, interface::DielectricInterface,
                                           targets::AbstractMatrix)
+    op, Pm, Xt = _sctl_potential_op(ev, interface, targets)
+    nt = size(Xt, 2)
+    apply = σ -> nt == 0 ? Float64[] : compute_potential(op, Pm * σ)
+    return DielectricBIE.LinearMap{Float64}(apply, nt, size(Pm, 2))
+end
+
+# SCTLPotential's operator (its element lists added, its targets set and set up), the map Pm of the density from the
+# interface's nodes to SCTL's element nodes, and the target coordinates Xt: the very array passed to set_target_coord!
+# (a test observes it)
+function _sctl_potential_op(ev::DielectricBIE.SCTLPotential, interface::DielectricInterface, targets::AbstractMatrix)
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
     ps = interface.panels
     all(is_gl_panel, ps) ||
@@ -494,8 +520,7 @@ function DielectricBIE.potential_operator(ev::DielectricBIE.SCTLPotential, inter
     Xt = _sctl_potential_targets(ps, own, targets)
     nt == 0 || set_target_coord!(op, Xt)
     nt == 0 || setup!(op)
-    apply = σ -> nt == 0 ? Float64[] : compute_potential(op, Pm * σ)
-    return DielectricBIE.LinearMap{Float64}(apply, nt, offs[end])
+    return op, Pm, Xt
 end
 
 # SCTLPotential's targets (3 × Nt) for its monolithic evaluator. SCTL matches a target to an element node by exact
@@ -508,7 +533,7 @@ end
 function _sctl_potential_targets(ps, own::Dict{Int, Matrix{Float64}}, targets::AbstractMatrix)
     Xs, owners = DielectricBIE._snap_targets(ps, :all, targets; eligible = sort!(collect(keys(own))),
                                              node = (k, j) -> view(own[k], :, j))
-    return DielectricBIE._owner_local_coords(Xs, owners)
+    return DielectricBIE._owner_elem_coords(Xs, owners)
 end
 
 # point charges -> targets (volume sources: right-hand sides, the far part of PrecomputedVolumeField)

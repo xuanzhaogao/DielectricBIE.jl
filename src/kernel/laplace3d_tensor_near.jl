@@ -1,99 +1,23 @@
 # Product integration on `TensorPanel`s: tensor_near_row, the row of a target near a panel in the panel's node basis,
-# which the curved engine (gcq_curved_near.jl) and the TensorPanel potentials (potential_tensor, GCQPotential) use;
-# tensor_isfar, the complement of the near predicate gcq_near (solver/product_near.jl); laplace3d_DT_tensor_corrections,
-# the raw FMM3D pairing's Dᵀ correction, an adapter over the one near builder (solver/near_blocks.jl); the snapping of
-# potential targets onto GL nodes, and potential_tensor.
+# by the old box walk (its leaf rules _tensor_leaf_map!, the clusters' moment tables), which the curved engine
+# (gcq_curved_near.jl) shares and the tests and the study harness keep as a reference engine (the potentials are the one
+# near builder's since Task 4.2); tensor_isfar, the complement of the near predicate gcq_near (solver/product_near.jl);
+# laplace3d_DT_tensor_corrections, the raw FMM3D pairing's Dᵀ correction, an adapter over the one near builder
+# (solver/near_blocks.jl); the forwarding adapters of the old snapping (the curved GCQPotential's, until Task 5.2), and
+# potential_tensor, a wrapper of the builder's potentials.
 #
 # For a target near a source panel, the exact row
 #     ∫_panel K(x - y) σ(y) dA(y),   σ in the panel's tensor interpolation space,
-# is computed by product integration: every (fine u-segment, fine v-segment)
-# pair is subdivided (quadtree) until each leaf is farther than η·(its size)
-# from the target, and leaves use the segments' own nodes or 12-point
-# Gauss-Legendre (Gauss-Jacobi for the weight x^pw on a leaf touching an edge)
-# with the segments' Lagrange bases. The single-layer corrections of Gauss-Legendre × Gauss-Legendre source panels in
-# potential_tensor are SCTL's (sctl_gl_potential_corrections); the product integration serves the GCQ edge and corner
-# panels.
-
-# points (as offsets from c), weights (with x^pw and length L) and basis for the leaf
-# [c + a, c + b] ⊂ segment k. Leaves are carried as offsets from the target's
-# projection c onto the panel, so that leaves far smaller than the floating-point
-# spacing at c (a target within ~1e-17 of an edge, at an O(1) position along it)
-# still have distinct nodes; absolute positions are used only for the basis and the
-# weight x^pw, where rounding is harmless.
-function _tensor_leaf_rule(r::TensorRule1D, L, k, c, a, b)
-    sa, sb = r.segs[k]
-    wt(u) = r.pw == 0 ? 1.0 : u^r.pw
-    if a == sa - c && b == sb - c && length(r.z0) >= TENSOR_NEAR_M
-        return r.fx[:, k] .- c, L .* r.fw[:, k], nothing
-    elseif r.pw != 0 && a == -c
-        zj, wj = _tensor_gj(r.pw)
-        off = a .+ (b - a) .* (1 .+ zj) ./ 2              # = c + off ∈ [0, c + b]
-        wts = ((c + b) / 2)^(r.pw + 1) .* wj .* L
-    else
-        zm, wm = TENSOR_NEAR_GL
-        off = a .+ (b - a) .* (1 .+ zm) ./ 2
-        wts = (b - a) / 2 .* wm .* L .* wt.(c .+ off)
-    end
-    return off, wts, _tensor_lagrange_mat(r.z0, r.bw, 2 .* ((c .+ off) .- sa) ./ (sb - sa) .- 1)
-end
+# is computed by tensor_near_row by product integration: a quadtree over the panel from one root per direction (the
+# cluster of all fine segments of a GCQ rule, the one segment of a Gauss-Legendre rule, or each fine segment of a rule
+# without clusters), subdivided until each leaf is farther than η·(its size) from the target; leaves use the clusters'
+# moment rules, the segments' own nodes or 12-point Gauss-Legendre (Gauss-Jacobi for the weight x^pw on a leaf
+# touching the edge) with the segments' Lagrange bases.
 
 # distance from the target to the leaf [cu+ua, cu+ub] × [cv+va, cv+vb]; (tu, tv) are the
 # target's offsets from (cu, cv) (zero when it projects inside the panel), h its height
 _tensor_leaf_dist(p::TensorPanel, tu, tv, h, ua, ub, va, vb) =
     sqrt(((tu - clamp(tu, ua, ub)) * p.Lu)^2 + ((tv - clamp(tv, va, vb)) * p.Lv)^2 + h^2)
-
-# The product integration of tensor_near_row on the fine grid: every (fine u-segment, fine v-segment) pair on its own,
-# accumulated at the fine nodes and projected with P at the end. The reference for tensor_near_row.
-function _tensor_near_row_fine(kern::F, p::TensorPanel, xl; η = 1.5, maxdepth = 120) where F
-    ru, rv = p.ru, p.rv
-    nzu, nzv = length(ru.z0), length(rv.z0)
-    rowfine = zeros(length(ru.segs) * nzu, length(rv.segs) * nzv)
-    direct = nzu >= TENSOR_NEAR_M && nzv >= TENSOR_NEAR_M
-    r0 = xl .- p.o
-    ut = dot(r0, p.eu) / p.Lu; vt = dot(r0, p.ev) / p.Lv; h = dot(r0, p.normal)
-    cu = clamp(ut, 0.0, 1.0); cv = clamp(vt, 0.0, 1.0)
-    tu = ut - cu; tv = vt - cv
-    # x - y for y at offsets (ou, ov) from (cu, cv)
-    sep(ou, ov) = ((tu - ou) * p.Lu) .* p.eu .+ ((tv - ov) * p.Lv) .* p.ev .+ h .* p.normal
-    stack = NTuple{5, Float64}[]
-    for (ku, (sau, sbu)) in enumerate(ru.segs), (kv, (sav, sbv)) in enumerate(rv.segs)
-        iu = (ku - 1) * nzu .+ (1:nzu); iv = (kv - 1) * nzv .+ (1:nzv)
-        a0u, b0u, a0v, b0v = sau - cu, sbu - cu, sav - cv, sbv - cv
-        if direct && _tensor_leaf_dist(p, tu, tv, h, a0u, b0u, a0v, b0v) >
-                     η * max((sbu - sau) * p.Lu, (sbv - sav) * p.Lv)
-            @inbounds for b in 1:nzv, a in 1:nzu
-                rowfine[iu[a], iv[b]] += kern(sep(ru.fx[a, ku] - cu, rv.fx[b, kv] - cv)) *
-                                         (p.Lu * ru.fw[a, ku]) * (p.Lv * rv.fw[b, kv])
-            end
-            continue
-        end
-        empty!(stack); push!(stack, (a0u, b0u, a0v, b0v, 0.0))
-        while !isempty(stack)
-            ua, ub, va, vb, depth = pop!(stack)
-            du = (ub - ua) * p.Lu; dv = (vb - va) * p.Lv
-            d = _tensor_leaf_dist(p, tu, tv, h, ua, ub, va, vb)
-            if d <= η * max(du, dv) && depth < maxdepth
-                su = du > dv / 2 && η * du >= d
-                sv = dv > du / 2 && η * dv >= d
-                !su && !sv && (du >= dv ? (su = true) : (sv = true))
-                us = su ? ((ua, (ua + ub) / 2), ((ua + ub) / 2, ub)) : ((ua, ub),)
-                vs = sv ? ((va, (va + vb) / 2), ((va + vb) / 2, vb)) : ((va, vb),)
-                for (a1, b1) in us, (a2, b2) in vs
-                    push!(stack, (a1, b1, a2, b2, depth + 1))
-                end
-                continue
-            end
-            pu, wu, Bu = _tensor_leaf_rule(ru, p.Lu, ku, cu, ua, ub)
-            pv, wv, Bv = _tensor_leaf_rule(rv, p.Lv, kv, cv, va, vb)
-            K = [kern(sep(pu[a], pv[b])) * wu[a] * wv[b] for a in eachindex(pu), b in eachindex(pv)]
-            C = Bu === nothing ? K : Bu * K
-            C = Bv === nothing ? C : C * Bv'
-            @views rowfine[iu, iv] .+= C
-        end
-    end
-    M = ru.P' * rowfine * rv.P
-    return vec(permutedims(M))
-end
 
 """
     tensor_near_row(kern, p, xl; η=1.5, maxdepth=120)
@@ -105,9 +29,11 @@ Product integration on a quadtree over the panel, subdivided until each leaf is
 farther than η·(its size) from the target. In a GCQ direction the root is the
 cluster of all fine segments, which splits into the cluster one segment shorter and
 its last segment, so that the dyadic segments near the edge stay one leaf while the
-target is far from them. Leaves use the clusters' moment rules, the segments' own
-nodes, or 12-point Gauss-Legendre (Gauss-Jacobi on a leaf touching the edge) with
-the segments' Lagrange bases, and add directly into the panel's node basis.
+target is far from them; a rule whose fine segments do not tile [0, 1] from 0 (no
+clusters) has one root per fine segment, as the near traversal's (`_near_roots`).
+Leaves use the clusters' moment rules, the segments' own nodes, or 12-point
+Gauss-Legendre (Gauss-Jacobi on a leaf touching the edge) with the segments' Lagrange
+bases, and add directly into the panel's node basis.
 """
 # buffers of tensor_near_row for rules with up to nz fine nodes per segment and nb basis functions
 struct _TensorRowWS
@@ -133,8 +59,6 @@ _TensorRowWS(panels::AbstractVector{<:TensorPanel}) =
 function tensor_near_row(kern::F, p::TensorPanel, xl; η = 1.5, maxdepth = 120, ws::_TensorRowWS = _TensorRowWS([p])) where F
     ru, rv = p.ru, p.rv
     tu_, tv_ = _tensor_near_tables(ru), _tensor_near_tables(rv)
-    (isempty(tu_.clu) && length(ru.segs) > 1 || isempty(tv_.clu) && length(rv.segs) > 1) &&
-        return _tensor_near_row_fine(kern, p, xl; η, maxdepth)
     r0 = xl .- p.o
     ut = dot(r0, p.eu) / p.Lu; vt = dot(r0, p.ev) / p.Lv; h = dot(r0, p.normal)
     cu = clamp(ut, 0.0, 1.0); cv = clamp(vt, 0.0, 1.0)
@@ -143,9 +67,14 @@ function tensor_near_row(kern::F, p::TensorPanel, xl; η = 1.5, maxdepth = 120, 
     nbu, nbv = size(ru.P, 2), size(rv.P, 2)
     M = view(ws.M, 1:nbu, 1:nbv); fill!(M, 0.0)
     Kb = ws.K; Tb = view(ws.T, 1:nbu, :); wsu = ws.u; wsv = ws.v
-    root(r, tb, c) = isempty(tb.clu) ? (1, -c, 1 - c) : (-length(r.segs), -c, 1 - c)
-    ku0, a0u, b0u = root(ru, tu_, cu); kv0, a0v, b0v = root(rv, tv_, cv)
-    stack = ws.stack; empty!(stack); push!(stack, (ku0, a0u, b0u, kv0, a0v, b0v, 0))
+    # the roots of a direction, as offsets from c: the cluster of all fine segments, the one segment, or each fine
+    # segment of a rule without clusters (its segments as given: the near traversal's roots, _near_roots)
+    roots(r, tb, c) = !isempty(tb.clu) ? [(-length(r.segs), -c, 1 - c)] : length(r.segs) == 1 ? [(1, -c, 1 - c)] :
+                      [(k, sa - c, sb - c) for (k, (sa, sb)) in enumerate(r.segs)]
+    stack = ws.stack; empty!(stack)
+    for (ku0, a0u, b0u) in roots(ru, tu_, cu), (kv0, a0v, b0v) in roots(rv, tv_, cv)
+        push!(stack, (ku0, a0u, b0u, kv0, a0v, b0v, 0))
+    end
     while !isempty(stack)
         ku, ua, ub, kv, va, vb, depth = pop!(stack)
         du = (ub - ua) * p.Lu; dv = (vb - va) * p.Lv
@@ -234,17 +163,16 @@ function _band_pairs(tsl::Vector{Vector{Int}}, cols::Vector{UnitRange{Int}}, X::
     return cnt
 end
 
-# Forwarding adapters over _snap_targets (solver/near_blocks.jl) for the callers not yet on the one builder
-# (GCQPotential's TensorPanel and CurvedPanel methods, potential_tensor), deleted with the last of them (Tasks 4.2,
-# 5.2). The targets (3 × Nt) moved onto the nodes of the panels `gl` they lie on to rounding (all panels for
-# GCQPotential, the GL×GL ones for potential_tensor): see _snap_targets. `node(k, j)`, when given: the coordinates a
+# Forwarding adapters over _snap_targets (solver/near_blocks.jl) for the caller not yet on the one builder (the curved
+# GCQPotential, admission = :tensor), deleted with it (Task 5.2). The targets (3 × Nt) moved onto the nodes of the
+# panels `gl` they lie on to rounding: see _snap_targets. `node(k, j)`, when given: the coordinates a
 # target on node j of panel k is given (that owner's element-local copy), else the stored node. `hit` (a vector of
 # (k, j), one per target), when given, records the node each target was moved onto (its first owner, the lowest
 # (panel, node) at its coordinate); `hbox`, when given, is _snap_hbox(panels, targets), computed by the caller. The
 # same as 2e740d4's but where snap balls overlap: there the nearest node, not the last in `gl` order.
 function _snap_to_gl_nodes(panels, gl, targets::AbstractMatrix; node = nothing, hit = nothing, hbox = nothing)
     Xs, owners = _snap_targets(panels, :all, targets; eligible = gl, node, hbox)
-    node === nothing || (Xs = _owner_local_coords(Xs, owners))
+    node === nothing || (Xs = _owner_elem_coords(Xs, owners))
     if hit !== nothing
         for (t, ow) in enumerate(owners)
             isempty(ow) || (hit[t] = (ow[1].panel, ow[1].node))
@@ -260,55 +188,59 @@ _snap_hbox(panels, targets::AbstractMatrix) = _snap_floor(panels, targets)
     potential_tensor(interface, σ, targets; quad_tol=1e-12, η_gcq=2.0, gcq_far=:max)
 
 Single-layer potential u(x) = ∫ σ(y) / (4π|x - y|) dA(y) at `targets` (absolute coordinates), off or on the surface,
-summed directly over all panels. The Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref)): their node rule
-plus SCTL's correction, [`sctl_gl_potential_corrections`](@ref)`(interface, gl, targets; tol = quad_tol)` (near-singular
-rows, and SCTL's Duffy self row for a target on a node), so an interface with such panels needs `using SCTL`. A target
-within max(1e-13 × the GL panel's size, 2^-48 × the extent of nodes and targets) of one of its nodes is moved onto the
-node first. On a node of a GL panel whose `n_quad` is not one of SCTL's orders (4, 8, 12, 16, 20) there is no self
-row: an `ArgumentError`. The GCQ edge and corner panels: their own rule where `DielectricBIE.gcq_near` calls the pair
-far, else the product-integration row of `tensor_near_row` (accurate for targets close to edges and corners, down to
-the floating-point resolution of the target position).
+summed directly over all panels: [`GCQPotential`](@ref)`(; quad_tol, η_gcq, gcq_far, far = :direct, scope = :gl)`'s
+near rows (the one near builder) replacing the node rule of every GCQ edge or corner panel that
+`DielectricBIE.gcq_near` calls near a target (so no near node term enters the sum and cancels: the replacement, not
+far + correction), its own rule elsewhere. The Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref)): their
+node rule plus SCTL's correction (near-singular rows, and SCTL's Duffy self row for a target on a node), so an interface
+with such panels needs `using SCTL`. A target within max(1e-13 × the GL panel's size, 2^-48 × the extent of nodes and
+targets) of one of its nodes is moved onto the node first (only GL panels' nodes: `scope = :gl`). On a node of a GL
+panel whose `n_quad` is not one of SCTL's orders (4, 8, 12, 16, 20) there is no self row: an `ArgumentError`. A target
+on a GCQ panel (a node of it, or any point of it) gets the panel's row at its foot: the Duffy rectangle around it plus
+the traversal of the rest, or at a weighted rule's endpoint the traversal to its depth cap (see [`GCQPotential`](@ref)).
 """
 function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ::AbstractVector,
                           targets::AbstractVector; quad_tol = 1e-12, η_gcq = 2.0,
                           gcq_far::Symbol = :max) where T
-    _check_gcq_far(gcq_far)                  # (here, not inside the threaded sum)
     panels = interface.panels
     offs = cumsum([0; num_points.(panels)])
-    G(d) = 1 / (4π * sqrt(d[1]^2 + d[2]^2 + d[3]^2))
-    gl = findall(is_gl_panel, panels)
-    isgl = falses(length(panels)); isgl[gl] .= true
-    X0 = Matrix{Float64}(undef, 3, length(targets))
+    m = length(targets)
+    X0 = Matrix{Float64}(undef, 3, m)
     for (t, x) in enumerate(targets)
         X0[:, t] .= x
     end
-    # a new name: X is captured by the threaded loop below, and a reassigned captured variable is boxed (type-unstable)
-    X = _snap_to_gl_nodes(panels, gl, X0)
-    # the GL×GL panels' correction (first, so that a missing SCTL fails before the sums)
-    u = isempty(gl) ? zeros(T, size(X, 2)) : Vector{T}(sctl_gl_potential_corrections(interface, gl, X; tol = quad_tol) * σ)
-    Threads.@threads :dynamic for it in axes(X, 2)
-        x = (X[1, it], X[2, it], X[3, it])
+    # the builder's exact rows (node_rule = false) of the product panels; SCTL's blocks of the GL×GL ones, (SCTL's row)
+    # − (their node rule, the coincident pair skipped); the targets snapped onto GL nodes only
+    q = GCQPotential(; quad_tol, η_gcq, gcq_far, far = :direct, scope = :gl)
+    p = _near_potential(interface, X0, q; node_rule = false)
+    X = p.Xs
+    isgl = falses(length(panels)); isgl[findall(is_gl_panel, panels)] .= true
+    # the product panels near each target (in panel order): their rows replace their node rule
+    near = [Int[] for _ in 1:m]
+    for k in eachindex(panels)
+        isgl[k] && continue
+        foreach(t -> push!(near[t], k), p.tsl[k])
+    end
+    u = zeros(T, m)
+    Threads.@threads :dynamic for it in 1:m
+        x1, x2, x3 = X[1, it], X[2, it], X[3, it]
+        nk = near[it]
         acc = zero(T)
         for (k, ps) in enumerate(panels)
-            σk = view(σ, offs[k]+1:offs[k+1])
-            if isgl[k]
-                # the node rule without the node the target is on (r = 0), as in SCTL's correction
-                for (j, y) in enumerate(ps.points)
-                    r2 = (x[1] - y[1])^2 + (x[2] - y[2])^2 + (x[3] - y[3])^2
-                    r2 == 0 || (acc += ps.weights[j] * σk[j] / (4π * sqrt(r2)))
-                end
-                continue
-            end
-            xl = x .- ps.anchor
-            if !_gcq_isnear(ps, xl; quad_tol, η_gcq, gcq_far)
-                for (j, y) in enumerate(ps.points)
-                    acc += G(x .- y) * ps.weights[j] * σk[j]
-                end
-            else
-                acc += dot(tensor_near_row(G, ps, xl), σk)
+            isgl[k] || !insorted(k, nk) || continue
+            # the node rule without the node the target is on (r = 0), as SCTL's correction leaves it
+            for (j, y) in enumerate(ps.points)
+                r2 = (x1 - y[1])^2 + (x2 - y[2])^2 + (x3 - y[3])^2
+                r2 == 0 || (acc += ps.weights[j] * σ[offs[k] + j] / (4π * sqrt(r2)))
             end
         end
-        u[it] += acc
+        u[it] = acc
+    end
+    # the near rows of the product panels, SCTL's corrections of the GL×GL ones
+    for k in eachindex(panels)
+        ts = p.tsl[k]
+        isempty(ts) && continue
+        u[ts] .+= p.blocks[k] * view(σ, offs[k]+1:offs[k+1])
     end
     return u
 end

@@ -203,7 +203,7 @@ _has_clusters(r::TensorRule1D) =
     _near_roots(ru, rv) -> Vector{_NearBox}
 
 The roots of a panel's walk: per direction the cluster of all fine segments (a GCQ rule), the one segment
-(Gauss-Legendre), or every fine segment on its own for a rule without clusters (_tensor_near_row_fine's fallback).
+(Gauss-Legendre), or every fine segment on its own for a rule without clusters (tensor_near_row's roots too).
 """
 function _near_roots(ru::TensorRule1D, rv::TensorRule1D)
     parts(r) = length(r.segs) == 1 ? [(1, r.segs[1][1], r.segs[1][2])] :

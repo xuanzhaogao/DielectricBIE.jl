@@ -977,13 +977,13 @@ end
 # ---- The rows of a build's pairs ----
 
 """
-    _near_pair_rows!(sink!, ps, gs, Ts, plan, kernel; η_leaf = 1, max_depth = 120)
+    _near_pair_rows!(sink!, ps, gs, Ts, plan, kernel; η_leaf = 1, max_depth = 120, batch = NEAR_BATCH)
 
 The rows of the computed pairs of `plan` (_reuse_plan of the same ps, gs, Ts and kernel), batch by batch, each handed
 to `sink!(k, ix, R)` as it is produced: panel k, the batch's targets ix (indices into Ts[k], in their order) and R
 (nb_u × length(ix) × nb_v, as _near_rows! writes them), a buffer of the calling task that sink! must read before it
 returns (no row is kept here). The batches of a panel: its owned targets (single layer: its own nodes) in their order,
-SELF_BATCH at a time by _self_rows!, then the others NEAR_BATCH at a time by _near_rows!; an affine panel's in the frame
+SELF_BATCH at a time by _self_rows!, then the others `batch` (≤ NEAR_BATCH) at a time by _near_rows!; an affine panel's in the frame
 plan.geom[k] (_canon_targets), a curved panel's in its own geometry gs[k]. The batches go over the threads, the owned
 ones (the Duffy rules) first, one workspace and row buffer per task; sink! is called from the threads, never twice for
 one pair. The rows do not depend on the number of threads: a batch is the same targets in the same order on any.
@@ -998,7 +998,8 @@ rows (plan.src, plan.tier and the counters; `uncertified` counts them). The call
 returns, from plan.src as it then stands. A plan's rows computed once more find every share standing.
 """
 function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
-                          plan::_ReusePlan, kernel::Symbol; η_leaf::Real = 1.0, max_depth::Int = 120) where F
+                          plan::_ReusePlan, kernel::Symbol; η_leaf::Real = 1.0, max_depth::Int = 120,
+                          batch::Int = NEAR_BATCH) where F
     kernel in (:dt, :sl) || throw(ArgumentError("_near_pair_rows!: kernel must be :dt or :sl, got :$kernel"))
     for k in eachindex(ps), t in eachindex(plan.tier[k])          # the panels of gated representatives record
         plan.tier[k][t] == 0x02 || continue
@@ -1007,7 +1008,8 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
         isempty(plan.gap[k2]) && (plan.gap[k2] = fill(NaN, nt2); plan.nleaf[k2] = zeros(Int, nt2);
                                   plan.scale[k2] = fill(NaN, nt2))
     end
-    _pair_batches!(sink!, ps, gs, Ts, plan, [findall(==((0, 0)), s) for s in plan.src], kernel, true; η_leaf, max_depth)
+    _pair_batches!(sink!, ps, gs, Ts, plan, [findall(==((0, 0)), s) for s in plan.src], kernel, true; η_leaf, max_depth,
+                   batch)
     redo = [Int[] for _ in ps]
     for k in eachindex(ps), t in eachindex(plan.tier[k])
         plan.tier[k][t] == 0x02 || continue
@@ -1018,7 +1020,7 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
     end
     nr = sum(length, redo)
     if nr > 0
-        _pair_batches!(sink!, ps, gs, Ts, plan, redo, kernel, false; η_leaf, max_depth)
+        _pair_batches!(sink!, ps, gs, Ts, plan, redo, kernel, false; η_leaf, max_depth, batch)
         plan.computed += nr; plan.gated -= nr; plan.uncertified += nr
     end
     return nothing
@@ -1029,14 +1031,14 @@ end
 # plan.nleaf[k], plan.scale[k]
 function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                         plan::_ReusePlan, sel::Vector{Vector{Int}}, kernel::Symbol, record::Bool; η_leaf,
-                        max_depth) where F
+                        max_depth, batch::Int = NEAR_BATCH) where F
     items = Tuple{Int, Vector{Int}, Bool}[]                     # (panel, targets, owned)
     for k in eachindex(ps)
         cell = Ts[k].cell
         own = [t for t in sel[k] if cell[t] != (0, 0)]
         rest = [t for t in sel[k] if cell[t] == (0, 0)]
         foreach(c -> push!(items, (k, collect(c), true)), Iterators.partition(own, SELF_BATCH))
-        foreach(c -> push!(items, (k, collect(c), false)), Iterators.partition(rest, NEAR_BATCH))
+        foreach(c -> push!(items, (k, collect(c), false)), Iterators.partition(rest, batch))
     end
     isempty(items) && return nothing
     order = sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)])

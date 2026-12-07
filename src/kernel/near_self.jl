@@ -18,7 +18,9 @@
 # planar and curved rows). A TensorPanel target at a positive interior u0 ∈ (0, s₁) (an on-surface target, which the
 # box engine integrates) gets a rectangle whose u-extent lies in [u0/2, min(s₁, 3u0/2)], a distance u0/2 from the edge,
 # where u^pw times the polynomial is analytic along every ray (singular at twice a ray's length at least), sized by the
-# same shorter-side rule inside that range; the endpoint u0 = 0 itself has none.
+# same shorter-side rule inside that range; the endpoint u0 = 0 itself has none (a potential's target there is walked
+# to the depth cap, near_blocks.jl's _place_points!, as is one whose rectangle would be narrower than its parameters
+# carry: _self_rect_wide).
 
 const SELF_BATCH = 64       # targets per walk of a panel's self rows (their kernel buffers, the walk's lists)
 
@@ -82,6 +84,15 @@ clipped to the cell; in a TensorPanel's weighted edge segment the span [u0/2, mi
 (see the file's header). An `ArgumentError` if the rectangle has no width (an interval below the parameters' ulp).
 """
 function _self_region(g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, k::Int, l::Int, u0::Float64, v0::Float64)
+    rect, G = _self_rect(g, ru, rv, k, l, u0, v0)
+    rect[1] < rect[2] && rect[3] < rect[4] ||
+        throw(ArgumentError("self row: the Duffy rectangle $rect of the target ($u0, $v0) has no width"))
+    return rect, G
+end
+
+# _self_region's rectangle and metric, unchecked (the potentials' placement asks whether an on-surface target's
+# rectangle is wide enough before giving it one: _self_rect_wide)
+function _self_rect(g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, k::Int, l::Int, u0::Float64, v0::Float64)
     ua, ub = _self_span(ru, k, u0); va, vb = _self_span(rv, l, v0)
     yu = g.a .+ v0 .* g.c; yv = g.b .+ u0 .* g.c
     G = (_dot3(yu, yu), _dot3(yu, yv), _dot3(yv, yv))
@@ -92,10 +103,14 @@ function _self_region(g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, k::Int
         h = (vb - va) * sqrt(G[3] / G[1]) / 2
         (max(ua, u0 - h), min(ub, u0 + h), va, vb)
     end
-    rect[1] < rect[2] && rect[3] < rect[4] ||
-        throw(ArgumentError("self row: the Duffy rectangle $rect of the target ($u0, $v0) has no width"))
     return rect, G
 end
+
+# Whether a rectangle is wide in both directions: wider than 2^-40 of its bounds' size, far above their ulp, so that the
+# rectangle the rows form again in the build's canonical frame (its metric rounded differently, _self_region) has a
+# width too, and its walk splits around it on ordinary absolute boxes
+_self_rect_wide(r::NTuple{4, Float64}) =
+    r[2] - r[1] > 2.0^-40 * max(abs(r[1]), abs(r[2])) && r[4] - r[3] > 2.0^-40 * max(abs(r[3]), abs(r[4]))
 
 # radial points of a self row's Duffy rule: along a ray the density is a polynomial of degree nz_u + nz_v - 2 times
 # smooth factors, and Gauss-Legendre is exact to degree 2 nρ - 1 ≥ nz_u + nz_v + 8 (ten over, as the planar rows);

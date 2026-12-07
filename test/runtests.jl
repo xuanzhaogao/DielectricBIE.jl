@@ -79,7 +79,7 @@ using Test
     include("solver/dielectric_box3d_gcq.jl")
     include("solver/dielectric_boxes_gcq.jl")
     include("solver/box_capacitance_gcq.jl")
-    include("solver/gcq_batched_potential.jl")
+    include("solver/product_near_potential.jl")      # potentials on the one builder (absorbs gcq_batched_potential.jl)
     include("solver/gcq_target_refine.jl")
     include("kernel/laplace3d_tensor_near_row.jl")
     include("solver/multi_box3d_gcq.jl")

@@ -724,10 +724,11 @@ sctl_gl_corrections(interface, sources; kwargs...) =
 SCTL's near correction of the single-layer potential `∫ σ(y) / (4π |x − y|) dS_y` of the GL×GL panels `sources` at
 the points `targets` (`3 × Nt`): the `Nt × N` matrix of (SCTL's accurate block) − (the node rule
 `w_j / (4π |x − y_j|)`, zero where `x = y_j`), nonzero only in the columns of `sources`. Elements, proxies and near
-radii as for [`sctl_gl_corrections`](@ref); a target within 1e-13 of a panel's size of a node of a non-proxied panel
-is passed with the node's exact SCTL coordinates and gets SCTL's Duffy self row. A target on a node of a proxied
-panel throws an `ArgumentError` (SCTL has no self row there), as do the cases listed for `sctl_gl_corrections`.
-Needs `using SCTL`.
+radii as for [`sctl_gl_corrections`](@ref); a target within max(1e-13 × a panel's size, 2^-48 × the extent of nodes and
+targets) of a node of a non-proxied panel lies on it (the potentials' snapping): it is passed to that panel's element
+with the element's node coordinates and gets SCTL's Duffy self row (each element its own copy of a coordinate shared by
+panels), while the node rule is formed at the target as given. A target on a node of a proxied panel throws an
+`ArgumentError` (SCTL has no self row there), as do the cases listed for `sctl_gl_corrections`. Needs `using SCTL`.
 """
 sctl_gl_potential_corrections(interface, sources, targets; kwargs...) =
     error("sctl_gl_potential_corrections needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
@@ -904,91 +905,169 @@ potential_operator(::SCTLPotential, interface, targets) =
     error("SCTLPotential needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
 
 """
-    GCQPotential(; quad_tol = 1e-12, η_gcq = 2.0, gcq_far = :max, far = FMM3DFarField(1e-12))
+    GCQPotential(; quad_tol = 1e-12, η_gcq = 2.0, gcq_far = :max, gl = :sctl, far = FMM3DFarField(1e-12), scope = :all,
+                 admission = :tensor, assume_flat = false)
 
 Single-layer potential for `TensorPanel` and `CurvedPanel` (GCQ) interfaces, off and on the surface, accurate near
-edges and corners: the node rule over all nodes by the far-field backend `far` ([`FMM3DFarField`](@ref) or
-[`SCTLFarField`](@ref)), plus near corrections, (accurate row) − (node rule). The node rule skips a target's pair with
-a node it lies on (r = 0), as the far field does. The Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref)):
-SCTL's, [`sctl_gl_potential_corrections`](@ref)`(interface, gl, targets; tol = quad_tol)` (needs `using SCTL`). A
-target within max(1e-13 × a panel's size, 2^-48 × the extent of nodes and targets) of one of its nodes, of any panel,
-is moved onto the node first, so that the far field, SCTL's correction and the node rule skip the same pair: a target
-on a node of a GL panel gets SCTL's Duffy self row (on one whose `n_quad` is not an SCTL order, an `ArgumentError`).
-A target off the surface within ~1e-6 of a node, but outside that snap radius, loses accuracy through the FMM far
-field, whose term of the node is off by ~3e-18 · wσ / δ² at distance δ (w the node's weight, σ the density there).
+edges and corners: the node rule over all nodes by the far field `far` ([`FMM3DFarField`](@ref),
+[`SCTLFarField`](@ref), or `:direct`, the direct node sum), plus near corrections, (accurate row) − (node rule), built
+together under one pair decision (`DielectricBIE.node_rule_policy`; FMM3D's far sum matched: its sources with a target
+closer than 2^-48 × the extent of nodes and targets summed directly, the pairs below 2^-54 × it skipped on both sides,
+as the coincident ones always are).
 
-- `TensorPanel`s: the GCQ edge and corner panels' rows are `tensor_near_row`'s product integration, for every
-  (panel, target) pair that `DielectricBIE.gcq_near` calls near at `quad_tol`; candidates are found with a KD tree in
-  the panel's `DielectricBIE.near_enclosure`, `gcq_far` as for [`GCQNearQuad`](@ref). The same quadrature as
-  [`potential_tensor`](@ref), which sums directly over all pairs.
-- `CurvedPanel`s (GCQ rule in u, the edge at u = 0): the GCQ panels' rows are
+- Snapping (`scope`): a target within max(1e-13 × a panel's size, 2^-48 × the extent of nodes and targets) of one of
+  its nodes is moved onto the node first, so that the far field, the corrections and the node rule skip the same pairs,
+  and owns every node at that coordinate (several panels, or nodes of one panel that round to one coordinate: each
+  panel's row once, every coincident term skipped). `scope = :all`: the nodes of every panel; `:gl`: of the Gauss-Legendre
+  × Gauss-Legendre panels only (`potential_tensor`'s); `:none`: no target is moved (the planar probes).
+- `TensorPanel`s (`admission = :tensor`) and flat `CurvedPanel`s (polyhedron panels; any flat callable map with
+  `assume_flat = true`) under `admission = :planar`: the one near builder (`DielectricBIE.near_potential_blocks`), the
+  near traversal's rows for every (panel, target) pair that `DielectricBIE.gcq_near` calls near at `quad_tol` (`η_gcq`,
+  `gcq_far` as for [`GCQNearQuad`](@ref); the planar admission: within `η_gcq` × a panel's diameter of one of its nodes).
+  A target on a node gets its panel's self row (a Duffy rectangle in the node's fine cell plus the traversal of the
+  rest). A target on a `TensorPanel` but on no node (within max(1e-13 × its diameter, 2^-48 × the extent)) gets the
+  panel's row at its foot: the same Duffy rectangle around it, also at a positive parameter inside a weighted edge
+  segment; at the segment's endpoint (u = 0 of a GCQ rule, or a GCQ × GCQ vertex) the traversal to its depth cap,
+  where the density's factor u^p (v^q) is integrable against 1/r only for p > -1 (p + q > -1 at a vertex): an
+  `ArgumentError` otherwise. On a polyhedron panel such a target is resolved by the traversal (`planar_slp_potential`).
+  The Gauss-Legendre × Gauss-Legendre panels: SCTL's corrections (`gl = :sctl`, needs `using SCTL`: SCTL's Duffy self
+  row at a target on a node, each panel's element given its own copy of the node, an `ArgumentError` on a node of a
+  panel whose `n_quad` is not an SCTL order) or the traversal (`gl = :product`).
+- `CurvedPanel`s under `admission = :tensor` (GCQ rule in u, the edge at u = 0): the GCQ panels' rows are
   [`DielectricBIE.gcq_curved_row`](@ref)'s on the panel's exact map, for the targets within `η_gcq` × L of one of a
   panel's nodes (L and `gcq_far` as for [`GCQNearQuad`](@ref)) and those on it. A target lies on a GCQ panel within
   max(1e-13 × the panel's diameter, 2^-48 × the extent of nodes and targets) of its closest point there: it gets the
   panel's on-surface row at those parameters (the Duffy region around it), from every panel it lies on (a boundary
   shared by panels). A target on a GCQ panel in its weighted edge segment [0, 2^-K] (`ru.pw ≠ 0`; the edge u = 0
-  included) is an `ArgumentError`, raised before any row is computed.
+  included) is an `ArgumentError`, raised before any row is computed. `gl = :sctl` and `scope = :all` only; FMM3D's far
+  sum unmatched (the curved engine's, until it moves to the builder).
+
+A target off the surface near a node, but outside the snap radius, loses accuracy through the FMM far field, whose
+term of the node is off by ~3e-18 · wσ / δ² at distance δ (w the node's weight, σ the density there: ~1e-5 of the
+potential at 1e-6 of a panel's size from a node of a unit box, 1e-11 at 1e-3), and through the cancellation of that
+term between the far sum and the correction (~1e-16 wσ / δ); the direct sum (`far = :direct`), and FMM3D with `close`
+(`FMM3DFarField(tol; close)`: the nodes with a target closer than `close` summed directly), have the second only. `quad_tol` or `η_gcq` not positive, and `gcq_far`, `gl`, `far`, `scope` or `admission` other than
+listed, are `ArgumentError`s.
 """
-Base.@kwdef struct GCQPotential{F <: FarField} <: PotentialEvaluator
-    quad_tol::Float64 = 1e-12
-    η_gcq::Float64 = 2.0
-    gcq_far::Symbol = :max
-    far::F = FMM3DFarField(1e-12)
+struct GCQPotential{F} <: PotentialEvaluator
+    quad_tol::Float64
+    η_gcq::Float64
+    gcq_far::Symbol
+    gl::Symbol
+    far::F
+    scope::Symbol
+    admission::Symbol
+    assume_flat::Bool
 end
 
-# node-rule single-layer potential from the interface nodes to the targets (Nt × N LinearMap)
+function GCQPotential(; quad_tol::Real = 1e-12, η_gcq::Real = 2.0, gcq_far::Symbol = :max, gl::Symbol = :sctl,
+                      far = FMM3DFarField(1e-12), scope::Symbol = :all, admission::Symbol = :tensor,
+                      assume_flat::Bool = false)
+    _check_gcq_far(gcq_far); _check_admission(admission)
+    quad_tol > 0 && η_gcq > 0 || throw(ArgumentError("GCQPotential: quad_tol and η_gcq must be positive"))
+    gl in (:sctl, :product) || throw(ArgumentError("GCQPotential: gl must be :sctl or :product, got :$gl"))
+    scope in (:all, :gl, :none) || throw(ArgumentError("GCQPotential: scope must be :all, :gl or :none, got :$scope"))
+    far isa FarField || far === :direct ||
+        throw(ArgumentError("GCQPotential: far must be a FarField or :direct, got $(repr(far))"))
+    return GCQPotential(Float64(quad_tol), Float64(η_gcq), gcq_far, gl, far, scope, admission, assume_flat)
+end
+
+# node-rule single-layer potential from the interface nodes to the targets (Nt × N LinearMap), unmatched (the curved
+# engine's GCQPotential): FMM3D's lfmm3d, SCTL's PVFMM (DielectricBIESCTLExt), or the direct sum
 _pottrg_far(far::FMM3DFarField, interface::DielectricInterface, targets::AbstractMatrix) =
     laplace3d_pottrg_fmm3d(interface, Matrix{Float64}(targets), far.tol)
 _pottrg_far(far::SCTLFarField, interface, targets) =
     error("SCTLFarField needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
+_pottrg_far(far::Symbol, interface::DielectricInterface, targets::AbstractMatrix) =
+    first(_matched_pottrg_far(far, interface, targets))
 
-function potential_operator(ev::GCQPotential, interface::DielectricInterface{TensorPanel{T}, T},
-                            targets::AbstractMatrix) where T
-    size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
-    _check_gcq_far(ev.gcq_far)               # (here, not inside the threaded rows)
-    panels = interface.panels
-    gl = findall(is_gl_panel, panels)
-    # every target within the snap radius of a node, GL or GCQ, moved onto it: the far field, SCTL's correction and the
-    # node rule subtracted below all skip that pair (r = 0)
-    Xt = _snap_to_gl_nodes(panels, eachindex(panels), targets)
-    nt = size(Xt, 2)
-    offs = cumsum([0; num_points.(panels)])
-    # the GL×GL panels: SCTL (first, so that a missing SCTL fails before the GCQ rows are computed)
-    Cgl = isempty(gl) ? nothing : sctl_gl_potential_corrections(interface, gl, Xt; tol = ev.quad_tol)
-    # the GCQ panels: product integration
-    gcq = findall(!is_gl_panel, panels)
-    G(d) = 1 / (4π * sqrt(d[1]^2 + d[2]^2 + d[3]^2))
-    tree = KDTree(Xt)
-    rows = [Int[] for _ in panels]; cols = [Int[] for _ in panels]; vals = [T[] for _ in panels]
-    foreach(k -> (_tensor_near_tables(panels[k].ru); _tensor_near_tables(panels[k].rv)), gcq)
-    _blas_single() do
-    Threads.@threads :dynamic for k in gcq
-        ps = panels[k]
-        ws = _TensorRowWS([ps])
-        # every target that gcq_near can call near lies in the panel's near enclosure
-        c, R = near_enclosure(ps, ev.quad_tol, ev.η_gcq, ev.gcq_far)
-        for t in inrange(tree, collect(c), R)
-            x = (Xt[1, t], Xt[2, t], Xt[3, t])
-            xl = x .- ps.anchor
-            _gcq_isnear(ps, xl; quad_tol = ev.quad_tol, η_gcq = ev.η_gcq, gcq_far = ev.gcq_far) || continue
-            row = tensor_near_row(G, ps, xl; ws)
-            for (j, y) in enumerate(ps.points)
-                push!(rows[k], t); push!(cols[k], offs[k] + j)
-                # the node rule without the node the target is on (r = 0), as the far field
-                push!(vals[k], x == y ? row[j] : row[j] - G(x .- y) * ps.weights[j])
-            end
+"""
+    _matched_pottrg_far(far, interface, X) -> (F, policy)
+
+The node-rule single layer Σ_j w_j σ_j / (4π |x − y_j|) from the interface's nodes to the targets X (3 × m, the
+snapped coordinates of a potential build) as a LinearMap F, and its pair decision (`_NodeRulePolicy`), built together
+[R3-3, R5-2]: the blocks the caller pairs with F subtract the node rule under that policy.
+- `:direct`: the direct sum (`_pn_direct_slp`), the coincident pairs skipped: rcut = 0;
+- `SCTLFarField`: SCTL's PVFMM (its close pairs exact with `SCTL.has_feature(:EXACT_NEAR)`), coincident pairs skipped:
+  rcut = 0;
+- `FMM3DFarField`: FMM3D matched. Its box holds the nodes and the targets (`box` their largest coordinate extent);
+  FMM3D skips the pairs below ~2^-51 × its box and may or may not skip those in [2^-54, 2^-48] × box. Every source with
+  a target at 0 < r < 2^-48 × box is summed directly instead, at every target, skipping the pairs below rcut =
+  2^-54 × box (or at r = 0) as the subtraction does (_skip_pair); every pair FMM3D sums is at least 2^-48 × box apart or
+  coincident (which it skips: identical coordinates stay identical in its frame), and the subtraction keeps or skips it
+  alike. A target on a node (snapped) makes nothing direct. With `far.close` > 0 every source with a target at
+  0 < r < `far.close` is summed directly too (FMM3DFarField's `close`, here against the targets): FMM3D's term of a
+  source a distance r from a target errs by ~1e-17 × box / r relative (its frame's rounding; ~3e-18 wσ / r² for a node
+  of weight w), which the correction does not cancel (limitation L1), the direct term exactly as the subtraction's.
+- any other `FarField`: its `_pottrg_far`, rcut = 0.
+"""
+function _matched_pottrg_far(far::FMM3DFarField, interface::DielectricInterface, X::AbstractMatrix)
+    S, _ = _node_coords(interface)
+    w = Vector{Float64}(all_weights(interface))
+    T = Matrix{Float64}(X); n = size(S, 2); m = size(T, 2)
+    box = _coord_box(hcat(S, T))
+    policy = _NodeRulePolicy(2.0^-54 * box)
+    close = _close_sources(S, T, max(2.0^-48 * box, far.close))
+    F = LinearMap{Float64}(σ -> _fmm3d_sl_apply(σ, S, w, T, far.tol, close, policy), m, n)
+    return F, policy
+end
+function _matched_pottrg_far(far::Symbol, interface::DielectricInterface, X::AbstractMatrix)
+    far === :direct || throw(ArgumentError("a potential's far field is a FarField or :direct, got :$far"))
+    S, _ = _node_coords(interface)
+    w = Vector{Float64}(all_weights(interface))
+    T = Matrix{Float64}(X)
+    return LinearMap{Float64}(σ -> _pn_direct_slp(S, w .* σ, T), size(T, 2), size(S, 2)), _NodeRulePolicy(0.0)
+end
+_matched_pottrg_far(far::FarField, interface::DielectricInterface, X::AbstractMatrix) =
+    (_pottrg_far(far, interface, X), _NodeRulePolicy(0.0))
+
+# the sources (columns of S) with a target (a column of T) at 0 < r < band: r decided on r², as the policy decides,
+# among the KD tree's candidates within 2 band (a superset whatever the tree's rounding)
+function _close_sources(S::Matrix{Float64}, T::Matrix{Float64}, band::Float64)
+    (size(T, 2) == 0 || band <= 0) && return Int[]
+    nb = inrange(KDTree(T), S, 2 * band)
+    b2 = band^2
+    return [j for j in axes(S, 2) if any(t -> (r2 = (S[1, j] - T[1, t])^2 + (S[2, j] - T[2, t])^2 + (S[3, j] - T[3, t])^2;
+                                              0 < r2 < b2), nb[j])]
+end
+
+# the matched FMM3D single layer at the targets T: FMM3D over the sources but `close`, then the `close` sources at every
+# target directly, the pairs the policy skips left out (_skip_pair; each term w_j / (4π r) times σ_j, the arithmetic of
+# the node rule the blocks subtract, _sub_node_rule!)
+function _fmm3d_sl_apply(σ::AbstractVector, S::Matrix{Float64}, w::Vector{Float64}, T::Matrix{Float64}, tol::Float64,
+                         close::Vector{Int}, policy::_NodeRulePolicy)
+    m = size(T, 2)
+    m == 0 && return zeros(0)
+    c = w .* σ
+    c[close] .= 0
+    u = lfmm3d(tol, S; charges = c, targets = T, pgt = 1).pottarg ./ (4π)          # FMM3D's kernel is 1/r
+    isempty(close) && return u
+    s1 = S[1, close]; s2 = S[2, close]; s3 = S[3, close]; wc = w[close]; σc = Vector{Float64}(σ[close])
+    rc2 = policy.rcut2
+    Threads.@threads for t in 1:m
+        x1, x2, x3 = T[1, t], T[2, t], T[3, t]
+        acc = 0.0
+        @inbounds @simd for j in eachindex(wc)
+            r2 = (x1 - s1[j])^2 + (x2 - s2[j])^2 + (x3 - s3[j])^2
+            acc += ifelse(_skip_pair(r2, rc2), 0.0, wc[j] / (4π * sqrt(r2)) * σc[j])
         end
+        @inbounds u[t] += acc
     end
-    end
-    Cgcq = sparse(reduce(vcat, rows), reduce(vcat, cols), reduce(vcat, vals), nt, offs[end])
-    C = Cgl === nothing ? Cgcq : _add_corrections(Cgcq, Cgl)     # (not reassigned: the closure below captures it)
-    F = _pottrg_far(ev.far, interface, Xt)
-    return LinearMap{Float64}(σ -> F * σ .+ C * σ, nt, offs[end])
+    return u
+end
+
+function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:TensorPanel}, targets::AbstractMatrix)
+    size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
+    return _builder_potential_operator(interface, targets; cf = _near_config(ev), scope = ev.scope, far = ev.far)
 end
 
 function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:CurvedPanel}, targets::AbstractMatrix)
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
-    ev.gcq_far in (:max, :direction) || throw(ArgumentError("gcq_far must be :max or :direction, got :$(ev.gcq_far)"))
+    ev.admission === :planar &&
+        return _builder_potential_operator(interface, targets; cf = _near_config(ev), scope = ev.scope, far = ev.far)
+    ev.gl === :sctl && ev.scope === :all ||
+        throw(ArgumentError("GCQPotential on CurvedPanels under admission = :tensor (the curved rows): gl = :sctl and " *
+                            "scope = :all only, got gl = :$(ev.gl), scope = :$(ev.scope)"))
     ps = interface.panels
     gl = findall(is_gl_panel, ps); gcq = findall(!is_gl_panel, ps)
     foreach(k -> _gcq_check_vrule(ps[k], "GCQPotential"), gcq)

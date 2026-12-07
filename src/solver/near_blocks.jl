@@ -29,15 +29,17 @@
 #   sum the blocks are added to). GL×GL source panels with gl = :sctl: SCTL's blocks (_sctl_gl_blocks).
 
 """
-    _Owner(panel, node, u, v, local_x)
+    _Owner(panel, node, u, v, local_x, elem_x)
 
-A panel node that a target lies on: the panel, the node's index in it, the node's parameters and its coordinates in
-the panel's anchor frame (the exact local coordinates the placement and SCTL's self rows start from; NaN parameters
-for a panel without tensor rules, whose local_x is the stored node, _owner_of). In a square build node t is target t,
-its own owner; _snap_targets gives potential targets theirs. The target's common far coordinate, which the far sum and
-the node rule see, is kept apart (a column of the targets): the owners of one target may hold different local copies
-of it. A snapping with an element-local lookup (`node` of _snap_targets: SCTLPotential's SCTL element nodes, absolute)
-puts that copy in local_x instead, for its own caller only; the builder takes _owner_of's.
+A panel node that a target lies on: the panel, the node's index in it, the node's parameters, its coordinates in the
+panel's anchor frame (`local_x`: the exact local coordinates the builder's placement starts from; NaN parameters for a
+panel without tensor rules, whose local_x is the stored node, _owner_of), and its absolute coordinates as the target's
+evaluator sees the node (`elem_x`: an element-local copy, SCTLPotential's SCTL element node from a snapping's `node`
+lookup, which may differ from the stored node by rounding; else the stored node). The two frames are two fields: the
+builder reads local_x only, a monolithic evaluator elem_x only (_owner_elem_coords). In a square build node t is target
+t, its own owner; _snap_targets gives potential targets theirs. The target's common far coordinate, which the far sum
+and the node rule see, is kept apart (a column of the targets): the owners of one target may hold different copies of
+it.
 """
 struct _Owner
     panel::Int
@@ -45,13 +47,16 @@ struct _Owner
     u::Float64
     v::Float64
     local_x::NTuple{3, Float64}
+    elem_x::NTuple{3, Float64}
 end
 
 _owner_of(P::TensorPanel, k::Int, i::Int, nv::Int) =
-    (u = P.ru.x[(i - 1) ÷ nv + 1]; v = P.rv.x[(i - 1) % nv + 1]; _Owner(k, i, u, v, NTuple{3, Float64}(tensor_lpoint(P, u, v))))
+    (u = P.ru.x[(i - 1) ÷ nv + 1]; v = P.rv.x[(i - 1) % nv + 1];
+     _Owner(k, i, u, v, NTuple{3, Float64}(tensor_lpoint(P, u, v)), NTuple{3, Float64}(P.points[i])))
 _owner_of(P::CurvedPanel, k::Int, i::Int, nv::Int) =
-    _Owner(k, i, P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1], P.lpoints[i])
-_owner_of(P, k::Int, i::Int, nv::Int) = _Owner(k, i, NaN, NaN, NTuple{3, Float64}(P.points[i]))
+    _Owner(k, i, P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1], P.lpoints[i], NTuple{3, Float64}(P.points[i]))
+_owner_of(P, k::Int, i::Int, nv::Int) =
+    (y = NTuple{3, Float64}(P.points[i]); _Owner(k, i, NaN, NaN, y, y))
 _nv(P::Union{TensorPanel, CurvedPanel}) = length(P.rv.x)
 _nv(P) = 1
 
@@ -96,10 +101,11 @@ coordinate: the node's stored coordinate, or the target's own if it lies within 
 the pairs the far sum skips. A node shared by panels has an owner on each; nodes of one panel that round to one
 coordinate are all owners, and that panel's row is integrated once, at the parameters of the lowest node index
 (_placing_owner), every coincident node term skipped; a target on no node owns none. Each owner is _owner_of's record
-(parameters, coordinates in the panel's anchor frame), with local_x = `node(k, j)` when `node` is given: an
+(parameters, coordinates in the panel's anchor frame), with elem_x = `node(k, j)` when `node` is given: an
 element-local copy of the node, which may differ from the stored one by rounding (SCTLPotential: SCTL's element
-nodes), passed to a monolithic evaluator by _owner_local_coords. A target's result depends only on its coordinate, the
-eligible nodes and `hbox`: not on the order of `eligible` or of the targets, nor on the threads.
+nodes), passed to a monolithic evaluator by _owner_elem_coords; local_x stays the anchor frame's, the builder's. A
+target's result depends only on its coordinate, the eligible nodes and `hbox`: not on the order of `eligible` or of the
+targets, nor on the threads.
 """
 function _snap_targets(panels, scope::Symbol, X::AbstractMatrix; eligible = nothing, node = nothing,
                        hbox::Union{Nothing, Real} = nothing)
@@ -126,13 +132,16 @@ function _snap_targets(panels, scope::Symbol, X::AbstractMatrix; eligible = noth
     tree = KDTree(Y)
     # the KD search reaches twice the largest radius, so that its rounding never decides: each candidate's own test does
     reach = 2 * maximum(h)
-    _tforeach(cld(m, 256)) do c
-        for t in 256 * (c - 1) + 1:min(256 * c, m)
+    _tforeach(cld(m, SNAP_CHUNK)) do c
+        for t in SNAP_CHUNK * (c - 1) + 1:min(SNAP_CHUNK * c, m)
             _snap_one!(Xs, owners, t, tree, Y, id, h, reach, panels, node)
         end
     end
     return Xs, owners
 end
+
+# targets per task of _snap_targets (each decided alone: the chunks only spread the KD queries over the threads)
+const SNAP_CHUNK = 256
 
 # panel k's nodes (from column i + 1 of Y), with its snap radius (a function barrier: the panels of a polyhedron mesh
 # differ in their closures' types). Returns the last column written.
@@ -181,11 +190,13 @@ function _snap_one!(Xs::Matrix{Float64}, owners::Vector{Vector{_Owner}}, t::Int,
     return nothing
 end
 
+# an owner of _snap_targets: _owner_of's record, its element copy node(k, j) when the caller has a lookup (local_x stays
+# in the anchor frame: the builder reads it)
 function _snap_owner(P, k::Int, j::Int, node)
     o = _owner_of(P, k, j, _nv(P))
     node === nothing && return o
     y = node(k, j)
-    return _Owner(k, j, o.u, o.v, (Float64(y[1]), Float64(y[2]), Float64(y[3])))
+    return _Owner(k, j, o.u, o.v, o.local_x, (Float64(y[1]), Float64(y[2]), Float64(y[3])))
 end
 
 # the snap radius's floor: 2^-48 × the largest coordinate extent of all panels' nodes and the targets X (3 × m). FMM3D
@@ -201,14 +212,14 @@ function _snap_floor(panels, X::AbstractMatrix)
 end
 
 # the targets of an evaluator that matches a target to its element's node by equality (SCTLPotential's monolithic
-# one): an owned target at its first owner's local_x (from a snapping with `node`: that element's copy of the node; the
-# first, the lowest (panel, node), stands for all, as one coordinate per target is all such an evaluator takes), the
-# others at Xs
-function _owner_local_coords(Xs::AbstractMatrix, owners::AbstractVector{Vector{_Owner}})
+# one): an owned target at its first owner's elem_x (from a snapping with `node`: that element's copy of the node; the
+# first, the lowest (panel, node), stands for all, as one coordinate per target is all such an evaluator takes; a split
+# build gives each element its own copy instead, _sctl_gl_blocks), the others at Xs
+function _owner_elem_coords(Xs::AbstractMatrix, owners::AbstractVector{Vector{_Owner}})
     Xe = Matrix{Float64}(Xs)
     for (t, ow) in enumerate(owners)
         isempty(ow) && continue
-        Xe[1, t], Xe[2, t], Xe[3, t] = ow[1].local_x
+        Xe[1, t], Xe[2, t], Xe[3, t] = ow[1].elem_x
     end
     return Xe
 end
@@ -266,6 +277,13 @@ _near_config(q::GCQNearQuad) =
 _near_config(q::PlanarProductNearQuad) =
     _NearConfig(:planar, 1e-12, q.η, :max, :product, q.symmetry, true, q.η_leaf, q.max_depth, q.verbose)
 _near_config(c::_NearConfig) = c
+# GCQPotential: its fields, no reuse (every row of arbitrary targets computed, as the potentials always did), the
+# traversal's defaults (GCQNearQuad's η_leaf and depth cap)
+_near_config(q::GCQPotential) =
+    _NearConfig(q.admission, q.quad_tol, q.η_gcq, q.gcq_far, q.gl, false, q.assume_flat, 1.0, 120, false)
+# a configuration with its reuse switched
+_with_reuse(c::_NearConfig, reuse::Bool) =
+    _NearConfig(c.admission, c.quad_tol, c.η, c.gcq_far, c.gl, reuse, c.assume_flat, c.η_leaf, c.max_depth, c.verbose)
 
 # ---- geometry and selection ----
 
@@ -346,16 +364,19 @@ function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tr
 end
 
 """
-    _panel_targets(ps, gs, k, ts, X, Nrm, owners, kernel) -> _NearTargets
+    _panel_targets(ps, gs, k, ts, X, Nrm, owners, kernel; hon = -1) -> _NearTargets
 
 The targets ts (columns of X, their owners) of source panel k placed on it (gs: the panels' affine geometries): a
 target that P owns at its node's parameters (w = 0), in its owned cell for the single layer (_self_cell: an
 ArgumentError in the weighted edge segment of a polyhedron panel's GCQ rule); one on another panel's node through the
-side they share (_near_target); any other point by its foot (_near_point). The normals Nrm[:, ts] for Dᵀ. The targets
-go by runs of one owner panel through _place!, a function barrier: the panels of a polyhedron mesh differ in their
-closures' types, so a vector of them is abstract, and placing each target through it dispatched dynamically.
+side they share (_near_target); any other point by its foot (_near_point), on a TensorPanel in a single-layer build
+(`hon` ≥ 0, the on-surface tolerance) at its foot on the panel when it lies on it (_place_points!). The normals
+Nrm[:, ts] for Dᵀ. The targets go by runs of one owner panel through _place!, a function barrier: the panels of a
+polyhedron mesh differ in their closures' types, so a vector of them is abstract, and placing each target through it
+dispatched dynamically.
 """
-function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm, owners, kernel::Symbol)
+function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm, owners, kernel::Symbol;
+                        hon::Float64 = -1.0)
     nt = length(ts)
     ur = zeros(nt); vr = zeros(nt); W = zeros(3, nt); cell = fill((0, 0), nt)
     P = ps[k]; g = gs[k]
@@ -366,7 +387,7 @@ function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm
             b += 1
         end
         if ka == 0
-            _place_points!(ur, vr, W, a:b, P, g, X, ts)
+            _place_points!(ur, vr, W, cell, a:b, P, g, X, ts, kernel === :sl ? hon : -1.0)
         else
             _place!(ur, vr, W, cell, a:b, P, g, ps[ka], gs[ka]::_AffineGeom, ka == k, kernel === :sl, ts, owners, k)
         end
@@ -402,13 +423,68 @@ function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, c
 end
 
 # targets rr without owners placed on P by their feet
-function _place_points!(ur, vr, W, rr::UnitRange{Int}, P, g::_AffineGeom, X::Matrix{Float64}, ts::Vector{Int})
+function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P, g::_AffineGeom, X::Matrix{Float64}, ts::Vector{Int},
+                        hon::Float64)
     @inbounds for r in rr
         t = ts[r]
         ur[r], vr[r], w = _near_point(P, g, (X[1, t] - P.anchor[1], X[2, t] - P.anchor[2], X[3, t] - P.anchor[3]))
         W[1, r], W[2, r], W[3, r] = w
     end
     return nothing
+end
+
+# On a TensorPanel in a single-layer build (hon ≥ 0), a target on the panel: its projection inside [0, 1]² and its
+# height within hon (_gcq_on_tol: max(1e-13 × the panel's diameter, the snapping's floor), the curved potential's test)
+# is placed at its foot with w = 0, its row the panel's integral at that point of the panel. Inside the panel it gets its
+# fine cell (_self_cell), so that its row is Task 1.5's self row: the Duffy rectangle around it plus the walk of the
+# rest (inside a weighted edge segment too, at a positive parameter: the rectangle's u-extent in [u0/2, 3u0/2]). At a
+# weighted rule's endpoint (u = 0 of a GCQ rule with pw ≠ 0, or v = 0; a GCQ × GCQ vertex: both), where the density's
+# factor is singular and no rectangle fits, and where the rectangle would be narrower than its parameters carry
+# (_self_rect_wide: a target far closer to such an edge than any node), the walk alone, to the depth cap, as the box
+# engine integrated such targets: finite only where the density's factor is integrable around the target
+# (_endpoint_check, an ArgumentError otherwise), its tail below the last box limitation L3.
+function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P::TensorPanel, g::_AffineGeom, X::Matrix{Float64},
+                        ts::Vector{Int}, hon::Float64)
+    @inbounds for r in rr
+        t = ts[r]
+        x = (X[1, t] - P.anchor[1], X[2, t] - P.anchor[2], X[3, t] - P.anchor[3])
+        ur[r], vr[r], w = _near_point(P, g, x)
+        W[1, r], W[2, r], W[3, r] = w
+        hon >= 0 || continue
+        on, u0, v0 = _tensor_on_panel(P, x, hon)
+        on || continue
+        ur[r], vr[r] = u0, v0
+        W[1, r] = W[2, r] = W[3, r] = 0.0
+        eu = P.ru.pw != 0 && u0 == 0; ev = P.rv.pw != 0 && v0 == 0
+        if eu || ev
+            _endpoint_check(P, eu, ev, t)
+            continue
+        end
+        c = _self_cell(P, u0, v0)
+        _self_rect_wide(first(_self_rect(g, P.ru, P.rv, c[1], c[2], u0, v0))) && (cell[r] = c)
+    end
+    return nothing
+end
+
+# whether x (P's anchor frame) lies on the TensorPanel P: its projection's parameters (as _near_point forms them) in
+# [0, 1]² and its height within hon; and those parameters
+function _tensor_on_panel(P::TensorPanel, x, hon::Float64)
+    r0 = x .- P.o
+    ut = dot(r0, P.eu) / P.Lu; vt = dot(r0, P.ev) / P.Lv; h = dot(r0, P.normal)
+    return (0 <= ut <= 1 && 0 <= vt <= 1 && abs(h) <= hon), ut, vt
+end
+
+# The single layer at a target on a TensorPanel at a weighted rule's endpoint (eu: u = 0 with ru's pw ≠ 0; ev: v = 0
+# with rv's): the density's factor u^pu (v^pv) around it is integrable against 1/r iff the sum of the exponents of the
+# endpoints it sits on exceeds -1 (an edge: pu > -1; a GCQ × GCQ vertex: pu + pv > -1). An ArgumentError otherwise
+# [R3-4]: the potential there diverges
+function _endpoint_check(P::TensorPanel, eu::Bool, ev::Bool, t::Int)
+    p = (eu ? P.ru.pw : 0.0) + (ev ? P.rv.pw : 0.0)
+    p > -1 && return nothing
+    where_ = eu && ev ? "the vertex u = v = 0" : eu ? "the edge u = 0" : "the edge v = 0"
+    throw(ArgumentError("single layer: target $t lies on $where_ of a TensorPanel, where the density's factor " *
+                        (eu ? "u^$(P.ru.pw)" : "") * (eu && ev ? " " : "") * (ev ? "v^$(P.rv.pw)" : "") *
+                        " is singular: its single layer there diverges (the exponents sum to $p ≤ -1)"))
 end
 
 # B[rows[ix[b]], (i_u - 1) n_v + j_v] = R[i_u, b, j_v]: a batch's rows (R as _near_rows! writes them) into the block
@@ -438,22 +514,29 @@ _sctl_gl_blocks(itf, gl, kernel, X, Nrm, owners; kw...) = isempty(gl) ?
           "or pass gl = :product")
 
 """
-    _near_panel_blocks(itf, kernel, X, Nrm, owners; sources = eachindex(itf.panels), q, policy) -> (tsl, blocks, stats)
+    _near_panel_blocks(itf, kernel, X, Nrm, owners; sources = eachindex(itf.panels), q, policy, hbox = 0,
+                       node_rule = true, batch = NEAR_BATCH) -> (tsl, blocks, stats)
 
 The one near builder [R3-7]: for every panel k of `sources` (indices; repeats and order ignored) its near targets
 tsl[k] (sorted columns of X) and its block (tsl[k] × the panel's nodes) = exact row - node rule under `policy` (the
 decision of the far sum the blocks pair with, `node_rule_policy`); the panels not in `sources` empty. `kernel` :dt
 (Dᵀ at targets with the normals Nrm, on panel nodes: every target needs an owner) or :sl (the single layer, Nrm
-`nothing`); `owners[t]` the panel nodes target t lies on (_node_owners for a square build: the nodes). `q` a
-`GCQNearQuad` or `PlanarProductNearQuad` (or its _NearConfig). See the file's header for the stages. `stats`: targets,
-near rows (all of tsl), analytic zero rows, delegated rows (SCTL's), eligible rows (the rest), rows computed, shared
-exactly or by the gated tier, uncertified gated shares, keys, entries, and the stages' times (lists, keys, rows, sctl,
+`nothing`); `owners[t]` the panel nodes target t lies on (_node_owners for a square build: the nodes; _snap_targets'
+for potentials: their local_x in the anchor frame is all the builder reads). `q` a `GCQNearQuad`,
+`PlanarProductNearQuad` or `GCQPotential` (or its _NearConfig). Single layer: a target without owners that lies on a
+TensorPanel (within max(1e-13 × its diameter, `hbox`), the snapping's floor) is placed on it (_place_points!).
+`node_rule = false`: the product panels' blocks are the exact rows alone (potential_tensor's direct replacement sum;
+SCTL's are always (exact) − (node rule)). `batch`: the most targets of a panel's walk (≤ NEAR_BATCH; the rows do not
+depend on it). See the file's header for the stages. `stats`: targets, near rows (all of tsl), analytic zero rows,
+delegated rows (SCTL's), eligible rows (the rest), rows computed, shared exactly or by the gated tier, uncertified
+gated shares, keys, self rows (targets with a Duffy rectangle), entries, and the stages' times (lists, keys, rows, sctl,
 assembly; `t_targets`, the caller's time to gather the targets and owners, counts in the lists). The blocks are the
-same on any number of threads.
+same on any number of threads; an ArgumentError of a stage on the threads is thrown as it is.
 """
 function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::AbstractMatrix, Nrm,
                             owners::AbstractVector{Vector{_Owner}}; sources::AbstractVector{<:Integer} = eachindex(itf.panels),
-                            q, policy::_NodeRulePolicy, t_targets::Float64 = 0.0)
+                            q, policy::_NodeRulePolicy, t_targets::Float64 = 0.0, hbox::Real = 0.0,
+                            node_rule::Bool = true, batch::Int = NEAR_BATCH)
     cf = _near_config(q)
     _check_admission(cf.admission); _check_gcq_far(cf.gcq_far)
     kernel in (:dt, :sl) || throw(ArgumentError("near builder: kernel must be :dt or :sl, got :$kernel"))
@@ -471,6 +554,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     srcs = sort!(unique(Int.(collect(sources))))
     isempty(srcs) || (1 <= first(srcs) && last(srcs) <= np) ||
         throw(ArgumentError("near builder: sources must be panel indices in 1:$np"))
+    1 <= batch <= NEAR_BATCH || throw(ArgumentError("near builder: batch must be in 1:$NEAR_BATCH, got $batch"))
+    hbox >= 0 || throw(ArgumentError("near builder: hbox must be ≥ 0, got $hbox"))
     tstart = time()
     # the GL×GL source panels by SCTL first, so that a missing SCTL fails before any product row
     cf.gl in (:sctl, :product) || throw(ArgumentError("near builder: gl must be :sctl or :product, got :$(cf.gl)"))
@@ -482,23 +567,30 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     # geometry: every panel (an owner's geometry places its node on the others), on the threads
     t1 = time()
     gs = Vector{_AffineGeom}(undef, np)
-    _tforeach(np) do k
+    _tforeach_checked(1:np) do k
         gs[k] = _builder_geom(ps[k], cf)
     end
     sels = Vector{Any}(undef, np); encl = Vector{Tuple{NTuple{3, Float64}, Float64}}(undef, np)
-    _tforeach(prod) do k
+    _tforeach_checked(prod) do k
         sels[k], encl[k] = _builder_sel(ps[k], cf)
     end
     # the lists and the placed targets of each product panel, the largest enclosure first
-    tree = KDTree(X)
     zero = Vector{BitVector}(undef, np)
     TT = kernel === :dt ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
     Ts = Vector{TT}(undef, length(prod))
-    _tforeach(sortperm([encl[k][2] for k in prod]; rev = true)) do i
-        k = prod[i]
-        ts, z = _panel_list(ps, ps[k], k, sels[k], encl[k], tree, X, Nrm, owners, kernel, cf, gs[k])
-        tsl[k] = ts; zero[k] = z
-        Ts[i] = _panel_targets(ps, gs, k, ts[.!z], X, Nrm, owners, kernel)
+    if m == 0                                                   # (no targets: empty lists, no KD tree)
+        for (i, k) in enumerate(prod)
+            tsl[k] = Int[]; zero[k] = falses(0)
+            Ts[i] = _panel_targets(ps, gs, k, Int[], X, Nrm, owners, kernel)
+        end
+    else
+        tree = KDTree(X)
+        _tforeach_checked(sortperm([encl[k][2] for k in prod]; rev = true)) do i
+            k = prod[i]
+            ts, z = _panel_list(ps, ps[k], k, sels[k], encl[k], tree, X, Nrm, owners, kernel, cf, gs[k])
+            tsl[k] = ts; zero[k] = z
+            Ts[i] = _panel_targets(ps, gs, k, ts[.!z], X, Nrm, owners, kernel; hon = _gcq_on_tol(gs[k].diam, hbox))
+        end
     end
     t_lists = time() - t1 + t_targets                           # (with the caller's gathering of the targets)
     # the reuse plan
@@ -518,7 +610,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     # the cores, and the leaf maps' products (mul!) are then the same whatever BLAS thread count the caller set
     if plan !== nothing
         _blas_single() do
-            _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth) do i, ix, R
+            _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch) do i, ix, R
                 _put_rows!(blocks[prod[i]], rpos[i], ix, R)
             end
         end
@@ -532,7 +624,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     t4 = time()
     _tforeach(sortperm([length(blocks[k]) for k in prod]; rev = true)) do i
         k = prod[i]
-        _assemble_block!(blocks[k], zero[k], ps[k], tsl[k], X, Nrm, kernel, policy)
+        _assemble_block!(blocks[k], zero[k], ps[k], tsl[k], X, Nrm, kernel, policy, node_rule)
     end
     t_asm = time() - t4
     nzero = sum(k -> count(zero[k]), prod; init = 0)
@@ -542,7 +634,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
           uncertified = plan.uncertified, keys = plan.keys)
     stats = (targets = m, near_rows = nrows, analytic_zero = nzero, delegated = stats0.delegated,
              eligible = pc.eligible, computed = pc.computed, exact = pc.exact, gated = pc.gated,
-             uncertified = pc.uncertified, keys = pc.keys, entries = sum(length, blocks; init = 0),
+             uncertified = pc.uncertified, keys = pc.keys,
+             self_rows = sum(T -> count(!=((0, 0)), T.cell), Ts; init = 0), entries = sum(length, blocks; init = 0),
              t_lists = t_lists, t_keys = t_keys, t_rows = t_rows, t_sctl = t_sctl, t_assembly = t_asm,
              t_total = time() - tstart + t_targets)
     # (the planar quadrature's log keys, which the study harness reads: near_rows, in_plane, distinct, ...)
@@ -564,16 +657,36 @@ function _copy_shared!(blocks, prod::Vector{Int}, rpos::Vector{Vector{Int}}, src
     return nothing
 end
 
-# panel P's block: its analytic zero rows 0, then minus the node rule (behind this barrier P is concrete)
+# panel P's block: its analytic zero rows 0, then minus the node rule (unless `node_rule` is false: the exact rows; behind
+# this barrier P is concrete)
 function _assemble_block!(B::Matrix{Float64}, zero::BitVector, P, ts::Vector{Int}, X::Matrix{Float64}, Nrm,
-                          kernel::Symbol, policy::_NodeRulePolicy)
+                          kernel::Symbol, policy::_NodeRulePolicy, node_rule::Bool = true)
     @inbounds for r in axes(B, 1)
         zero[r] || continue
         for c in axes(B, 2)
             B[r, c] = 0.0
         end
     end
+    node_rule || return B
     return _sub_node_rule!(B, P.points, P.weights, ts, X, Nrm, kernel, policy)
+end
+
+# _tforeach for the builder's stages whose work checks its arguments (a panel's geometry, rule, a target's placement):
+# an ArgumentError of f is thrown as it is, the first in the order of `order` (after every task has finished), rather
+# than wrapped by the tasks (any other exception is rethrown by them, wrapped)
+function _tforeach_checked(f, order)
+    errs = Vector{Union{Nothing, ArgumentError}}(nothing, length(order))
+    _tforeach(eachindex(order)) do j
+        try
+            f(order[j])
+        catch e
+            e isa ArgumentError || rethrow()
+            errs[j] = e
+        end
+    end
+    j = findfirst(!isnothing, errs)
+    j === nothing || throw(errs[j])
+    return nothing
 end
 
 # ---- entry points ----
@@ -654,4 +767,54 @@ function _dt_parts(far::FarField, near::GCQNearQuad, interface::DielectricInterf
     _on_builder(near, interface) && return _builder_dt_parts(far, near, interface)[1:2]
     F = _matched_far(far, interface)
     return F, _gcq_curved_near_corrections(near, interface, eachindex(interface.panels); policy = node_rule_policy(F))
+end
+
+# ---- potentials [R2-4] ----
+
+"""
+    near_potential_blocks(itf, X; q::GCQPotential) -> (Xs, owners, tsl, blocks)
+
+The near part of GCQPotential `q`'s single layer at the targets X (3 × m), built in the order of a matched build [R3-3,
+R5-2]: the targets snapped onto the nodes they lie on (_snap_targets, `q.scope`'s panels: Xs, the one coordinate the
+far sum and the node rule see, and each target's owners), the far operator at Xs (`q.far`: _matched_pottrg_far), its
+pair decision, then the blocks (_near_panel_blocks, :sl): per source panel its near targets tsl[k] (sorted columns of
+Xs) and its block = exact row − node rule under that decision. An owned target gets its owner panel's self row (the
+Duffy rectangle in its fine cell, one row per panel at the parameters of its lowest owned node) and SCTL's Duffy self
+row at its own element's copy of the node; every other source panel its near row with the coincident pairs skipped; a
+target on a TensorPanel but on no node, the panel's row at its foot (_place_points!).
+"""
+function near_potential_blocks(itf::DielectricInterface, X::AbstractMatrix; q::GCQPotential)
+    p = _near_potential(itf, X, q)
+    return p.Xs, p.owners, p.tsl, p.blocks
+end
+
+# A potential build's parts [R3-3]: the targets snapped (scope), the far operator at the snapped coordinates and its
+# policy (built together, _matched_pottrg_far), the blocks under that policy. Returns (F, policy, Xs, owners, tsl, blocks,
+# stats). GCQPotential's, or a wrapper's configuration (cf, scope, far: the planar potentials); node_rule = false for
+# potential_tensor's exact rows, batch the wrappers' chunk.
+_near_potential(itf::DielectricInterface, X::AbstractMatrix, q::GCQPotential; kw...) =
+    _near_potential(itf, X; cf = _near_config(q), scope = q.scope, far = q.far, kw...)
+
+function _near_potential(itf::DielectricInterface, X::AbstractMatrix; cf::_NearConfig, scope::Symbol, far,
+                         node_rule::Bool = true, batch::Int = NEAR_BATCH)
+    size(X, 1) == 3 || throw(DimensionMismatch("potential: the targets must be 3 × m, got $(size(X))"))
+    t0 = time()
+    X0 = Matrix{Float64}(X)
+    hb = _snap_floor(itf.panels, X0)                 # (the snapping's floor, also that of the on-surface test)
+    Xs, owners = _snap_targets(itf.panels, scope, X0; hbox = hb)
+    t_targets = time() - t0
+    F, policy = _matched_pottrg_far(far, itf, Xs)
+    tsl, blocks, stats = _near_panel_blocks(itf, :sl, Xs, nothing, owners; q = cf, policy, hbox = hb, node_rule, batch,
+                                            t_targets)
+    return (; F, policy, Xs, owners, tsl, blocks, stats)
+end
+
+# The potential operator of a build on the builder: the far operator plus the blocks as a BlockCorrection (targets ×
+# the interface's nodes), applied to one density at a time
+function _builder_potential_operator(itf::DielectricInterface, X::AbstractMatrix; kw...)
+    p = _near_potential(itf, X; kw...)
+    n = num_points(itf); nt = size(p.Xs, 2)
+    C = _block_correction(nt, n, p.tsl, panel_column_ranges(itf), p.blocks)
+    F = p.F
+    return LinearMap{Float64}(σ -> F * σ .+ C * σ, nt, n)
 end

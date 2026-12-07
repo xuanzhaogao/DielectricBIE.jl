@@ -1,10 +1,11 @@
 # Near and self rows of flat panels: the CurvedPanels of planar polyhedra (polyhedron_mesh), bilinear maps with GCQ
 # rules in u, v or both (edge panels GCQ × GL, vertex corners GCQ × GCQ, the rest GL × GL). PlanarProductNearQuad gives
 # the near corrections of Dᵀ, planar_slp_corrections and planar_slp_nodes those of the single layer at the nodes, and
-# planar_slp_potential the single layer at any targets. The corrections are the one near builder's (solver/
-# near_blocks.jl: the pairs, the targets' placement, the rows of the near traversal with guarded reuse, the blocks with
-# the node rule subtracted) under the planar configuration; this file keeps the quadrature's type, its geometry checks
-# (_pn_geom) and the potentials (Task 4.2 moves them to the builder).
+# planar_slp_potential the single layer at any targets. The corrections and the potentials are the one near builder's
+# (solver/near_blocks.jl: the pairs, the targets' placement, the rows of the near traversal with guarded reuse, the
+# blocks with the node rule subtracted; the potentials with their far operator, near_potential_blocks) under the planar
+# configuration; this file keeps the quadrature's type, its geometry checks (_pn_geom), the wrappers and the direct
+# node sum (_pn_direct_slp).
 #
 # A row is ∫_P K(x - y) φ_j(y) dA(y) over the basis φ_j of P's interpolation space (one per node: in a GCQ direction the
 # fine segments' Lagrange polynomials through the rule's matrix P, times s^pw), K = n_x·(x - y) / (4π |x - y|³) (Dᵀ)
@@ -146,21 +147,23 @@ planar_slp_corrections(interface::DielectricInterface; q::PlanarProductNearQuad 
 The single-layer potential Sσ at the interface's own nodes: the node rule without the coincident node, plus
 `planar_slp_corrections`. With the weights w, ∫σ Sσ dA = dot(w .* σ, u). The node rule by direct summation
 (`far = :direct`) or by a far field such as [`SCTLFarField`](@ref) (`far = SCTLFarField(tol = 1e-12)`: PVFMM, which
-needs the close node pairs to rounding: `SCTL.has_feature(:EXACT_NEAR)`; it skips the coincident node too).
+needs the close node pairs to rounding: `SCTL.has_feature(:EXACT_NEAR)`; it skips the coincident node too). The one
+near builder's single layer at the nodes (`GCQPotential`'s planar configuration, `scope = :all`), rows shared between
+congruent pairs with `q.symmetry`, built with its far operator under one pair decision.
 """
 function planar_slp_nodes(interface::DielectricInterface, σ::AbstractVector; q::PlanarProductNearQuad = PlanarProductNearQuad(),
                           far = :direct)
-    X = reduce(hcat, [collect(y) for P in interface.panels for y in P.points])
-    u0 = far === :direct ? _pn_direct_slp(X, all_weights(interface) .* σ, X) :
-         far isa FarField ? _pottrg_far(far, interface, X) * σ : throw(ArgumentError("far must be :direct or a FarField"))
-    return u0 .+ _pn_corrections(q, interface, :slp; blocks = true) * σ
+    far === :direct || far isa FarField || throw(ArgumentError("far must be :direct or a FarField"))
+    all(p -> p isa CurvedPanel, interface.panels) || throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only"))
+    X, _ = _node_coords(interface)
+    return _builder_potential_operator(interface, X; cf = _near_config(q), scope = :all, far) * σ
 end
 
 # The planar builds on the one builder (solver/near_blocks.jl): Dᵀ (kernel = :dt) or the single layer (:slp) at the
 # nodes, as one CSC matrix or as a BlockCorrection (`blocks`). Dᵀ under the policy of default_far_field() (rcut = 0
 # with SCTL loaded, as before; the operator path, _dt_parts, takes its far operator's); the single layer under
-# rcut = 0, the coincident node only, as the direct node sum (_pn_direct_slp) and PVFMM skip it (the potentials'
-# far sums are matched in Task 4.2). The study harness (110_gates.jl, G3/G4) times this entry.
+# rcut = 0, the coincident node only, as the direct node sum (_pn_direct_slp) and PVFMM skip it (the potentials build
+# theirs with their far operator: _near_potential). The study harness (110_gates.jl, G3/G4) times this entry.
 function _pn_corrections(q::PlanarProductNearQuad, interface::DielectricInterface, kernel::Symbol; blocks::Bool = false)
     kernel in (:dt, :slp) || throw(ArgumentError("kernel must be :dt or :slp"))
     all(p -> p isa CurvedPanel, interface.panels) || throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only"))
@@ -191,86 +194,24 @@ end
 Single-layer potential u(x) = ∫ σ(y) / (4π |x - y|) dA(y) of the density σ (node values) on the flat CurvedPanels of
 `interface`, at the targets `T` (3 × m): off the surface, or on it (a node, a point inside a panel, on a side two
 panels share, at a vertex). The node rule everywhere, by direct summation (`far = :direct`, the node a target lies on
-left out) or FMM3D (`far = :fmm`, off-surface targets only: it does not drop a coincident node); for a target within
-`q.η` × a panel's diameter of one of its nodes, that panel's node rule is replaced by its product integral (the near
-traversal, `chunk` targets at a time), the target placed on the panel by its projection's foot. An on-surface target
-is resolved by the boxes around its foot halved `q.max_depth` times (2^-80 of the panel by default, whose integrable
-1/r adds ~2^-80 of the potential); a target that coincides with a leaf's quadrature point is an error. Every near row
-is computed: no reuse between arbitrary targets (`q.symmetry` does not apply here). The direct sum
-is the default: the near correction subtracts the node terms exactly, so the node sum must be exact too, and a target
-δ from a node has a term ~ w σ / δ that FMM3D evaluates only to ~1e-8 relative (a 1e-6 error at δ = 1e-8).
+left out) or FMM3D (`far = :fmm`, `FMM3DFarField(fmm_tol)`, matched: the pairs it may or may not skip summed directly);
+for a target within `q.η` × a panel's diameter of one of its nodes, that panel's node rule is replaced by its product
+integral (the one near builder, `GCQPotential`'s planar configuration with `scope = :none`: the targets evaluated where
+they are; at most `chunk` targets per walk, which changes no row), the target placed on the panel by its projection's
+foot. An on-surface target is resolved by the boxes around its foot halved `q.max_depth` times (2^-80 of the panel by
+default, whose integrable 1/r adds ~2^-80 of the potential); a target that coincides with a leaf's quadrature point is
+an error. Every near row is computed: no reuse between arbitrary targets (`q.symmetry` does not apply here). The direct
+sum is the default: the near correction subtracts the node terms exactly, so the node sum must be exact too, and a
+target δ from a node has a term ~ w σ / δ that FMM3D evaluates only to ~1e-8 relative (a 1e-6 error at δ = 1e-8).
 """
 function planar_slp_potential(interface::DielectricInterface, σ::AbstractVector, T::AbstractMatrix;
                               q::PlanarProductNearQuad = PlanarProductNearQuad(), far::Symbol = :direct,
                               fmm_tol::Real = 1e-13, chunk::Int = 64)
     chunk >= 1 || throw(ArgumentError("planar_slp_potential: chunk must be positive, got $chunk"))
     size(T, 1) == 3 || throw(DimensionMismatch("planar_slp_potential: the targets must be 3 × m, got $(size(T))"))
-    ps = interface.panels
-    all(p -> p isa CurvedPanel, ps) || throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only"))
-    T = Matrix{Float64}(T)
-    X, _ = _interface_targets_normals(interface); X = Matrix{Float64}(X)
-    w = all_weights(interface)
-    u = far == :fmm ? lfmm3d(fmm_tol, X; charges = w .* σ, targets = T, pgt = 1).pottarg ./ (4π) :
-        far == :direct ? _pn_direct_slp(X, w .* σ, T) : throw(ArgumentError("far must be :direct or :fmm"))
-    offs = cumsum([0; [num_points(P) for P in ps]])
-    tree = KDTree(T)
-    gs = map(_pn_geom, ps)
-    σv = Vector{Float64}(σ)
-    corr = Vector{Tuple{Vector{Int}, Vector{Float64}}}(undef, length(ps))
-    nth = Threads.nthreads()
-    pool = Channel{Tuple{_NearWS, Vector{Float64}}}(nth)
-    foreach(_ -> put!(pool, (_NearWS(), Float64[])), 1:nth)
-    _tforeach(length(ps)) do k
-        ws, buf = take!(pool)
-        try
-            corr[k] = _pn_potential_panel(ps[k], gs[k], k, σv, w, offs[k], T, tree, q, chunk, ws, buf)
-        finally
-            put!(pool, (ws, buf))
-        end
-    end
-    for (ts, du) in corr
-        u[ts] .+= du
-    end
-    return u
-end
-
-# Panel k's part of planar_slp_potential: its near targets (within q.η diameters of one of its nodes), each placed by
-# _near_point, their rows by the near traversal `chunk` at a time, the row times σ minus the node rule (the far sum's
-# part; the coincident node skipped, as the direct sum skips it). Returns (targets, corrections).
-function _pn_potential_panel(P, g::_AffineGeom, k::Int, σ::Vector{Float64}, w::Vector{Float64}, off::Int,
-                             T::Matrix{Float64}, tree, q::PlanarProductNearQuad, chunk::Int, ws::_NearWS,
-                             buf::Vector{Float64})
-    d = g.diam
-    ctr = reduce(.+, P.points) ./ num_points(P)
-    rad = maximum(norm(collect(y .- ctr)) for y in P.points)
-    lim2 = (q.η * d)^2
-    ts = sort(filter(t -> any(y -> (T[1, t] - y[1])^2 + (T[2, t] - y[2])^2 + (T[3, t] - y[3])^2 <= lim2, P.points),
-                     inrange(tree, collect(ctr), rad + q.η * d)))
-    du = zeros(length(ts))
-    nbu, nbv = size(P.ru.P, 2), size(P.rv.P, 2)
-    for c in Iterators.partition(eachindex(ts), chunk)
-        m = length(c)
-        ur = zeros(m); vr = zeros(m); W = zeros(3, m)
-        for (b, i) in enumerate(c)
-            t = ts[i]
-            ur[b], vr[b], wt = _near_point(P, g, (T[1, t] - P.anchor[1], T[2, t] - P.anchor[2], T[3, t] - P.anchor[3]))
-            W[1, b], W[2, b], W[3, b] = wt
-        end
-        R = _near_buf(buf, nbu, m, nbv)
-        fill!(R, 0.0)
-        _near_rows!(R, g, P.ru, P.rv, _NearTargets(ur, vr, W, nothing), ws, Val(:sl); η_leaf = q.η_leaf,
-                    max_depth = q.max_depth, panel = k)
-        for (b, i) in enumerate(c)
-            t = ts[i]; s = 0.0
-            @inbounds for iu in 1:nbu, jv in 1:nbv
-                s += R[iu, b, jv] * σ[off + (iu - 1) * nbv + jv]
-            end
-            for (j, y) in enumerate(P.points)                 # minus the node rule (the far sum's part)
-                r2 = (T[1, t] - y[1])^2 + (T[2, t] - y[2])^2 + (T[3, t] - y[3])^2
-                r2 > 0 && (s -= w[off + j] * σ[off + j] / (4π * sqrt(r2)))
-            end
-            du[i] = s
-        end
-    end
-    return ts, du
+    all(p -> p isa CurvedPanel, interface.panels) || throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only"))
+    farop = far === :fmm ? FMM3DFarField(fmm_tol) : far === :direct ? :direct :
+            throw(ArgumentError("far must be :direct or :fmm"))
+    return _builder_potential_operator(interface, T; cf = _with_reuse(_near_config(q), false), scope = :none,
+                                       far = farop, batch = min(chunk, NEAR_BATCH)) * σ
 end

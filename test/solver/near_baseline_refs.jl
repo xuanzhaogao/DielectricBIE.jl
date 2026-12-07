@@ -1,10 +1,11 @@
 # Test-local verbatim copies of the baseline's near selection, for the tests that compare the near predicate, the
-# builder and snapping with it (product_near_select.jl, product_near_build.jl, product_near_snap.jl): the package tests
-# cannot load the baseline checkouts. nearbase 2e740d4 (tensor_isfar, the refiner's directions, snapping) and fe502b1
-# (the planar builder's lists). Functions only: including the file twice is harmless.
+# builder, snapping and the potentials with it (product_near_select.jl, product_near_build.jl, product_near_snap.jl,
+# product_near_potential.jl): the package tests cannot load the baseline checkouts. nearbase 2e740d4 (tensor_isfar, the
+# refiner's directions, snapping, the TensorPanel GCQPotential) and fe502b1 (the planar builder's lists). Functions
+# only: including the file twice is harmless.
 using DielectricBIE
 import DielectricBIE as DB
-using LinearAlgebra
+using LinearAlgebra, SparseArrays
 
 # ---- the reference: nearbase 2e740d4, verbatim but for the names (ref_ prefix) and the DB. of package functions ----
 
@@ -247,4 +248,57 @@ function ref_snap_hbox(panels, targets::AbstractMatrix)
         lo .= min.(lo, y); hi .= max.(hi, y)
     end
     return 2.0^-48 * maximum(hi .- lo)
+end
+
+# ---- the TensorPanel GCQPotential at 2e740d4 (src/solver/backends.jl:722-771), verbatim but for the names (ref_
+# prefix), the DB. of package functions and its far operator (the unmatched one of 2e740d4: FMM3D's lfmm3d as
+# laplace3d_pottrg_fmm3d, SCTL's _pottrg_far). The package functions it calls keep their 2e740d4 algorithm:
+# tensor_near_row (the old box walk; its fine-grid fallback, for rules without clusters only, is the multiple roots
+# now), tensor_isfar, sctl_gl_potential_corrections (its owners now _snap_targets', at max(1e-13 × the panel's size,
+# 2^-48 × box), of targets already snapped here). The reference of product_near_potential.jl's pot_vs_old ----
+
+ref_pottrg_far(far::FMM3DFarField, interface, targets) = laplace3d_pottrg_fmm3d(interface, Matrix{Float64}(targets), far.tol)
+ref_pottrg_far(far::SCTLFarField, interface, targets) = DB._pottrg_far(far, interface, targets)
+
+function ref_gcq_potential_tensor(ev::GCQPotential, interface::DB.DielectricInterface{TensorPanel{T}, T},
+                                  targets::AbstractMatrix) where T
+    size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
+    panels = interface.panels
+    gl = findall(is_gl_panel, panels)
+    Xt = ref_snap_to_gl_nodes(panels, eachindex(panels), targets)
+    nt = size(Xt, 2)
+    offs = cumsum([0; DB.num_points.(panels)])
+    Cgl = isempty(gl) ? nothing : sctl_gl_potential_corrections(interface, gl, Xt; tol = ev.quad_tol)
+    gcq = findall(!is_gl_panel, panels)
+    G(d) = 1 / (4π * sqrt(d[1]^2 + d[2]^2 + d[3]^2))
+    tree = DB.NearestNeighbors.KDTree(Xt)
+    rows = [Int[] for _ in panels]; cols = [Int[] for _ in panels]; vals = [T[] for _ in panels]
+    foreach(k -> (DB._tensor_near_tables(panels[k].ru); DB._tensor_near_tables(panels[k].rv)), gcq)
+    DB._blas_single() do
+    Threads.@threads :dynamic for k in gcq
+        ps = panels[k]
+        ws = DB._TensorRowWS([ps])
+        L = max(ps.Lu, ps.Lv)
+        cc = ps.anchor .+ ps.o .+ (ps.Lu / 2) .* ps.eu .+ (ps.Lv / 2) .* ps.ev
+        half_diag = hypot(ps.Lu, ps.Lv) / 2
+        n = min(length(ps.ru.x), length(ps.rv.x))
+        ρs = ev.quad_tol^(-1 / (2n))
+        As = (ρs + 1 / ρs) / 2; Bs = (ρs - 1 / ρs) / 2
+        R = 1.05 * max(ev.η_gcq * L + half_diag, L / 2 * sqrt(As^2 + (1 + Bs)^2 + Bs^2))
+        for t in DB.NearestNeighbors.inrange(tree, collect(cc), R)
+            x = (Xt[1, t], Xt[2, t], Xt[3, t])
+            xl = x .- ps.anchor
+            DB.tensor_isfar(ps, xl; quad_tol = ev.quad_tol, η_gcq = ev.η_gcq, gcq_far = ev.gcq_far) && continue
+            row = DB.tensor_near_row(G, ps, xl; ws)
+            for (j, y) in enumerate(ps.points)
+                push!(rows[k], t); push!(cols[k], offs[k] + j)
+                push!(vals[k], x == y ? row[j] : row[j] - G(x .- y) * ps.weights[j])
+            end
+        end
+    end
+    end
+    Cgcq = sparse(reduce(vcat, rows), reduce(vcat, cols), reduce(vcat, vals), nt, offs[end])
+    C = Cgl === nothing ? Cgcq : DB._add_corrections(Cgcq, Cgl)
+    F = ref_pottrg_far(ev.far, interface, Xt)
+    return DB.LinearMap{Float64}(σ -> F * σ .+ C * σ, nt, offs[end])
 end

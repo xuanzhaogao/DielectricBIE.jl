@@ -17,10 +17,6 @@ const TENSOR_NEAR_GL = gausslegendre(TENSOR_NEAR_M)      # (the old engines' lea
 # product_near.jl, its leaf points, from these tables).
 const NEAR_PART_M = 16
 _near_part_order(nz::Int) = max(NEAR_PART_M, cld(nz + 18, 2))
-const TENSOR_GJ_CACHE = Dict{Float64, Tuple{Vector{Float64}, Vector{Float64}}}()
-const TENSOR_GJ_LOCK = ReentrantLock()
-_tensor_gj(pw) = lock(() -> get!(() -> gaussjacobi(TENSOR_NEAR_M, 0.0, pw), TENSOR_GJ_CACHE, pw),
-                      TENSOR_GJ_LOCK)
 
 # Double-double numbers hi + lo (|lo| ≤ ulp(hi)/2, ~106 bits: Hida, Li and Bailey's QD algorithms, products by fma),
 # for the Gauss-Jacobi refinement below: a working precision fixed by the type, independent of the caller and touching
@@ -244,7 +240,7 @@ function _tensor_leaf_map!(ws, r::TensorRule1D, tb::_TensorNearTables, L, kseg, 
     sa, sb = r.segs[kseg]
     nz = length(r.z0)
     a == sa - c && b == sb - c && nz >= TENSOR_NEAR_M && return tb.fx[kseg], c, view(tb.seg[kseg], 1:nb, :), L
-    # TENSOR_NEAR_M points on the leaf (as _tensor_leaf_rule), the segment's Lagrange basis at them times the weights
+    # TENSOR_NEAR_M points on the leaf, the segment's Lagrange basis at them times the weights
     off, wts, Bf, Gf = ws
     B = view(Bf, 1:nz, :); G = view(Gf, 1:nb, :)
     if r.pw != 0 && a == -c
