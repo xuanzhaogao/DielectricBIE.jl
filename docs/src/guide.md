@@ -270,7 +270,7 @@ The 3D operator `τ I + Dᵀ` is assembled from two interchangeable parts:
   nearby panel pairs:
   - [`SCTLNearCorrection`](@ref) is the default for `FlatPanel` interfaces: SCTL's near and singular quadrature
     of every panel ([`sctl_gl_corrections`](@ref)), with either far field (in `dielectric_operator` the far field
-    and the correction leave out the same node pairs, as for `GCQNearQuad` below);
+    and the correction omit the node-rule term for the same pairs, as for `GCQNearQuad` below);
   - [`GCQNearQuad`](@ref) is the default for GCQ `TensorPanel` and `CurvedPanel` interfaces: the GCQ rules for the
     edge and corner panels (product integration in Julia, [`DielectricBIE.gcq_curved_row`](@ref) on a curved panel's
     exact map), SCTL's quadrature for the Gauss–Legendre × Gauss–Legendre ones at its `quad_tol` (1e-12 by default;
@@ -278,8 +278,9 @@ The 3D operator `τ I + Dᵀ` is assembled from two interchangeable parts:
     [`SCTLCurvedNearQuad`](@ref)`(tol = t)`, the former curved default at 1e-10, is `GCQNearQuad(quad_tol = t)`).
     On `TensorPanel` interfaces (and flat `CurvedPanel` ones with `admission = :planar`) the correction comes from
     one builder of per-panel blocks: `dielectric_operator` keeps the blocks, and the far field and the correction
-    leave out the same node pairs (FMM3D's below 2^-54 × the extent of the nodes, SCTL's and direct sums' only
-    coincident ones); `near_corrections(q, interface)` subtracts the node rule as `default_far_field()` sums it;
+    omit the node-rule term for the same pairs (FMM3D's matched operator below 2^-54 × the extent of the nodes,
+    SCTL's and direct sums' only coincident ones); `near_corrections(q, interface)` subtracts the node rule as
+    `default_far_field()` sums it;
   - [`SCTLNearQuad`](@ref) is SCTL's whole operator (its own FMM and singular quadrature), for `FlatPanel`
     interfaces with `n_quad` in 4, 8, 12, 16 or 20, combined with `SCTLFarField`;
   - your own quadrature works too, as described below.
@@ -366,12 +367,15 @@ The rows of `C` are targets and the columns are sources, both in the node order 
 on either side). Pairs that are not near get no entry.
 
 `dielectric_operator` adds such a `C` to the selected far evaluator as it is: unlike the built-in quadratures, whose
-far operator and correction are built together, a self-defined `C` carries no pair decision, so it must leave out
-exactly the pairs that evaluator leaves out. `SCTLFarField` (and a direct sum) leaves out only pairs at zero
-separation, distinct nodes at one position included: a coincident-only correction, one that subtracts the node rule of
-every other near pair (as `dt_node_rule_block` below), pairs with it safely. `FMM3DFarField` leaves out the pairs
-closer than about 2^-51 × the extent of the nodes, and decides those in the band [2^-54, 2^-48] × that extent either
-way: a correction for it must have no near pair in that band (see [`NearQuadrature`](@ref)). `GCQNearQuad`'s
+far operator and correction are built together, a self-defined `C` carries no pair decision, so it must omit the
+node-rule term for exactly those pairs whose node-rule term the evaluator omits (a near pair keeps its accurate
+quadrature value either way). `SCTLFarField` (and a direct sum) omits it only for pairs at zero separation, distinct
+nodes at one position included: a coincident-only correction, one that subtracts the node rule of every other near
+pair (as `dt_node_rule_block` below), pairs with it safely. `FMM3DFarField`'s FMM omits it, for the sources it
+evaluates, for the pairs closer than about 2^-51 × the extent of the nodes, and decides those in the band
+[2^-54, 2^-48] × that extent either way; the sources of its `close` set are summed directly and omit it only at zero
+separation. A correction for it must have no near pair of an FMM-evaluated source in that band (see
+[`NearQuadrature`](@ref)). `GCQNearQuad`'s
 correction, which the example below wraps, follows the pair decision of `default_far_field()`: SCTL's, as the
 example's far field.
 
