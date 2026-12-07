@@ -356,9 +356,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     # the reuse plan
     t2 = time()
     psub = ps[prod]; gsub = gs[prod]
-    plan = isempty(prod) ? _ReusePlan(Union{Nothing, _AffineGeom}[], Vector{UInt8}[], Vector{NTuple{2, Int}}[],
-                                      Vector{UInt8}[], Vector{Float64}[], Vector{Float64}[], Vector{Float64}[],
-                                      Vector{Int}[], 0, 0, 0, 0, 0, 0) :
+    plan = isempty(prod) ? nothing :
            _reuse_plan(psub, gsub, Ts, kernel; reuse = cf.reuse, η_leaf = cf.η_leaf, max_depth = cf.max_depth)
     t_keys = time() - t2
     # the blocks: allocated here, then filled on the threads (hundreds of large allocations from all threads at once set
@@ -370,19 +368,15 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     rpos = [findall(.!zero[k]) for k in prod]                   # the block row of each pair
     # BLAS at one thread while the rows run on Julia's tasks: several tasks calling a threaded BLAS at once oversubscribe
     # the cores, and the leaf maps' products (mul!) are then the same whatever BLAS thread count the caller set
-    isempty(prod) || _blas_single() do
-        _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth) do i, ix, R
-            _put_rows!(blocks[prod[i]], rpos[i], ix, R)
-        end
-    end
-    _tforeach(length(prod)) do i
-        B = blocks[prod[i]]; rk = rpos[i]
-        for (t, (i2, t2)) in enumerate(plan.src[i])
-            i2 == 0 && continue
-            B2 = blocks[prod[i2]]; r = rk[t]; r2 = rpos[i2][t2]
-            @inbounds for c in axes(B, 2)
-                B[r, c] = B2[r2, c]
+    if plan !== nothing
+        _blas_single() do
+            _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth) do i, ix, R
+                _put_rows!(blocks[prod[i]], rpos[i], ix, R)
             end
+        end
+        # the shared rows from their representatives' blocks, once every computed row is in place
+        _tforeach(length(prod)) do i
+            _copy_shared!(blocks, prod, rpos, plan.src[i], i)
         end
     end
     t_rows = time() - t3
@@ -395,14 +389,31 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     t_asm = time() - t4
     nzero = sum(k -> count(zero[k]), prod; init = 0)
     nrows = sum(length, tsl)
+    pc = plan === nothing ? (eligible = 0, computed = 0, exact = 0, gated = 0, uncertified = 0, keys = 0) :
+         (eligible = plan.eligible, computed = plan.computed, exact = plan.exact, gated = plan.gated,
+          uncertified = plan.uncertified, keys = plan.keys)
     stats = (targets = m, near_rows = nrows, analytic_zero = nzero, delegated = stats0.delegated,
-             eligible = plan.eligible, computed = plan.computed, exact = plan.exact, gated = plan.gated,
-             uncertified = plan.uncertified, keys = plan.keys, entries = sum(length, blocks; init = 0),
+             eligible = pc.eligible, computed = pc.computed, exact = pc.exact, gated = pc.gated,
+             uncertified = pc.uncertified, keys = pc.keys, entries = sum(length, blocks; init = 0),
              t_lists = t_lists, t_keys = t_keys, t_rows = t_rows, t_sctl = t_sctl, t_assembly = t_asm,
              t_total = time() - tstart + t_targets)
     # (the planar quadrature's log keys, which the study harness reads: near_rows, in_plane, distinct, ...)
-    cf.verbose && @info "near builder" kernel near_rows = nrows in_plane = nzero distinct = plan.computed exact = plan.exact gated = plan.gated uncertified = plan.uncertified keys = plan.keys entries = stats.entries delegated = stats.delegated t_lists t_keys t_rows t_sctl t_assembly = t_asm t_total = stats.t_total
+    cf.verbose && @info "near builder" kernel near_rows = nrows in_plane = nzero distinct = pc.computed exact = pc.exact gated = pc.gated uncertified = pc.uncertified keys = pc.keys entries = stats.entries delegated = stats.delegated t_lists t_keys t_rows t_sctl t_assembly = t_asm t_total = stats.t_total
     return tsl, blocks, stats
+end
+
+# the rows of product panel i (prod[i]) that the plan shares (src: (representative's index in prod, its pair)), copied
+# from the representatives' blocks
+function _copy_shared!(blocks, prod::Vector{Int}, rpos::Vector{Vector{Int}}, src::Vector{NTuple{2, Int}}, i::Int)
+    B = blocks[prod[i]]; rk = rpos[i]
+    for (t, (i2, t2)) in enumerate(src)
+        i2 == 0 && continue
+        B2 = blocks[prod[i2]]; r = rk[t]; r2 = rpos[i2][t2]
+        @inbounds for c in axes(B, 2)
+            B[r, c] = B2[r2, c]
+        end
+    end
+    return nothing
 end
 
 # panel P's block: its analytic zero rows 0, then minus the node rule (behind this barrier P is concrete)
