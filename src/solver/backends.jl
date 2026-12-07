@@ -128,13 +128,138 @@ struct FMM3DDTFar
     norms::Matrix{Float64}
     tol::Float64
     close::Vector{Int}          # nodes summed directly instead of by the FMM (FMM3DFarField's `close`)
+    rcut::Float64               # the direct sum of `close` skips the pairs below it (_skip_pair; 0: coincident only)
 end
 
 function far_field_operator(far::FMM3DFarField, interface::DielectricInterface)
     sources, norms = _interface_targets_normals(interface)
     S = Matrix{Float64}(sources)
     return FMM3DDTFar(S, Vector{Float64}(all_weights(interface)), Matrix{Float64}(norms), far.tol,
-                      _close_nodes(S, far.close))
+                      _close_nodes(S, far.close), 0.0)
+end
+
+# ---- the node-rule policy: one pair decision for the far sum and the near subtraction ----
+
+"""
+    _NodeRulePolicy(rcut)
+
+The one pair decision of a near build and of the far sum it pairs with [R4-1]: the node-rule term of a (target,
+source) pair is left out of both iff r² < rcut² or r² = 0 (`_skip_pair`), r² = (x₁ - y₁)² + (x₂ - y₂)² + (x₃ - y₃)²
+formed alike by both. The squared form, because both loops hold r² already (the kernel needs it) and a test on r would
+cost a square root per pair in the far sum's inner loop; r < rcut and r² < rcut² differ only for pairs within rounding
+of rcut, where neither is more right than the other: what the decision needs is that the far sum (_close_direct!) and
+the subtraction (_sub_node_rule!) call the same function on the same r². `rcut = 0`: coincident pairs only.
+"""
+struct _NodeRulePolicy
+    rcut::Float64
+    rcut2::Float64
+end
+_NodeRulePolicy(rcut::Real) = rcut >= 0 ? _NodeRulePolicy(Float64(rcut), Float64(rcut)^2) :
+    throw(ArgumentError("_NodeRulePolicy: rcut must be ≥ 0, got $rcut"))
+
+# whether a pair at squared distance r2 is skipped (no branch: the far sum's SIMD loop calls it)
+@inline _skip_pair(r2::Float64, rcut2::Float64) = (r2 < rcut2) | (r2 == 0)
+
+# the largest coordinate extent of the points (columns of X)
+function _coord_box(X::AbstractMatrix)
+    size(X, 2) == 0 && return 0.0
+    return maximum(d -> (lo = hi = Float64(X[d, 1]);
+                         for i in axes(X, 2); lo = min(lo, X[d, i]); hi = max(hi, X[d, i]); end; hi - lo), 1:3)
+end
+
+# FMM3D's rcut: 2^-54 × the nodes' extent, the old box correction's guaranteed skip (FMM3D skips pairs below ~2^-51 ×
+# its box; between 2^-54 and 2^-48 × box it may or may not, which only a matched far operator settles)
+_fmm3d_rcut(X::AbstractMatrix) = 2.0^-54 * _coord_box(X)
+
+"""
+    node_rule_policy(F) -> _NodeRulePolicy
+    node_rule_policy(far, X) -> _NodeRulePolicy
+
+The pair decision (_NodeRulePolicy) of the far-field evaluator F (`far_field_operator`'s), or of the backend `far` (a
+`FarField`, or `:direct` for a direct node sum) summing over the nodes X (3 × N): `SCTLFarField` (PVFMM, whose close
+pairs SCTL sums exactly from the original coordinates) and direct sums skip coincident pairs only, `rcut = 0`;
+`FMM3DFarField`'s operator `rcut = 2^-54 × box`, box the largest coordinate extent of the nodes. A build pairs its
+blocks with the far evaluator it is added to: `_dt_parts` takes the policy of the operator it builds (a matched one
+for FMM3D, `_matched_fmm3d_far`); `near_corrections` without a policy that of `default_far_field()` on the nodes.
+"""
+node_rule_policy(F::FMM3DDTFar) = _NodeRulePolicy(_fmm3d_rcut(F.sources))
+node_rule_policy(::FMM3DFarField, X::AbstractMatrix) = _NodeRulePolicy(_fmm3d_rcut(X))
+node_rule_policy(::SCTLFarField, X::AbstractMatrix) = _NodeRulePolicy(0.0)
+node_rule_policy(far::Symbol, X::AbstractMatrix) = far === :direct ? _NodeRulePolicy(0.0) :
+    throw(ArgumentError("node_rule_policy: a far field is a FarField or :direct, got :$far"))
+node_rule_policy(F, X::AbstractMatrix) = node_rule_policy(F)
+
+"""
+    _matched_fmm3d_far(interface, far::FMM3DFarField) -> FMM3DDTFar
+
+The FMM3D far operator of a matched build, one that constructs its far evaluator and its near blocks together under
+this operator's policy (`node_rule_policy`: rcut = 2^-54 × box) [R5-2]: its `close` set is `far.close`'s plus every
+node with another node within 2^-48 × box, and its direct sum of them skips the pairs below rcut, as the subtraction
+does. So FMM3D decides no pair in the band [2^-54, 2^-48] × box where its own cutoff (~2^-51 × its box) may or may not
+skip: such a pair's source is summed directly, at all its targets, by the policy; every pair FMM3D sums is at least
+2^-48 × box apart, and the subtraction keeps it too. `far_field_operator(::FMM3DFarField, ...)` is unchanged for
+every other caller.
+"""
+function _matched_fmm3d_far(interface::DielectricInterface, far::FMM3DFarField)
+    sources, norms = _interface_targets_normals(interface)
+    S = Matrix{Float64}(sources)
+    box = _coord_box(S)
+    close = sort!(union(_close_nodes(S, far.close), _close_nodes(S, 2.0^-48 * box)))
+    return FMM3DDTFar(S, Vector{Float64}(all_weights(interface)), Matrix{Float64}(norms), far.tol, close,
+                      2.0^-54 * box)
+end
+
+"""
+    _sub_node_rule!(B, points, weights, ts, X, Nrm, kind, policy; normals = nothing) -> B
+
+B[r, j] -= the node-rule term of node j of a panel (its `points` and `weights`) at the target ts[r] (positions X,
+normals Nrm), the pairs that the policy skips (_skip_pair) left out: `kind = :dt` the Dᵀ term
+w_j n_t·(x_t - y_j) / (4π r³) (dt_node_rule_block's arithmetic), `:sl` the single layer w_j / (4π r), `:d` the double
+layer w_j n_j·(y_j - x_t) / (4π r³) with the source normals `normals[j]`. In place, the targets gathered once, the
+skip an ifelse (B - 0.0 is B, bit for bit): no branch in the inner loop, the same bits as a scalar loop that skips.
+"""
+function _sub_node_rule!(B::AbstractMatrix{Float64}, points::AbstractVector{NTuple{3, Float64}},
+                         weights::AbstractVector{Float64}, ts::AbstractVector{Int}, X::AbstractMatrix{Float64},
+                         Nrm::Union{Nothing, AbstractMatrix{Float64}}, kind::Symbol, policy::_NodeRulePolicy;
+                         normals::Union{Nothing, AbstractVector{NTuple{3, Float64}}} = nothing)
+    m = length(ts)
+    size(B) == (m, length(points)) || throw(DimensionMismatch("_sub_node_rule!: B is $(size(B)), expected $((m, length(points)))"))
+    rc2 = policy.rcut2
+    x1 = X[1, ts]; x2 = X[2, ts]; x3 = X[3, ts]
+    if kind === :dt
+        Nrm === nothing && throw(ArgumentError("_sub_node_rule!: Dᵀ needs the target normals"))
+        n1 = Nrm[1, ts]; n2 = Nrm[2, ts]; n3 = Nrm[3, ts]
+        @inbounds for j in eachindex(points)
+            y = points[j]; wj = weights[j]
+            @simd for r in 1:m
+                d1, d2, d3 = x1[r] - y[1], x2[r] - y[2], x3[r] - y[3]
+                r2 = d1^2 + d2^2 + d3^2
+                B[r, j] -= ifelse(_skip_pair(r2, rc2), 0.0, wj * (n1[r] * d1 + n2[r] * d2 + n3[r] * d3) / (4π * r2 * sqrt(r2)))
+            end
+        end
+    elseif kind === :sl
+        @inbounds for j in eachindex(points)
+            y = points[j]; wj = weights[j]
+            @simd for r in 1:m
+                d1, d2, d3 = x1[r] - y[1], x2[r] - y[2], x3[r] - y[3]
+                r2 = d1^2 + d2^2 + d3^2
+                B[r, j] -= ifelse(_skip_pair(r2, rc2), 0.0, wj / (4π * sqrt(r2)))
+            end
+        end
+    elseif kind === :d
+        normals === nothing && throw(ArgumentError("_sub_node_rule!: the double layer needs the source normals"))
+        @inbounds for j in eachindex(points)
+            y = points[j]; wj = weights[j]; n = normals[j]
+            @simd for r in 1:m
+                d1, d2, d3 = y[1] - x1[r], y[2] - x2[r], y[3] - x3[r]
+                r2 = d1^2 + d2^2 + d3^2
+                B[r, j] -= ifelse(_skip_pair(r2, rc2), 0.0, wj * (n[1] * d1 + n[2] * d2 + n[3] * d3) / (4π * r2 * sqrt(r2)))
+            end
+        end
+    else
+        throw(ArgumentError("_sub_node_rule!: kind must be :dt, :sl or :d, got :$kind"))
+    end
+    return B
 end
 
 # the nodes (columns of X) with another node closer than `close` (none for close <= 0); `nothing`: 1e-4 times the
@@ -146,11 +271,13 @@ function _close_nodes(X::AbstractMatrix, close)
 end
 
 # Y += the node-rule D^T of the `close` nodes as sources, at every node (each term with the arithmetic of
-# dt_node_rule_block). The sources are gathered into contiguous arrays first, so the sum over them is one SIMD loop
-# per target (for close = all nodes, the direct far field: 0.56 s instead of 3.0 s at N = 254k on 96 threads)
+# dt_node_rule_block), the pairs below rcut skipped as the policy decides (_skip_pair; rcut = 0: coincident pairs). The
+# sources are gathered into contiguous arrays first, so the sum over them is one SIMD loop per target (for close = all
+# nodes, the direct far field: 0.56 s instead of 3.0 s at N = 254k on 96 threads)
 function _close_direct!(Y::AbstractMatrix, X::AbstractMatrix, sources::AbstractMatrix, norms::AbstractMatrix,
-                        weights::AbstractVector, close::AbstractVector{Int})
+                        weights::AbstractVector, close::AbstractVector{Int}, rcut::Float64 = 0.0)
     isempty(close) && return Y
+    rc2 = _NodeRulePolicy(rcut).rcut2
     s1 = Vector{Float64}(sources[1, close]); s2 = Vector{Float64}(sources[2, close]); s3 = Vector{Float64}(sources[3, close])
     wc = Vector{Float64}(weights[close])
     for k in axes(X, 2)
@@ -164,7 +291,7 @@ function _close_direct!(Y::AbstractMatrix, X::AbstractMatrix, sources::AbstractM
                     d1 = x1 - s1[j]; d2 = x2 - s2[j]; d3 = x3 - s3[j]
                     r2 = d1^2 + d2^2 + d3^2
                     b = wc[j] * (n1 * d1 + n2 * d2 + n3 * d3) / (4π * r2 * sqrt(r2))
-                    acc += ifelse(r2 == 0, 0.0, b * xc[j])
+                    acc += ifelse(_skip_pair(r2, rc2), 0.0, b * xc[j])
                 end
                 @inbounds Y[i, k] += acc
             end
@@ -192,7 +319,7 @@ function apply_far!(Y::AbstractMatrix, F::FMM3DDTFar, X::AbstractMatrix)
             end
         end
     end
-    return _close_direct!(Y, X, F.sources, F.norms, F.weights, F.close)
+    return _close_direct!(Y, X, F.sources, F.norms, F.weights, F.close, F.rcut)
 end
 
 # ---------------------------------------------------------------------------------------------------------------

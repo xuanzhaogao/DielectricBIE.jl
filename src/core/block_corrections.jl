@@ -130,13 +130,66 @@ Base.eltype(::BlockCorrection{T}) where T = T
 "Number of stored entries (the sum of the block sizes)."
 nstored(B::BlockCorrection) = sum(length, B.blocks; init = 0)
 
-function SparseArrays.sparse(B::BlockCorrection{T}) where T
-    I = Int[]; J = Int[]; V = T[]
-    for (rs, cs, M) in zip(B.rows, B.cols, B.blocks), (jc, c) in enumerate(cs), (l, r) in enumerate(rs)
-        iszero(M[l, jc]) && continue
-        push!(I, r); push!(J, c); push!(V, M[l, jc])
+# the zeros dropped, as a sparse matrix of the blocks always was (the near-correction APIs keep them: _blocks_to_csc)
+SparseArrays.sparse(B::BlockCorrection) = _blocks_to_csc(B.m, B.n, B.rows, B.cols, B.blocks; keep_zeros = false)
+
+"""
+    _blocks_to_csc(m, n, tsl, cols, blocks; keep_zeros) -> SparseMatrixCSC{T, Int}
+
+The one CSC writer of near corrections [R4-4]: block k (its rows tsl[k], strictly increasing in 1:m, × the columns
+cols[k], ranges in 1:n that no two blocks share) of every panel into one m × n matrix; a column no block holds is
+empty. `keep_zeros = true` stores every block entry (the near-correction APIs: their structure is the near pairs, as
+always); `false` drops the zeros (`sparse(::BlockCorrection)`). The panels go over the threads, each into its own
+columns' range of the arrays (their counts first, then the entries): the matrix is the same on any number of threads.
+"""
+function _blocks_to_csc(m::Integer, n::Integer, tsl::AbstractVector{<:AbstractVector{<:Integer}},
+                        cols::AbstractVector{<:UnitRange{<:Integer}}, blocks::AbstractVector{<:AbstractMatrix{T}};
+                        keep_zeros::Bool) where T
+    np = length(cols)
+    length(tsl) == np && length(blocks) == np ||
+        throw(DimensionMismatch("_blocks_to_csc: $np column ranges, $(length(tsl)) row lists, $(length(blocks)) blocks"))
+    held = falses(n)
+    for k in 1:np
+        c, ts, B = cols[k], tsl[k], blocks[k]
+        size(B) == (length(ts), length(c)) ||
+            throw(DimensionMismatch("_blocks_to_csc: block $k is $(size(B)), its rows and columns $((length(ts), length(c)))"))
+        isempty(c) && continue
+        1 <= first(c) && last(c) <= n || throw(ArgumentError("_blocks_to_csc: block $k's columns $c outside 1:$n"))
+        any(view(held, c)) && throw(ArgumentError("_blocks_to_csc: block $k's columns $c overlap another block's"))
+        held[c] .= true
+        isempty(ts) || (issorted(ts; lt = <=) && 1 <= first(ts) && last(ts) <= m) ||
+            throw(ArgumentError("_blocks_to_csc: the rows of block $k must increase strictly within 1:$m"))
     end
-    return sparse(I, J, V, B.m, B.n)
+    order = sortperm([length(B) for B in blocks]; rev = true)
+    cnt = zeros(Int, n)
+    _tforeach(order) do k
+        B = blocks[k]
+        for (jc, j) in enumerate(cols[k])
+            cnt[j] = keep_zeros ? size(B, 1) : count(!iszero, view(B, :, jc))
+        end
+    end
+    colptr = Vector{Int}(undef, n + 1); colptr[1] = 1
+    for j in 1:n
+        colptr[j + 1] = colptr[j] + cnt[j]
+    end
+    rowval = Vector{Int}(undef, colptr[end] - 1); nzval = Vector{T}(undef, colptr[end] - 1)
+    _tforeach(order) do k
+        ts = tsl[k]; B = blocks[k]
+        for (jc, j) in enumerate(cols[k])
+            o = colptr[j]
+            if keep_zeros
+                copyto!(rowval, o, ts, 1, length(ts))
+                copyto!(view(nzval, o:o + length(ts) - 1), view(B, :, jc))
+            else
+                @inbounds for r in eachindex(ts)
+                    v = B[r, jc]
+                    iszero(v) && continue
+                    rowval[o] = ts[r]; nzval[o] = v; o += 1
+                end
+            end
+        end
+    end
+    return SparseMatrixCSC(Int(m), Int(n), colptr, rowval, nzval)
 end
 
 # Julia's BLAS at one thread while the per-panel products run on Julia's threads (several threads calling a
