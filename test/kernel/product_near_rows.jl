@@ -830,3 +830,28 @@ end
     end
     @test all(R -> R == R0, Rs)
 end
+
+# the leaf contraction's product (_fma_mul!, near_leaf.jl): explicit vector fmas, 8/4/2 rows a block, a scalar fma for
+# one row; every entry must be the scalar fma chain over k in order from 0, bit for bit, whatever the shape, the
+# block an entry falls in and the operands' offsets and strides
+function pnr_fma_chain_mismatches(rng)
+    bad = 0; n = 0
+    for m in 1:19, nn in (1, 3, 8, 9, 17), kk in (1, 2, 5, 18, 33)
+        la = m + 3; A = randn(rng, la * kk + 7); bk, bj = 1, kk + 2; B = randn(rng, bj * nn + kk + 5)
+        lc = m + 1; C = fill(NaN, lc * nn + 9)
+        DB._fma_mul!(C, 4, lc, A, 2, la, B, 3, bk, bj, m, nn, kk)
+        for j in 1:nn, i in 1:m
+            r = 0.0
+            for k in 1:kk
+                r = fma(A[2 + i + (k - 1) * la], B[3 + 1 + (k - 1) * bk + (j - 1) * bj], r)
+            end
+            n += 1; bad += C[4 + i + (j - 1) * lc] !== r
+        end
+    end
+    return n, bad
+end
+
+@testset "_fma_mul!: every entry the scalar fma chain, bit for bit" begin
+    n, bad = pnr_fma_chain_mismatches(MersenneTwister(1))
+    @test n == 36_100 && bad == 0
+end

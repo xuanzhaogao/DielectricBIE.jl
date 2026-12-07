@@ -355,21 +355,58 @@ end
 # depend on row i of A and column j of B alone, not on the sizes of the operands, nor on which register block computes
 # it (a vector lane or a scalar: fma is rounded once either way). The operands by linear index into their storage:
 # A[i, k] = A[ao + i + (k - 1) la], B[k, j] = B[bo + 1 + (k - 1) bk + (j - 1) bj], C[i, j] = C[co + i + (j - 1) lc].
-# Blocks of MI × NJ entries, MI = 8, 4, 2 or 1 rows and NJ ≤ 8 columns, each block's rows stored contiguously (which
-# the compiler needs to vectorize a block: 8 × 8 keeps sixteen 4-wide accumulators).
-for MI in (8, 4, 2, 1), NJ in 1:8
+# Blocks of MI × NJ entries, MI = 8, 4, 2 or 1 rows and NJ ≤ 8 columns, each block's rows stored contiguously.
+#
+# A block's MI rows are one explicit vector (NTuple{MI, VecElement{Float64}}, LLVM's <MI x double>) and each step one
+# vector fma (llvm.fma: per lane one fma, rounded once, the bits of a scalar fma chain), B's entry broadcast to the
+# lanes; a one-row block one scalar fma (Core.Intrinsics.fma_float). Written out rather than left to LLVM's SLP
+# vectorizer, which vectorized the former tuple form (fma.(a, b, c) over an NTuple of Float64) when a session compiled
+# it, but not in code compiled ahead of time into a package image: there the fmas stayed scalar, and the planar Dᵀ rows
+# of the cube nlev 2 took 24 s instead of 16 s with SCTL loaded (its extension's workload reaches the builder).
+for N in (2, 4, 8)
+    vt = "<$N x double>"
+    ir = """
+        declare $vt @llvm.fma.v$(N)f64($vt, $vt, $vt)
+        define $vt @entry($vt %a, $vt %b, $vt %c) #0 {
+          %r = call $vt @llvm.fma.v$(N)f64($vt %a, $vt %b, $vt %c)
+          ret $vt %r
+        }
+        attributes #0 = { alwaysinline }
+        """
+    @eval @inline _vfma(a::NTuple{$N, VecElement{Float64}}, b::NTuple{$N, VecElement{Float64}},
+                        c::NTuple{$N, VecElement{Float64}}) =
+        Base.llvmcall(($ir, "entry"), NTuple{$N, VecElement{Float64}},
+                      Tuple{NTuple{$N, VecElement{Float64}}, NTuple{$N, VecElement{Float64}}, NTuple{$N, VecElement{Float64}}},
+                      a, b, c)
+end
+
+for MI in (8, 4, 2), NJ in 1:8
     @eval @inline function _fma_block!(C, co::Int, lc::Int, A, ao::Int, la::Int, B, bo::Int, bk::Int, bj::Int,
                                        i0::Int, j0::Int, kk::Int, ::Val{$MI}, ::Val{$NJ})
-        z = ntuple(_ -> 0.0, Val($MI))
+        z = ntuple(_ -> VecElement(0.0), Val($MI))
         Base.Cartesian.@nexprs $NJ jj -> c_jj = z
         @inbounds for k in 1:kk
-            a = ntuple(l -> @inbounds(A[ao + i0 + l + (k - 1) * la]), Val($MI))     # (@inbounds reaches no closure)
+            a = ntuple(l -> VecElement(@inbounds(A[ao + i0 + l + (k - 1) * la])), Val($MI))   # (@inbounds reaches no closure)
             o = bo + 1 + (k - 1) * bk + j0 * bj
-            Base.Cartesian.@nexprs $NJ jj -> c_jj = fma.(a, B[o + (jj - 1) * bj], c_jj)
+            Base.Cartesian.@nexprs $NJ jj -> (b_jj = B[o + (jj - 1) * bj];
+                                              c_jj = _vfma(a, ntuple(_ -> VecElement(b_jj), Val($MI)), c_jj))
         end
         @inbounds Base.Cartesian.@nexprs $NJ jj -> for l in 1:$MI
-            C[co + i0 + l + (j0 + jj - 1) * lc] = c_jj[l]
+            C[co + i0 + l + (j0 + jj - 1) * lc] = c_jj[l].value
         end
+        return nothing
+    end
+end
+for NJ in 1:8
+    @eval @inline function _fma_block!(C, co::Int, lc::Int, A, ao::Int, la::Int, B, bo::Int, bk::Int, bj::Int,
+                                       i0::Int, j0::Int, kk::Int, ::Val{1}, ::Val{$NJ})
+        Base.Cartesian.@nexprs $NJ jj -> c_jj = 0.0
+        @inbounds for k in 1:kk
+            a = A[ao + i0 + 1 + (k - 1) * la]
+            o = bo + 1 + (k - 1) * bk + j0 * bj
+            Base.Cartesian.@nexprs $NJ jj -> c_jj = Core.Intrinsics.fma_float(a, Float64(B[o + (jj - 1) * bj]), c_jj)
+        end
+        @inbounds Base.Cartesian.@nexprs $NJ jj -> (C[co + i0 + 1 + (j0 + jj - 1) * lc] = c_jj)
         return nothing
     end
 end
