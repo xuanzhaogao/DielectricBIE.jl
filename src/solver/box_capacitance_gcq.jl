@@ -44,9 +44,9 @@ _permutations3() = [(1, 2, 3), (1, 3, 2), (2, 1, 3), (2, 3, 1), (3, 1, 2), (3, 2
 The operator A = τ I + Dᵀ + C of a `TensorPanel` interface (`lhs_dielectric_box3d_gcq_dense`) restricted
 to densities constant on the node orbits: `M[o, o′] = Σ_{j ∈ o′} A[reps[o], j]`, one row per orbit
 (`box_node_orbits`). Exact for symmetric densities when the operator commutes with the symmetry. The rows
-are direct sums (the node rule, no FMM) plus the near corrections of `laplace3d_DT_tensor_corrections`
-(`quad_tol`, `η_gcq`); the corrections are computed for all targets and the dense matrix is only
-`length(reps)²`.
+are direct sums (the node rule, no FMM) plus the near corrections of `GCQNearQuad(; quad_tol, η_gcq)`, both
+leaving out the pairs closer than 2^-54 × box (`lhs_dielectric_box3d_gcq_dense`'s pair decision); the corrections
+are computed for all targets and the dense matrix is only `length(reps)²`.
 """
 function symmetric_dense_operator(interface::DielectricInterface{TensorPanel{Float64}, Float64},
                                   orbit::AbstractVector{<:Integer}, reps::AbstractVector{<:Integer};
@@ -55,21 +55,21 @@ function symmetric_dense_operator(interface::DielectricInterface{TensorPanel{Flo
     Nx = reduce(vcat, [fill(p.normal, num_points(p)) for p in interface.panels])
     w = all_weights(interface); τ = _tensor_tau(interface)
     N = length(X); no = length(reps)
-    # pairs FMM3D would skip are skipped by the near corrections' plain term too (see
-    # laplace3d_DT_tensor_corrections), so the node rule skips them here
-    rcut = 2.0^-54 * maximum(maximum(x[d] for x in X) - minimum(x[d] for x in X) for d in 1:3)
+    # one pair decision for the node sum and the corrections (_box_direct_policy: the diagonal and the pairs closer
+    # than 2^-54 × box left out of both)
+    policy = _box_direct_policy(first(_node_coords(interface)))
     M = zeros(no, no)
     Threads.@threads :dynamic for o in 1:no
         i = reps[o]; xi = X[i]; ni = Nx[i]
         @inbounds for j in 1:N
-            (j == i || norm(xi .- X[j]) < rcut) && continue
+            _skip_pair((xi[1] - X[j][1])^2 + (xi[2] - X[j][2])^2 + (xi[3] - X[j][3])^2, policy.rcut2) && continue
             M[o, orbit[j]] += laplace3d_grad(X[j], xi, ni) * w[j]
         end
         M[o, o] += τ[i]
     end
     # near corrections of the representative rows, column by column (CSC, no transposed copy); each
     # thread owns the columns of M of its source orbits
-    C, _ = laplace3d_DT_tensor_corrections(interface; quad_tol, η_gcq)
+    C = _near_csc(GCQNearQuad(; quad_tol, η_gcq), interface, :dt; policy)
     repo = zeros(Int, N); foreach(o -> repo[reps[o]] = o, 1:no)
     cols = [Int[] for _ in 1:no]; foreach(j -> push!(cols[orbit[j]], j), 1:N)
     rv, nz = rowvals(C), nonzeros(C)

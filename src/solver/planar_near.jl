@@ -125,7 +125,7 @@ near_corrections(q::PlanarProductNearQuad, interface::DielectricInterface) = _pn
 # dielectric_operator keeps the correction as per-panel blocks: the builder's, as a BlockCorrection, added to the
 # matched far operator under its policy
 _dt_parts(far::FarField, near::PlanarProductNearQuad, interface::DielectricInterface) =
-    _builder_dt_parts(far, near, interface)
+    _builder_dt_parts(far, near, interface)[1:2]
 
 """
     planar_slp_corrections(interface; q = PlanarProductNearQuad()) -> SparseMatrixCSC

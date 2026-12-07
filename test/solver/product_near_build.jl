@@ -7,6 +7,7 @@
 using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra, SparseArrays, Random
+using Logging: NullLogger, with_logger
 using Test
 using SCTL                  # the GL×GL panels' blocks (gl = :sctl) are SCTL's
 include(joinpath(@__DIR__, "..", "kernel", "near_reference.jl"))     # _near_row_ref, _near_row_abs_ref
@@ -203,11 +204,11 @@ end
     @info "box rows with reuse" sr.computed sr.exact sr.gated sr.uncertified
     @test tsr == tsl && sr.exact > 0 && sr.computed + sr.exact + sr.gated == st.computed
     @test all(k -> isempty(B[k]) || maximum(abs, Br[k] .- B[k]) <= 1e-11 * maximum(abs, B[k]), eachindex(B))
-    # the box builder this replaces (laplace3d_DT_tensor_corrections, the nearbase algorithm until Task 3.3): the
+    # the box builder this replaces (the nearbase algorithm, DB._tensor_dt_corrections_old until its deletion): the
     # same structure, the values differing by the old quadrature's error (reported, not asserted [R5-6]); the real
     # nearbase is compared outside the suite (results/.../110_near_quad_throughput/t32)
     C = near_corrections(GCQNearQuad(), itf; policy = DB.node_rule_policy(FMM3DFarField(1e-12), first(DB._node_coords(itf))))
-    Cold, _ = laplace3d_DT_tensor_corrections(itf)
+    Cold, _ = DB._tensor_dt_corrections_old(itf)
     @test C.colptr == Cold.colptr && C.rowval == Cold.rowval
     Δ = abs.(C.nzval .- Cold.nzval)
     @info "box Dᵀ correction vs the old box builder (2-box mesh, nlev 1)" max_abs_diff = maximum(Δ) max_entry = maximum(abs, Cold.nzval)
@@ -444,6 +445,112 @@ end
     cols = panel_column_ranges(itf)
     @test all(k -> all(j -> rowvals(C)[nzrange(C, cols[k][j])] == t0[k] && nonzeros(C)[nzrange(C, cols[k][j])] == B0[k][:, j],
                        eachindex(cols[k])), gl)
+end
+
+# ---- the box Dᵀ users' pairing: the matched build and the legacy raw pairing ----
+
+# Three equal squares (side 1/16) with a GCQ rule in u, so that their columns are the traversal's under gl = :sctl too
+# (SCTL leaves out a GL panel's targets within 1e-12 of its size of its plane), stacked over the origin, normal +z: A at
+# z = 0, B at z = δ = 2^-55 × box, D at z = 2^-52 × box. Every node of A has B's node δ above it (below rcut = 2^-54 ×
+# box: its node term w / (4π δ²), 2e25 and more, must be skipped on both sides) and D's 2^-52 × box above it (in the band
+# [2^-54, 2^-48] × box, and below FMM3D's own cutoff, 2^-51 × its box: FMM3D skips the pair, which a correction that
+# keeps it must not meet unmatched): each node of A is a source with one target below rcut and another in the band.
+# pnb_stack's GCQ edge panel (here its GCQ side the shorter, so that gcq_far = :direction measures another length than
+# :max) and GL panel elsewhere, offset and tilted against the stack, set box.
+function pnb_gcq_stack()
+    s = 1 / 16; g3 = DB.gl_tensor_rule(3); rq = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-6))
+    sq(z, plane) = TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, z), (-s / 2, -s / 2, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
+                               s, s, rq, g3, :edge, plane)
+    E = TensorPanel((1.0, 0.0, 0.0), (0.21, -0.03, 0.02), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), 0.09, 0.11,
+                    rq, g3, :edge, 5)
+    F = TensorPanel((0.0, -1.0, 0.0), (0.83, 0.47, 0.71), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.05, 0.07,
+                    g3, g3, :gl, 6)
+    A = sq(0.0, 1)
+    box = DB._coord_box(first(DB._node_coords(DielectricInterface([A, E, F], fill(2.0, 3), fill(1.0, 3)))))
+    δ = 2.0^-55 * box; h = 2.0^-52 * box                       # (B and D, inside A's z extent, leave box as it is)
+    ps = [A, sq(δ, 2), sq(h, 3), E, F]
+    return DielectricInterface(ps, fill(2.0, length(ps)), fill(1.0, length(ps))), δ, h, box
+end
+
+@testset "matched_fmm_pairing: lhs_dielectric_box3d_gcq_fmm3d and dielectric_operator(FMM3DFarField) against BigFloat" begin
+    itf, δ, h, box = pnb_gcq_stack()
+    X, _ = DB._node_coords(itf); n = size(X, 2); cols = panel_column_ranges(itf); w = DB.all_weights(itf)
+    rcut = 2.0^-54 * box
+    @test DB._coord_box(X) == box && δ < rcut < h < 2.0^-48 * box
+    @test all(j -> X[:, cols[2][j]] == X[:, cols[1][j]] .+ [0, 0, δ] && X[:, cols[3][j]] == X[:, cols[1][j]] .+ [0, 0, h],
+              eachindex(cols[1]))
+    @test !any(k -> is_gl_panel(itf.panels[k]), 1:3) && is_gl_panel(itf.panels[5])
+    term = minimum(j -> w[j] / (4π * δ^2), cols[1])           # A's node terms at B's nodes, the least of them
+    σ = 1 .+ 0.5 .* sin.(1:n); τ = DB._tensor_tau(itf)
+    q = GCQNearQuad(reuse = false)                             # gl = :sctl: F's columns SCTL's, A's, B's, D's the traversal's
+    tsl, Bx, _ = pnb_rows(itf, :dt, q)
+    yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, rcut^2)
+    A, st = lhs_dielectric_box3d_gcq_fmm3d(itf, 1e-15; reuse = false)
+    Aop = dielectric_operator(itf; far = FMM3DFarField(1e-15), near = q)
+    # the statistics kept: the near pairs of the GCQ source panels, every row computed
+    np = sum(k -> length(tsl[k]), findall(!is_gl_panel, itf.panels))
+    @test st == (pairs = np, unique = np)
+    # (far + C) σ within rounding of the terms both sides carry (S + K) at the stack's nodes, the ≥ 2e25 terms of the pairs
+    # below rcut in neither: the matched far operator sums A's, B's and D's nodes directly under the policy, as the blocks
+    # subtract. Elsewhere FMM3D's own accuracy (1.3e-13 of S + K at F's nodes, the same at tol 1e-14 … 1e-16)
+    stack = vcat(cols[1], cols[2], cols[3])
+    for (what, y) in (("lhs_dielectric_box3d_gcq_fmm3d", A * σ .- τ .* σ), ("dielectric_operator", Aop * σ .- τ .* σ))
+        r = abs.(y .- yr) ./ (S .+ K)
+        @info "assembled action vs BigFloat, GCQ stack: $what" err_rel_S_plus_K_stack = maximum(r[stack]) err_rel_S_plus_K = maximum(r) err_at_B = maximum(abs.(y .- yr)[cols[2]]) term
+        @test maximum(r[stack]) < 1e-13 && maximum(r) < 1e-12
+        @test maximum(abs.(y .- yr)[cols[2]]) < 1e-6 * term
+    end
+end
+
+@testset "legacy_raw_pairing: laplace3d_DT_fmm3d + laplace3d_DT_tensor_corrections keep the legacy contract" begin
+    itf, _, _, box = pnb_gcq_stack()
+    X, _ = DB._node_coords(itf); n = size(X, 2); cols = panel_column_ranges(itf)
+    rcut = 2.0^-54 * box; legacy = DB._NodeRulePolicy(rcut)
+    @test default_far_field() isa SCTLFarField && DB.node_rule_policy(default_far_field(), X).rcut == 0     # (using SCTL)
+    # the band pairs (A's and B's nodes under D's) are counted and warned about
+    C, st = @test_logs (:warn, r"closer than 2\^-48 × box size") match_mode = :any laplace3d_DT_tensor_corrections(itf; reuse = false)
+    # the builder's CSC under the legacy cutoff 2^-54 × box, whatever default_far_field() says
+    q = GCQNearQuad(reuse = false)
+    Cb = near_corrections(q, itf; policy = legacy)
+    @test C.colptr == Cb.colptr && C.rowval == Cb.rowval && reinterpret(UInt64, C.nzval) == reinterpret(UInt64, Cb.nzval)
+    # the plain term skipped below the cutoff only: against the default policy's CSC (rcut = 0), C differs exactly in the
+    # entries of the pairs closer than rcut, and there it is the exact row's entry (no node term subtracted)
+    tsl, Bx, _ = pnb_rows(itf, :dt, q)
+    C0 = near_corrections(q, itf)
+    I, J, V = findnz(C); I0, J0, V0 = findnz(C0)
+    @test I == I0 && J == J0
+    below = Set((t, j) for (t, j) in zip(I, J) if 0 < sum(abs2, X[:, t] .- X[:, j]) < rcut^2)
+    @test length(below) == length(cols[1]) + length(cols[2])          # A's nodes under B's, B's over A's
+    @test Set(zip(I[V .!= V0], J[V .!= V0])) == below
+    @test all(j -> C[cols[2][j], cols[1][j]] == Bx[1][findfirst(==(cols[2][j]), tsl[1]), j], eachindex(cols[1]))
+    # (pairs, unique): the near pairs of the GCQ source panels and the rows computed, with and without reuse
+    np = sum(k -> length(tsl[k]), findall(!is_gl_panel, itf.panels))
+    @test st == (pairs = np, unique = np)
+    _, sr = with_logger(() -> laplace3d_DT_tensor_corrections(itf), NullLogger())
+    _, _, br = DB._near_panel_blocks(itf, :dt, X, DB._node_coords(itf)[2], DB._node_owners(itf); q = GCQNearQuad(),
+                                     policy = legacy)
+    @test sr == (pairs = np, unique = br.computed) && br.computed < np
+    # every keyword reaches the builder: the same CSC as near_corrections with it, and another than without it (η_gcq and
+    # gcq_far at quad_tol 1e-3: at 1e-12 the GL direction's reach puts every node near every panel of the stack)
+    legacy_csc(kw) = first(with_logger(() -> laplace3d_DT_tensor_corrections(itf; reuse = false, kw...), NullLogger()))
+    for (base, kw) in (((;), (quad_tol = 1e-6,)), ((quad_tol = 1e-3,), (η_gcq = 6.0,)), ((quad_tol = 1e-3,), (gcq_far = :direction,)),
+                       ((;), (reuse = true,)), ((;), (sources = [1, 4, 5],)))
+        k = only(keys(kw))
+        Ck = legacy_csc(merge(base, kw))
+        qk = GCQNearQuad(; reuse = false, base..., (k == :sources ? (;) : kw)...)
+        ref = near_corrections(qk, itf, k == :sources ? kw.sources : eachindex(itf.panels); policy = legacy)
+        @test Ck.colptr == ref.colptr && Ck.rowval == ref.rowval && reinterpret(UInt64, Ck.nzval) == reinterpret(UInt64, ref.nzval)
+        @test k == :reuse || Ck != legacy_csc(base)
+    end
+    # the raw pairing's action: at the nodes without band pairs (E's and F's) the BigFloat sum within FMM3D's accuracy;
+    # at the stack's, the band's hazard the warning names: FMM3D skips D's pairs (below its 2^-51 × box), C subtracts
+    # their node terms, and the whole term is left (what the matched build of the test above rules out)
+    σ = 1 .+ 0.5 .* sin.(1:n)
+    yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, rcut^2)
+    r = abs.(laplace3d_DT_fmm3d(itf, 1e-15) * σ .+ C * σ .- yr) ./ (S .+ K)
+    @info "raw pairing vs BigFloat, GCQ stack" err_rel_S_plus_K_EF = maximum(r[vcat(cols[4], cols[5])]) err_rel_S_plus_K_A = maximum(r[cols[1]])
+    @test maximum(r[vcat(cols[4], cols[5])]) < 1e-12
+    @test maximum(r[cols[1]]) > 1e-3
 end
 
 # ---- the planar builds on the builder (absorbs planar_near_assembly.jl and the planar blocks test) ----

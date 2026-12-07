@@ -471,12 +471,12 @@ end
 _matched_far(far::FMM3DFarField, itf::DielectricInterface) = _matched_fmm3d_far(itf, far)
 _matched_far(far::FarField, itf::DielectricInterface) = far_field_operator(far, itf)
 
-# dielectric_operator's parts from the builder [R3-3]: the targets (the nodes), the far operator for them, its policy,
-# then the blocks as a BlockCorrection
+# A matched build's parts from the builder [R3-3]: the targets (the nodes), the far operator for them, its policy, then
+# the blocks as a BlockCorrection, and the builder's stats (dielectric_operator, lhs_dielectric_box3d_gcq_fmm3d)
 function _builder_dt_parts(far::FarField, q, itf::DielectricInterface)
     F = _matched_far(far, itf)
-    C, _ = _near_block_correction(q, itf, :dt; policy = node_rule_policy(F))
-    return F, C
+    C, st = _near_block_correction(q, itf, :dt; policy = node_rule_policy(F))
+    return F, C, st
 end
 
 """
@@ -499,5 +499,5 @@ function near_corrections(q::GCQNearQuad, interface::DielectricInterface,
 end
 
 _dt_parts(far::FarField, near::GCQNearQuad, interface::DielectricInterface) =
-    _on_builder(near, interface) ? _builder_dt_parts(far, near, interface) :
+    _on_builder(near, interface) ? _builder_dt_parts(far, near, interface)[1:2] :
                                    (far_field_operator(far, interface), near_corrections(near, interface))
