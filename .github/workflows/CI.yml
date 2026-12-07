@@ -57,7 +57,8 @@ jobs:
           run(`git -C $sctl log -1 "--format=SCTL.jl commit %H (%cd)"`)
           # what test/ (and the extensions it loads) use or import directly, as the package's own test target does
           Pkg.add(["Test", "Random", "LinearAlgebra", "SparseArrays", "Serialization", "Distributed", "SlurmClusterManager",
-                   "FastGaussQuadrature", "HCubature", "Krylov", "LegendrePolynomials", "SpecialFunctions", "StaticArrays"])
+                   "FastGaussQuadrature", "HCubature", "Krylov", "LegendrePolynomials", "SpecialFunctions", "StaticArrays",
+                   "CRC32c", "Logging"])
           Pkg.build("SCTL")
       - name: Run the tests
         # OpenMP codes (FMM3D, FMM2D, FINUFFT and SCTL) get 2 threads, the runner's cores: unset, each call starts one per

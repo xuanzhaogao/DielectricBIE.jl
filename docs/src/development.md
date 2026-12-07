@@ -16,7 +16,8 @@ CI does (`.github/workflows/CI.yml` lists them):
 julia --project=@sctl -e 'using Pkg; Pkg.develop(path = ".");
     Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl");
     Pkg.add(["Test", "Random", "LinearAlgebra", "SparseArrays", "Serialization", "Distributed", "SlurmClusterManager",
-             "FastGaussQuadrature", "HCubature", "Krylov", "LegendrePolynomials", "SpecialFunctions", "StaticArrays"]);
+             "FastGaussQuadrature", "HCubature", "Krylov", "LegendrePolynomials", "SpecialFunctions", "StaticArrays",
+             "CRC32c", "Logging"]);
     Pkg.build("SCTL")'
 OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
 ```

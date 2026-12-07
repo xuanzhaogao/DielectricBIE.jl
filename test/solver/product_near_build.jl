@@ -62,6 +62,8 @@ end
         @test DB._skip_pair(r1^2, pol.rcut2) && !DB._skip_pair(r2^2, pol.rcut2)
     end
     @test_throws ArgumentError DB._NodeRulePolicy(-1.0)
+    @test DB._NodeRulePolicy(0.3).rcut2 == 0.3^2
+    @test_throws MethodError DB._NodeRulePolicy(0.3, 0.0)               # rcut2 is never set apart from rcut
 
     # the subtraction against the scalar loop it replaces, bit for bit, for the three kinds, coincident pairs among the
     # targets, and a policy that skips the close pairs (r < 0.3 here)
@@ -84,6 +86,14 @@ end
     @test DB.node_rule_policy(:direct, X).rcut == 0
     @test DB.node_rule_policy(FMM3DFarField(1e-12), X).rcut == 2.0^-54 * 4.0
     @test_throws ArgumentError DB.node_rule_policy(:fmm, X)
+    # an FMM3D operator's: a matched one its rcut, a direct sum (every node in close) too; an unmatched one (rcut 0)
+    # FMM3D's guaranteed skip without directly summed nodes, and none with some (its direct sum skips coincident pairs
+    # only, the FMM ~2^-51 × box)
+    w3 = ones(3); N3 = [0.0 0.0 0.0; 0.0 0.0 0.0; 1.0 1.0 1.0]
+    @test DB.node_rule_policy(DB.FMM3DDTFar(X, w3, N3, 1e-12, [1, 2], 0.25)).rcut == 0.25
+    @test DB.node_rule_policy(DB.FMM3DDTFar(X, w3, N3, 1e-12, [1, 2, 3], 0.0)).rcut == 0
+    @test DB.node_rule_policy(DB.FMM3DDTFar(X, w3, N3, 1e-12, Int[], 0.0)).rcut == 2.0^-54 * 4.0
+    @test_throws ArgumentError DB.node_rule_policy(DB.FMM3DDTFar(X, w3, N3, 1e-12, [1], 0.0))
 end
 
 @testset "_blocks_to_csc: the one CSC writer; sparse(::BlockCorrection)" begin
@@ -224,7 +234,7 @@ end
     ref = ref_box_dt_structure(itf)
     @test nnz(C) == sum(k -> length(ref[k]) * length(cols[k]), eachindex(cols))
     @test all(k -> all(j -> rowvals(C)[nzrange(C, j)] == ref[k], cols[k]), eachindex(cols))
-    @test count(iszero, nonzeros(C)) >= 0                              # zeros kept (none expected off a plane)
+    @test count(iszero, nonzeros(C)) == 0          # (no zero rows to keep: the targets on a panel's plane get none)
     # the operator's BlockCorrection, built from the blocks without the CSC: sparse() drops the zeros
     _, Bc = DB._dt_parts(SCTLFarField(tol = 1e-12), GCQNearQuad(), itf)
     @test Bc isa BlockCorrection
@@ -348,7 +358,7 @@ end
     @test maximum(a0.err ./ (a0.S .+ a0.K)) < 64eps()
     # the mismatch the policy and the matched far rule out: the far sum keeps the pair (its close sum at rcut = 0, as the
     # unmatched FMM3D operator's) while the correction skips it (FMM3D's policy): the whole term is left
-    am = pnb_action(itf, F0, q, σ)
+    am = pnb_action(itf, F0, q, σ; pol = DB.node_rule_policy(FMM3DFarField(1e-15), X))
     @info "assembled action, far sum and correction skipping different pairs" err_at_B_node = am.err[above]
     @test am.err[above] > term / 2
     # the sign convention, independent of the rows' code (Codex Phase 1 item 7): B's node δ above A's centre, normal +z,
@@ -687,11 +697,16 @@ end
     helper = joinpath(@__DIR__, "near_builder_meshes.jl")
     procs = map((1, 3)) do nt
         cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -t $nt -e "include(\"$helper\"); println(\"HASH \", pnb_hash_builds())"`
-        open(pipeline(addenv(cmd, "OMP_NUM_THREADS" => "1"); stderr = devnull))
+        err = tempname()                               # (stderr kept: shown when the process fails)
+        (open(pipeline(addenv(cmd, "OMP_NUM_THREADS" => "1"); stderr = err)), err)
     end
-    outs = map(pr -> read(pr, String), procs)
-    @test all(success, procs)
-    hs = [parse(UInt32, match(r"HASH (\d+)", o).captures[1]) for o in outs]
+    outs = map(((pr, _),) -> read(pr, String), procs)
+    for (pr, err) in procs
+        success(pr) || println(stderr, "determinism subprocess failed; its stderr:\n", read(err, String))
+        rm(err; force = true)
+    end
+    @test all(((pr, _),) -> success(pr), procs)
+    hs = [(m = match(r"HASH (\d+)", o); m === nothing ? nothing : parse(UInt32, m.captures[1])) for o in outs]
     @info "builder hashes by thread count" threads = (Threads.nthreads(), 1, 3) hashes = (h, hs...)
     @test hs == [h, h]
 end

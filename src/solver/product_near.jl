@@ -166,8 +166,11 @@ function _bernstein_reach(q::Real, n::Integer, L::Real, M::Real)
 end
 
 # The enclosure's allowance for rounding: gcq_near decides on rounded local coordinates (the target less the anchor,
-# its projections, the power of ρ: relative errors of a few hundred eps at most), a KD tree on rounded absolute ones
-_enclosure_pad(c::NTuple{3, Float64}, R::Real) = R + 1e-6 * R + 64 * eps() * (_norm3(c) + R)
+# its projections, the power of ρ: relative errors of a few hundred eps at most), a KD tree on rounded absolute ones.
+# `scale`: the size of the coordinates the decision rounds in besides the target's distance R, |c| for absolute ones
+# and at least |anchor| + |o| for a TensorPanel's local ones (a panel far smaller than its offsets: the relative term
+# 1e-6 R alone would not cover their rounding)
+_enclosure_pad(R::Real, scale::Real) = R + 1e-6 * R + 64 * eps() * (scale + R)
 
 """
     near_enclosure(p::TensorPanel, quad_tol, η_gcq, gcq_far) -> (centre::NTuple{3,Float64}, radius::Float64)
@@ -189,7 +192,7 @@ function near_enclosure(p::TensorPanel, quad_tol::Real, η_gcq::Real, gcq_far::S
     k = !gu + !gv
     gu || (R = max(R, _bernstein_reach(quad_tol / k, length(p.ru.x), p.Lu, p.Lv)))
     gv || (R = max(R, _bernstein_reach(quad_tol / k, length(p.rv.x), p.Lv, p.Lu)))
-    return c, Float64(_enclosure_pad(c, R))
+    return c, Float64(_enclosure_pad(R, _norm3(c) + _norm3(p.anchor) + _norm3(p.o)))
 end
 near_enclosure(P::CurvedPanel, quad_tol::Real, η_gcq::Real, gcq_far::Symbol; admission::Symbol) =
     near_enclosure(_curved_near_sel(P, η_gcq, gcq_far, admission))
@@ -198,7 +201,7 @@ near_enclosure(P::CurvedPanel, quad_tol::Real, η_gcq::Real, gcq_far::Symbol; ad
 function near_enclosure(s::_CurvedNearSel)
     c = NTuple{3, Float64}(reduce(.+, s.points) ./ length(s.points))
     rad = maximum(_norm3(y .- c) for y in s.points)
-    return c, Float64(_enclosure_pad(c, rad + s.R))
+    return c, Float64(_enclosure_pad(rad + s.R, _norm3(c)))
 end
 
 # ---- Guarded reuse ----

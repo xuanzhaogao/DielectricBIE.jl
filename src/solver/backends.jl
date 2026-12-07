@@ -153,9 +153,12 @@ the subtraction (_sub_node_rule!) call the same function on the same r². `rcut 
 struct _NodeRulePolicy
     rcut::Float64
     rcut2::Float64
+    # (the only constructor: rcut2 is rcut², never set apart)
+    function _NodeRulePolicy(rcut::Real)
+        rcut >= 0 || throw(ArgumentError("_NodeRulePolicy: rcut must be ≥ 0, got $rcut"))
+        return new(Float64(rcut), Float64(rcut)^2)
+    end
 end
-_NodeRulePolicy(rcut::Real) = rcut >= 0 ? _NodeRulePolicy(Float64(rcut), Float64(rcut)^2) :
-    throw(ArgumentError("_NodeRulePolicy: rcut must be ≥ 0, got $rcut"))
 
 # whether a pair at squared distance r2 is skipped (no branch: the far sum's SIMD loop calls it)
 @inline _skip_pair(r2::Float64, rcut2::Float64) = (r2 < rcut2) | (r2 == 0)
@@ -181,8 +184,18 @@ pairs SCTL sums exactly from the original coordinates) and direct sums skip coin
 `FMM3DFarField`'s operator `rcut = 2^-54 × box`, box the largest coordinate extent of the nodes. A build pairs its
 blocks with the far evaluator it is added to: `_dt_parts` takes the policy of the operator it builds (a matched one
 for FMM3D, `_matched_fmm3d_far`); `near_corrections` without a policy that of `default_far_field()` on the nodes.
+An FMM3D operator: a matched one (`_matched_fmm3d_far`) carries its rcut, and so does a direct sum (every node in
+`close`); an unmatched one (`far_field_operator`'s, rcut 0) has one decision only without directly summed nodes (FMM3D's
+guaranteed skip, 2^-54 × box), and with some (coincident pairs skipped among them, ~2^-51 × box by the FMM elsewhere)
+none: an `ArgumentError`.
 """
-node_rule_policy(F::FMM3DDTFar) = _NodeRulePolicy(_fmm3d_rcut(F.sources))
+function node_rule_policy(F::FMM3DDTFar)
+    (F.rcut > 0 || length(F.close) == length(F.weights)) && return _NodeRulePolicy(F.rcut)
+    isempty(F.close) ||
+        throw(ArgumentError("node_rule_policy: an FMM3D operator with directly summed nodes and rcut = 0 skips one " *
+                            "pair differently in its direct sum and in the FMM; build it matched (_matched_fmm3d_far)"))
+    return _NodeRulePolicy(_fmm3d_rcut(F.sources))
+end
 node_rule_policy(::FMM3DFarField, X::AbstractMatrix) = _NodeRulePolicy(_fmm3d_rcut(X))
 node_rule_policy(::SCTLFarField, X::AbstractMatrix) = _NodeRulePolicy(0.0)
 node_rule_policy(far::Symbol, X::AbstractMatrix) = far === :direct ? _NodeRulePolicy(0.0) :

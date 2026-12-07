@@ -36,6 +36,7 @@ DielectricBIEMakieExt = ["Makie"]
 DielectricBIESCTLExt = "SCTL"
 
 [compat]
+CRC32c = "1"
 Distributed = "1"
 FastGaussQuadrature = "1.1.0"
 FFTW = "1.10"
@@ -47,6 +48,7 @@ Krylov = "0.10.2"
 LegendrePolynomials = "0.4.5"
 LinearAlgebra = "1"
 LinearMaps = "3.11.4"
+Logging = "1"
 Makie = "0.24"
 NearestNeighbors = "0.4.20"
 PrecompileTools = "1"
@@ -64,10 +66,12 @@ TOML = "1"
 julia = "1.10"
 
 [extras]
+CRC32c = "8bf52ea8-c179-5cab-976a-9e18b702a9bc"
 Distributed = "8ba89e20-285c-5b6f-9357-94700520ee1b"
+Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 SlurmClusterManager = "c82cd089-7bf7-41d7-976b-6b5d413cbe0a"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test", "Random", "Distributed", "SlurmClusterManager"]
+test = ["Test", "Random", "Distributed", "SlurmClusterManager", "CRC32c", "Logging"]

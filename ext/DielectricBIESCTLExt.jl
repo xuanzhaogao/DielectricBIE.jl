@@ -389,8 +389,9 @@ function DielectricBIE.sctl_gl_potential_corrections(interface::DielectricInterf
         tree = DielectricBIE.NearestNeighbors.KDTree(X)
         for k in unique(sources)
             P = ps[k]; h = 1e-13 * _gl_diam(P)
+            nv = DielectricBIE._nv(P)
             for (j, y) in enumerate(P.points), t in DielectricBIE.NearestNeighbors.inrange(tree, collect(y), h)
-                push!(owners[t], DielectricBIE._Owner(k, j, NaN, NaN, NTuple{3, Float64}(y)))
+                push!(owners[t], DielectricBIE._owner_of(P, k, j, nv))
             end
         end
     end

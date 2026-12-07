@@ -161,9 +161,10 @@ end
 _owns(ow::Vector{_Owner}, k::Int) = any(o -> o.panel == k, ow)
 
 # The near targets of source panel k (sorted) and which are analytic zero Dᵀ rows (`zero`), among the candidates of
-# the KD tree in the enclosure (c, R): see the file's header. Behind this function barrier P is concrete.
-function _panel_list(ps, P::TensorPanel, k::Int, sel, (c, R), tree, X::Matrix{Float64}, Nrm, owners, kernel::Symbol,
-                     cf::_NearConfig, g::_AffineGeom)
+# the KD tree in the enclosure (c, R): see the file's header. Behind this function barrier P is concrete. (A TensorPanel
+# needs neither k, its selector (gcq_near decides), the normals (its zero rows are no rows) nor its geometry.)
+function _panel_list(ps, P::TensorPanel, _, _, (c, R), tree, X::Matrix{Float64}, _, owners, kernel::Symbol,
+                     cf::_NearConfig, _)
     cand = sort!(inrange(tree, collect(c), R))
     ts = Int[]
     for t in cand
@@ -325,8 +326,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         throw(ArgumentError("near builder: sources must be panel indices in 1:$np"))
     tstart = time()
     # the GL×GL source panels by SCTL first, so that a missing SCTL fails before any product row
-    glp = cf.gl === :sctl ? filter(k -> is_gl_panel(ps[k]), srcs) : Int[]
     cf.gl in (:sctl, :product) || throw(ArgumentError("near builder: gl must be :sctl or :product, got :$(cf.gl)"))
+    glp = cf.gl === :sctl ? filter(k -> is_gl_panel(ps[k]), srcs) : Int[]
     tsl, blocks = _sctl_gl_blocks(itf, glp, kernel, X, Nrm, owners; tol = cf.quad_tol, policy)
     t_sctl = time() - tstart
     prod = setdiff(srcs, glp)
@@ -430,9 +431,8 @@ end
 
 # ---- entry points ----
 
-# whether the builder serves q on this interface: TensorPanels, and CurvedPanels under the planar admission (GCQNearQuad's
-# curved panels with admission :tensor are the curved engine's until Task 5.2)
-_on_builder(q::PlanarProductNearQuad, itf::DielectricInterface) = true
+# whether the builder serves GCQNearQuad on this interface: TensorPanels, and CurvedPanels under the planar admission
+# (its curved panels with admission :tensor are the curved engine's until Task 5.2)
 _on_builder(q::GCQNearQuad, itf::DielectricInterface{<:TensorPanel}) = true
 _on_builder(q::GCQNearQuad, itf::DielectricInterface) = q.admission === :planar
 
@@ -445,12 +445,9 @@ BlockCorrection, without the far operator (the harness's timed boundary of G1 an
 """
 function _near_block_correction(q, itf::DielectricInterface, kernel::Symbol; policy::_NodeRulePolicy,
                                 sources::AbstractVector{<:Integer} = eachindex(itf.panels))
+    tsl, blocks, stats = _node_blocks(q, itf, kernel; policy, sources)
     t0 = time()
-    X, Nrm = _node_coords(itf); owners = _node_owners(itf)
-    n = size(X, 2)
-    tsl, blocks, stats = _near_panel_blocks(itf, kernel, X, kernel === :dt ? Nrm : nothing, owners;
-                                            sources, q, policy, t_targets = time() - t0)
-    t0 = time()
+    n = num_points(itf)
     C = _block_correction(n, n, tsl, panel_column_ranges(itf), blocks)
     return C, merge(stats, (t_blockcorr = time() - t0,))
 end
@@ -458,12 +455,18 @@ end
 # the near correction of `kernel` at the nodes as one CSC matrix (the near-correction APIs: every block entry stored)
 function _near_csc(q, itf::DielectricInterface, kernel::Symbol; policy::_NodeRulePolicy,
                    sources::AbstractVector{<:Integer} = eachindex(itf.panels))
+    tsl, blocks, _ = _node_blocks(q, itf, kernel; policy, sources)
+    n = num_points(itf)
+    return _blocks_to_csc(n, n, tsl, panel_column_ranges(itf), blocks; keep_zeros = true)
+end
+
+# the blocks of a square build: the nodes as the targets, each its own owner, gathered first (their time counted in the
+# lists)
+function _node_blocks(q, itf::DielectricInterface, kernel::Symbol; policy::_NodeRulePolicy, sources)
     t0 = time()
     X, Nrm = _node_coords(itf); owners = _node_owners(itf)
-    n = size(X, 2)
-    tsl, blocks, _ = _near_panel_blocks(itf, kernel, X, kernel === :dt ? Nrm : nothing, owners;
-                                        sources, q, policy, t_targets = time() - t0)
-    return _blocks_to_csc(n, n, tsl, panel_column_ranges(itf), blocks; keep_zeros = true)
+    return _near_panel_blocks(itf, kernel, X, kernel === :dt ? Nrm : nothing, owners; sources, q, policy,
+                              t_targets = time() - t0)
 end
 
 # The far operator a matched build adds its blocks to, built for the same nodes: FMM3D matched (_matched_fmm3d_far),
