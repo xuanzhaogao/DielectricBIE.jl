@@ -5,11 +5,14 @@
 # computed in. The gated tier (rotations): the inputs in the panel's own frame within δ = 1.5e-15 diam, the diameters
 # within 4 eps, no own-node row, the target ≥ 1e-2 diam from the panel on both sides, the representative's walk's
 # record certifying that the recipient's walk takes the same leaves (its least decision gap above the pair's
-# perturbation), and a conservative bound of max_j |Δrow_j| / A_j (the kernel, the Dᵀ numerator, the Jacobian, each
-# side's rounding, and the leaves' error's change) within 1e-12. The reviews' counterexamples [R2-2, R3-2; Codex phase
-# 2, items 1 and 2; its verification's admission straddles] are not shared or shared bitwise; shared rows against rows
-# computed directly, in max_j |Δrow_j| / A_j with A_j = ∫ |K φ_j| from the reference (near_reference.jl) [R5-1];
-# reuse = false computes no key and every row.
+# perturbation), and then a rigorous bound of the two computed rows' difference, max_j |Δrow_j| / T_j ≤ 1e-12 with T_j
+# = Σ_t |c_t f_t| the row's absolute term sum (ruling R-cc: the kernel, the Dᵀ numerator and the Jacobian between the
+# configurations, both rows' rounding, a subnormal floor, every partial sum of the contraction within range, the
+# bound's own arithmetic rounded up). The reviews' counterexamples [R2-2, R3-2; Codex phase 2, items 1 and 2; its
+# verifications' admission straddles, the r³ overflow, the contraction's overflow and gradual underflow] are not
+# shared or shared bitwise; gated rows against the recipient's own computed row in max_j |Δrow_j| / T_j, T_j recomputed
+# from the same leaves (pnu_abs_rows), with |Δrow_j| / A_j (A_j = ∫ |K φ_j|, near_reference.jl) and T_j / A_j for
+# information [R5-1]; the acceptance's arithmetic against BigFloat; reuse = false computes no key and every row.
 using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra, Printf
@@ -438,6 +441,70 @@ end
     @test a1.inrange && 0 < a1.γK < 1e-14
 end
 
+@testset "reuse_gated_overflow: a share whose contraction could overflow is not taken (Codex phase 2 verify4, A)" begin
+    # Codex's case through the public single-layer build: a square of side 2^140 whose rules' maps hold 4e267 (u) and
+    # 1e-100 (v) (a GL(1) rule with a scaled basis: finite, legal entries), and two one-node targets above its centre at
+    # adjacent heights near 2.45 × 2^140 (η = 3, so that they are near). The kernel and its range are harmless (~1e40),
+    # but the first product, 4e267 times the kernel, crosses floatmax for one target and not for the other: its own row
+    # is Inf, the other's finite, and the plan shared the finite one. The contraction's range (the representative's
+    # recorded scale times the pair's kernel bound ≤ 2^900) declines it: with reuse == without.
+    r1 = DB.gl_tensor_rule(1)
+    scaled(c) = DB.TensorRule1D(r1.x, r1.w, r1.segs, r1.z0, r1.wz, fill(c, 1, 1), 0.0)
+    L = 2.0^140; zs = (2.4506732704341716, 2.450673270434172)
+    xs = [(L / 2, L / 2, z * L) for z in zs]
+    panels = [pnu_brect((0.0, 0.0, 0.0), L, L, scaled(4e267), scaled(1e-100)), pnu_node(xs[1]; s = 2.0^120),
+              pnu_node(xs[2]; s = 2.0^120)]
+    @test panels[2].points[1] == xs[1] && panels[3].points[1] == xs[2]
+    itf = DB.DielectricInterface{CurvedPanel, Float64}(panels, fill(2.0, 3), fill(1.0, 3))
+    Con = planar_slp_corrections(itf; q = PlanarProductNearQuad(η = 3.0))
+    Coff = planar_slp_corrections(itf; q = PlanarProductNearQuad(η = 3.0, symmetry = false))
+    @test isfinite(Coff[2, 1]) != isfinite(Coff[3, 1])                  # one target's own row overflows
+    @test isequal(Con, Coff)
+    @printf("  2^140 square, maps 4e267 × 1e-100: own rows %.4e and %.4e; with reuse == without: %s\n", Coff[2, 1],
+            Coff[3, 1], isequal(Con, Coff))
+end
+
+@testset "reuse_gated_underflow: a share whose rows' subnormal floor is not small is not taken (Codex phase 2 verify4, B)" begin
+    # Codex's case through the public Dᵀ build: a unit square whose u rule has a first segment 1024 × 5e-324 wide (a
+    # legal rule: its segments tile [0, 1] forward), so the row of that segment's basis function is subnormal (~1e-323),
+    # and two +z targets above its centre at adjacent heights near 2.26 (η = 3): their rows' subnormal entries differ by
+    # their rounding floor, a large part of T_j (4e-3 of it in Codex's single-layer probe). The representative's
+    # smallest row entry certifies no floor: with reuse == without.
+    r1 = DB.gl_tensor_rule(1); sb = 1024 * nextfloat(0.0)
+    ru = DB.TensorRule1D([sb / 2, 0.5], [sb, 1 - sb], [(0.0, sb), (sb, 1.0)], r1.z0, r1.wz, [1.0 0.0; 0.0 1.0], 0.0)
+    zs = (2.261811383226028, 2.2618113832260285)
+    xs = [(0.5, 0.5, z) for z in zs]
+    panels = [pnu_brect((0.0, 0.0, 0.0), 1.0, 1.0, ru, r1), pnu_node(xs[1]), pnu_node(xs[2])]
+    @test panels[2].points[1] == xs[1] && panels[3].points[1] == xs[2]
+    itf = DB.DielectricInterface{CurvedPanel, Float64}(panels, fill(2.0, 3), fill(1.0, 3))
+    Con = near_corrections(PlanarProductNearQuad(η = 3.0), itf)
+    Coff = near_corrections(PlanarProductNearQuad(η = 3.0, symmetry = false), itf)
+    @test Coff[3, 1] != Coff[4, 1] && abs(Coff[3, 1]) < floatmin()      # the two subnormal entries differ
+    @test isequal(Con, Coff)
+    @printf("  subnormal first segment: own rows' first entries %.3e and %.3e; with reuse == without: %s\n", Coff[3, 1],
+            Coff[4, 1], isequal(Con, Coff))
+end
+
+@testset "reuse_gated_cutoff: the acceptance's arithmetic encloses the bound (Codex phase 2 verify4, C)" begin
+    # The largest leaf count the acceptance takes (_leaf_allowance) and its successor, against the bound in BigFloat:
+    # β + (γK + γ_k + γK γ_k)(2 + β) ≤ REUSE_TOL - REUSE_FLOOR for k = n + L, γ_k = k u / (1 - k u), and the successor
+    # refused. Codex's case (β = 2.084109834421738e-13, γK = 2^-47: the near-one quotients took k = 3501 at 3e-25 above
+    # 1e-12), and others across the range.
+    setprecision(BigFloat, 256) do
+        u = BigFloat(eps()) / 2
+        bound(β, γK, k) = (γk = k * u / (1 - k * u); BigFloat(β) + (BigFloat(γK) + γk + BigFloat(γK) * γk) * (2 + BigFloat(β)))
+        budget = BigFloat(DB.REUSE_TOL) - BigFloat(DB.REUSE_FLOOR)
+        for (β, γK, n) in ((2.084109834421738e-13, 2.0^-47, 36), (2.084109834421738e-13, 2.0^-47, 0), (1e-16, 1e-16, 37),
+                           (4.9e-13, 3e-15, 74), (1e-13, 2e-13, 20), (3.3e-13, 1.1e-14, 2))
+            L = DB._leaf_allowance(β, γK, n)
+            @test L >= 0 && DB._gated_accept(β, γK, n + L) && !DB._gated_accept(β, γK, n + L + 1)
+            @test bound(β, γK, n + L) <= budget
+            @printf("  β %.3e, γK %.3e, n %d: largest accepted k = %d, bound - budget %.2e; k + 1: %.2e\n", β, γK, n, n + L,
+                    Float64(bound(β, γK, n + L) - budget), Float64(bound(β, γK, n + L + 1) - budget))
+        end
+    end
+end
+
 @testset "reuse_gated_admission: targets δ apart across a leaf's admission at η_leaf = 0 (Codex phase 2, 1)" begin
     # targets on the root box's admission sphere at η_leaf = 0 (one circumradius from the square's centre), toward a corner
     # and 0.035 above the square, an ulp apart along the radius: one admitted at the root (the whole square one leaf, its
@@ -562,21 +629,27 @@ end
         DB._near_rows!(R1, g, gq, gl, T, DB._NearWS(), Val(:sl); max_depth)
         @test R0 == R1
     end
-    # the leaf counts of _near_rows! (nleaf) against the walk's leaves, and every leaf's points within _leaf_points (the
-    # rounding bound's n_u, n_v): GCQ (clusters, the weighted edge segment's halves for a target near u = 0), GL(16)
-    # (whole segments by their own nodes or 17 points), GCQ × GCQ
+    # the record of _near_rows! (_LeafRecord) against the walk's leaves and maps: the leaf counts, the largest row sum
+    # and the sum of the products of the two maps' row sums (the contraction's scale), and every leaf's points within
+    # _leaf_points (the rounding bound's n_u, n_v): GCQ (clusters, the weighted edge segment's halves for a target near
+    # u = 0), GL(16) (whole segments by their own nodes or 17 points), GCQ × GCQ
     for (ru, rv) in ((gq, gl), (DB.gl_tensor_rule(16), DB.gl_tensor_rule(4)), (gq, gq))
         P3 = pnu_rect(1.0, 0.6, ru, rv); g3 = DB._near_geom(P3)
         T3 = pnu_targets(P3, [xs[1], xs[2], (0.0031, 0.3013, 1.1e-3)])
-        cnt = zeros(Int, 3); seen = zeros(Int, 3); mx = [0, 0]
-        DB._near_rows!(zeros(size(ru.P, 2), 3, size(rv.P, 2)), g3, ru, rv, T3, DB._NearWS(), Val(:sl); nleaf = cnt)
+        rec = DB._LeafRecord(3); seen = zeros(Int, 3); mx = [0, 0]; s1 = zeros(3); s2 = zeros(3)
+        DB._near_rows!(zeros(size(ru.P, 2), 3, size(rv.P, 2)), g3, ru, rv, T3, DB._NearWS(), Val(:sl); rec)
         tu, tv = DB._tensor_near_tables(ru), DB._tensor_near_tables(rv); du = DB._NearDirWS(); dv = DB._NearDirWS()
+        rsum(G) = maximum(i -> sum(abs, BigFloat.(G[i, :])), axes(G, 1))
         DB._near_walk!(g3, ru, rv, T3, DB._NearWS(), [1, 2, 3], DB._near_roots(ru, rv)) do b, far
             foreach(t -> seen[t] += 1, far)
-            mx[1] = max(mx[1], length(DB._near_dir_map!(du, ru, tu, b.ku, b.ou, b.ua, b.ub)[1]))
-            mx[2] = max(mx[2], length(DB._near_dir_map!(dv, rv, tv, b.kv, b.ov, b.va, b.vb)[1]))
+            Gu = DB._near_dir_map!(du, ru, tu, b.ku, b.ou, b.ua, b.ub)[2]; Gv = DB._near_dir_map!(dv, rv, tv, b.kv, b.ov, b.va, b.vb)[2]
+            mx[1] = max(mx[1], size(Gu, 2)); mx[2] = max(mx[2], size(Gv, 2))
+            a, c = rsum(Gu), rsum(Gv)
+            foreach(t -> (s1[t] = max(s1[t], a, c); s2[t] += a * c), far)
         end
-        @test cnt == seen && all(>(0), cnt) && mx[1] <= DB._leaf_points(ru) && mx[2] <= DB._leaf_points(rv)
+        @test rec.n == seen && all(>(0), rec.n) && mx[1] <= DB._leaf_points(ru) && mx[2] <= DB._leaf_points(rv)
+        s2e = rec.s2 .* (1 .+ (rec.n .+ 1) .* eps())                     # (enclosed as _rep_scale encloses it)
+        @test all(rec.s1 .>= s1) && all(rec.s1 .<= s1 .* (1 + 1e-12)) && all(s2e .>= s2) && all(s2e .<= s2 .* (1 + 1e-12))
     end
 end
 

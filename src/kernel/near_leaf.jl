@@ -419,15 +419,17 @@ end
 R[:, t, :] += the leaf `box` of the panel (geometry `geom`, rules ru, rv with their near tables tu, tv) at its far
 targets t ∈ `far`, in P's node basis (nb_u × nb_v): kern = Val(:dt) (n·(x - y) / (4π r³), T's normals), Val(:sl)
 (1 / (4π r)) or any callable kern(x - y) (the Jacobian applied outside it), specialized behind this function barrier.
-`panel` names the panel in the error of a leaf point at r² = 0.
+`panel` names the panel in the error of a leaf point at r² = 0. With a `_LeafRecord` `rec`, the leaf's maps are recorded
+for its targets (_leaf_record!).
 """
 function _near_leaf!(R::AbstractArray{Float64, 3}, g::_AffineGeom, kern::F, b::_NearBox, far::Vector{Int},
                      T::_NearTargets, ws::_NearWS, ru::TensorRule1D, rv::TensorRule1D, tu::_TensorNearTables,
-                     tv::_TensorNearTables, panel::Int) where F
+                     tv::_TensorNearTables, panel::Int, rec = nothing) where F
     pu, Gu = _near_dir_map_cached!(ws, ws.u, ru, tu, b.ku, b.ou, b.ua, b.ub)
     pv, Gv = _near_dir_map_cached!(ws, ws.v, rv, tv, b.kv, b.ov, b.va, b.vb)
     mu, mv, nf = length(pu), length(pv), length(far)
     nbu, nbv = size(Gu, 1), size(Gv, 1)
+    rec === nothing || _leaf_record!(rec, Gu, Gv, far)
     K = _near_buf(ws.K, mu, nf, mv)
     if g.c == (0.0, 0.0, 0.0)                                # a parallelogram: J is the same at every point
         _near_kernel!(K, kern, g, _jac(g, 0.0, 0.0), b, T, far, pu, pv, panel)
@@ -471,27 +473,73 @@ const NEAR_MAP_STATS_ON = Ref(false)
 const NEAR_MAP_STATS = (hits = Threads.Atomic{Int}(0), misses = Threads.Atomic{Int}(0), flushes = Threads.Atomic{Int}(0))
 _near_map_stats_reset!() = foreach(c -> c[] = 0, NEAR_MAP_STATS)
 
+# The gated reuse's record of a row's leaves (its rounding and range bounds, solver/product_near.jl), per target t:
+# n[t] the leaves (the additions into its row), and over them, with rs_u, rs_v the leaf maps' largest absolute row sums
+# max_i Σ_q |G[i, q]| and m_u, m_v their points, s1[t] the largest of rs_u and rs_v (the first product's partial sums,
+# per unit of the kernel), s2[t] the sum of rs_u rs_v (the second's and the row's), s3[t] the sum of
+# m_u rs_v + m_v rs_u + m_u + m_v + 1 (the operations that may round to a subnormal, weighted as they propagate). The
+# per-leaf values are rounded up (nextfloat); s2 and s3 are sums of n[t] of them, within γ_n of their exact sums, for
+# whoever reads them to enclose (_rep_scale)
+struct _LeafRecord
+    n::Vector{Int}
+    s1::Vector{Float64}
+    s2::Vector{Float64}
+    s3::Vector{Float64}
+    buf::Vector{Float64}
+end
+_LeafRecord(nt::Int) = _LeafRecord(zeros(Int, nt), zeros(nt), zeros(nt), zeros(nt), Float64[])
+
+# the largest absolute row sum of a leaf map, rounded up (m terms: the computed sum is within γ_(m - 1) < m eps of
+# exact), the rows summed column by column into buf
+function _map_rowsum!(buf::Vector{Float64}, G)
+    nb = size(G, 1)
+    length(buf) < nb && resize!(buf, nb)
+    @inbounds for i in 1:nb
+        buf[i] = 0.0
+    end
+    @inbounds for q in axes(G, 2)
+        @simd for i in 1:nb
+            buf[i] += abs(G[i, q])
+        end
+    end
+    s = 0.0
+    @inbounds for i in 1:nb
+        s = max(s, buf[i])
+    end
+    return nextfloat(s * (1 + size(G, 2) * eps()))
+end
+
+function _leaf_record!(rec::_LeafRecord, Gu, Gv, far::Vector{Int})
+    ru, rv = _map_rowsum!(rec.buf, Gu), _map_rowsum!(rec.buf, Gv); mu, mv = size(Gu, 2), size(Gv, 2)
+    p = nextfloat(ru * rv); r1 = max(ru, rv)
+    c = nextfloat(nextfloat(nextfloat(mu * rv) + nextfloat(mv * ru)) + (mu + mv + 1))
+    @inbounds for t in far
+        rec.n[t] += 1
+        rec.s1[t] = max(rec.s1[t], r1); rec.s2[t] += p; rec.s3[t] += c
+    end
+    return nothing
+end
+
 """
-    _near_rows!(R, geom, ru, rv, T, ws, kern; tix, roots, η_leaf = 1, max_depth = 120, panel = 0, nleaf = nothing) -> R
+    _near_rows!(R, geom, ru, rv, T, ws, kern; tix, roots, η_leaf = 1, max_depth = 120, panel = 0, rec = nothing) -> R
 
 R[:, t, :] += the near rows of the panel (geometry `geom`, rules ru, rv) at the targets `tix` of T (default all), in
 the node basis: R is nb_u × (all targets of T) × nb_v, the entry of node (i_u, j_v) at R[i_u, t, j_v]. The walk
 _near_walk! from `roots` (default _near_roots(ru, rv)) with _near_leaf! at its leaves; `kern` Val(:dt), Val(:sl) or a
-callable (see _near_leaf!). `ws` one task's workspace. With a vector `nleaf`, nleaf[t] += the number of leaves target
-t gets, i.e. of the additions into its row (the gated reuse's rounding bound counts them, solver/product_near.jl).
+callable (see _near_leaf!). `ws` one task's workspace. With a `_LeafRecord` `rec` (of T's targets), the targets'
+leaves and maps are recorded into it (the gated reuse's rounding and range bounds, solver/product_near.jl).
 """
 function _near_rows!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, T::_NearTargets,
                      ws::_NearWS, kern::F; tix::Vector{Int} = collect(eachindex(T.ur)),
                      roots::Vector{_NearBox} = _near_roots(ru, rv), η_leaf::Real = 1.0, max_depth::Int = 120,
-                     panel::Int = 0, nleaf::Union{Nothing, Vector{Int}} = nothing) where F
+                     panel::Int = 0, rec::Union{Nothing, _LeafRecord} = nothing) where F
     size(R) == (size(ru.P, 2), length(T.ur), size(rv.P, 2)) ||
         throw(DimensionMismatch("_near_rows!: R must be $((size(ru.P, 2), length(T.ur), size(rv.P, 2))), got $(size(R))"))
     kern isa Val{:dt} && T.nrm === nothing && throw(ArgumentError("_near_rows!: Dᵀ rows need the targets' normals"))
     tu, tv = _tensor_near_tables(ru), _tensor_near_tables(rv)
     st = ws.mapstat; h0, m0, f0 = st[2], st[3], st[4]
     _near_walk!(g, ru, rv, T, ws, tix, roots; η_leaf, max_depth) do b, far
-        nleaf === nothing || foreach(t -> nleaf[t] += 1, far)
-        _near_leaf!(R, g, kern, b, far, T, ws, ru, rv, tu, tv, panel)
+        _near_leaf!(R, g, kern, b, far, T, ws, ru, rv, tu, tv, panel, rec)
     end
     if NEAR_MAP_STATS_ON[]
         Threads.atomic_add!(NEAR_MAP_STATS.hits, st[2] - h0); Threads.atomic_add!(NEAR_MAP_STATS.misses, st[3] - m0)
