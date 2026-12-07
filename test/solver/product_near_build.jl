@@ -584,6 +584,128 @@ end
     @test maximum(r[vcat(cols[4], cols[5])]) < 64eps()
 end
 
+# The stack of pnb_gcq_stack as Gauss-Legendre CurvedPanels with callable maps (order 4: SCTL's own elements): A at
+# z = 0, B at 2^-55 × box, D at 2^-52 × box, every node of A a source with one target below rcut = 2^-54 × box and
+# another in the band below FMM3D's own cutoff (a CurvedPanel has no in-plane filter in SCTL's near list: B's and D's
+# nodes get SCTL rows on A), and a GL panel elsewhere that sets box. SCTLNearCorrection's interface, and GCQNearQuad's
+# legacy curved branch (CurvedPanels under admission = :tensor), whose GL×GL panels are SCTL's too. (Its curved engine
+# cannot take these pairs: a target within 1e-13 of a GCQ panel's diameter is on the panel for it, an error for another
+# panel's node, and one 2.5e-11 of the panel's size above it costs seconds a row.)
+function pnb_curved_stack(; eps_in = 2.0)
+    s = 1 / 16; g4 = DB.gl_tensor_rule(4)
+    sq(z) = CurvedPanel((0.0, 0.0, z), (u, v) -> ((u - 0.5) * s, (v - 0.5) * s, 0.0), g4, g4; kind = :gl)
+    F = CurvedPanel((0.83, 0.47, 0.71), (u, v) -> (0.05 * u, 0.0, 0.07 * v), g4, g4; kind = :gl)
+    A = sq(0.0)
+    box = DB._coord_box(first(DB._node_coords(DielectricInterface{CurvedPanel, Float64}([A, F], [2.0, 2.0], [1.0, 1.0]))))
+    δ = 2.0^-55 * box; h = 2.0^-52 * box
+    ps = [A, sq(δ), sq(h), F]
+    return DielectricInterface{CurvedPanel, Float64}(ps, fill(Float64(eps_in), 4), fill(1.0, 4)), δ, h, box
+end
+
+# Two parallel GCQ CurvedPanels (GCQ in u, Gauss-Legendre in v), one 0.3 of its side above the other and shifted: the
+# curved engine's rows at ordinary distances
+function pnb_curved_gcq_pair(; eps_in = 2.0)
+    s = 0.25; ru = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-3)); rv = DB.gl_tensor_rule(2)
+    G1 = CurvedPanel((0.1, -0.2, 0.3), (u, v) -> (u * s, v * s, 0.0), ru, rv; kind = :edge)
+    G2 = CurvedPanel((0.1 + 0.37 * s, -0.2 + 0.21 * s, 0.3 + 0.3 * s), (u, v) -> (u * s, v * s, 0.0), ru, rv; kind = :edge)
+    return DielectricInterface{CurvedPanel, Float64}([G1, G2], fill(Float64(eps_in), 2), fill(1.0, 2)), s
+end
+
+# per panel its targets (the rows of its first column) and its block, from a correction stored with every entry
+function pnb_csc_blocks(C, itf)
+    cols = panel_column_ranges(itf)
+    tsl = [rowvals(C)[nzrange(C, first(c))] for c in cols]
+    return tsl, [Matrix(C[t, c]) for (t, c) in zip(tsl, cols)]
+end
+
+@testset "matched_fmm_pairing: SCTLNearCorrection and the curved GCQNearQuad with FMM3DFarField against BigFloat" begin
+    # ε_in = -1: τ = 0, so A σ is (far + C) σ itself (as in the box test above)
+    itf, δ, h, box = pnb_curved_stack(eps_in = -1.0)
+    X, Nrm = DB._node_coords(itf); n = size(X, 2); cols = panel_column_ranges(itf); w = DB.all_weights(itf)
+    rcut = 2.0^-54 * box
+    @test all(iszero, DB._tensor_tau(itf)) && DB._coord_box(X) == box && δ < rcut < h < 2.0^-48 * box
+    @test all(j -> X[:, cols[2][j]] == X[:, cols[1][j]] .+ [0, 0, δ] && X[:, cols[3][j]] == X[:, cols[1][j]] .+ [0, 0, h],
+              eachindex(cols[1]))
+    term = minimum(j -> w[j] / (4π * δ^2), cols[1])            # A's node terms at B's nodes, the least of them
+    σ = 1 .+ 0.5 .* sin.(1:n)
+    # the exact rows: SCTL's blocks with no node rule (rcut = Inf), the same for both quadratures (tol 1e-12)
+    tsl, Bx = DB._sctl_gl_blocks(itf, eachindex(itf.panels), :dt, X, Nrm, DB._node_owners(itf); tol = 1e-12,
+                                 policy = DB._NodeRulePolicy(Inf))
+    @test issubset(cols[2], tsl[1]) && issubset(cols[3], tsl[1])                # B's and D's nodes: rows on A
+    yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, rcut^2)
+    for (what, q) in (("SCTLNearCorrection", SCTLNearCorrection(tol = 1e-12)),
+                      ("GCQNearQuad, the curved branch", GCQNearQuad(quad_tol = 1e-12)))
+        Aop = dielectric_operator(itf; far = FMM3DFarField(1e-15), near = q)
+        @test Aop.far isa DB.FMM3DDTFar && Aop.far.rcut == rcut && issubset(cols[1], Aop.far.close)   # matched
+        err = abs.(Aop * σ .- yr); r = err ./ (S .+ K)
+        @info "assembled action vs BigFloat, curved GL stack: $what" err_rel_S_plus_K = maximum(r) err_at_B = maximum(err[cols[2]]) term
+        @test maximum(r) < 64eps()
+        @test maximum(err[cols[2]]) < 1e-6 * term
+    end
+end
+
+@testset "the curved branch of GCQNearQuad: the curved engine's subtraction under the policy, matched FMM3D" begin
+    itf, s = pnb_curved_gcq_pair(eps_in = -1.0)
+    X, Nrm = DB._node_coords(itf); n = size(X, 2); cols = panel_column_ranges(itf)
+    q = GCQNearQuad(quad_tol = 1e-12)
+    # an explicit policy reaches the curved engine's subtraction: under rcut = 0.6 s (G2 0.3 s above G1) the entries of
+    # the pairs closer than it are the default's (rcut = 0, SCTL's far field) plus their node term, one rounding (zero
+    # for a panel's own coplanar nodes, not for G2's over G1), the others bit for bit
+    C0 = near_corrections(q, itf)
+    @test C0 == near_corrections(q, itf; policy = DB._NodeRulePolicy(0.0))
+    rc = 0.6 * s
+    C1 = near_corrections(q, itf; policy = DB._NodeRulePolicy(rc))
+    t0, B0 = pnb_csc_blocks(C0, itf)
+    t1, B1 = pnb_csc_blocks(C1, itf)
+    @test t0 == t1 && C1 != C0
+    nsk, ok = pnb_cutoff_diff(itf, eachindex(itf.panels), t0, B0, B1, X, Nrm, rc)
+    @test nsk > 0 && ok
+    # through dielectric_operator with FMM3D: the matched far operator, far + C against the BigFloat sum with the exact
+    # rows (rcut = Inf)
+    Aop = dielectric_operator(itf; far = FMM3DFarField(1e-15), near = q)
+    @test Aop.far isa DB.FMM3DDTFar && Aop.far.rcut == DB._fmm3d_rcut(X)
+    tsl, Bx = pnb_csc_blocks(near_corrections(q, itf; policy = DB._NodeRulePolicy(Inf)), itf)
+    σ = 1 .+ 0.5 .* sin.(1:n)
+    yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, Aop.far.rcut^2)
+    r = abs.(Aop * σ .- yr) ./ (S .+ K)
+    @info "assembled action vs BigFloat, two curved GCQ panels" err_rel_S_plus_K = maximum(r) skipped_below_rc = nsk
+    @test maximum(r) < 64eps()
+end
+
+# A self-defined far field with the two hooks of the FarField contract only (far_field_operator, apply_far!): the node
+# rule summed directly over j ≠ i
+struct PnbDirectFar <: DB.FarField end
+struct PnbDirectOp
+    X::Matrix{Float64}
+    Nrm::Matrix{Float64}
+    w::Vector{Float64}
+end
+DB.far_field_operator(::PnbDirectFar, itf) = (c = DB._node_coords(itf); PnbDirectOp(c[1], c[2], DB.all_weights(itf)))
+function DB.apply_far!(Y::AbstractMatrix, F::PnbDirectOp, Xd::AbstractMatrix)
+    fill!(Y, 0.0)
+    for k in axes(Xd, 2), i in axes(F.X, 2), j in axes(F.X, 2)
+        j == i && continue
+        d = F.X[:, i] .- F.X[:, j]
+        Y[i, k] += F.w[j] * dot(F.Nrm[:, i], d) / (4π * norm(d)^3) * Xd[j, k]
+    end
+    return Y
+end
+
+@testset "a self-defined FarField (the two hooks only): the operator builds, far + C against BigFloat" begin
+    # its pair decision is the documented default, coincident pairs only (rcut = 0), which the blocks then subtract
+    itf, δ, _, _ = pnb_gcq_stack(eps_in = -1.0)
+    F = DB.far_field_operator(PnbDirectFar(), itf)
+    @test DB.node_rule_policy(F).rcut == 0
+    q = GCQNearQuad(reuse = false)
+    Aop = dielectric_operator(itf; far = PnbDirectFar(), near = q)
+    n = size(Aop, 1); σ = 1 .+ 0.5 .* sin.(1:n)
+    tsl, Bx, _ = pnb_rows(itf, :dt, q)
+    yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, 0.0)
+    r = abs.(Aop * σ .- yr) ./ (S .+ K)
+    @info "assembled action vs BigFloat, a self-defined direct far field" err_rel_S_plus_K = maximum(r)
+    @test maximum(r) < 64eps()
+end
+
 # ---- the planar builds on the builder (absorbs planar_near_assembly.jl and the planar blocks test) ----
 
 # the blocks from the rows of _near_pair_rows: each pair's row in its list's place, 0 in the zero rows, minus the node

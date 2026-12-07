@@ -491,16 +491,20 @@ interfaces and for `CurvedPanel` ones under `admission = :planar`, every block e
 node rule is subtracted under `policy`, by default that of `default_far_field()` on the nodes
 (`node_rule_policy(default_far_field(), X)`: rcut = 0 with SCTL loaded, 2^-54 × the nodes' extent for FMM3D): the far
 sum this correction is meant for. `CurvedPanel` interfaces under `admission = :tensor`: the curved engine
-(`gcq_curved_row`), unchanged until Task 5.2.
+(`gcq_curved_row`) and SCTL's GL×GL blocks, until Task 5.2, the node rule subtracted under the same `policy`.
 """
 function near_corrections(q::GCQNearQuad, interface::DielectricInterface,
                           sources::AbstractVector{<:Integer} = eachindex(interface.panels);
                           policy::Union{Nothing, _NodeRulePolicy} = nothing)
-    _on_builder(q, interface) || return _gcq_curved_near_corrections(q, interface, sources)
     pol = policy === nothing ? node_rule_policy(default_far_field(), first(_node_coords(interface))) : policy
+    _on_builder(q, interface) || return _gcq_curved_near_corrections(q, interface, sources; policy = pol)
     return _near_csc(q, interface, :dt; policy = pol, sources)
 end
 
-_dt_parts(far::FarField, near::GCQNearQuad, interface::DielectricInterface) =
-    _on_builder(near, interface) ? _builder_dt_parts(far, near, interface)[1:2] :
-                                   (far_field_operator(far, interface), near_corrections(near, interface))
+# dielectric_operator's parts: the builder's (matched far, BlockCorrection), or for the curved branch the same far
+# operator and its policy with the curved engine's CSC
+function _dt_parts(far::FarField, near::GCQNearQuad, interface::DielectricInterface)
+    _on_builder(near, interface) && return _builder_dt_parts(far, near, interface)[1:2]
+    F = _matched_far(far, interface)
+    return F, _gcq_curved_near_corrections(near, interface, eachindex(interface.panels); policy = node_rule_policy(F))
+end

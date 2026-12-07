@@ -18,6 +18,12 @@ Backend that evaluates the node-rule adjoint double layer `D^T_nodes X` (for a v
 Available: [`FMM3DFarField`](@ref) (default) and [`SCTLFarField`](@ref) (needs `using SCTL`). A backend
 implements `far_field_operator(far, interface)`, returning an object `F` with
 `apply_far!(Y, F, X)` (`Y = D^T_nodes X`, both `N × K`).
+
+The near corrections a build adds to `F` leave out the node-rule term of exactly the pairs `F` leaves out, its pair
+decision `DielectricBIE.node_rule_policy(F)`. By default that is coincident pairs only (`r = 0`: a plain direct sum
+that skips `i == j`). An evaluator that skips other close pairs, e.g. those closer than a cutoff `rcut`, says so with a
+method `DielectricBIE.node_rule_policy(F::MyEvaluator) = DielectricBIE._NodeRulePolicy(rcut)` (pairs with
+`r² < rcut²` or `r² = 0` skipped, `r²` the sum of the squared coordinate differences).
 """
 abstract type FarField end
 
@@ -201,6 +207,13 @@ node_rule_policy(::SCTLFarField, X::AbstractMatrix) = _NodeRulePolicy(0.0)
 node_rule_policy(far::Symbol, X::AbstractMatrix) = far === :direct ? _NodeRulePolicy(0.0) :
     throw(ArgumentError("node_rule_policy: a far field is a FarField or :direct, got :$far"))
 node_rule_policy(F, X::AbstractMatrix) = node_rule_policy(F)
+# any other evaluator (a self-defined FarField's far_field_operator): coincident pairs only, a plain direct sum's that
+# skips i == j (the FarField contract); one that skips other pairs overrides this method
+node_rule_policy(F) = _NodeRulePolicy(0.0)
+# (a built-in backend, not its evaluator: its decision depends on the nodes)
+node_rule_policy(far::Union{FMM3DFarField, SCTLFarField}) =
+    throw(ArgumentError("node_rule_policy: the pair decision of a $(nameof(typeof(far))) depends on the nodes: " *
+                        "node_rule_policy(far, X), or node_rule_policy(far_field_operator(far, interface))"))
 
 """
     _matched_fmm3d_far(interface, far::FMM3DFarField) -> FMM3DDTFar
@@ -456,9 +469,10 @@ function GCQNearQuad(; quad_tol::Real = 1e-12, η_gcq::Real = 2.0, reuse::Bool =
 end
 
 # GCQNearQuad's near correction of CurvedPanel interfaces under admission = :tensor: the curved engine (gcq_curved_row)
-# for the GCQ panels, SCTL's for the GL×GL ones (Task 5.2 moves them to the builder)
+# for the GCQ panels, SCTL's for the GL×GL ones (Task 5.2 moves them to the builder), the node rule subtracted under
+# `policy` (the far sum's) in both
 function _gcq_curved_near_corrections(q::GCQNearQuad, interface::DielectricInterface{<:CurvedPanel},
-                                      sources::AbstractVector{<:Integer})
+                                      sources::AbstractVector{<:Integer}; policy::_NodeRulePolicy)
     ps = interface.panels
     gcq = filter(k -> !is_gl_panel(ps[k]), unique(sources))
     foreach(k -> _gcq_check_vrule(ps[k], "GCQNearQuad"), gcq)          # (own nodes are targets on the panel)
@@ -468,17 +482,25 @@ function _gcq_curved_near_corrections(q::GCQNearQuad, interface::DielectricInter
                                          "the smallest u-node of panel $k"), gcq)
     # the GL×GL source panels: SCTL (first, so that a missing SCTL fails before the GCQ rows are computed)
     gl = intersect(findall(is_gl_panel, ps), sources)
-    Cgl = isempty(gl) ? nothing : sctl_gl_corrections(interface, gl; tol = q.quad_tol)
-    isempty(gcq) && return Cgl === nothing ? spzeros(num_points(interface), num_points(interface)) : Cgl
-    C = _gcq_curved_corrections(interface, gcq; η_gcq = q.η_gcq, gcq_far = q.gcq_far)
+    n = num_points(interface)
+    Cgl = nothing
+    if !isempty(gl)
+        X, Nrm = _node_coords(interface)
+        tsl, blocks = _sctl_gl_blocks(interface, gl, :dt, X, Nrm, _node_owners(interface); tol = q.quad_tol, policy)
+        Cgl = _blocks_to_csc(n, n, tsl, panel_column_ranges(interface), blocks; keep_zeros = true)
+    end
+    isempty(gcq) && return Cgl === nothing ? spzeros(n, n) : Cgl
+    C = _gcq_curved_corrections(interface, gcq; η_gcq = q.η_gcq, gcq_far = q.gcq_far, policy)
     return Cgl === nothing ? C : _add_corrections(C, Cgl)
 end
 
 # The columns of the curved GCQ panels `gcq` (panel indices) of GCQNearQuad: per panel P, gcq_curved_row's Dᵀ rows
-# minus the node rule for its near targets (_gcq_curved_nearest) and its own nodes. Its own nodes are targets on the
-# panel (`on`, their parameters); another panel's node is taken into P's frame from its own,
-# (anchor_t - anchor_P) + lpoint_t, never by subtracting absolute positions.
-function _gcq_curved_corrections(interface::DielectricInterface{<:CurvedPanel}, gcq; η_gcq::Real, gcq_far::Symbol)
+# minus the node rule under `policy` (_sub_node_rule!; rcut = 0: dt_node_rule_block's, bit for bit) for its near
+# targets (_gcq_curved_nearest) and its own nodes. Its own nodes are targets on the panel (`on`, their parameters);
+# another panel's node is taken into P's frame from its own, (anchor_t - anchor_P) + lpoint_t, never by subtracting
+# absolute positions.
+function _gcq_curved_corrections(interface::DielectricInterface{<:CurvedPanel}, gcq; η_gcq::Real, gcq_far::Symbol,
+                                 policy::_NodeRulePolicy)
     ps = interface.panels
     n = num_points(interface)
     offs = cumsum([0; num_points.(ps)])
@@ -503,7 +525,7 @@ function _gcq_curved_corrections(interface::DielectricInterface{<:CurvedPanel}, 
             Pt = ps[owner[t]]
             return gcq_curved_row(:dt, P, (Pt.anchor .- P.anchor) .+ Pt.lpoints[j]; n = nt, ws)
         end
-        (ts, rows .- dt_node_rule_block(interface, k, X[:, ts], Nrm[:, ts]))
+        (ts, _sub_node_rule!(rows, P.points, P.weights, ts, X, Nrm, :dt, policy))
     end
 end
 
@@ -586,7 +608,9 @@ SCTL's near correction as a sparse matrix, for interfaces of Gauss-Legendre × G
 or 20 nodes per direction): [`sctl_gl_corrections`](@ref)`(interface, panels; tol)`, SCTL's near test and singular /
 near-singular quadrature, each panel one SCTL element (a proxy element of the next SCTL order when its node count is
 not one), minus the node rule. A GCQ panel throws an `ArgumentError`. The default for `FlatPanel` interfaces; unlike
-[`SCTLNearQuad`](@ref) it combines with any far field (`FMM3DFarField` too). Needs `using SCTL`.
+[`SCTLNearQuad`](@ref) it combines with any far field (`FMM3DFarField` too): in `dielectric_operator` the node rule is
+left out of its blocks for the pairs the far operator leaves out (`node_rule_policy`; FMM3D's operator matched, as
+for `GCQNearQuad`), `near_corrections` subtracts it for every pair but coincident ones. Needs `using SCTL`.
 """
 Base.@kwdef struct SCTLNearCorrection <: NearQuadrature
     tol::Float64 = 1e-10

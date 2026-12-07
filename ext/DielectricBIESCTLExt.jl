@@ -133,6 +133,18 @@ DielectricBIE.near_corrections(q::DielectricBIE.SCTLNearCorrection, interface::D
                                sources::AbstractVector{<:Integer}) =
     DielectricBIE.sctl_gl_corrections(interface, sources; tol = q.tol)
 
+# dielectric_operator with SCTLNearCorrection and any far field: the far operator a matched build makes (FMM3D's:
+# _matched_fmm3d_far), then SCTL's blocks with the node rule subtracted under its policy, as one BlockCorrection
+function _dt_parts(far::DielectricBIE.FarField, q::DielectricBIE.SCTLNearCorrection, interface::DielectricInterface)
+    F = DielectricBIE._matched_far(far, interface)
+    X, Nrm = DielectricBIE._node_coords(interface)
+    n = size(X, 2)
+    tsl, blocks = DielectricBIE._sctl_gl_blocks(interface, eachindex(interface.panels), :dt, X, Nrm,
+                                                DielectricBIE._node_owners(interface); tol = q.tol,
+                                                policy = DielectricBIE.node_rule_policy(F))
+    return F, DielectricBIE._block_correction(n, n, tsl, DielectricBIE.panel_column_ranges(interface), blocks)
+end
+
 # ---- SCTL elements of panels ----
 
 # A panel's parametrization over [0,1]^2 and the parameters of its nodes in u and in v; nodes are ordered with v
