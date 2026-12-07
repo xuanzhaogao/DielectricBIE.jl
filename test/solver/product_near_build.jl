@@ -350,8 +350,13 @@ end
     am = pnb_action(itf, F0, q, σ)
     @info "assembled action, far sum and correction skipping different pairs" err_at_B_node = am.err[above]
     @test am.err[above] > term / 2
+    # the sign convention, independent of the rows' code (Codex Phase 1 item 7): B's node δ above A's centre, normal +z,
+    # sees A under half the solid angle, n·(x - y) > 0: its row sums to +1/2 (DielectricBIE's Dᵀ, w n·(x - y) / (4π r³));
+    # A's node δ below B's centre to -1/2
+    tsl, Bx, _ = pnb_rows(itf, :dt, q)
+    @test abs(sum(Bx[1][findfirst(==(above), tsl[1]), :]) - 0.5) < 1e-12
+    @test abs(sum(Bx[3][findfirst(==(mid), tsl[3]), :]) + 0.5) < 1e-12
     # the exact duplicates (A and A2, one plane): no rows between them (Dᵀ vanishes in the plane, the plane id says so)
-    tsl, _, _ = pnb_rows(itf, :dt, q)
     @test isempty(intersect(tsl[1], cols[2])) && isempty(intersect(tsl[2], cols[1]))
     @test issubset(cols[4], tsl[1]) && issubset(cols[5], tsl[1])        # the 1e-15 and 1e-13 faces: product rows
 end
@@ -582,4 +587,34 @@ end
     hs = [parse(UInt32, match(r"HASH (\d+)", o).captures[1]) for o in outs]
     @info "builder hashes by thread count" threads = (Threads.nthreads(), 1, 3) hashes = (h, hs...)
     @test hs == [h, h]
+end
+
+# ---- the rectangular build (potentials: targets that are not the nodes) ----
+
+@testset "rectangular build: single-layer rows at any targets; Dᵀ needs owners" begin
+    # one rectangle [0, A] × [0, B] of the plane z = 0 (a GL × GL TensorPanel, gl = :product) and targets without owners:
+    # above it at heights 0.3 … 1e-6, beside it, and one on it at no node (the walk splits around its foot to the depth
+    # cap; the single layer is continuous there); the rows times σ = 1 against the closed form rect_sl_big
+    A, B = 0.7, 0.45; g = DB.gl_tensor_rule(8)
+    P = TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), A, B, g, g, :gl, 1)
+    itf = DielectricInterface([P], [2.0], [1.0])
+    T = [0.31 0.2 0.05 0.66 0.69 0.8 -0.05 0.33;
+         0.17 0.3 0.41 0.02 0.40 0.2 0.22 0.123;
+         0.3 1e-2 1e-4 1e-6 1e-3 0.05 1e-3 0.0]
+    owners = [DB._Owner[] for _ in axes(T, 2)]
+    q = GCQNearQuad(gl = :product, reuse = false)
+    tsl, Bx, st = DB._near_panel_blocks(itf, :sl, T, nothing, owners; q, policy = DB._NodeRulePolicy(Inf))
+    @test tsl[1] == collect(axes(T, 2)) && st.targets == size(T, 2) && st.analytic_zero == 0
+    for (r, t) in enumerate(tsl[1])
+        x = T[:, t]
+        ref = Float64(rect_sl_big(x[3] == 0 ? [x[1], x[2], 1e-300] : x, A, B, :one))
+        @test abs(sum(Bx[1][r, :]) - ref) <= 1e-13 * abs(ref)
+    end
+    # the node rule under the policy: rcut = 0 (the direct sum's), every pair at r > 0 subtracted
+    _, B0, _ = DB._near_panel_blocks(itf, :sl, T, nothing, owners; q, policy = DB._NodeRulePolicy(0.0))
+    E = copy(Bx[1]); DB._sub_node_rule!(E, P.points, P.weights, tsl[1], T, nothing, :sl, DB._NodeRulePolicy(0.0))
+    @test B0[1] == E
+    # Dᵀ at targets that lie on no panel node: an explicit error, not a row (Task 4.x)
+    @test_throws ArgumentError DB._near_panel_blocks(itf, :dt, T, zeros(3, size(T, 2)), owners; q,
+                                                     policy = DB._NodeRulePolicy(0.0))
 end
