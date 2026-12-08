@@ -10,8 +10,8 @@
 #
 # Stages, each on the threads panel by panel (deterministic: a panel's list is sorted, its rows come in batches fixed
 # by the targets alone, its block is written by one task):
-# - geometry and selection: an affine geometry per panel (TensorPanels; polyhedron panels; other flat panels with
-#   `assume_flat`), the near rule of the admission (gcq_near's: the tensor rule of a TensorPanel, _CurvedNearSel of a
+# - geometry and selection: a geometry per panel, affine (TensorPanels; polyhedron panels; other flat panels with
+#   `assume_flat`) or, for any other CurvedPanel under admission :tensor, curved (_CurvedGeom), the near rule of the admission (gcq_near's: the tensor rule of a TensorPanel, _CurvedNearSel of a
 #   CurvedPanel, formed once) and its enclosure, a KD search of the targets in it, each candidate decided by the rule;
 # - the analytic zero Dᵀ rows [R3-3]: a TensorPanel's targets on its plane (by the `plane` id of the target's panel)
 #   are no rows at all, as the box builder never had them (their node-rule terms are exactly zero: the coordinate
@@ -21,8 +21,8 @@
 #   their correction cancels the far sum's node-rule term (~1e-17 / r³ for a pair r apart; study 80). Any other near
 #   target gets a product row;
 # - placement: a target on a panel node (its owner) as a node, its own panel's at its parameters (a self row for the
-#   single layer), another panel's through the side they share (_near_target), any other point by its foot
-#   (_near_point);
+#   single layer, and on a curved panel for Dᵀ too), another panel's through the side they share (_near_target; by its
+#   closest point on a curved panel), any other point by its foot (_near_point);
 # - rows: guarded reuse (_reuse_plan) and the traversal's rows (_near_pair_rows!), written into the blocks batch by
 #   batch, then the shared rows copied from their representatives' blocks;
 # - assembly: the zero rows, then the node rule subtracted under the policy (_sub_node_rule!, the decision of the far
@@ -308,13 +308,17 @@ _with_reuse(c::_NearConfig, reuse::Bool) = _with(c; reuse)
 
 # ---- geometry and selection ----
 
-# the builder's geometry of a source panel: affine, or an ArgumentError (a curved panel: the curved engine's until
-# Task 5.x). A flat CurvedPanel's normals must agree.
+# the builder's geometry of a source panel: affine (a TensorPanel, a polyhedron panel, a flat CurvedPanel with
+# `assume_flat`, whose normals must agree), or for any other CurvedPanel under admission :tensor its exact map
+# (_CurvedGeom; the public entry points route such interfaces to the curved engine until Task 5.2); an ArgumentError
+# under :planar
 _builder_geom(P::TensorPanel, c::_NearConfig) = _near_geom(P)
 function _builder_geom(P::CurvedPanel, c::_NearConfig)
-    P.lmap isa _BilinearMap || c.assume_flat ||
+    if !(P.lmap isa _BilinearMap || c.assume_flat)
+        c.admission === :tensor && return _CurvedGeom(P)
         throw(ArgumentError("near builder: a CurvedPanel with a callable map is affine only with assume_flat = true " *
-                            "(its rows are the curved engine's otherwise)"))
+                            "(admission :planar; under :tensor it is curved)"))
+    end
     g = _pn_geom(P)
     n1 = P.normals[1]
     maximum(n -> _norm3(n .- n1), P.normals) < 1e-12 ||
@@ -365,6 +369,14 @@ function _panel_list(ps, P::TensorPanel, _, _, (c, R), tree, X::Matrix{Float64},
     end
     return ts, falses(length(ts))
 end
+# a curved panel: the candidates near it by the admission's rule, its own nodes among them (within its radius of a
+# node); no analytic zero row (a curved panel's own and coplanar Dᵀ rows are not zero)
+function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,
+                     kernel::Symbol, cf::_NearConfig, g::_CurvedGeom)
+    cand = sort!(inrange(tree, collect(c), R))
+    ts = filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
+    return ts, falses(length(ts))
+end
 function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,
                      kernel::Symbol, cf::_NearConfig, g::_AffineGeom)
     cand = sort!(inrange(tree, collect(c), R))
@@ -387,10 +399,11 @@ end
 """
     _panel_targets(ps, gs, k, ts, X, Nrm, owners, kernel; hon = -1) -> _NearTargets
 
-The targets ts (columns of X, their owners) of source panel k placed on it (gs: the panels' affine geometries): a
-target that P owns at its node's parameters (w = 0), in its owned cell for the single layer (_self_cell: an
-ArgumentError in the weighted edge segment of a polyhedron panel's GCQ rule); one on another panel's node through the
-side they share (_near_target); any other point by its foot (_near_point), on a TensorPanel in a single-layer build
+The targets ts (columns of X, their owners) of source panel k placed on it (gs: the panels' geometries, affine or
+curved): a target that P owns at its node's parameters (w = 0), in its owned cell for the single layer and, on a
+curved panel, for Dᵀ (_self_cell: an ArgumentError in the weighted edge segment of a polyhedron or curved panel's GCQ
+rule); one on another panel's node through the side they share (_near_target; by its closest point on a curved
+panel); any other point by its foot (_near_point), on a TensorPanel in a single-layer build
 (`hon` ≥ 0, the on-surface tolerance) at its foot on the panel when it lies on it (_place_points!). The normals
 Nrm[:, ts] for Dᵀ. The targets go by runs of one owner panel through _place!, a function barrier: the panels of a
 polyhedron mesh differ in their closures' types, so a vector of them is abstract, and placing each target through it
@@ -410,7 +423,7 @@ function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm
         if ka == 0
             _place_points!(ur, vr, W, cell, a:b, P, g, X, ts, kernel === :sl ? hon : -1.0)
         else
-            _place!(ur, vr, W, cell, a:b, P, g, ps[ka], gs[ka]::_AffineGeom, ka == k, kernel === :sl, ts, owners, k)
+            _place!(ur, vr, W, cell, a:b, P, g, ps[ka], gs[ka], ka == k, kernel === :sl, ts, owners, k)
         end
         a = b + 1
     end
@@ -423,18 +436,19 @@ _placing_panel(ow::Vector{_Owner}, k::Int) = isempty(ow) ? 0 : _owns(ow, k) ? k 
 _placing_owner(ow::Vector{_Owner}, k::Int) = (i = findfirst(o -> o.panel == k, ow); ow[i === nothing ? 1 : i])
 
 # targets rr (owned; the placing owner, _placing_owner, on panel Pt of geometry gt) placed on P (geometry g); own
-# (P === Pt): a target of P's own node at its parameters, in its cell for the single layer
+# (P === Pt): a target of P's own node at its parameters, in its cell for the single layer and on a curved panel for
+# Dᵀ (an affine panel's own Dᵀ rows are zero: its nodes are no Dᵀ targets of it, the lists' analytic zero rows)
 function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, cell::Vector{NTuple{2, Int}},
-                 rr::UnitRange{Int}, P, g::_AffineGeom, Pt, gt::_AffineGeom, own::Bool, sl::Bool, ts::Vector{Int},
-                 owners, k::Int)
+                 rr::UnitRange{Int}, P, g, Pt, gt, own::Bool, sl::Bool, ts::Vector{Int}, owners, k::Int)
     at = Pt.anchor .- P.anchor
     @inbounds for r in rr
         o = _placing_owner(owners[ts[r]], k)
         if own
-            sl || throw(ArgumentError("near builder: target $(ts[r]), a node of panel $k, off its own plane in a Dᵀ " *
-                                      "build (its row would be on the panel)"))
+            sl || g isa _CurvedGeom ||
+                throw(ArgumentError("near builder: target $(ts[r]), a node of panel $k, off its own plane in a Dᵀ " *
+                                    "build (its row would be on the panel)"))
             ur[r], vr[r] = o.u, o.v
-            sl && (cell[r] = _self_cell(P, o.u, o.v))
+            cell[r] = _self_cell(P, o.u, o.v)
         else
             ur[r], vr[r], w = _near_target(P, g, Pt, gt, at, o.u, o.v, at .+ o.local_x)
             W[1, r], W[2, r], W[3, r] = w
@@ -443,8 +457,8 @@ function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, c
     return nothing
 end
 
-# targets rr without owners placed on P by their feet
-function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P, g::_AffineGeom, X::Matrix{Float64}, ts::Vector{Int},
+# targets rr without owners placed on P by their feet (a curved panel's: closest points)
+function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P, g, X::Matrix{Float64}, ts::Vector{Int},
                         hon::Float64)
     @inbounds for r in rr
         t = ts[r]
@@ -615,7 +629,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     stats0 = (delegated = sum(k -> length(tsl[k]), glp; init = 0),)
     # geometry: every panel (an owner's geometry places its node on the others), on the threads
     t1 = time()
-    gs = Vector{_AffineGeom}(undef, np)
+    gs = Vector{Union{_AffineGeom, _CurvedGeom}}(undef, np)
     _tforeach_checked(1:np) do k
         gs[k] = _builder_geom(ps[k], cf)
     end

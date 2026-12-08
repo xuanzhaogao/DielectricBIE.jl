@@ -894,3 +894,40 @@ end
     @test_throws ArgumentError DB._near_panel_blocks(itf, :dt, T, zeros(3, size(T, 2)), owners; q,
                                                      policy = DB._NodeRulePolicy(0.0))
 end
+
+# ---- curved panels on the builder (Task 5.1: the builder's storage, placement and traversal take _CurvedGeom) ----
+include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
+
+@testset "curved_panels_on_builder: a curved mesh's blocks, Dᵀ and single layer at the nodes, are the curved rows'" begin
+    gm = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
+    itf = curved_gcq_mesh(gm; nlev = 0, n_quad = 8, tol = 1e-6).interface
+    ps = itf.panels; np = length(ps)
+    q = GCQNearQuad(gl = :product)                         # admission :tensor: every panel of the lens is curved
+    cf = DB._near_config(q); pol = DB._NodeRulePolicy(0.0)
+    @test all(P -> DB._builder_geom(P, cf) isa DB._CurvedGeom, ps)
+    @test !DB._on_builder(q, itf)                          # (the public route stays the curved engine's until Task 5.2)
+    @test_throws ArgumentError DB._builder_geom(ps[1], DB._near_config(GCQNearQuad(admission = :planar)))
+    # Dᵀ at the nodes, two edge panels and a GL panel (own nodes' rows on the panel included): the builder's CSC is the
+    # curved engine's (its own list and CSC writer, gcq_curved_row's rows on the same traversal), entry for entry
+    src = [findall(p -> p.kind == :edge, ps)[1:2]; findfirst(DB.is_gl_panel, ps)]
+    Cb = DB._near_csc(q, itf, :dt; policy = pol, sources = src)
+    Ce = DB._gcq_curved_corrections(itf, src; η_gcq = q.η_gcq, gcq_far = q.gcq_far, policy = pol)
+    @test Cb == Ce && findnz(Cb)[1:2] == findnz(Ce)[1:2]
+    @test count(!iszero, Cb) > 0
+    # the single layer at the nodes, exact rows (node_rule = false) of an edge panel and a GL panel: gcq_curved_row's
+    X, _ = DB._node_coords(itf); owners = DB._node_owners(itf)
+    offs = cumsum([0; DB.num_points.(ps)])
+    ks = [findfirst(p -> p.kind == :edge, ps), findfirst(DB.is_gl_panel, ps)]
+    tsl, blocks, st = DB._near_panel_blocks(itf, :sl, X, nothing, owners; sources = ks, q, policy = pol, node_rule = false)
+    @test st.self_rows == sum(k -> DB.num_points(ps[k]), ks)
+    for k in ks
+        P = ps[k]; nv = length(P.rv.x)
+        @test !isempty(tsl[k])
+        rows = map(tsl[k]) do t
+            o = searchsortedlast(offs, t - 1); j = t - offs[o]
+            o == k ? DB.gcq_curved_row(:sl, P, P.lpoints[j]; on = (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[(j - 1) % nv + 1])) :
+                     DB.gcq_curved_row(:sl, P, (ps[o].anchor .- P.anchor) .+ ps[o].lpoints[j])
+        end
+        @test reduce(vcat, permutedims.(rows)) == blocks[k]
+    end
+end

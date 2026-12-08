@@ -274,10 +274,11 @@ end
 # T_j(a); γ the larger of the two; F a row's subnormal floor, below), and a pair shares only where
 # β + γ (2 + β) ≤ REUSE_TOL - REUSE_FLOOR and 2F ≤ REUSE_FLOOR T_j: a rigorous bound relative to T_j, in which no
 # quadrature error appears (both rows have the same one).
-# T_j ≥ |row_j|, and T_j ≈ A_j = ∫ |K φ_j| up to the maps' signed entries: T_j / A_j measured 0.98 … 2.2 on the
-# stellated dodecahedron and the octahedron, up to 5.1 above a GCQ × GL(8) rectangle (product_near_reuse.jl). The plan
-# knows β and γK; n_L comes with the representative's row, so the plan stores the most leaves each share allows (`lmax`)
-# and _near_pair_rows! checks it with the gap.
+# T_j ≥ |S_j| holds for the exact sum over the computed maps; a stored row's bound includes its rounding and floor,
+# |row_j| ≤ (1 + γ) T_j + F (above; _rep_scale's lower bound of T_j uses it). T_j ≈ A_j = ∫ |K φ_j| up to the maps'
+# signed entries: T_j / A_j measured 0.98 … 2.2 on the stellated dodecahedron and the octahedron, up to 5.1 above a
+# GCQ × GL(8) rectangle (product_near_reuse.jl). The plan knows β and γK; n_L comes with the representative's row, so
+# the plan stores the most leaves each share allows (`lmax`) and _near_pair_rows! checks it with the gap.
 # The bound's own arithmetic (Codex phase 2 verify4, C): increments are formed directly, never as differences near 1
 # (γ - 1 = δ (3 + 3δ + δ²), (1 + a)(1 + b) - 1 = a + b + a b: _inc); β, γK and the walk's need are each a formula of
 # positive terms under +, ×, / and subtractions d - e with d ≥ 2e (which amplify a relative error by ≤ 3), of fewer
@@ -798,7 +799,8 @@ end
     _reuse_plan(ps, gs, Ts, kernel; reuse = true, η_leaf = 1, max_depth = 120) -> _ReusePlan
 
 The guarded-reuse plan of a build's pairs: panel k (`ps[k]`, its near geometry `gs[k]`) with the targets `Ts[k]`, one
-pair each, of the kernel :dt (normals in T.nrm; no owned targets) or :sl (owned targets for self rows). Every affine
+pair each, of the kernel :dt (normals in T.nrm; owned targets, self rows, on curved panels only) or :sl (owned targets
+for self rows). A curved panel's pairs are always computed (no key). Every affine
 panel gets its canonical frame. With `reuse`, the pairs are grouped by class (the rules, and the canonical diameter to
 2^-30) and, within a class, by their target's distance from the panel's centre and height above its plane
 (_group_cells), so that a class spreads over the threads; each group in its panels' order and their pairs' order: a
@@ -817,7 +819,7 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
         throw(DimensionMismatch("_reuse_plan: $np panels, $(length(gs)) geometries, $(length(Ts)) target sets"))
     for (k, T) in enumerate(Ts)
         kernel == :dt && T.nrm === nothing && throw(ArgumentError("_reuse_plan: Dᵀ rows need the targets' normals"))
-        kernel == :dt && any(!=((0, 0)), T.cell) &&
+        kernel == :dt && gs[k] isa _AffineGeom && any(!=((0, 0)), T.cell) &&
             throw(ArgumentError("_reuse_plan: panel $k has owned targets in a Dᵀ build (an own node lies in its " *
                                 "panel's plane, where the row is zero: no self row)"))
     end
@@ -982,7 +984,8 @@ end
 The rows of the computed pairs of `plan` (_reuse_plan of the same ps, gs, Ts and kernel), batch by batch, each handed
 to `sink!(k, ix, R)` as it is produced: panel k, the batch's targets ix (indices into Ts[k], in their order) and R
 (nb_u × length(ix) × nb_v, as _near_rows! writes them), a buffer of the calling task that sink! must read before it
-returns (no row is kept here). The batches of a panel: its owned targets (single layer: its own nodes) in their order,
+returns (no row is kept here). The batches of a panel: its owned targets (its own nodes: the single layer's, and on a
+curved panel Dᵀ's) in their order,
 SELF_BATCH at a time by _self_rows!, then the others `batch` (≤ NEAR_BATCH) at a time by _near_rows!; an affine panel's in the frame
 plan.geom[k] (_canon_targets), a curved panel's in its own geometry gs[k]. The batches go over the threads, the owned
 ones (the Duffy rules) first, one workspace and row buffer per task; sink! is called from the threads, never twice for
@@ -1072,7 +1075,7 @@ function _pair_batch!(sink!::F, P, g0, gc, perm::Vector{UInt8}, T0::_NearTargets
     fill!(R, 0.0)
     g = gc === nothing ? g0 : gc
     if own
-        _self_rows!(R, g, P.ru, P.rv, T, ws; η_leaf, max_depth, panel = k)
+        _self_rows!(R, g, P.ru, P.rv, T, ws; kern = kernel == :dt ? Val(:dt) : Val(:sl), η_leaf, max_depth, panel = k)
     else
         rec = record === nothing ? nothing : _LeafRecord(length(ix))
         _near_rows!(R, g, P.ru, P.rv, T, ws, kernel == :dt ? Val(:dt) : Val(:sl); η_leaf, max_depth, panel = k, rec)
