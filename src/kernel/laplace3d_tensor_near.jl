@@ -205,15 +205,16 @@ near rows (the one near builder) replacing the node rule of every GCQ edge or co
 `DielectricBIE.gcq_near` calls near a target (so no near node term enters the sum and cancels: the replacement, not
 far + correction), its own rule elsewhere. The Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref)): their
 node rule plus SCTL's correction (near-singular rows, and SCTL's Duffy self row for a target on a node), so an interface
-with such panels needs `using SCTL`. A target within max(1e-13 × the GL panel's size, 2^-48 × the extent of the
-nodes) of one of its nodes is moved onto the node first (only GL panels' nodes: `scope = :gl`); a target on a node of
-any panel owns it (its self row). On a node of a GL panel whose `n_quad` is not one of SCTL's orders (4, 8, 12, 16, 20)
-there is no self row: an `ArgumentError`. A target on a GCQ panel at one of its nodes gets the panel's self row, at any
-other point of it (to the rounding of coordinates: within 2^-48 × the nodes' extent of its plane) the panel's row at its
-foot: the Duffy rectangle around it plus the traversal of the rest, or at a weighted rule's endpoint the traversal to
-its depth cap; a target any farther off keeps its height (see [`GCQPotential`](@ref)). The product panels' rows are
-contracted with σ batch by batch as the builder produces them, none kept; SCTL forms the GL×GL panels' blocks for the
-whole target set at once (as before the builder), which are contracted and released as they come.
+with such panels needs `using SCTL`. A target within max(1e-13 × the GL panel's size, 2^-48 × the extent or magnitude
+of the nodes' coordinates) of one of its nodes is moved onto the node first (only GL panels' nodes: `scope = :gl`); a
+target on a node of any panel owns it (its self row). On a node of a GL panel whose `n_quad` is not one of SCTL's
+orders (4, 8, 12, 16, 20) there is no self row: an `ArgumentError`. A target on a GCQ panel at one of its nodes gets
+the panel's self row, at any other point of it (to the rounding of coordinates: within the mesh's floor of its plane)
+the panel's row at its foot: the Duffy rectangle around it plus the traversal of the rest, or at a weighted rule's
+endpoint the traversal to its depth cap; a target any farther off keeps its height (see [`GCQPotential`](@ref)). The
+product panels' rows are contracted with σ batch by batch as the builder produces them, none kept; SCTL forms the
+GL×GL panels' blocks for the whole target set at once (as before the builder), which are contracted and released as
+they come.
 """
 function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ::AbstractVector,
                           targets::AbstractVector; quad_tol = 1e-12, η_gcq = 2.0,

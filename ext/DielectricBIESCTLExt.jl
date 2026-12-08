@@ -299,11 +299,12 @@ owners of one target (a coordinate shared by panels) may have different copies, 
 (_gl_elem_targets); every other element near it sees the target's common coordinate X, at which the node rule is
 formed too. On a node of a proxy element (whose nodes are not the panel's) the single layer has no self row (an
 ArgumentError, before any row). Dᵀ and D vanish at a flat panel's targets in its plane, certified (Codex P3 item 2,
-rulings R-jj, R-nn): its own nodes (by ownership) and the targets whose height above it, n·(x - y₁) from exact
-coordinate differences (never scaled by their distance from the origin), lies within the mesh's rounding floor hb
-(2^-48 × the nodes' extent, _snap_floor), with, for Dᵀ, a parallel normal. Such a target's accurate row is 0: it is
-left out where its node-rule term is zero too (an axis-aligned panel's), else its row is -(node rule), which cancels
-the far sum's term of the pair; any target above hb (a resolved gap) gets SCTL's row.
+rulings R-jj, R-nn, R-rr; flat panels: FlatPanels, TensorPanels and polyhedron panels): its own nodes (by ownership)
+and the targets whose height above it, n·(x - y₁) from exact coordinate differences (never scaled by their distance
+from the origin), lies within the mesh's rounding floor hb (2^-48 × the nodes' coordinate extent or magnitude,
+_snap_floor), with, for Dᵀ, a parallel normal. Such a target's accurate row is 0: it is left out where its node-rule
+term is zero too (an axis-aligned panel's), else its row is -(node rule), which cancels the far sum's term of the
+pair; any target above hb (a resolved gap) gets SCTL's row.
 """
 function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::AbstractVector{<:Integer}, kernel::Symbol,
                                        X::AbstractMatrix, Nrm, owners::AbstractVector; tol::Real,
@@ -346,8 +347,9 @@ function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::Abstr
                 # a row of zeros minus the node rule, added after SCTL's blocks
                 plane = map(g.ids) do k
                     P = ps[k]
-                    P isa Union{FlatPanel, DielectricBIE.TensorPanel} || return nothing
-                    (P.normal, P.points[1], k)
+                    P isa Union{FlatPanel, DielectricBIE.TensorPanel} && return (P.normal, P.points[1], k)
+                    P isa DielectricBIE.CurvedPanel{<:DielectricBIE._BilinearMap} && return (P.normals[1], P.points[1], k)   # (flat)
+                    return nothing
                 end
                 nl = _gl_near_list(g, X, (e, t) -> begin
                     plane[e] === nothing && return true

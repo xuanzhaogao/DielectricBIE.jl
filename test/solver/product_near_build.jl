@@ -936,7 +936,10 @@ end
 # Two parallel unit squares a resolved gap apart (B 1e-6 above A, shifted along the plane by (0.3, 0.2)) and C coplanar
 # with A beside it, the whole placed at T: B's nodes on A get product (SCTL) rows, C's are A's certified zero rows.
 # The old plane tests scaled their tolerance by the absolute position: at T = 1e8 (product) and 1e10 (SCTL) they took B
-# for coplanar (Codex: the zero row there, and SCTL's dropped correction, left 2.41e9 of node rule)
+# for coplanar (Codex: the zero row there, and SCTL's dropped correction, left 2.41e9 of node rule). The certificate is
+# now the mesh's floor, 2^-48 × the coordinates' magnitude at most (R-rr): 3.6e-7 at 1e8, below the gap; at 1e10
+# (3.6e-5, 16 ulps there, outside the scope's 1e3 diameters) a 1e-6 gap is the coordinates' rounding, in the plane by
+# design (R-nn), so the SCTL pair is checked at 1e8
 function pnb_gap_pair(T, gap; flat = true, n = 4)
     ru = DB.gl_tensor_rule(n)
     if flat                                     # flat CurvedPanels (the product path's, with assume_flat)
@@ -986,9 +989,9 @@ end
         @test maximum(((s, r),) -> abs(s - r) / abs(r), sums) <= 3e-14        # ~0.4999996, the solid angle: 3e-15
     end
     # SCTL's GL×GL blocks (Dᵀ, exact − node rule under rcut = 0): B's nodes get SCTL rows on A, C's and A's own are left
-    # out (an axis-aligned panel: their node-rule terms are exactly zero); at T = 1e10 SCTL's rows carry the
-    # coordinates' rounding (2e-6 along the plane: 3e-10 measured), at T = 0 2.2e-16
-    for T in ((0.0, 0.0, 0.0), (1e10, 0.0, 0.0))
+    # out (an axis-aligned panel: their node-rule terms are exactly zero); at T = 1e8 SCTL's rows carry the
+    # coordinates' rounding (1.5e-8 along the plane: 4.1e-13 measured), at T = 0 2.2e-16
+    for T in ((0.0, 0.0, 0.0), (1e8, 0.0, 0.0))
         itf = pnb_gap_pair(T, gap; flat = false)
         X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf); pol = DB._NodeRulePolicy(0.0)
         tsl, B = DB._sctl_gl_blocks(itf, 1:3, :dt, X, Nrm, DB._node_owners(itf); tol = 1e-12, policy = pol)
@@ -998,7 +1001,7 @@ end
         Bx .-= Nr                                       # the exact rows: block + node rule
         sums = pnb_gap_sums(itf, T, gap, tsl[1], Bx)
         @test sums !== nothing && length(sums) >= 4
-        @test maximum(((s, r),) -> abs(s - r) / abs(r), sums) <= (T[1] == 0 ? 1e-13 : 1e-7)
+        @test maximum(((s, r),) -> abs(s - r) / abs(r), sums) <= (T[1] == 0 ? 1e-13 : 5e-12)
     end
     # tilted coplanar GL×GL TensorPanels (SCTL): their nodes' Dᵀ rows on each other are zero, but the node-rule terms
     # are not (~1e-17 / r³ from the rounding of the tilted nodes): the rows stay, each -(node rule), so that the far
@@ -1013,5 +1016,93 @@ end
     P = itf.panels[1]
     Nr = zeros(length(tsl[1]), DB.num_points(P)); DB._sub_node_rule!(Nr, P.points, P.weights, tsl[1], X, Nrm, :dt, pol)
     @test any(in(cols[2]), tsl[1]) && any(in(cols[1]), tsl[1])
+    @test any(!iszero, Nr) && B[1] == Nr
+end
+
+# ---- the mesh's floor far from the origin and TensorPanels' in-plane rows (ruling R-rr; Codex P3 item 2) ----
+# The coplanarity certificate's floor is 2^-48 × the larger of the nodes' coordinate extent and magnitude: a mesh moved
+# away from the origin has coplanar nodes ~eps × |x| off each other's planes, which the extent alone (3.6e-15 × it)
+# would take for gaps
+
+# the regular octahedron as a PEC (polyhedron panels: slanted faces), its vertices moved by o
+function pnb_octa_pec(o; nlev = 1, n_quad = 8, tol = 1e-8)      # (n_quad an SCTL order: its GL panels are elements)
+    V = [1.0 -1.0 0.0 0.0 0.0 0.0; 0.0 0.0 1.0 -1.0 0.0 0.0; 0.0 0.0 0.0 0.0 1.0 -1.0] .+ o
+    F0 = reduce(hcat, [(i == 1 ? 1 : -1) * (j == 3 ? 1 : -1) * (k == 5 ? 1 : -1) > 0 ? [i, j, k] : [i, k, j]
+                       for i in (1, 2), j in (3, 4), k in (5, 6)])
+    patches, quads = polyhedron_patches(V, orient_outward(V, F0)[1]; eps_in = Inf)
+    return DB._blas_single(() -> polyhedron_mesh(CurvedGeometry(patches), quads; nlev, n_quad, tol, corner = :gcq)[1])
+end
+# its PEC capacitance (study 79's pipeline at this size: Q = 1 by the constraint, the Thomson energy)
+function pnb_capacitance(itf, near)
+    N = DB.num_points(itf); w = DB.all_weights(itf); far = SCTLFarField(tol = 1e-12)
+    σ, _ = solve_dielectric_box3d_gcq(dielectric_operator(itf; far, near), zeros(N), itf; rtol = 1e-13, itmax = 300,
+                                      constraints = [(1:N, 1.0)])
+    u = planar_slp_nodes(itf, σ; far)
+    return dot(w, σ)^2 / (4π * dot(w .* σ, u))
+end
+# the rows of panel k's targets in its own face's plane (their height above it within 1e-9 of the body: the faces are
+# O(1) apart), and whether each such row of B is -(node rule) exactly (Nr: zeros minus the node rule over tsl[k])
+function pnb_inplane_rows(itf, k, tsl, B, X, Nrm, pol)
+    P = itf.panels[k]
+    n = P.normals[1]; y1 = P.points[1]
+    rows = [r for (r, t) in enumerate(tsl[k]) if abs(dot(n, X[:, t] .- collect(y1))) < 1e-9 && abs(dot(n, Nrm[:, t])) > 1 - 1e-12]
+    Nr = zeros(length(tsl[k]), DB.num_points(P)); DB._sub_node_rule!(Nr, P.points, P.weights, tsl[k], X, Nrm, :dt, pol)
+    return rows, all(r -> B[k][r, :] == Nr[r, :], rows)
+end
+
+@testset "coplanar_far_from_origin: an octahedron 1e2 and 1e3 diameters out keeps its in-plane zero rows and its C" begin
+    dir = [0.6, -0.48, 0.64]                                  # (a unit vector)
+    pol = DB._NodeRulePolicy(0.0)
+    res = map((0.0, 1e2, 1e3)) do s
+        itf = pnb_octa_pec((2s) .* dir)
+        X, Nrm = DB._node_coords(itf); owners = DB._node_owners(itf)
+        # the product route: the analytic zero rows (in-plane targets with parallel normals), each -(node rule)
+        tsl, B, st = DB._near_panel_blocks(itf, :dt, X, Nrm, owners; q = pnb_planar(reuse = false), policy = pol)
+        okp = all(k -> pnb_inplane_rows(itf, k, tsl, B, X, Nrm, pol)[2], eachindex(itf.panels))
+        # SCTL's GL×GL panels: their in-plane targets get -(node rule), never SCTL's row
+        gl = findall(DB.is_gl_panel, itf.panels)
+        ts2, B2 = DB._sctl_gl_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = pol)
+        ins = [pnb_inplane_rows(itf, k, ts2, B2, X, Nrm, pol) for k in gl]
+        (; s, zero = st.analytic_zero, okp, nsctl = sum(r -> length(r[1]), ins), oks = all(last, ins),
+         C = pnb_capacitance(itf, PlanarProductNearQuad()))
+    end
+    for r in res
+        @test r.okp && r.oks
+        @test r.zero > 0 && r.nsctl > 0          # (counts may differ by a borderline candidate of the rounded meshes)
+    end
+    # C (0.72048161257 at this size) within the solved quantities' tolerance b = 1e-12 of the centred mesh's: measured
+    # -7.8e-16 at 1e2 and -1.4e-14 at 1e3 diameters, the rounding of the moved mesh (with the SCTL route's GL rows the
+    # same; at nlev 2, n_quad 8 bb6e929 and this give the same C bit for bit at all three offsets: t51/fix1)
+    C0 = res[1].C
+    @test all(r -> abs(r.C / C0 - 1) <= 1e-12, res[2:3])
+end
+
+@testset "coplanar_tensor_product: TensorPanels on the product route, a translated pair and turned coplanar panels" begin
+    gap = 1e-6; pol = DB._NodeRulePolicy(0.0)
+    # GL×GL TensorPanels (plane ids 1, 2, 1) on the product route at T = 0 and 1e8: B's nodes get product rows on A
+    # (their sums the closed form), C's and A's own are left out (axis-aligned: their node-rule terms are exactly zero)
+    for T in ((0.0, 0.0, 0.0), (1e8, 0.0, 0.0))
+        itf = pnb_gap_pair(T, gap; flat = false)
+        X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf)
+        tsl, B, st = DB._near_panel_blocks(itf, :dt, X, Nrm, DB._node_owners(itf); q = GCQNearQuad(gl = :product),
+                                           policy = pol, node_rule = false)
+        @test all(t -> t in tsl[1], cols[2]) && !any(in(cols[3]), tsl[1]) && !any(in(cols[1]), tsl[1])
+        @test st.analytic_zero == 0
+        sums = pnb_gap_sums(itf, T, gap, tsl[1], B[1])
+        @test sums !== nothing && length(sums) >= 4
+        @test maximum(((s, r),) -> abs(s - r) / abs(r), sums) <= (T[1] == 0 ? 3e-14 : 1e-7)
+    end
+    # two turned coplanar GL TensorPanels of one plane id: their nodes' node-rule terms on each other are the rounding of
+    # the turned coordinates, not zero: the rows stay, -(node rule) (the next task moves such panels to this route)
+    R = Matrix(qr([0.8 0.1 0.3; -0.2 0.9 0.4; 0.1 -0.3 0.7]).Q)
+    g4 = DB.gl_tensor_rule(4)
+    tt(o) = TensorPanel(Tuple(R[:, 3]), (0.1, -0.2, 0.3), Tuple(R * o), Tuple(R[:, 1]), Tuple(R[:, 2]), 0.25, 0.25, g4, g4, :gl, 1)
+    itf = DielectricInterface{TensorPanel{Float64}, Float64}([tt([0.0, 0.0, 0.0]), tt([0.25, 0.0, 0.0])], fill(2.0, 2),
+                                                             fill(1.0, 2))
+    X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf)
+    tsl, B, st = DB._near_panel_blocks(itf, :dt, X, Nrm, DB._node_owners(itf); q = GCQNearQuad(gl = :product), policy = pol)
+    P = itf.panels[1]
+    Nr = zeros(length(tsl[1]), DB.num_points(P)); DB._sub_node_rule!(Nr, P.points, P.weights, tsl[1], X, Nrm, :dt, pol)
+    @test any(in(cols[2]), tsl[1]) && st.analytic_zero == sum(length, tsl) > 0
     @test any(!iszero, Nr) && B[1] == Nr
 end

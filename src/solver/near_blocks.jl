@@ -11,8 +11,9 @@
 # Stages, each on the threads panel by panel (deterministic: a panel's list is sorted, its rows come in batches fixed
 # by the targets alone, its block is written by one task):
 # - geometry and selection: a geometry per panel, affine (TensorPanels; polyhedron panels; other flat panels with
-#   `assume_flat`) or, for any other CurvedPanel under admission :tensor, curved (_CurvedGeom), the near rule of the admission (gcq_near's: the tensor rule of a TensorPanel, _CurvedNearSel of a
-#   CurvedPanel, formed once) and its enclosure, a KD search of the targets in it, each candidate decided by the rule;
+#   `assume_flat`) or, for any other CurvedPanel under admission :tensor, curved (_CurvedGeom), the near rule of the
+#   admission (gcq_near's: the tensor rule of a TensorPanel, _CurvedNearSel of a CurvedPanel, formed once) and its
+#   enclosure, a KD search of the targets in it, each candidate decided by the rule;
 # - the analytic zero Dᵀ rows [R3-3]: a TensorPanel's targets on its plane (by the `plane` id of the target's panel)
 #   are no rows at all, as the box builder never had them (their node-rule terms are exactly zero: the coordinate
 #   across the plane is the same for every node of it); a flat CurvedPanel's targets certified in its plane (Codex P3
@@ -93,9 +94,10 @@ own SCTL elements, never a proxy, whose nodes are not the panel's). `scope` deci
 target may be moved: :all every panel's, :gl the GL×GL ones' (`is_gl_panel`; the legacy potential_tensor), :none none
 (the planar probes, evaluated where they are). A target equal to a node's stored coordinate (`points[j]`) is kept
 there, whatever the scope; otherwise it moves onto the nearest node of the scope within that node's snap radius,
-max(1e-13 × its panel's size (_gl_diam), `hbox`), `hbox` the mesh's floor (_snap_floor: 2^-48 × the extent of all
-panels' nodes) unless the caller passes it; two equally near nodes go to the lower (panel, node). Xs[:, t] is the
-common far coordinate: the node's stored coordinate, or the target's own if it lies within no radius.
+max(1e-13 × its panel's size (_gl_diam), `hbox`), `hbox` the mesh's floor (_snap_floor: 2^-48 × the extent or the
+magnitude of all panels' nodes' coordinates) unless the caller passes it; two equally near nodes go to the lower
+(panel, node). Xs[:, t] is the common far coordinate: the node's stored coordinate, or the target's own if it lies
+within no radius.
 
 `owners[t]`: every (panel, node) whose stored coordinate equals Xs[:, t] exactly, ordered by (panel, node), under every
 scope (the scope moves coordinates; what a coordinate lies on is its own [Codex P4 3(b)]): the pairs the far sum skips.
@@ -206,21 +208,24 @@ function _snap_owner(P, k::Int, j::Int, node)
     return _Owner(k, j, o.u, o.v, o.local_x, (Float64(y[1]), Float64(y[2]), Float64(y[3])))
 end
 
-# The floor of the snap radius, and the builder's on-surface tolerance itself [R-mm]: 2^-48 × the largest coordinate
-# extent of all panels' nodes, the rounding scale of the mesh's coordinates (above 1e-13 × the size of the panels
-# smaller than ~0.035 of the mesh). The mesh's alone [Codex P4 1(a), ruling R-ll]: a target's snapping and its
-# on-surface test depend on its own coordinate and the mesh, never on the other targets of a batch (a floor of the
-# nodes' and the targets' extent let a far target move every other one onto the surface). FMM3D skips the pairs closer
-# than ~2^-51 × its box, which holds the targets too: that band is the matched far operator's to settle
-# (_matched_pottrg_far sums its sources directly), not the snapping's. (The curved engine's unmatched FMM3D keeps the
-# old floor: _snap_hbox.)
+# The floor of the snap radius, the builder's on-surface tolerance and its coplanarity certificate [R-mm, R-nn, R-rr]:
+# 2^-48 × the larger of the largest coordinate extent of all panels' nodes and their largest coordinate magnitude, the
+# rounding scale of the mesh's coordinates, 16 ulps of them (above 1e-13 × the size of the panels smaller than ~0.035
+# of the mesh): the magnitude counts for a mesh away from the origin, whose coplanar nodes lie ~eps × |x| off each
+# other's planes (2^-48 × 2e3 = 7e-12 for an octahedron 1e3 diameters out, against 3.6e-15 × its extent alone; a
+# 1e-9-diameter gap, the smallest the scope's meshes have, stays far above it). The mesh's alone [Codex P4 1(a),
+# ruling R-ll]: a target's snapping and its on-surface test depend on its own coordinate and the mesh, never on the
+# other targets of a batch (a floor of the nodes' and the targets' extent let a far target move every other one onto
+# the surface). FMM3D skips the pairs closer than ~2^-51 × its box, which holds the targets too: that band is the
+# matched far operator's to settle (_matched_pottrg_far sums its sources directly), not the snapping's. (The curved
+# engine's unmatched FMM3D keeps the old floor: _snap_hbox.)
 function _snap_floor(panels)
     box = (Inf, Inf, Inf, -Inf, -Inf, -Inf)
     for P in panels
         box = _points_box(P.points, box)
     end
     box[1] <= box[4] || return 0.0
-    return 2.0^-48 * max(box[4] - box[1], box[5] - box[2], box[6] - box[3])
+    return 2.0^-48 * max(box[4] - box[1], box[5] - box[2], box[6] - box[3], maximum(abs, box))
 end
 # the box (lo..., hi...) widened by the points (a function barrier: the panels' types differ)
 function _points_box(pts, (l1, l2, l3, h1, h2, h3))
@@ -352,23 +357,55 @@ _owns(ow::Vector{_Owner}, k::Int) = any(o -> o.panel == k, ow)
 
 # The near targets of source panel k (sorted) and which are analytic zero Dᵀ rows (`zero`), among the candidates of
 # the KD tree in the enclosure (c, R): see the file's header. Behind this function barrier P is concrete. (A TensorPanel
-# needs neither k, its selector (gcq_near decides), the normals (its zero rows are no rows) nor its geometry.)
-function _panel_list(ps, P::TensorPanel, _, _, (c, R), tree, X::Matrix{Float64}, _, owners, kernel::Symbol,
+# needs neither k, its selector (gcq_near decides) nor its geometry.) A TensorPanel's Dᵀ targets on its plane (the
+# mesher's plane id: the box builder's) have zero rows; they are left out where their node-rule terms are zero too (an
+# axis-aligned panel's: the coordinate across the plane is the same for every node, _dt_node_terms_zero), else (a turned
+# panel's, whose node terms are the coordinates' rounding) kept as zero rows when near, -(node rule) in the block, so
+# that they cancel the far sum's terms of the pairs [Codex P3 item 2, R-rr]
+function _panel_list(ps, P::TensorPanel, _, _, (c, R), tree, X::Matrix{Float64}, Nrm, owners, kernel::Symbol,
                      cf::_NearConfig, _, _)
     cand = sort!(inrange(tree, collect(c), R))
-    ts = Int[]
+    ts = Int[]; zero = falses(0)
+    ax = kernel === :dt ? _axis_plane(P) : 0
     for t in cand
         ow = owners[t]
-        if kernel === :dt                              # a target on P's plane: no row (the box builder's)
+        inplane = false
+        if kernel === :dt
             o = ow[1]
             Pt = ps[o.panel]
-            Pt isa TensorPanel && Pt.plane == P.plane && continue
+            inplane = Pt isa TensorPanel && Pt.plane == P.plane
+            inplane && _dt_node_terms_zero(P, ax, X, Nrm, t) && continue
         end
         _gcq_isnear(P, _target_local(ps, P, X, ow, t); quad_tol = cf.quad_tol, η_gcq = cf.η, gcq_far = cf.gcq_far) &&
-            push!(ts, t)
+            (push!(ts, t); push!(zero, inplane))
     end
-    return ts, falses(length(ts))
+    return ts, zero
 end
+
+# the axis k of a TensorPanel whose normal is ±e_k exactly and whose nodes share their k-th coordinate bit for bit (a
+# box's panel), else 0
+function _axis_plane(P::TensorPanel)
+    k = findfirst(i -> abs(P.normal[i]) == 1, 1:3)
+    (k === nothing || any(i -> i != k && P.normal[i] != 0, 1:3)) && return 0
+    yk = P.points[1][k]
+    return all(y -> y[k] == yk, P.points) ? k : 0
+end
+
+# Whether target t's Dᵀ node-rule terms over P's nodes are all exactly zero: their numerators n_t·(x_t - y_j) in
+# _sub_node_rule!'s arithmetic (any policy: a skipped term is zero too). On an axis-aligned P (ax ≠ 0, _axis_plane)
+# with n_t = ±e_ax, iff x_t's coordinate ax is the nodes'
+function _dt_node_terms_zero(P, ax::Int, X::Matrix{Float64}, Nrm::Matrix{Float64}, t::Int)
+    n1, n2, n3 = Nrm[1, t], Nrm[2, t], Nrm[3, t]
+    if ax != 0 && count(!iszero, (n1, n2, n3)) == 1 && (n1, n2, n3)[ax] != 0
+        return X[ax, t] == P.points[1][ax]
+    end
+    x1, x2, x3 = X[1, t], X[2, t], X[3, t]
+    @inbounds for y in P.points
+        n1 * (x1 - y[1]) + n2 * (x2 - y[2]) + n3 * (x3 - y[3]) == 0 || return false
+    end
+    return true
+end
+
 # a curved panel: the candidates near it by the admission's rule, its own nodes among them (within its radius of a
 # node); no analytic zero row (a curved panel's own and coplanar Dᵀ rows are not zero)
 function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,

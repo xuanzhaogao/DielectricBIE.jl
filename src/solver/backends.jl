@@ -731,11 +731,12 @@ sctl_gl_corrections(interface, sources; kwargs...) =
 SCTL's near correction of the single-layer potential `∫ σ(y) / (4π |x − y|) dS_y` of the GL×GL panels `sources` at
 the points `targets` (`3 × Nt`): the `Nt × N` matrix of (SCTL's accurate block) − (the node rule
 `w_j / (4π |x − y_j|)`, zero where `x = y_j`), nonzero only in the columns of `sources`. Elements, proxies and near
-radii as for [`sctl_gl_corrections`](@ref); a target within max(1e-13 × a panel's size, 2^-48 × the extent of the
-nodes) of a node of a non-proxied panel lies on it (the potentials' snapping): it is passed to that panel's element
-with the element's node coordinates and gets SCTL's Duffy self row (each element its own copy of a coordinate shared by
-panels), while the node rule is formed at the target as given. A target on a node of a proxied panel throws an
-`ArgumentError` (SCTL has no self row there), as do the cases listed for `sctl_gl_corrections`. Needs `using SCTL`.
+radii as for [`sctl_gl_corrections`](@ref); a target within max(1e-13 × a panel's size, 2^-48 × the extent or
+magnitude of the nodes' coordinates) of a node of a non-proxied panel lies on it (the potentials' snapping): it is
+passed to that panel's element with the element's node coordinates and gets SCTL's Duffy self row (each element its
+own copy of a coordinate shared by panels), while the node rule is formed at the target as given. A target on a node
+of a proxied panel throws an `ArgumentError` (SCTL has no self row there), as do the cases listed for
+`sctl_gl_corrections`. Needs `using SCTL`.
 """
 sctl_gl_potential_corrections(interface, sources, targets; kwargs...) =
     error("sctl_gl_potential_corrections needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
@@ -923,22 +924,22 @@ together under one pair decision (`DielectricBIE.node_rule_policy`; FMM3D's far 
 closer than 2^-48 × the extent of nodes and targets summed directly, the pairs below 2^-54 × it skipped on both sides,
 as the coincident ones always are).
 
-- Snapping (`scope`): a target within max(1e-13 × a panel's size, 2^-48 × the extent of the nodes) of one of its nodes
-  is moved onto the node first, so that the far field, the corrections and the node rule skip the same pairs. The
-  radius is the mesh's, so where a target is moved, what it owns and its near correction (its rows, each contracted
-  alone) do not depend on the other targets; FMM3D's matched far sum does, at the level of FMM3D's error (its cutoff
-  and the sources it sums directly come from the box of the nodes and all targets). `scope = :all`: onto the
-  nodes of every panel; `:gl`: of the Gauss-Legendre × Gauss-Legendre panels only (`potential_tensor`'s); `:none`: no
-  target is moved (the planar probes). Under every scope a target on a node owns every node at that coordinate
-  (several panels, or nodes of one panel that round to one coordinate: each panel's row once, every coincident term
-  skipped).
+- Snapping (`scope`): a target within max(1e-13 × a panel's size, 2^-48 × the extent or magnitude of the nodes'
+  coordinates) of one of its nodes is moved onto the node first, so that the far field, the corrections and the node
+  rule skip the same pairs. The radius is the mesh's, so where a target is moved, what it owns and its near correction
+  (its rows, each contracted alone) do not depend on the other targets; FMM3D's matched far sum does, at the level of
+  FMM3D's error (its cutoff and the sources it sums directly come from the box of the nodes and all targets).
+  `scope = :all`: onto the nodes of every panel; `:gl`: of the Gauss-Legendre × Gauss-Legendre panels only
+  (`potential_tensor`'s); `:none`: no target is moved (the planar probes). Under every scope a target on a node owns
+  every node at that coordinate (several panels, or nodes of one panel that round to one coordinate: each panel's row
+  once, every coincident term skipped).
 - `TensorPanel`s (`admission = :tensor`) and flat `CurvedPanel`s (polyhedron panels; any flat callable map with
   `assume_flat = true`) under `admission = :planar`: the one near builder (`DielectricBIE.near_potential_blocks`), the
   near traversal's rows for every (panel, target) pair that `DielectricBIE.gcq_near` calls near at `quad_tol` (`η_gcq`,
   `gcq_far` as for [`GCQNearQuad`](@ref); the planar admission: within `η_gcq` × a panel's diameter of one of its nodes).
   A target on a node gets its panel's self row (a Duffy rectangle in the node's fine cell plus the traversal of the
   rest). A target on a `TensorPanel` but on no node, to the rounding of coordinates (its height above the panel's
-  plane within 2^-48 × the nodes' extent), gets the panel's row at its foot; any other target keeps its height, however
+  plane within that floor), gets the panel's row at its foot; any other target keeps its height, however
   small (at a weighted edge the single layer changes like δ^(1 + p) with the height δ: 2e-9 of the potential at
   δ = 8e-14 by a u^-1/3 edge). On the panel: the same Duffy rectangle around it, also at a positive parameter inside a
   weighted edge segment; at the segment's endpoint (u = 0 of a GCQ rule, or a GCQ × GCQ vertex) the traversal to its
