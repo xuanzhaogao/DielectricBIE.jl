@@ -2,8 +2,6 @@ using DielectricBIE
 import DielectricBIE as BI
 using LinearAlgebra, SparseArrays, Random
 using Test
-# the near corrections of GL×GL panels are SCTL's (sctl_gl_corrections): they need SCTL.jl
-using SCTL
 include("near_reference.jl")                   # _near_row_ref: the fine-grid product integration, test-only
 
 @testset "tensor_near_row: clustered quadtree against the fine-grid reference; rules without clusters" begin

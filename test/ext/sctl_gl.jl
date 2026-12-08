@@ -269,19 +269,24 @@ end
     gcq = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 4.0, 1.0; nlev = 1, n_quad = 4)
     both(itf, ks) = (@test_throws ArgumentError sctl_gl_corrections(itf, ks; tol = 1e-10);
                      @test_throws ArgumentError sctl_gl_potential_corrections(itf, ks, [2.0, 2.0, 2.0][:, :]; tol = 1e-10))
-    # a GCQ edge panel
-    both(gcq, [findfirst(p -> p.kind == :edge, gcq.panels)])
+    # a TensorPanel interface, its GL×GL panels too (GCQNearQuad's, by product integration)
+    both(gcq, [findfirst(is_gl_panel, gcq.panels)])
+    both(gcq, Int[])
+    # a GCQ edge panel (of a curved mesh)
+    sph = BI._precompile_sphere_mesh().interface
+    both(sph, [findfirst(!is_gl_panel, sph.panels)])
     # a curved panel whose order is not one of SCTL's (6), or not the same in u and v
     s6 = curved_gcq_mesh(gl_sphere; n_quad = 6, m = 1).interface
     both(s6, [1])
     P = curved_gcq_mesh(gl_sphere; n_quad = 8, m = 2).interface.panels[1]
     uneven = CurvedPanel(P.anchor, P.lmap, BI.gl_tensor_rule(8), BI.gl_tensor_rule(4); flip = P.flip, dmap = P.dmap)
     both(DielectricInterface([uneven], [4.0], [1.0]), [1])
-    # a GL TensorPanel of aspect ratio 5 (above GL_MAX_ASPECT)
-    k = findfirst(is_gl_panel, gcq.panels); p = gcq.panels[k]
-    ps = copy(gcq.panels)
-    ps[k] = TensorPanel(p.normal, p.anchor, p.o, p.eu, p.ev, p.Lu, p.Lu / 5, p.ru, p.rv, :gl, p.plane)
-    both(DielectricInterface(ps, gcq.eps_in, gcq.eps_out), [k])
+    # a GL FlatPanel of aspect ratio 5 (above GL_MAX_ASPECT)
+    n4, w4 = BI.gausslegendre(4)
+    thin = BI.rect_panel3d_discretize((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.2, 0.0), (0.0, 0.2, 0.0), n4, w4,
+                                      (0.0, 0.0, 1.0))
+    @test panel_aspect(thin) ≈ 5
+    both(DielectricInterface([thin], [4.0], [1.0]), [1])
     # a CurvedPanel whose Gauss-Legendre nodes moved by 1e-7: they are not SCTL's element nodes
     r = BI.gl_tensor_rule(8)
     rm = TensorRule1D(r.x .+ 1e-7, r.w, r.segs, r.z0, r.wz, r.P, 0.0)

@@ -3,7 +3,7 @@
 # (gcq_curved_near.jl) shares and the tests and the study harness keep as a reference engine (the potentials are the one
 # near builder's since Task 4.2); tensor_isfar, the complement of the near predicate gcq_near (solver/product_near.jl);
 # laplace3d_DT_tensor_corrections, the raw FMM3D pairing's Dᵀ correction, an adapter over the one near builder
-# (solver/near_blocks.jl); the forwarding adapters of the old snapping (the curved GCQPotential's, until Task 5.2), and
+# (solver/near_blocks.jl); the forwarding adapters of the old snapping (the curved GCQPotential's, until Task 5.3), and
 # potential_tensor, a wrapper of the builder's potentials.
 #
 # For a target near a source panel, the exact row
@@ -122,8 +122,7 @@ _tensor_dnG(nx, d) = -(nx[1] * d[1] + nx[2] * d[2] + nx[3] * d[3]) / (4π * sqrt
 
 Sparse correction C such that `laplace3d_DT_fmm3d(interface, tol) + C` is the near-corrected D^T operator in
 DielectricBIE's sign convention (entries laplace3d_grad(y_j, x_i, n_i) w_j): the one near builder's correction,
-`near_corrections(GCQNearQuad(; quad_tol, η_gcq, gcq_far, reuse), interface, sources)` (every block entry stored;
-SCTL's for the Gauss-Legendre × Gauss-Legendre source panels),
+`near_corrections(GCQNearQuad(; quad_tol, η_gcq, gcq_far, reuse), interface, sources)` (every block entry stored),
 under the raw FMM3D pairing's legacy cutoff whatever `default_far_field()` is: the node-rule term of a pair closer than
 2^-54 × box (box the largest coordinate extent of the nodes) is left out, as `laplace3d_DT_fmm3d` (FMM3D, which skips
 below ~2^-51 × its box) leaves it out; the pairs in the band [2^-54, 2^-48] × box, which FMM3D may or may not skip, keep
@@ -164,7 +163,7 @@ function _band_pairs(tsl::Vector{Vector{Int}}, cols::Vector{UnitRange{Int}}, X::
 end
 
 # Forwarding adapters over _snap_targets (solver/near_blocks.jl) for the caller not yet on the one builder (the curved
-# GCQPotential, admission = :tensor), deleted with it (Task 5.2). The targets (3 × Nt) moved onto the nodes of the
+# GCQPotential, admission = :tensor), deleted with it (Task 5.3). The targets (3 × Nt) moved onto the nodes of the
 # panels `gl` they lie on to rounding: see _snap_targets. `node(k, j)`, when given: the coordinates a
 # target on node j of panel k is given (that owner's element-local copy), else the stored node. `hit` (a vector of
 # (k, j), one per target), when given, records the node each target was moved onto (its first owner, the lowest
@@ -186,7 +185,7 @@ end
 # (3 × Nt), 2e740d4's. Not the mesh's (_snap_floor), because that engine's FMM3D far sum is unmatched: FMM3D skips the
 # pairs closer than ~2^-51 × its box, which holds the targets, while the engine's node rule skips r = 0 only, so every
 # such pair must be snapped onto r = 0 (a far target in the batch widens the box, and so must the radius). Deleted with
-# the engine (Task 5.2), whose far sum then is the matched one's
+# the engine (Task 5.3)
 function _snap_hbox(panels, targets::AbstractMatrix)
     size(targets, 2) == 0 && return 0.0
     lo = vec(minimum(targets; dims = 2)); hi = vec(maximum(targets; dims = 2))
@@ -201,20 +200,16 @@ end
 
 Single-layer potential u(x) = ∫ σ(y) / (4π|x - y|) dA(y) at `targets` (absolute coordinates), off or on the surface,
 summed directly over all panels: [`GCQPotential`](@ref)`(; quad_tol, η_gcq, gcq_far, far = :direct, scope = :gl)`'s
-near rows (the one near builder) replacing the node rule of every GCQ edge or corner panel that
-`DielectricBIE.gcq_near` calls near a target (so no near node term enters the sum and cancels: the replacement, not
-far + correction), its own rule elsewhere. The Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref)): their
-node rule plus SCTL's correction (near-singular rows, and SCTL's Duffy self row for a target on a node). A target
-within max(1e-13 × the GL panel's size, 2^-48 × the extent or magnitude
-of the nodes' coordinates) of one of its nodes is moved onto the node first (only GL panels' nodes: `scope = :gl`); a
-target on a node of any panel owns it (its self row). On a node of a GL panel whose `n_quad` is not one of SCTL's
-orders (4, 8, 12, 16, 20) there is no self row: an `ArgumentError`. A target on a GCQ panel at one of its nodes gets
-the panel's self row, at any other point of it (to the rounding of coordinates: within the mesh's floor of its plane)
-the panel's row at its foot: the Duffy rectangle around it plus the traversal of the rest, or at a weighted rule's
-endpoint the traversal to its depth cap; a target any farther off keeps its height (see [`GCQPotential`](@ref)). The
-product panels' rows are contracted with σ batch by batch as the builder produces them, none kept; SCTL forms the
-GL×GL panels' blocks for the whole target set at once (as before the builder), which are contracted and released as
-they come.
+near rows (the one near builder) replacing the node rule of every panel, GCQ edge or corner panel or Gauss-Legendre
+× Gauss-Legendre one, that `DielectricBIE.gcq_near` calls near a target (so no near node term enters the sum and
+cancels: the replacement, not far + correction), its own rule elsewhere. A target within max(1e-13 × the GL panel's
+size, 2^-48 × the extent or magnitude of the nodes' coordinates) of one of its nodes is moved onto the node first (only
+GL panels' nodes: `scope = :gl`); a target on a node of any panel owns it (its self row: the Duffy rectangle in the
+node's cell plus the traversal of the rest). A target on a GCQ panel at any other point of it (to the rounding of
+coordinates: within the mesh's floor of its plane) gets the panel's row at its foot: the Duffy rectangle around it plus
+the traversal of the rest, or at a weighted rule's endpoint the traversal to its depth cap; a target any farther off
+keeps its height (see [`GCQPotential`](@ref)). The rows are contracted with σ batch by batch as the builder produces
+them, none kept.
 """
 function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ::AbstractVector,
                           targets::AbstractVector; quad_tol = 1e-12, η_gcq = 2.0,
@@ -226,17 +221,14 @@ function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ:
     for (t, x) in enumerate(targets)
         X0[:, t] .= x
     end
-    # the builder's exact rows (node_rule = false) of the product panels; SCTL's blocks of the GL×GL ones, (SCTL's row)
-    # − (their node rule, the coincident pair skipped); the targets snapped onto GL nodes only. Contracted with σ as
-    # the builder produces them, one value per (panel, near target) [Codex P4 4(b)]
+    # the builder's exact rows (node_rule = false) of every panel, the targets snapped onto GL nodes only. Contracted
+    # with σ as the builder produces them, one value per (panel, near target) [Codex P4 4(b)]
     q = GCQPotential(; quad_tol, η_gcq, gcq_far, far = :direct, scope = :gl)
     p = _near_potential(interface, X0, q; node_rule = false, contract = σ)
     X = p.Xs
-    isgl = falses(length(panels)); isgl[findall(is_gl_panel, panels)] .= true
-    # the product panels near each target (in panel order): their rows replace their node rule
+    # the panels near each target (in panel order): their rows replace their node rule
     near = [Int[] for _ in 1:m]
     for k in eachindex(panels)
-        isgl[k] && continue
         foreach(t -> push!(near[t], k), p.tsl[k])
     end
     u = zeros(T, m)
@@ -245,8 +237,8 @@ function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ:
         nk = near[it]
         acc = zero(T)
         for (k, ps) in enumerate(panels)
-            isgl[k] || !insorted(k, nk) || continue
-            # the node rule without the node the target is on (r = 0), as SCTL's correction leaves it
+            insorted(k, nk) && continue
+            # the node rule without the node the target is on (r = 0)
             for (j, y) in enumerate(ps.points)
                 r2 = (x1 - y[1])^2 + (x2 - y[2])^2 + (x3 - y[3])^2
                 r2 == 0 || (acc += ps.weights[j] * σ[offs[k] + j] / (4π * sqrt(r2)))
@@ -254,7 +246,7 @@ function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ:
         end
         u[it] = acc
     end
-    # the near rows of the product panels, SCTL's corrections of the GL×GL ones
+    # the near rows
     for k in eachindex(panels)
         ts = p.tsl[k]
         isempty(ts) && continue

@@ -28,7 +28,7 @@
 # - rows: guarded reuse (_reuse_plan) and the traversal's rows (_near_pair_rows!), written into the blocks batch by
 #   batch, then the shared rows copied from their representatives' blocks;
 # - assembly: the zero rows, then the node rule subtracted under the policy (_sub_node_rule!, the decision of the far
-#   sum the blocks are added to). GL×GL source panels with gl = :sctl: SCTL's blocks (_sctl_gl_blocks).
+#   sum the blocks are added to). Every source panel, GCQ or Gauss-Legendre × Gauss-Legendre alike, goes this way.
 
 """
     _Owner(panel, node, u, v, local_x, elem_x)
@@ -281,17 +281,15 @@ _node_normal(P, i::Int) = P.normal
 
 What the builder reads of a near quadrature: the admission (:tensor: gcq_near's tensor rule on TensorPanels,
 _gcq_curved_radius on CurvedPanels; :planar: η × the panel's diameter), quad_tol, η (η_gcq, or the planar η),
-gcq_far, gl (:sctl: GL×GL source panels by SCTL; :product: the traversal), reuse, assume_flat (a flat CurvedPanel
-with a callable map is taken as affine, probed as _pn_geom does), the traversal's η_leaf and max_depth, and verbose.
-`GCQNearQuad` gives its fields; `PlanarProductNearQuad` the planar configuration (admission :planar, gl :product,
-reuse = symmetry, assume_flat), Task 6.1's wrapper translation.
+gcq_far, reuse, assume_flat (a flat CurvedPanel with a callable map is taken as affine, probed as _pn_geom does), the
+traversal's η_leaf and max_depth, and verbose. `GCQNearQuad` gives its fields; `PlanarProductNearQuad` the planar
+configuration (admission :planar, reuse = symmetry, assume_flat), Task 6.1's wrapper translation.
 """
 struct _NearConfig
     admission::Symbol
     quad_tol::Float64
     η::Float64
     gcq_far::Symbol
-    gl::Symbol
     reuse::Bool
     assume_flat::Bool
     η_leaf::Float64
@@ -299,15 +297,15 @@ struct _NearConfig
     verbose::Bool
 end
 _near_config(q::GCQNearQuad) =
-    _NearConfig(q.admission, q.quad_tol, q.η_gcq, q.gcq_far, q.gl, q.reuse, q.assume_flat, q.η_leaf, q.max_depth, false)
+    _NearConfig(q.admission, q.quad_tol, q.η_gcq, q.gcq_far, q.reuse, q.assume_flat, q.η_leaf, q.max_depth, false)
 _near_config(q::PlanarProductNearQuad) =
-    _NearConfig(:planar, 1e-12, q.η, :max, :product, q.symmetry, true, q.η_leaf, q.max_depth, q.verbose)
+    _NearConfig(:planar, 1e-12, q.η, :max, q.symmetry, true, q.η_leaf, q.max_depth, q.verbose)
 _near_config(c::_NearConfig) = c
 # GCQPotential: its fields, no reuse (every row of arbitrary targets computed, as the potentials always did), the
 # traversal's parameters GCQNearQuad's defaults (η_leaf, max_depth: read from them, not copied)
 _near_config(q::GCQPotential) =
     _with(_near_config(GCQNearQuad()); admission = q.admission, quad_tol = q.quad_tol, η = q.η_gcq, gcq_far = q.gcq_far,
-          gl = q.gl, reuse = false, assume_flat = q.assume_flat)
+          reuse = false, assume_flat = q.assume_flat)
 # a configuration with the given fields replaced, the others kept
 _with(c::_NearConfig; kw...) = _NearConfig((get(kw, f, getfield(c, f)) for f in fieldnames(_NearConfig))...)
 _with_reuse(c::_NearConfig, reuse::Bool) = _with(c; reuse)
@@ -316,7 +314,7 @@ _with_reuse(c::_NearConfig, reuse::Bool) = _with(c; reuse)
 
 # the builder's geometry of a source panel: affine (a TensorPanel, a polyhedron panel, a flat CurvedPanel with
 # `assume_flat`, whose normals must agree), or for any other CurvedPanel under admission :tensor its exact map
-# (_CurvedGeom; the public entry points route such interfaces to the curved engine until Task 5.2); an ArgumentError
+# (_CurvedGeom; the public entry points route such interfaces to the curved engine until Task 5.3); an ArgumentError
 # under :planar
 _builder_geom(P::TensorPanel, c::_NearConfig) = _near_geom(P)
 function _builder_geom(P::CurvedPanel, c::_NearConfig)
@@ -594,18 +592,17 @@ for potentials: their local_x in the anchor frame is all the builder reads). `q`
 `PlanarProductNearQuad` or `GCQPotential` (or its _NearConfig). Single layer: a target without owners that lies on a
 TensorPanel to rounding (its height above the panel's plane within `hbox`: for potentials the mesh's rounding floor,
 _snap_floor; 0 by default) is placed on it (_place_points!), any other keeps its height [R-mm].
-`node_rule = false`: the product panels' blocks are the exact rows alone (potential_tensor's direct replacement sum;
-SCTL's are always (exact) − (node rule)). `batch`: the most targets of a panel's walk (≤ NEAR_BATCH; the rows do not
-depend on it). `contract = σ` (the one-shot potentials: the single layer without reuse): no block is kept, each batch
+`node_rule = false`: the blocks are the exact rows alone (potential_tensor's direct replacement sum). `batch`: the
+most targets of a panel's walk (≤ NEAR_BATCH; the rows do not depend on it). `contract = σ` (the one-shot potentials:
+the single layer without reuse): no block is kept, each batch
 of rows is contracted with σ (the interface's nodal values) as the traversal produces it, minus the node rule under
-`policy` unless `node_rule` is false (_contract_rows!), SCTL's blocks as they come; `blocks` is then `vals`, vals[k][r]
-the value of the pair (k, tsl[k][r]): the materialized block's row contracted alone (_row_dots), bit for bit. Peak
-memory: SCTL's blocks (as before the builder), the near lists and one batch's block per task, not every near block of
-the target set. See the file's header for the stages. `stats`: targets, near rows (all of tsl), analytic zero rows,
-delegated rows (SCTL's), eligible rows (the rest), rows computed, shared exactly or by the gated tier, uncertified
-gated shares, keys, self rows (targets with a Duffy rectangle), entries, and the stages' times (lists, keys, rows, sctl,
-assembly; `t_targets`, the caller's time to gather the targets and owners, counts in the lists). The blocks are the
-same on any number of threads; an ArgumentError of a stage on the threads is thrown as it is.
+`policy` unless `node_rule` is false (_contract_rows!); `blocks` is then `vals`, vals[k][r] the value of the pair
+(k, tsl[k][r]): the materialized block's row contracted alone (_row_dots), bit for bit. Peak memory: the near lists and
+one batch's block per task, not every near block of the target set. See the file's header for the stages. `stats`:
+targets, near rows (all of tsl), analytic zero rows, eligible rows, rows computed, shared exactly or by the gated
+tier, uncertified gated shares, keys, self rows (targets with a Duffy rectangle), entries, and the stages' times
+(lists, keys, rows, assembly; `t_targets`, the caller's time to gather the targets and owners, counts in the lists).
+The blocks are the same on any number of threads; an ArgumentError of a stage on the threads is thrown as it is.
 """
 function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::AbstractMatrix, Nrm,
                             owners::AbstractVector{Vector{_Owner}}; sources::AbstractVector{<:Integer} = eachindex(itf.panels),
@@ -641,21 +638,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     end
     σ = contract === nothing ? Float64[] : Vector{Float64}(contract)
     tstart = time()
-    # the GL×GL source panels by SCTL first (gl = :sctl)
-    cf.gl in (:sctl, :product) || throw(ArgumentError("near builder: gl must be :sctl or :product, got :$(cf.gl)"))
-    glp = cf.gl === :sctl ? filter(k -> is_gl_panel(ps[k]), srcs) : Int[]
-    tsl, blocks = _sctl_gl_blocks(itf, glp, kernel, X, Nrm, owners; tol = cf.quad_tol, policy)
-    # contract: SCTL's blocks contracted as they come, then released
+    tsl = [Int[] for _ in ps]; blocks = [zeros(0, num_points(P)) for P in ps]     # (the panels not in `sources`)
     vals = [Float64[] for _ in 1:np]
-    if contract !== nothing
-        for k in glp
-            vals[k] = _row_dots(blocks[k], view(σ, cols[k]))
-            blocks[k] = Matrix{Float64}(undef, 0, 0)
-        end
-    end
-    t_sctl = time() - tstart
-    prod = setdiff(srcs, glp)
-    stats0 = (delegated = sum(k -> length(tsl[k]), glp; init = 0),)
+    prod = srcs                                                  # every source panel by the traversal
     # geometry: every panel (an owner's geometry places its node on the others), on the threads
     t1 = time()
     gs = Vector{Union{_AffineGeom, _CurvedGeom}}(undef, np)
@@ -733,15 +718,15 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     pc = plan === nothing ? (eligible = 0, computed = 0, exact = 0, gated = 0, uncertified = 0, keys = 0) :
          (eligible = plan.eligible, computed = plan.computed, exact = plan.exact, gated = plan.gated,
           uncertified = plan.uncertified, keys = plan.keys)
-    stats = (targets = m, near_rows = nrows, analytic_zero = nzero, delegated = stats0.delegated,
+    stats = (targets = m, near_rows = nrows, analytic_zero = nzero,
              eligible = pc.eligible, computed = pc.computed, exact = pc.exact, gated = pc.gated,
              uncertified = pc.uncertified, keys = pc.keys,
              self_rows = sum(T -> count(!=((0, 0)), T.cell), Ts; init = 0),
              entries = sum(k -> length(tsl[k]) * num_points(ps[k]), eachindex(ps); init = 0),
-             t_lists = t_lists, t_keys = t_keys, t_rows = t_rows, t_sctl = t_sctl, t_assembly = t_asm,
+             t_lists = t_lists, t_keys = t_keys, t_rows = t_rows, t_assembly = t_asm,
              t_total = time() - tstart + t_targets)
     # (the planar quadrature's log keys, which the study harness reads: near_rows, in_plane, distinct, ...)
-    cf.verbose && @info "near builder" kernel near_rows = nrows in_plane = nzero distinct = pc.computed exact = pc.exact gated = pc.gated uncertified = pc.uncertified keys = pc.keys entries = stats.entries delegated = stats.delegated t_lists t_keys t_rows t_sctl t_assembly = t_asm t_total = stats.t_total
+    cf.verbose && @info "near builder" kernel near_rows = nrows in_plane = nzero distinct = pc.computed exact = pc.exact gated = pc.gated uncertified = pc.uncertified keys = pc.keys entries = stats.entries t_lists t_keys t_rows t_assembly = t_asm t_total = stats.t_total
     return tsl, contract === nothing ? blocks : vals, stats
 end
 
@@ -810,7 +795,7 @@ end
 # ---- entry points ----
 
 # whether the builder serves GCQNearQuad on this interface: TensorPanels, and CurvedPanels under the planar admission
-# (its curved panels with admission :tensor are the curved engine's until Task 5.2)
+# (its curved panels with admission :tensor are the curved engine's until Task 5.3)
 _on_builder(q::GCQNearQuad, itf::DielectricInterface{<:TensorPanel}) = true
 _on_builder(q::GCQNearQuad, itf::DielectricInterface) = q.admission === :planar
 
@@ -869,7 +854,7 @@ interfaces and for `CurvedPanel` ones under `admission = :planar`, every block e
 node rule is subtracted under `policy`, by default that of `default_far_field()` on the nodes
 (`node_rule_policy(default_far_field(), X)`: rcut = 0 with SCTL loaded, 2^-54 × the nodes' extent for FMM3D): the far
 sum this correction is meant for. `CurvedPanel` interfaces under `admission = :tensor`: the curved engine
-(`gcq_curved_row`) and SCTL's GL×GL blocks, until Task 5.2, the node rule subtracted under the same `policy`.
+(`gcq_curved_row`) and SCTL's GL×GL blocks, the node rule subtracted under the same `policy`.
 """
 function near_corrections(q::GCQNearQuad, interface::DielectricInterface,
                           sources::AbstractVector{<:Integer} = eachindex(interface.panels);
@@ -899,9 +884,9 @@ R5-2]: the targets snapped onto the nodes they lie on (_snap_targets, `q.scope`'
 far sum and the node rule see, and each target's owners), the far operator at Xs (`q.far`: _matched_pottrg_far), its
 pair decision, then the blocks (_near_panel_blocks, :sl): per source panel its near targets tsl[k] (sorted columns of
 Xs) and its block = exact row − node rule under that decision. An owned target gets its owner panel's self row (the
-Duffy rectangle in its fine cell, one row per panel at the parameters of its lowest owned node) and SCTL's Duffy self
-row at its own element's copy of the node; every other source panel its near row with the coincident pairs skipped; a
-target on a TensorPanel but on no node, the panel's row at its foot (_place_points!).
+Duffy rectangle in its fine cell, one row per panel at the parameters of its lowest owned node); every other source
+panel its near row with the coincident pairs skipped; a target on a TensorPanel but on no node, the panel's row at its
+foot (_place_points!).
 """
 function near_potential_blocks(itf::DielectricInterface, X::AbstractMatrix; q::GCQPotential)
     _on_builder(q, itf) ||

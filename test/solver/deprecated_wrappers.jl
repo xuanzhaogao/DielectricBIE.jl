@@ -4,7 +4,6 @@
 using DielectricBIE
 import DielectricBIE as BI
 using LinearAlgebra, Random
-using SCTL
 using Test
 
 @testset "wrappers kept for old scripts" begin

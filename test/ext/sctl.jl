@@ -90,8 +90,8 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     Cg_all = BI.near_corrections(GCQNearQuad(), gcq)
     @test BI.near_corrections(GCQNearQuad(), gcq, gl) + BI.near_corrections(GCQNearQuad(), gcq, other) ≈ Cg_all
     @test BI.near_corrections(CorrectionMatrix(Cg_all), gcq, other) == BI.near_corrections(GCQNearQuad(), gcq, other)
-    # the default near quadratures: SCTL's for FlatPanel interfaces, the GCQ rules (and SCTL's for the GL×GL panels)
-    # for TensorPanel and CurvedPanel ones
+    # the default near quadratures: SCTL's for FlatPanel interfaces, the product rules for TensorPanel and CurvedPanel
+    # ones (on curved interfaces under admission = :tensor SCTL's for the GL×GL panels)
     @test default_near_quadrature(itf) isa SCTLNearCorrection
     @test default_near_quadrature(gcq) isa GCQNearQuad
     sph = BI._precompile_sphere_mesh().interface
@@ -141,10 +141,17 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     Ags = dielectric_operator(gcq; far = SCTLFarField(tol = 1e-12))
     @test relerr(Ags * xg, Ag_ref * xg) < 1e-10
 
-    # SCTL's near correction as a matrix is sctl_gl_corrections of the panels: restricted to the GCQ box's GL×GL
-    # panels, GCQNearQuad's columns of them at the same tolerance; GCQ panels are refused
-    @test BI.near_corrections(SCTLNearCorrection(tol = 1e-12), gcq, gl) == BI.near_corrections(GCQNearQuad(), gcq, gl)
-    @test_throws ArgumentError BI.near_corrections(SCTLNearCorrection(), gcq)
+    # SCTL's GL routine refuses a TensorPanel interface, its GL×GL panels included: they are GCQNearQuad's (the product
+    # route), and the error says so
+    Tg2 = [2.0 0.5; 0.0 0.5; 0.0 0.5]
+    for f in (() -> BI.near_corrections(SCTLNearCorrection(tol = 1e-12), gcq, gl),
+              () -> BI.near_corrections(SCTLNearCorrection(), gcq),
+              () -> dielectric_operator(gcq; near = SCTLNearCorrection()),
+              () -> sctl_gl_corrections(gcq, gl; tol = 1e-12),
+              () -> sctl_gl_potential_corrections(gcq, gl, Tg2; tol = 1e-12))
+        @test_throws "GCQNearQuad" f()
+        @test_throws ArgumentError f()
+    end
 
     # a near quadrature written in Julia on SCTL's classification: a dense composite Gauss rule for the accurate rows
     # (_dense_dt_rows, on nodal values), the node rule where D^T vanishes (targets in the panel's plane)

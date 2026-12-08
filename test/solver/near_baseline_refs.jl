@@ -152,26 +152,21 @@ function ref_pn_lists(ps, X::Matrix{Float64}, Nrm::Matrix{Float64}, frames, diam
 end
 
 
-# The structure of nearbase's box Dᵀ correction (laplace3d_DT_tensor_corrections at 2e740d4): the near targets of
-# every source panel (the rows of each of its columns). The GCQ source panels: the brute-force pair search of
-# src/kernel/laplace3d_tensor_near.jl:441-451, verbatim but for the names (the pairs kept as (target, panel)); the
-# GL×GL ones: SCTL's near list with the plane filter of ext/DielectricBIESCTLExt.jl:327-356 at 2e740d4
-# (sctl_gl_corrections), verbatim but for the names, through the package's unchanged SCTL element and near-list helpers.
+# The structure of the box Dᵀ correction: the near targets of every source panel (the rows of each of its columns), by
+# the brute-force pair search of nearbase's laplace3d_DT_tensor_corrections (src/kernel/laplace3d_tensor_near.jl:441-451
+# at 2e740d4), verbatim but for the names (the pairs kept as (target, panel)). nearbase searched the GCQ source panels
+# so; its GL×GL panels had SCTL's near list. Since Task 5.2 every panel is the product route's: the same search.
 function ref_box_dt_structure(interface; quad_tol = 1e-12, η_gcq = 2.0, gcq_far::Symbol = :max)
     panels = interface.panels
-    srcs = collect(eachindex(panels))
-    gl = unique(filter(k -> is_gl_panel(panels[k]), srcs))
     counts = DB.num_points.(panels)
     offs = cumsum([0; counts])
     rng = [offs[k]+1:offs[k+1] for k in eachindex(panels)]
     Yl = [DB.tensor_local_points(p) for p in panels]
     near = [Tuple{Int, Int}[] for _ in panels]
-    is_src = falses(length(panels)); is_src[srcs] .= true; is_src[gl] .= false
     Threads.@threads :dynamic for it in eachindex(panels)
         pt = panels[it]
         for (i, xo) in zip(rng[it], Yl[it])
             for (js, ps) in enumerate(panels)
-                is_src[js] || continue
                 ps.plane == pt.plane && continue
                 xl = (pt.anchor .- ps.anchor) .+ xo
                 ref_tensor_isfar(ps, xl; quad_tol, η_gcq, gcq_far) || push!(near[it], (i, js))
@@ -183,39 +178,6 @@ function ref_box_dt_structure(interface; quad_tol = 1e-12, η_gcq = 2.0, gcq_far
         push!(rows[js], i)
     end
     foreach(sort!, rows)
-    # the GL×GL panels: SCTL's near list and the plane filter
-    cols = DB.panel_column_ranges(interface)
-    groups = DB._gl_elements(interface, gl, quad_tol, "ref")
-    X0, N0 = DB._interface_targets_normals(interface)
-    X = Matrix{Float64}(X0); Nrm = Matrix{Float64}(N0)
-    Xs = copy(X)
-    for g in groups, (e, k) in enumerate(g.ids)
-        g.direct[e] && (Xs[:, cols[k]] .= g.X[:, (e - 1) * g.order^2 + 1:e * g.order^2])
-    end
-    try
-        for g in groups
-            plane = map(g.ids) do k
-                P = panels[k]
-                P isa Union{FlatPanel, DB.TensorPanel} || return nothing
-                y1 = collect(P.points[1])
-                (collect(P.normal), y1, 1e-12 * DB._gl_diam(P) + 8eps() * norm(y1), cols[k])
-            end
-            nl = DB._gl_near_list(g, Xs, (e, t) -> begin
-                plane[e] === nothing && return true
-                pn, y1, h, own = plane[e]
-                t in own && return false
-                x1, x2, x3 = X[1, t], X[2, t], X[3, t]
-                abs(pn[1] * (x1 - y1[1]) + pn[2] * (x2 - y1[2]) + pn[3] * (x3 - y1[3])) <=
-                    h + 8eps() * sqrt(x1^2 + x2^2 + x3^2) || return true
-                abs(pn[1] * Nrm[1, t] + pn[2] * Nrm[2, t] + pn[3] * Nrm[3, t]) < 1 - 1e-12
-            end)
-            for (e, k) in enumerate(g.ids)
-                rows[k] = collect(SCTL.near_targets(nl, e))
-            end
-        end
-    finally
-        foreach(g -> close(g.elist), groups)
-    end
     return rows
 end
 
@@ -253,8 +215,9 @@ end
 # prefix), the DB. of package functions and its far operator (the unmatched one of 2e740d4: FMM3D's lfmm3d as
 # laplace3d_pottrg_fmm3d, SCTL's _pottrg_far). The package functions it calls keep their 2e740d4 algorithm:
 # tensor_near_row (the old box walk; its fine-grid fallback, for rules without clusters only, is the multiple roots
-# now), tensor_isfar, sctl_gl_potential_corrections (its owners now _snap_targets', at max(1e-13 × the panel's size,
-# 2^-48 × box), of targets already snapped here). The reference of product_near_potential.jl's pot_vs_old ----
+# now) and tensor_isfar. One change: 2e740d4 took its GL×GL panels' rows from SCTL (sctl_gl_potential_corrections),
+# which refuses TensorPanels since Task 5.2: here they are tensor_near_row's too, as its GCQ panels'. The reference of
+# product_near_potential.jl's pot_vs_old ----
 
 ref_pottrg_far(far::FMM3DFarField, interface, targets) = laplace3d_pottrg_fmm3d(interface, Matrix{Float64}(targets), far.tol)
 ref_pottrg_far(far::SCTLFarField, interface, targets) = DB._pottrg_far(far, interface, targets)
@@ -263,12 +226,10 @@ function ref_gcq_potential_tensor(ev::GCQPotential, interface::DB.DielectricInte
                                   targets::AbstractMatrix) where T
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
     panels = interface.panels
-    gl = findall(is_gl_panel, panels)
     Xt = ref_snap_to_gl_nodes(panels, eachindex(panels), targets)
     nt = size(Xt, 2)
     offs = cumsum([0; DB.num_points.(panels)])
-    Cgl = isempty(gl) ? nothing : sctl_gl_potential_corrections(interface, gl, Xt; tol = ev.quad_tol)
-    gcq = findall(!is_gl_panel, panels)
+    gcq = collect(eachindex(panels))                 # (2e740d4: the non-GL panels; its GL ones were SCTL's)
     G(d) = 1 / (4π * sqrt(d[1]^2 + d[2]^2 + d[3]^2))
     tree = DB.NearestNeighbors.KDTree(Xt)
     rows = [Int[] for _ in panels]; cols = [Int[] for _ in panels]; vals = [T[] for _ in panels]
@@ -296,8 +257,7 @@ function ref_gcq_potential_tensor(ev::GCQPotential, interface::DB.DielectricInte
         end
     end
     end
-    Cgcq = sparse(reduce(vcat, rows), reduce(vcat, cols), reduce(vcat, vals), nt, offs[end])
-    C = Cgl === nothing ? Cgcq : DB._add_corrections(Cgcq, Cgl)
+    C = sparse(reduce(vcat, rows), reduce(vcat, cols), reduce(vcat, vals), nt, offs[end])
     F = ref_pottrg_far(ev.far, interface, Xt)
     return DB.LinearMap{Float64}(σ -> F * σ .+ C * σ, nt, offs[end])
 end

@@ -271,11 +271,11 @@ The 3D operator `τ I + Dᵀ` is assembled from two interchangeable parts:
   - [`SCTLNearCorrection`](@ref) is the default for `FlatPanel` interfaces: SCTL's near and singular quadrature
     of every panel ([`sctl_gl_corrections`](@ref)), with either far field (in `dielectric_operator` the far field
     and the correction omit the node-rule term for the same pairs, as for `GCQNearQuad` below);
-  - [`GCQNearQuad`](@ref) is the default for GCQ `TensorPanel` and `CurvedPanel` interfaces: the GCQ rules for the
-    edge and corner panels (product integration in Julia, [`DielectricBIE.gcq_curved_row`](@ref) on a curved panel's
-    exact map), SCTL's quadrature for the Gauss–Legendre × Gauss–Legendre ones at its `quad_tol` (1e-12 by default;
-    `gl = :product` integrates them by the same product rule instead; the deprecated
-    [`SCTLCurvedNearQuad`](@ref)`(tol = t)`, the former curved default at 1e-10, is `GCQNearQuad(quad_tol = t)`).
+  - [`GCQNearQuad`](@ref) is the default for GCQ `TensorPanel` and `CurvedPanel` interfaces: product integration in
+    Julia for every panel, the GCQ edge and corner panels and the Gauss–Legendre × Gauss–Legendre ones alike
+    ([`DielectricBIE.gcq_curved_row`](@ref) on a curved panel's exact map, whose Gauss–Legendre panels are still
+    SCTL's at its `quad_tol`, 1e-12 by default; the deprecated [`SCTLCurvedNearQuad`](@ref)`(tol = t)`, the former
+    curved default at 1e-10, is `GCQNearQuad(quad_tol = t)`).
     On `TensorPanel` interfaces (and flat `CurvedPanel` ones with `admission = :planar`) the correction comes from
     one builder of per-panel blocks: `dielectric_operator` keeps the blocks, and the far field and the correction
     omit the node-rule term for the same pairs (FMM3D's matched operator below 2^-54 × the extent of the nodes,
@@ -457,18 +457,18 @@ tests and is a quick check of a new rule. For panels that are not `FlatPanel`s, 
 
 ### SCTL's quadrature for Gauss–Legendre panels
 
-Every Gauss–Legendre × Gauss–Legendre panel ([`is_gl_panel`](@ref): a `FlatPanel`, or a `TensorPanel` or
-`CurvedPanel` without a GCQ rule) gets its near and self corrections from SCTL, in every near quadrature:
-[`SCTLNearCorrection`](@ref) and [`GCQNearQuad`](@ref) (with its default `gl = :sctl`) both call
-[`sctl_gl_corrections`](@ref)`(interface, panels; tol)` for those panels, and `GCQNearQuad` keeps its own rules,
-in Julia, for the GCQ edge and corner panels, whose densities are singular (on `TensorPanel` and `CurvedPanel`
-interfaces alike: one path per panel family). The same holds for the single-layer potential
-([`sctl_gl_potential_corrections`](@ref); [`SCTLPotential`](@ref), [`GCQPotential`](@ref) and
-[`potential_tensor`](@ref) use SCTL's elements alike).
+The Gauss–Legendre × Gauss–Legendre panels ([`is_gl_panel`](@ref)) of `FlatPanel` interfaces get their near and self
+corrections from SCTL: [`SCTLNearCorrection`](@ref) calls [`sctl_gl_corrections`](@ref)`(interface, panels; tol)`,
+and the single-layer potential [`sctl_gl_potential_corrections`](@ref) ([`SCTLPotential`](@ref) uses SCTL's elements
+alike). So do the Gauss–Legendre panels of `CurvedPanel` interfaces under `GCQNearQuad`'s `admission = :tensor`. On a
+`TensorPanel` interface every panel is [`GCQNearQuad`](@ref)'s and [`GCQPotential`](@ref)'s product integration, the
+Gauss–Legendre ones too (their single-layer self rows: the Duffy rectangle in the node's cell plus the traversal of
+the rest; SCTL's self rows were exact for smooth densities but off by up to 1e-2 of a row on the cardinal functions),
+and the SCTL routines refuse it with an `ArgumentError`.
 
 Each panel is one SCTL element over its parameter square:
 - **Elements.** When the panel's node count per direction is one of SCTL's orders 4, 8, 12, 16 or 20, the element
-  is the panel itself. Otherwise, for a `FlatPanel` or a GL `TensorPanel` only, it is a proxy element of the next
+  is the panel itself. Otherwise, for a `FlatPanel` only, it is a proxy element of the next
   order, with the density interpolated from the panel's nodes (exact for its polynomial); a target is near the
   panel within the near radius of the panel's own node rule. A `CurvedPanel` needs the same SCTL order in u and v
   (4, 8, 12, 16 or 20 nodes per direction): any other count is an `ArgumentError`.
@@ -485,9 +485,8 @@ Each panel is one SCTL element over its parameter square:
   such limit.
 
 ```julia
-interface = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 2, n_quad = 8)
-gl = findall(is_gl_panel, interface.panels)
-C_gl = sctl_gl_corrections(interface, gl; tol = 1e-12)        # the GL panels' columns of GCQNearQuad(quad_tol = 1e-12)
+interface = single_dielectric_box3d(1.0, 1.0, 1.0, 8, 0.25, 10.0, 1.0, Float64)   # FlatPanels
+C = sctl_gl_corrections(interface, eachindex(interface.panels); tol = 1e-12)       # SCTLNearCorrection(tol = 1e-12)'s
 ```
 
 A quadrature that can compute only some panels' columns can implement
@@ -673,13 +672,13 @@ campaign's eval phase. They are computed by a [`PotentialEvaluator`](@ref) throu
   that is its own element (4, 8, 12, 16 or 20 nodes per direction) gets SCTL's Duffy self row.
 - **[`GCQPotential`](@ref)`(quad_tol = …)`** is the evaluator for GCQ (`TensorPanel` and `CurvedPanel`) interfaces,
   off and on the surface: the node rule by a far field (`far`: FMM3D, SCTL's PVFMM, or `:direct`), built with its near
-  corrections under one pair decision, SCTL's corrections for the GL×GL panels (`gl = :sctl`) and the product
-  integration of the edge and corner panels: on `TensorPanel`s (and polyhedron panels with `admission = :planar`) the
-  one near builder's rows, which the Dᵀ corrections use too (a target on a node gets the Duffy self row of its panel, a
-  target on a `TensorPanel` but on no node the Duffy row at its foot), on `CurvedPanel`s
-  [`DielectricBIE.gcq_curved_row`](@ref)'s, whose targets on a panel get its Duffy-region row at their parameters.
-  [`potential_tensor`](@ref) is the `TensorPanel` quadrature summed directly (the near rows replacing the node rule),
-  and also works on the surface (SCTL's Duffy self rows at the GL panels' nodes). Near a node, FMM3D's far sum carries
+  corrections under one pair decision, the product integration of every panel: on `TensorPanel`s (and polyhedron
+  panels with `admission = :planar`) the one near builder's rows, which the Dᵀ corrections use too (a target on a node
+  gets the Duffy self row of its panel, a target on a `TensorPanel` but on no node the Duffy row at its foot), on
+  `CurvedPanel`s [`DielectricBIE.gcq_curved_row`](@ref)'s, whose targets on a panel get its Duffy-region row at their
+  parameters (and SCTL's corrections for their GL×GL panels). [`potential_tensor`](@ref) is the `TensorPanel`
+  quadrature summed directly (the near rows replacing the node rule), and also works on the surface. Near a node,
+  FMM3D's far sum carries
   a scaling error ~3e-18 wσ/δ² (δ the distance; ~1e-5 of the potential at 1e-6 of a panel's size from a node of a unit
   box): use `far = :direct` or `FMM3DFarField(tol; close)` (the nodes with a target closer than `close` summed directly)
   for targets that close.

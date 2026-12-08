@@ -9,7 +9,7 @@ import DielectricBIE as DB
 using LinearAlgebra, SparseArrays, Random
 using Logging: NullLogger, with_logger
 using Test
-using SCTL                  # the GL×GL panels' blocks (gl = :sctl) are SCTL's
+using SCTL                  # SCTL's GL×GL blocks of FlatPanels and curved panels (_sctl_gl_blocks)
 include(joinpath(@__DIR__, "..", "kernel", "near_reference.jl"))     # _near_row_ref, _near_row_abs_ref
 include("near_baseline_refs.jl")                                       # ref_pn_lists, ref_box_dt_structure
 
@@ -133,7 +133,7 @@ end
 include("near_builder_meshes.jl")      # pnb_boxes, pnb_octahedron, pnb_hash_builds
 
 # the planar configuration of GCQNearQuad (Task 6.1's translation of PlanarProductNearQuad)
-pnb_planar(; kw...) = GCQNearQuad(; gl = :product, admission = :planar, η_gcq = 1.5, assume_flat = true, max_depth = 80, kw...)
+pnb_planar(; kw...) = GCQNearQuad(; admission = :planar, η_gcq = 1.5, assume_flat = true, max_depth = 80, kw...)
 
 # the builder's blocks with no node rule subtracted (the policy skips every pair: rcut = Inf): the exact rows
 pnb_rows(itf, kernel, q; sources = eachindex(itf.panels)) =
@@ -143,8 +143,7 @@ pnb_rows(itf, kernel, q; sources = eachindex(itf.panels)) =
 # ---- the builder ----
 
 @testset "near_sources_subsets: sources positional, any subset, full dimensions" begin
-    for (itf, q) in ((pnb_boxes(), GCQNearQuad(reuse = false)), (pnb_boxes(), GCQNearQuad(reuse = false, gl = :product)),
-                     (pnb_octahedron(), pnb_planar(reuse = false)))
+    for (itf, q) in ((pnb_boxes(), GCQNearQuad(reuse = false)), (pnb_octahedron(), pnb_planar(reuse = false)))
         ps = itf.panels; n = DB.num_points(itf); cols = panel_column_ranges(itf)
         gl = findall(is_gl_panel, ps); gcq = findall(!is_gl_panel, ps)
         @test !isempty(gl) && !isempty(gcq)
@@ -202,15 +201,15 @@ end
 
 @testset "near_blocks_vs_reference: the box blocks' rows against _near_row_ref" begin
     itf = pnb_boxes(nlev = 1)                         # GL×GL, edge and corner panels
-    # every panel by the traversal (gl = :product)
-    q = GCQNearQuad(gl = :product, reuse = false)
+    # every panel by the traversal, the GL×GL ones too
+    q = GCQNearQuad(reuse = false)
     tsl, B, st = pnb_rows(itf, :dt, q)
     w = pnb_rows_vs_ref(itf, B, tsl)
     @info "box blocks vs _near_row_ref (2-box mesh, nlev 1)" rows = w.n w.kinds worst_cardinal = w.card worst_density = w.dens
     @test w.n >= 50 && Set(w.kinds) == Set([:gl, :edge, :corner]) && w.fails == 0
     # reuse on: the same lists, rows shared exactly (bit for bit) or by the gated tier (the boxes differ in size and
     # place: within its bound, 1e-12 of a row's absolute term sum)
-    tsr, Br, sr = pnb_rows(itf, :dt, GCQNearQuad(gl = :product, reuse = true))
+    tsr, Br, sr = pnb_rows(itf, :dt, GCQNearQuad(reuse = true))
     @info "box rows with reuse" sr.computed sr.exact sr.gated sr.uncertified
     @test tsr == tsl && sr.exact > 0 && sr.computed + sr.exact + sr.gated == st.computed
     @test all(k -> isempty(B[k]) || maximum(abs, Br[k] .- B[k]) <= 1e-11 * maximum(abs, B[k]), eachindex(B))
@@ -238,7 +237,7 @@ end
     @test length(old) > 1000 && !isempty(big) && all(sign.(new[big]) .== sign.(old[big]))
 end
 
-@testset "csc_structure: the public CSC is nearbase's, sparse(::BlockCorrection) the zero-dropped one" begin
+@testset "csc_structure: the public CSC is the pair search's, sparse(::BlockCorrection) the zero-dropped one" begin
     itf = pnb_boxes(nlev = 1)
     n = DB.num_points(itf); cols = panel_column_ranges(itf)
     C = near_corrections(GCQNearQuad(), itf)
@@ -343,7 +342,7 @@ end
     rcut = 2.0^-54 * box
     @test δ < rcut && rcut < 1e-15 < 2.0^-48 * box && 1e-13 > 2.0^-48 * box
     σ = 1 .+ 0.5 .* sin.(1:n)
-    q = GCQNearQuad(gl = :product, reuse = false)
+    q = GCQNearQuad(reuse = false)
     # the direct far sum and FMM3D (`close` off and on), each with its policy: A's middle node is a source with a target
     # below rcut and one in the band, so the matched FMM3D never sums it. The error within rounding of the terms both
     # sides carry (S + K): a pair one side skips and the other keeps would leave its whole term (~1/eps of that)
@@ -452,7 +451,12 @@ function pnb_cutoff_diff(itf, gl, t0, B0, B1, X, Nrm, rc)
 end
 
 @testset "assembled_action_policy: SCTL's GL×GL blocks subtract the node rule under the policy" begin
-    itf = pnb_boxes()
+    # (a FlatPanel box: SCTL's GL routine serves FlatPanel interfaces; a TensorPanel's GL×GL panels are the product
+    # route's and SCTL refuses them)
+    bx = pnb_boxes()
+    @test_throws ArgumentError DB._sctl_gl_blocks(bx, [1], :dt, DB._node_coords(bx)..., DB._node_owners(bx);
+                                                  tol = 1e-12, policy = DB._NodeRulePolicy(0.0))
+    itf = DB.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64)
     X, Nrm = DB._node_coords(itf); owners = DB._node_owners(itf)
     gl = findall(is_gl_panel, itf.panels)
     t0, B0 = DB._sctl_gl_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = DB._NodeRulePolicy(0.0))
@@ -470,8 +474,8 @@ end
 
 # ---- the box Dᵀ users' pairing: the matched build and the legacy raw pairing ----
 
-# Three equal squares (side 1/16) with a GCQ rule in u, so that their columns are the traversal's under gl = :sctl too
-# (SCTL leaves out a GL panel's targets within 1e-12 of its size of its plane), stacked over the origin, normal +z: A at
+# Three equal squares (side 1/16) with a GCQ rule in u (the traversal's columns, as were SCTL's GL route's), stacked
+# over the origin, normal +z: A at
 # z = 0, B at z = δ = 2^-55 × box, D at z = 2^-52 × box. Every node of A has B's node δ above it (below rcut = 2^-54 ×
 # box: its node term w / (4π δ²), 2e25 and more, must be skipped on both sides) and D's 2^-52 × box above it (in the band
 # [2^-54, 2^-48] × box, and below FMM3D's own cutoff, 2^-51 × its box: FMM3D skips the pair, which a correction that
@@ -507,7 +511,7 @@ end
     term = minimum(j -> w[j] / (4π * δ^2), cols[1])           # A's node terms at B's nodes, the least of them
     σ = 1 .+ 0.5 .* sin.(1:n)
     # the references: the exact rows without and with reuse (symmetric_dense_operator's GCQNearQuad shares rows)
-    q = GCQNearQuad(reuse = false)                             # gl = :sctl: F's columns SCTL's, A's, B's, D's the traversal's
+    q = GCQNearQuad(reuse = false)                             # every column the traversal's
     tsl, Bx, _ = pnb_rows(itf, :dt, q)
     ref = pnb_ref_action(itf, tsl, Bx, σ, rcut^2)
     tsr, Bxr, _ = pnb_rows(itf, :dt, GCQNearQuad())
@@ -516,8 +520,9 @@ end
     Aop = dielectric_operator(itf; far = FMM3DFarField(1e-15), near = q)
     Ad = lhs_dielectric_box3d_gcq_dense(itf; reuse = false)
     M = symmetric_dense_operator(itf, 1:n, 1:n)                # every node its own orbit: the dense operator itself
-    # the statistics kept: the near pairs of the GCQ source panels, every row computed
-    np = sum(k -> length(tsl[k]), findall(!is_gl_panel, itf.panels))
+    # the statistics kept: the near pairs of the source panels (the GL×GL one's too: the product route), every row
+    # computed
+    np = sum(length, tsl)
     @test st == (pairs = np, unique = np)
     # (far + C) σ within rounding of the terms both sides carry (S + K), the ≥ 2e25 terms of the pairs below rcut in
     # neither: the matched FMM3D operator sums A's, B's and D's nodes directly under the policy, as the blocks subtract;
@@ -554,8 +559,8 @@ end
     @test length(below) == length(cols[1]) + length(cols[2])          # A's nodes under B's, B's over A's
     @test Set(zip(I[V .!= V0], J[V .!= V0])) == below
     @test all(j -> C[cols[2][j], cols[1][j]] == Bx[1][findfirst(==(cols[2][j]), tsl[1]), j], eachindex(cols[1]))
-    # (pairs, unique): the near pairs of the GCQ source panels and the rows computed, with and without reuse
-    np = sum(k -> length(tsl[k]), findall(!is_gl_panel, itf.panels))
+    # (pairs, unique): the near pairs of the source panels and the rows computed, with and without reuse
+    np = sum(length, tsl)
     @test st == (pairs = np, unique = np)
     _, sr = with_logger(() -> laplace3d_DT_tensor_corrections(itf), NullLogger())
     _, _, br = DB._near_panel_blocks(itf, :dt, X, DB._node_coords(itf)[2], DB._node_owners(itf); q = GCQNearQuad(),
@@ -823,7 +828,7 @@ end
     for Tp in (Pt, Ps)
         itf = DielectricInterface([P, Tp], [2.0, 2.0], [1.0, 1.0])
         X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf)
-        tsl, Bx, _ = pnb_rows(itf, :dt, GCQNearQuad(gl = :product, reuse = false))
+        tsl, Bx, _ = pnb_rows(itf, :dt, GCQNearQuad(reuse = false))
         rows = 0; worst = 0.0
         for i in 1:length(Tp.rv.x)                                      # the nodes of Tp's first GCQ column
             t = cols[2][i]; r = findfirst(==(t), tsl[1])
@@ -844,9 +849,9 @@ end
 # ---- determinism ----
 
 @testset "the blocks are the same on any number of threads" begin
-    # pnb_hash_builds (near_builder_meshes.jl): the box Dᵀ (SCTL's GL panels, reuse on) and the octahedron's planar Dᵀ
-    # and single layer (reuse on), as CSC and as BlockCorrection, hashed here (the suite's threads) and in fresh
-    # processes on 1 and 3 threads
+    # pnb_hash_builds (near_builder_meshes.jl): the box Dᵀ (every panel by the traversal, reuse on) and the
+    # octahedron's planar Dᵀ and single layer (reuse on), as CSC and as BlockCorrection, hashed here (the suite's
+    # threads) and in fresh processes on 1 and 3 threads
     h = pnb_hash_builds()
     helper = joinpath(@__DIR__, "near_builder_meshes.jl")
     procs = map((1, 3)) do nt
@@ -868,7 +873,7 @@ end
 # ---- the rectangular build (potentials: targets that are not the nodes) ----
 
 @testset "rectangular build: single-layer rows at any targets; Dᵀ needs owners" begin
-    # one rectangle [0, A] × [0, B] of the plane z = 0 (a GL × GL TensorPanel, gl = :product) and targets without owners:
+    # one rectangle [0, A] × [0, B] of the plane z = 0 (a GL × GL TensorPanel) and targets without owners:
     # above it at heights 0.3 … 1e-6, beside it, and one on it at no node (the walk splits around its foot to the depth
     # cap; the single layer is continuous there); the rows times σ = 1 against the closed form rect_sl_big
     A, B = 0.7, 0.45; g = DB.gl_tensor_rule(8)
@@ -878,7 +883,7 @@ end
          0.17 0.3 0.41 0.02 0.40 0.2 0.22 0.123;
          0.3 1e-2 1e-4 1e-6 1e-3 0.05 1e-3 0.0]
     owners = [DB._Owner[] for _ in axes(T, 2)]
-    q = GCQNearQuad(gl = :product, reuse = false)
+    q = GCQNearQuad(reuse = false)
     tsl, Bx, st = DB._near_panel_blocks(itf, :sl, T, nothing, owners; q, policy = DB._NodeRulePolicy(Inf))
     @test tsl[1] == collect(axes(T, 2)) && st.targets == size(T, 2) && st.analytic_zero == 0
     for (r, t) in enumerate(tsl[1])
@@ -902,10 +907,10 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
     gm = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
     itf = curved_gcq_mesh(gm; nlev = 0, n_quad = 8, tol = 1e-6).interface
     ps = itf.panels; np = length(ps)
-    q = GCQNearQuad(gl = :product)                         # admission :tensor: every panel of the lens is curved
+    q = GCQNearQuad()                                      # admission :tensor: every panel of the lens is curved
     cf = DB._near_config(q); pol = DB._NodeRulePolicy(0.0)
     @test all(P -> DB._builder_geom(P, cf) isa DB._CurvedGeom, ps)
-    @test !DB._on_builder(q, itf)                          # (the public route stays the curved engine's until Task 5.2)
+    @test !DB._on_builder(q, itf)                          # (the public route stays the curved engine's until Task 5.3)
     @test_throws ArgumentError DB._builder_geom(ps[1], DB._near_config(GCQNearQuad(admission = :planar)))
     # Dᵀ at the nodes, two edge panels and a GL panel (own nodes' rows on the panel included): the builder's CSC is the
     # curved engine's (its own list and CSC writer, gcq_curved_row's rows on the same traversal), entry for entry
@@ -935,12 +940,12 @@ end
 
 # ---- certified coplanarity (Codex P3 item 2, rulings R-jj, R-nn): a resolved gap keeps its rows wherever the mesh is
 # ---- Two parallel unit squares a resolved gap apart (B 1e-6 above A, shifted along the plane by (0.3, 0.2)) and C
-# coplanar with A beside it, the whole placed at T: B's nodes on A get product (SCTL) rows, C's are A's certified zero
+# coplanar with A beside it, the whole placed at T: B's nodes on A get product rows, C's are A's certified zero
 # rows. The old plane tests scaled their tolerance by the absolute position: at T = 1e8 (product) and 1e10 (SCTL) they
 # took B for coplanar (Codex: the zero row there, and SCTL's dropped correction, left 2.41e9 of node rule). The
 # certificate is now the mesh's floor, 2^-48 × the coordinates' magnitude at most (R-rr): 3.6e-7 at 1e8, below the
 # gap; at 1e10 (3.6e-5, 16 ulps there, outside the scope's 1e3 diameters) a 1e-6 gap is the coordinates' rounding, in
-# the plane by design (R-nn), so the SCTL pair is checked at 1e8
+# the plane by design (R-nn), so the TensorPanel pair is checked at 1e8
 function pnb_gap_pair(T, gap; flat = true, n = 4)
     ru = DB.gl_tensor_rule(n)
     if flat                                     # flat CurvedPanels (the product path's, with assume_flat)
@@ -948,23 +953,21 @@ function pnb_gap_pair(T, gap; flat = true, n = 4)
         ps = [pan((0.0, 0.0, 0.0)), pan((0.3, 0.2, gap)), pan((1.0, 0.0, 0.0))]
         return DielectricInterface{CurvedPanel, Float64}(ps, fill(2.0, 3), fill(1.0, 3))
     end
-    # GL×GL TensorPanels (SCTL elements)
+    # GL×GL TensorPanels
     tp(o, plane) = TensorPanel((0.0, 0.0, 1.0), T .+ o, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 1.0, 1.0,
                                ru, ru, :gl, plane)
     ps = [tp((0.0, 0.0, 0.0), 1), tp((0.3, 0.2, gap), 2), tp((1.0, 0.0, 0.0), 1)]
     return DielectricInterface{TensorPanel{Float64}, Float64}(ps, fill(2.0, 3), fill(1.0, 3))
 end
 # the exact Dᵀ row sums (constant density) of B's nodes above A's interior: closed form -n·∇S of the unit square at
-# the node as the rows see it, in A's frame: for the product rows (`absolute = false`) from B's anchor and local point
-# ((anchor_B - anchor_A) + the local point, less A's origin; the absolute node is rounded to the ulp of T, 1.5e-8 at
-# 1e8, which moves the closed form by 1e-12), for SCTL's (`absolute = true`) the absolute node less T
-function pnb_gap_sums(itf, T, gap, tsA, BA; absolute::Bool = false)
+# the node as the rows see it, in A's frame: from B's anchor and local point ((anchor_B - anchor_A) + the local point,
+# less A's origin; the absolute node is rounded to the ulp of T, 1.5e-8 at 1e8, which moves the closed form by 1e-12)
+function pnb_gap_sums(itf, T, gap, tsA, BA)
     cols = panel_column_ranges(itf); X, Nrm = DB._node_coords(itf)
     A, B = itf.panels[1], itf.panels[2]
     out = Tuple{Float64, Float64}[]
     for (j, t) in enumerate(cols[2])
-        xl = absolute ? X[:, t] .- collect(T) :
-             B isa CurvedPanel ? collect((B.anchor .- A.anchor) .+ B.lpoints[j]) :
+        xl = B isa CurvedPanel ? collect((B.anchor .- A.anchor) .+ B.lpoints[j]) :
              collect((B.anchor .- A.anchor) .+ DB.tensor_local_points(B)[j] .- A.o)
         (0 < xl[1] < 1 && 0 < xl[2] < 1) || continue
         r = findfirst(==(t), tsA)
@@ -993,36 +996,10 @@ end
         @test sums !== nothing && length(sums) >= 4
         @test maximum(((s, r),) -> abs(s - r) / abs(r), sums) <= 3e-14        # ~0.4999996, the solid angle: 3e-15
     end
-    # SCTL's GL×GL blocks (Dᵀ, exact − node rule under rcut = 0): B's nodes get SCTL rows on A, C's and A's own are left
-    # out (an axis-aligned panel: their node-rule terms are exactly zero); at T = 1e8 SCTL's rows carry the
-    # coordinates' rounding (1.5e-8 along the plane: 4.1e-13 measured), at T = 0 2.2e-16
-    for T in ((0.0, 0.0, 0.0), (1e8, 0.0, 0.0))
-        itf = pnb_gap_pair(T, gap; flat = false)
-        X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf); pol = DB._NodeRulePolicy(0.0)
-        tsl, B = DB._sctl_gl_blocks(itf, 1:3, :dt, X, Nrm, DB._node_owners(itf); tol = 1e-12, policy = pol)
-        @test all(t -> t in tsl[1], cols[2]) && !any(in(cols[3]), tsl[1]) && !any(in(cols[1]), tsl[1])
-        P = itf.panels[1]
-        Bx = copy(B[1]); Nr = zeros(size(Bx)); DB._sub_node_rule!(Nr, P.points, P.weights, tsl[1], X, Nrm, :dt, pol)
-        Bx .-= Nr                                       # the exact rows: block + node rule
-        sums = pnb_gap_sums(itf, T, gap, tsl[1], Bx; absolute = true)
-        @test sums !== nothing && length(sums) >= 4
-        @test maximum(((s, r),) -> abs(s - r) / abs(r), sums) <= (T[1] == 0 ? 1e-13 : 5e-12)
-    end
-    # tilted coplanar GL×GL TensorPanels (SCTL): their nodes' Dᵀ rows on each other are zero, but the node-rule terms
-    # are not (~1e-17 / r³ from the rounding of the tilted nodes): the rows stay, each -(node rule), so that the far
-    # sum's terms of those pairs are cancelled; an own node likewise
-    R = Matrix(qr([0.8 0.1 0.3; -0.2 0.9 0.4; 0.1 -0.3 0.7]).Q)
-    g4 = DB.gl_tensor_rule(4)
-    tt(o) = TensorPanel(Tuple(R[:, 3]), (0.1, -0.2, 0.3), Tuple(R * o), Tuple(R[:, 1]), Tuple(R[:, 2]), 0.25, 0.25,
-                        g4, g4, :gl, 1)
-    itf = DielectricInterface{TensorPanel{Float64}, Float64}([tt([0.0, 0.0, 0.0]), tt([0.25, 0.0, 0.0])], fill(2.0, 2),
-                                                             fill(1.0, 2))
-    X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf); pol = DB._NodeRulePolicy(0.0)
-    tsl, B = DB._sctl_gl_blocks(itf, 1:2, :dt, X, Nrm, DB._node_owners(itf); tol = 1e-12, policy = pol)
-    P = itf.panels[1]
-    Nr = zeros(length(tsl[1]), DB.num_points(P)); DB._sub_node_rule!(Nr, P.points, P.weights, tsl[1], X, Nrm, :dt, pol)
-    @test any(in(cols[2]), tsl[1]) && any(in(cols[1]), tsl[1])
-    @test any(!iszero, Nr) && B[1] == Nr
+    # GL×GL TensorPanels (the gap pair with flat = false, turned coplanar ones): the product route's, see
+    # coplanar_tensor_product (SCTL's GL routine refuses a TensorPanel interface)
+    itf = pnb_gap_pair((0.0, 0.0, 0.0), gap; flat = false)
+    @test_throws ArgumentError sctl_gl_corrections(itf, 1:3; tol = 1e-12)
 end
 
 # ---- the mesh's floor far from the origin and TensorPanels' in-plane rows (ruling R-rr; Codex P3 item 2) ----
@@ -1093,7 +1070,7 @@ end
     for T in ((0.0, 0.0, 0.0), (1e8, 0.0, 0.0))
         itf = pnb_gap_pair(T, gap; flat = false)
         X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf)
-        tsl, B, st = DB._near_panel_blocks(itf, :dt, X, Nrm, DB._node_owners(itf); q = GCQNearQuad(gl = :product),
+        tsl, B, st = DB._near_panel_blocks(itf, :dt, X, Nrm, DB._node_owners(itf); q = GCQNearQuad(),
                                            policy = pol, node_rule = false)
         @test all(t -> t in tsl[1], cols[2]) && !any(in(cols[3]), tsl[1]) && !any(in(cols[1]), tsl[1])
         @test st.analytic_zero == 0
@@ -1102,7 +1079,7 @@ end
         @test maximum(((s, r),) -> abs(s - r) / abs(r), sums) <= 3e-14
     end
     # two turned coplanar GL TensorPanels of one plane id: their nodes' node-rule terms on each other are the rounding
-    # of the turned coordinates, not zero: the rows stay, -(node rule) (the next task moves such panels to this route)
+    # of the turned coordinates, not zero: the rows stay, -(node rule) (every GL×GL TensorPanel goes this route)
     R = Matrix(qr([0.8 0.1 0.3; -0.2 0.9 0.4; 0.1 -0.3 0.7]).Q)
     g4 = DB.gl_tensor_rule(4)
     tt(o) = TensorPanel(Tuple(R[:, 3]), (0.1, -0.2, 0.3), Tuple(R * o), Tuple(R[:, 1]), Tuple(R[:, 2]), 0.25, 0.25,
@@ -1110,7 +1087,7 @@ end
     itf = DielectricInterface{TensorPanel{Float64}, Float64}([tt([0.0, 0.0, 0.0]), tt([0.25, 0.0, 0.0])], fill(2.0, 2),
                                                              fill(1.0, 2))
     X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf)
-    tsl, B, st = DB._near_panel_blocks(itf, :dt, X, Nrm, DB._node_owners(itf); q = GCQNearQuad(gl = :product),
+    tsl, B, st = DB._near_panel_blocks(itf, :dt, X, Nrm, DB._node_owners(itf); q = GCQNearQuad(),
                                        policy = pol)
     P = itf.panels[1]
     Nr = zeros(length(tsl[1]), DB.num_points(P)); DB._sub_node_rule!(Nr, P.points, P.weights, tsl[1], X, Nrm, :dt, pol)

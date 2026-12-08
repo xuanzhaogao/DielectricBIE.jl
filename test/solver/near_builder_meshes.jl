@@ -1,6 +1,6 @@
 # The meshes of the builder's tests (product_near_build.jl) and the hash of its builds, which the determinism test
 # also computes in fresh processes on other thread counts (included there on its own).
-using DielectricBIE, SCTL, SparseArrays, LinearAlgebra, CRC32c
+using DielectricBIE, SparseArrays, LinearAlgebra, CRC32c
 import DielectricBIE as DB
 
 # two boxes of different sizes, touching (a shared face meshed once), offset: no symmetry between them; GL×GL, edge
@@ -20,8 +20,8 @@ function pnb_octahedron(; nlev = 1, n_quad = 5, tol = 1e-6)
     return itf
 end
 
-# CRC32c of the arrays of the box Dᵀ build (SCTL's GL panels, reuse on) and the octahedron's planar Dᵀ and single
-# layer (reuse on), as the public CSC and as the operator's BlockCorrection
+# CRC32c of the arrays of the box Dᵀ build (every panel by the traversal, reuse on) and the octahedron's planar Dᵀ
+# and single layer (reuse on), as the public CSC and as the operator's BlockCorrection
 function pnb_hash_builds()
     h(c, a) = crc32c(reinterpret(UInt8, vec(a)), c)
     c = UInt32(0)

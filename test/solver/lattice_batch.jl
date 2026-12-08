@@ -2,8 +2,6 @@
 using DielectricBIE
 using Test
 using LinearAlgebra
-# the default potential evaluator (SCTLPotential) needs SCTL.jl
-using SCTL
 
 @testset "lattice_batch" begin
     fixdir = joinpath(@__DIR__, "..", "fixtures")

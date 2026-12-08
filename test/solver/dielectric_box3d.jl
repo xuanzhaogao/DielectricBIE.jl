@@ -3,7 +3,6 @@ import DielectricBIE as BI
 using LinearAlgebra, Krylov
 using Random
 using SpecialFunctions: erf
-using SCTL       # the near corrections of the corrected operator (SCTLNearCorrection)
 using Test
 
 @testset "dielectric_box3d" begin

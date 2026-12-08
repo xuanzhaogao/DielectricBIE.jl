@@ -2,8 +2,9 @@
 # in backends.jl):
 #   SCTLFarField + SCTLNearQuad   the whole D^T by SCTL's BoundaryIntegralOp on a QuadElemList (FlatPanel interfaces);
 #   sctl_gl_corrections     SCTL's near and Duffy self rows of GL×GL panels as a sparse correction (any far field): all
-#                           of SCTLNearCorrection, the GL panels of GCQNearQuad (TensorPanel and CurvedPanel
-#                           interfaces; their GCQ panels' rows are DielectricBIE's, in Julia);
+#                           of SCTLNearCorrection (FlatPanel interfaces), and the GL panels of the curved engine
+#                           (CurvedPanel interfaces under GCQNearQuad's admission = :tensor; their GCQ panels' rows are
+#                           DielectricBIE's, in Julia). A TensorPanel interface is GCQNearQuad's: an ArgumentError;
 #   sctl_near_list          SCTL's classification as Julia data;
 #   SCTLPotential           the off-surface single-layer potential by SCTL's BoundaryIntegralOp.
 
@@ -86,13 +87,21 @@ end
 # ---- SCTLNearCorrection: every panel (or the panels `sources`) by the GL routine below ----
 
 near_corrections(q::SCTLNearCorrection, interface::DielectricInterface) =
-    sctl_gl_corrections(interface, eachindex(interface.panels); tol = q.tol)
+    near_corrections(q, interface, eachindex(interface.panels))
 near_corrections(q::SCTLNearCorrection, interface::DielectricInterface, sources::AbstractVector{<:Integer}) =
-    sctl_gl_corrections(interface, sources; tol = q.tol)
+    (_sctl_no_tensor(interface, "SCTLNearCorrection"); sctl_gl_corrections(interface, sources; tol = q.tol))
+
+# SCTL's GL routine is for FlatPanel interfaces (and the curved engine's CurvedPanels): a TensorPanel interface's GL×GL
+# panels are the one builder's, by product integration (GCQNearQuad; GCQPotential for the single layer)
+_sctl_no_tensor(interface::DielectricInterface, what::AbstractString) =
+    any(P -> P isa TensorPanel, interface.panels) &&
+        throw(ArgumentError("$what: a TensorPanel interface's GL×GL panels are integrated by GCQNearQuad (the " *
+                            "product route; GCQPotential for the single layer), not by SCTL"))
 
 # dielectric_operator with SCTLNearCorrection and any far field: the far operator a matched build makes (FMM3D's:
 # _matched_fmm3d_far), then SCTL's blocks with the node rule subtracted under its policy, as one BlockCorrection
 function _dt_parts(far::FarField, q::SCTLNearCorrection, interface::DielectricInterface)
+    _sctl_no_tensor(interface, "SCTLNearCorrection")
     F = _matched_far(far, interface)
     X, Nrm = _node_coords(interface)
     n = size(X, 2)
@@ -124,7 +133,7 @@ _panel_param(P::CurvedPanel) = (u, v) -> collect(P.anchor .+ curved_lpoint(P, u,
 # nodes' coordinates (equal to rounding) and get the Duffy self rows. The correction is that block minus the node rule.
 
 # the unit normal of node j of a panel
-_gl_normal(P::Union{FlatPanel, TensorPanel}, j) = P.normal
+_gl_normal(P::FlatPanel, j) = P.normal
 _gl_normal(P::CurvedPanel, j) = P.normals[j]
 
 # SCTL's near radius (QuadElemList::GetFarFieldNodes) of an element with nodes `xn` (in [0, 1]) in each direction
@@ -149,7 +158,6 @@ end
 
 # the tangent lengths |∂X/∂u|, |∂X/∂v| of an affine panel's map (_panel_param)
 _gl_tangents(P::FlatPanel) = (norm(collect(P.corners[2] .- P.corners[1])), norm(collect(P.corners[4] .- P.corners[1])))
-_gl_tangents(P::TensorPanel) = (P.Lu * norm(collect(P.eu)), P.Lv * norm(collect(P.ev)))
 
 # the SCTL elements of the panels `sources`, one QuadElemList per order (ascending): per element its panel `ids[e]`,
 # whether it is the panel (`direct`) or a proxy (`interp`: panel nodes -> element nodes), the sign `sgn` of SCTL's
@@ -255,17 +263,19 @@ owners of one target (a coordinate shared by panels) may have different copies, 
 (_gl_elem_targets); every other element near it sees the target's common coordinate X, at which the node rule is
 formed too. On a node of a proxy element (whose nodes are not the panel's) the single layer has no self row (an
 ArgumentError, before any row). Dᵀ and D vanish at a flat panel's targets in its plane, certified (Codex P3 item 2,
-rulings R-jj, R-nn, R-rr; flat panels: FlatPanels, TensorPanels and polyhedron panels): its own nodes (by ownership)
+rulings R-jj, R-nn, R-rr; flat panels: FlatPanels and polyhedron panels): its own nodes (by ownership)
 and the targets whose height above it, n·(x - y₁) from exact coordinate differences (never scaled by their distance
 from the origin), lies within the mesh's rounding floor hb (2^-48 × the nodes' coordinate extent or magnitude,
 _snap_floor), with, for Dᵀ, a parallel normal. Such a target's accurate row is 0: it is left out where its node-rule
 term is zero too (an axis-aligned panel's), else its row is -(node rule), which cancels the far sum's term of the
-pair; any target above hb (a resolved gap) gets SCTL's row.
+pair; any target above hb (a resolved gap) gets SCTL's row. A TensorPanel interface is an `ArgumentError` (its GL×GL
+panels are GCQNearQuad's, by product integration).
 """
 function _sctl_gl_blocks(interface::DielectricInterface, gl::AbstractVector{<:Integer}, kernel::Symbol,
                          X::AbstractMatrix, Nrm, owners::AbstractVector; tol::Real, policy::_NodeRulePolicy)
     kernel in (:dt, :d, :sl) || throw(ArgumentError("_sctl_gl_blocks: kernel must be :dt, :d or :sl, got :$kernel"))
     what = kernel === :sl ? "sctl_gl_potential_corrections" : "sctl_gl_corrections"
+    _sctl_no_tensor(interface, what)
     ps = interface.panels
     tsl = [Int[] for _ in ps]; blks = [zeros(0, num_points(P)) for P in ps]
     isempty(gl) && return tsl, blks
@@ -302,7 +312,7 @@ function _sctl_gl_blocks(interface::DielectricInterface, gl::AbstractVector{<:In
                 # a row of zeros minus the node rule, added after SCTL's blocks
                 plane = map(g.ids) do k
                     P = ps[k]
-                    P isa Union{FlatPanel, TensorPanel} && return (P.normal, P.points[1], k)
+                    P isa FlatPanel && return (P.normal, P.points[1], k)
                     P isa CurvedPanel{<:_BilinearMap} &&           # (flat: a polyhedron's)
                         return (P.normals[1], P.points[1], k)
                     return nothing

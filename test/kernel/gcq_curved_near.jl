@@ -515,7 +515,7 @@ end
 
 # ---- The curved geometry on the near traversal (_CurvedGeom: near_walk.jl, near_leaf.jl, near_self.jl) ----
 # The rows above come through gcq_curved_row, one target at a time; here the traversal itself, as the builder drives it
-# (Task 5.2): a curved panel's walk tiles the panel exactly (minus an own target's Duffy rectangle), each target from
+# (Task 5.3): a curved panel's walk tiles the panel exactly (minus an own target's Duffy rectangle), each target from
 # its own roots, and a batch of targets gets each one's row alone, bit for bit, in any order and as gcq_curved_row's.
 
 # the leaves of each target of a walk of the curved geometry g: target => the boxes admitted for it

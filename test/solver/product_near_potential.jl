@@ -12,7 +12,7 @@ using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra, SparseArrays, Random
 using Test
-using SCTL                                    # the GL×GL panels' blocks (gl = :sctl), SCTLFarField
+using SCTL                                    # SCTL's elements (QuadElemList, node_coord), SCTLFarField
 include(joinpath(@__DIR__, "..", "kernel", "near_reference.jl"))   # rect_sl_big, weighted_sl_big, _near_row_ref
 include("near_baseline_refs.jl")                                     # ref_snap_to_gl_nodes, ref_gcq_potential_tensor
 
@@ -31,7 +31,7 @@ pp_dyadic(K) = vcat([(0.0, 2.0^-K)], [(2.0^-k, 2.0^(1 - k)) for k in K:-1:1])
 # the rectangle [0, A] × [0, B] of the plane z = 0 (rect_sl_big's) as a TensorPanel, its rules ru, rv
 pp_rect(ru, rv, A, B; kind = :edge) =
     TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), A, B, ru, rv, kind, 1)
-# the box of the absorbed tests (n_quad 3: GL panels proxies of order 4; n_quad 4: their own SCTL elements)
+# the box of the absorbed tests (n_quad 3 or 4: GL(3) or GL(4) panels between its GCQ edges and corners)
 pp_box(nq) = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 1, n_quad = nq,
                                          rule = edge_gcq_rule(10.0, 1.0; tol = 1e-4))
 # a TensorPanel with the given points (and weights): a copy of P whose anchor and local origin split the same
@@ -88,12 +88,13 @@ pp_okey(ow) = [(o.panel, o.node) for o in ow]
 
 @testset "pot_config: GCQPotential's fields; near_potential_blocks in the order of a matched build" begin
     ev = GCQPotential()
-    @test (ev.quad_tol, ev.η_gcq, ev.gcq_far, ev.gl, ev.scope, ev.admission, ev.assume_flat) ==
-          (1e-12, 2.0, :max, :sctl, :all, :tensor, false)
+    @test (ev.quad_tol, ev.η_gcq, ev.gcq_far, ev.scope, ev.admission, ev.assume_flat) ==
+          (1e-12, 2.0, :max, :all, :tensor, false)
+    @test !hasfield(GCQPotential, :gl) && !hasfield(GCQNearQuad, :gl)     # one GL×GL route: the product one
     @test ev.far isa FMM3DFarField && ev.far.tol == 1e-12
     @test GCQPotential(far = :direct).far === :direct
     @test GCQPotential(far = SCTLFarField(tol = 1e-11)).far isa SCTLFarField
-    for kw in ((far = :fmm,), (scope = :some,), (gl = :none,), (admission = :curved,), (gcq_far = :nearest,),
+    for kw in ((far = :fmm,), (scope = :some,), (admission = :curved,), (gcq_far = :nearest,),
                (quad_tol = 0.0,), (η_gcq = -1.0,))
         @test_throws ArgumentError GCQPotential(; kw...)
     end
@@ -134,7 +135,7 @@ pp_okey(ow) = [(o.panel, o.node) for o in ow]
     oct = pp_octahedron(nlev = 0, n_quad = 4, tol = 1e-8)
     To = reshape([0.2, 0.3, 1.1], 3, 1)
     @test_throws "curved engine" DB.near_potential_blocks(oct, To; q = GCQPotential())
-    @test size(DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :planar, gl = :product))[1]) == (3, 1)
+    @test size(DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :planar))[1]) == (3, 1)
     @test_throws "close = 0 only" potential_operator(GCQPotential(far = FMM3DFarField(1e-12; close = 1e-3)), oct, To)
 end
 
@@ -158,7 +159,7 @@ end
     @test o2[1][1].elem_x == cp(1, 7) != P.points[7] && o2[3][1].elem_x == cp(2, 5)
     @test DB._owner_elem_coords(Xs, o2) == hcat(collect(cp(1, 7)), Xs[:, 2], collect(cp(2, 5)), Xs[:, 4])
     @test DB._owner_elem_coords(Xs, o1) == Xs
-    q = GCQNearQuad(gl = :product, reuse = false)
+    q = GCQNearQuad(reuse = false)
     t1, b1, _ = DB._near_panel_blocks(itf, :sl, Xs, nothing, o1; q, policy = PP_NR0)
     t2, b2, _ = DB._near_panel_blocks(itf, :sl, Xs, nothing, o2; q, policy = PP_NR0)
     @test t1 == t2 && b1 == b2 && all(isfinite, b1[1]) && 1 in t1[1]
@@ -167,45 +168,21 @@ end
 # ---- SCTL's element-local self rows of a shared coordinate ----
 
 @testset "pot_sctl_owner_order: each element its own copy of a shared node, whatever the owners' order" begin
-    # Two GL(4) × GL(4) TensorPanels (each its own SCTL element of order 4) over one square, with the same stored nodes
-    # but their maps split differently between anchor and local origin, so that SCTL's element nodes (anchor + map at
-    # SCTL's parameters) differ between them by rounding. A target on a stored node owns a node of both; SCTL gives its
-    # Duffy self row only to a target equal to the element's node, so each element must get its own copy (the shared
-    # coordinate was the last owner's: the other element's row was its off-node rule ~1e-16 from the node, a few % of
-    # the row off). The node rule is formed at the common coordinate, both coincident nodes skipped.
+    # Two GL(4) × GL(4) TensorPanels over one square, with the same stored nodes but their maps split differently
+    # between anchor and local origin. Their GL×GL rows are the product route's (pot_owner_frames: the owners' order
+    # does not matter); SCTL's GL routine, whose elements each needed their own copy of a shared node, refuses a
+    # TensorPanel interface. The public potentials at the shared nodes are finite.
     g = DB.gl_tensor_rule(4)
     A = TensorPanel((0.0, 0.0, 1.0), (0.3, 0.1, 0.7), (0.013, 0.027, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 0.5, 0.4, g, g,
                     :gl, 1)
-    B = pp_resplit(A, (0.1, 0.1, 0.1), A.points)           # (4 of its 16 element nodes then differ from A's)
+    B = pp_resplit(A, (0.1, 0.1, 0.1), A.points)
     itf = pp_itf([A, B])
-    XA, XB = pp_elem_nodes(A, 4), pp_elem_nodes(B, 4)
-    diff = [j for j in 1:16 if XA[:, j] != XB[:, j]]
-    @test !isempty(diff)                                   # the two elements' copies of some nodes differ
     T = hcat(reduce(hcat, collect.(A.points)), [0.55, 0.3, 0.9])
     Xs, owners = DB._snap_targets(itf.panels, :all, T)
     @test Xs == T && all(t -> pp_okey(owners[t]) == [(1, t), (2, t)], 1:16)
     tol = 1e-10
-    blk(ow, src) = DB._sctl_gl_blocks(itf, src, :sl, Xs, nothing, ow; tol, policy = PP_NR0)
-    t12, b12 = blk(owners, [1, 2])
-    t21, b21 = blk([reverse(ow) for ow in owners], [1, 2])
-    @test t12 == t21 && b12 == b21                       # the owners' order does not matter
-    # each element's rows at its own nodes: SCTL's Duffy self row of that element (S, from the element's own list) less
-    # the node rule without the coincident nodes, as with the element's owner alone
-    q = ElemQuadrature(Laplace3D_FxU())
-    for (k, P) in enumerate((A, B))
-        el = QuadElemList(4, 1) do e, u, v
-            DB._panel_param(P)[1](u, v)
-        end
-        S = self_matrices(q, el; tol)[:, :, 1]; close(el)
-        nr = [i == j ? 0.0 : P.weights[j] / (4π * norm(collect(P.points[i] .- P.points[j]))) for i in 1:16, j in 1:16]
-        rows = b12[k][1:16, :]
-        @test t12[k][1:16] == 1:16
-        @test maximum(abs, rows .- (S .- nr)) <= 1e-13 * maximum(abs, S)
-        tk, bk = blk([filter(o -> o.panel == k, ow) for ow in owners], [k])
-        @test tk[k] == t12[k] && maximum(abs, bk[k] .- b12[k]) <= 1e-13 * maximum(abs, S)
-    end
-    close(q)
-    # the public potentials at the shared nodes: finite, the same through GCQPotential's SCTL blocks either way
+    @test_throws ArgumentError DB._sctl_gl_blocks(itf, [1, 2], :sl, Xs, nothing, owners; tol, policy = PP_NR0)
+    @test_throws ArgumentError sctl_gl_potential_corrections(itf, [1, 2], T; tol)
     σ = [cos(3y[1]) + y[2] for P in (A, B) for y in P.points]
     u = potential_operator(GCQPotential(far = :direct), itf, T) * σ
     @test all(isfinite, u)
@@ -282,7 +259,7 @@ end
 
 @testset "pot_snap_rows: shared coordinates and rounding aliases, one row per (target, panel), coincident terms skipped" begin
     pol = PP_NR0
-    q = GCQNearQuad(gl = :product, reuse = false)
+    q = GCQNearQuad(reuse = false)
     # (1) TensorPanels: two copies of one GL(4) × GL(4) panel (1 and 3) around another (2). A target on node 7 and one
     # 1e-15 of the panel's size off it own node 7 of both copies: each copy's row is its self row at node 7 (the square
     # build's, bit for bit), both coincident terms skipped; the potential is finite and the same at both targets
@@ -294,7 +271,7 @@ end
     itf = pp_itf([P, Q, P])
     y = collect(P.points[7])
     T = [y y .+ 1e-15 * DB._gl_diam(P) .* normalize([0.3, -0.5, 0.8])]
-    ev = GCQPotential(gl = :product, far = :direct)
+    ev = GCQPotential(far = :direct)
     Xs, owners, tsl, blocks = DB.near_potential_blocks(itf, T; q = ev)
     @test Xs == [y y] && all(ow -> [(o.panel, o.node) for o in ow] == [(1, 7), (3, 7)], owners)
     Xn, _ = DB._node_coords(itf)
@@ -331,13 +308,13 @@ end
     oct = pp_octahedron(nlev = 1, n_quad = 4, tol = 1e-8)
     Pg = first(p for p in oct.panels if p.kind == :gl)
     itf3 = DB.DielectricInterface{CurvedPanel, Float64}([Pg, Pg], [2.0, 2.0], [1.0, 1.0])
-    ev3 = GCQPotential(gl = :product, far = :direct, admission = :planar)
+    ev3 = GCQPotential(far = :direct, admission = :planar)
     T3 = reshape(collect(Pg.points[6]), 3, 1)
     _, ow3, tsl3, bl3 = DB.near_potential_blocks(itf3, T3; q = ev3)
     @test [(o.panel, o.node) for o in ow3[1]] == [(1, 6), (2, 6)]
     @test tsl3[1] == tsl3[2] == [1] && bl3[1] == bl3[2] && bl3[1][1, 6] != 0 && all(isfinite, bl3[1])
     Xn3, _ = DB._node_coords(itf3)
-    q3 = GCQNearQuad(gl = :product, reuse = false, admission = :planar)
+    q3 = GCQNearQuad(reuse = false, admission = :planar)
     tn3, bn3, _ = DB._near_panel_blocks(itf3, :sl, Xn3, nothing, DB._node_owners(itf3); q = q3, policy = pol)
     @test bl3[1][1, :] == bn3[1][findfirst(==(6), tn3[1]), :]
 end
@@ -360,7 +337,7 @@ end
         T = reduce(hcat, [[u * A, v * B, s * h * hypot(A, B)] for (u, v) in pts for h in (1e-12, 1e-9, 1e-6, 1e-3, 0.1, 0.7)
                           for s in (1, -1)])
         T = hcat(T, [-0.05, 0.25, 1e-3], [0.3, 0.55, 0.002], [0.12, -1e-6, -1e-9])           # beside the panel
-        Pm = potential_operator(GCQPotential(gl = :product, far = :direct, quad_tol = 1e-15), itf, T)
+        Pm = potential_operator(GCQPotential(far = :direct, quad_tol = 1e-15), itf, T)
         for (σs, f) in ((:one, (u, v) -> 1.0), (:u, (u, v) -> u), (:v, (u, v) -> v))
             σ = [f(u, v) for u in ru.x for v in rv.x]
             val = Pm * σ
@@ -377,7 +354,7 @@ end
     n = collect(Pg.normals[1]); d = DB._gl_diam(Pg)
     T = reduce(hcat, [collect(Pg.anchor .+ DB.curved_lpoint(Pg, u, v)) .+ (s * h * d) .* n
                       for (u, v) in ((0.37, 0.61), (0.02, 0.5)) for h in (1e-9, 1e-3, 0.5) for s in (1, -1)])
-    u = potential_operator(GCQPotential(gl = :product, far = :direct, admission = :planar, quad_tol = 1e-15), one, T) *
+    u = potential_operator(GCQPotential(far = :direct, admission = :planar, quad_tol = 1e-15), one, T) *
         ones(DB.num_points(Pg))
     ref = [pp_polygon_sl(c, T[:, t]) for t in axes(T, 2)]
     e = maximum(abs.(u .- ref) ./ abs.(ref))
@@ -400,7 +377,7 @@ end
         s1 = ru.segs[1][2]
         specs = [(s1 / 4, 0.37), (3s1 / 4, 0.37), (s1 / 4, 0.5), (0.0, 0.37)]
         T = reduce(hcat, [[u0 * Lu, v0 * Lv, 0.0] for (u0, v0) in specs])
-        ev = GCQPotential(gl = :product, far = :direct)
+        ev = GCQPotential(far = :direct)
         Pm = potential_operator(ev, pp_itf([P]), T)
         p = DB._near_potential(pp_itf([P]), T, ev)
         @test p.stats.self_rows == 3                       # the Duffy rectangles inside the segment; the endpoint walked
@@ -424,7 +401,7 @@ end
     # the corner: pw = -0.6 in u and v; the edge u = 0 at v = 0.37 is finite (p = -0.6 > -1), its vertex (0, 0) not
     rc = pp_rule(pp_dyadic(30); pw = -0.6)
     C = pp_rect(rc, rc, Lu, Lv; kind = :corner)
-    ev = GCQPotential(gl = :product, far = :direct)
+    ev = GCQPotential(far = :direct)
     u = potential_operator(ev, pp_itf([C]), reshape([0.0, 0.37 * Lv, 0.0], 3, 1)) * ones(DB.num_points(C))
     @test all(isfinite, u)
     err = try
@@ -448,7 +425,7 @@ end
     worst = 0.0
     for (ru, kind) in ((gl8, :gl), (dy, :edge))
         P = pp_rect(ru, gl8, A, B; kind)
-        ev = GCQPotential(gl = :product, far = :direct, quad_tol = 1e-15)
+        ev = GCQPotential(far = :direct, quad_tol = 1e-15)
         p = DB._near_potential(pp_itf([P]), T, ev)
         @test p.stats.self_rows == length(specs) && all(isempty, p.owners)        # all Duffy, none snapped
         Pm = potential_operator(ev, pp_itf([P]), T)
@@ -474,7 +451,7 @@ end
     pec = DB.gcq_tensor_rule(edge_gcq_rule(Inf, 1.0)); g8 = DB.gl_tensor_rule(8)
     P = pp_rect(pec, g8, 1.0, 1.0); one = pp_itf([P])
     @test pec.pw ≈ -1 / 3
-    ev = GCQPotential(gl = :product, far = :direct, scope = :none)
+    ev = GCQPotential(far = :direct, scope = :none)
     T = [0.0 0.0 0.0; 0.37 0.37 0.37; 8e-14 -8e-14 0.0]
     p = DB._near_potential(one, T, ev)
     @test all(isempty, p.owners) && p.Xs == T && p.stats.self_rows == 0
@@ -583,7 +560,7 @@ end
     # w / (4π δ) in (far sum) + (row − node rule) (L1: ~eps of it)
     P = pp_rect(DB.gl_tensor_rule(8), DB.gl_tensor_rule(8), 0.25, 0.5; kind = :gl)
     Tc = reduce(hcat, [collect(P.points[j]) .+ [0.0, 0.0, s * h * 0.5] for j in (1, 20, 37) for h in (1e-12, 1e-9) for s in (1, -1)])
-    uc = potential_operator(GCQPotential(gl = :product, far = :direct, quad_tol = 1e-15), pp_itf([P]), Tc) * ones(64)
+    uc = potential_operator(GCQPotential(far = :direct, quad_tol = 1e-15), pp_itf([P]), Tc) * ones(64)
     ref = [Float64(rect_sl_big(Tc[:, t], 0.25, 0.5, :one)) for t in axes(Tc, 2)]
     floor_l1 = [sum(j -> P.weights[j] / (4π * norm(Tc[:, t] .- collect(P.points[j]))), 1:64) for t in axes(Tc, 2)]
     ec = maximum(abs.(uc .- ref) ./ (1e-13 .* ref .+ 16eps() .* floor_l1))
@@ -632,7 +609,7 @@ end
     P = pp_rect(g4, g4, 1.0, 1.0; kind = :gl)
     one = pp_itf([P])
     xp = [0.31, 0.38, 2e-12]; far = [800.0, 0.0, 0.0]
-    ev1 = GCQPotential(gl = :product, far = :direct, scope = :none)
+    ev1 = GCQPotential(far = :direct, scope = :none)
     σ1 = ones(DB.num_points(P))
     ua = potential_operator(ev1, one, reshape(xp, 3, 1)) * σ1
     ub = potential_operator(ev1, one, hcat(xp, far)) * σ1
@@ -640,19 +617,19 @@ end
     @test ua[1] === ub[1]
     @test abs(ub[1] - ref) <= 1e-14
     # the snapping's default floor and its callers: a target 2e-12 off a node of P (its radius max(1e-13 × the panel's
-    # size, 2^-48 × the nodes' extent) = 1.4e-13) is neither moved onto it nor owns it, alone or beside x = 800; SCTL's
-    # rows of it (sctl_gl_potential_corrections) and SCTLPotential's coordinate of it are the same alone and beside it
+    # size, 2^-48 × the nodes' extent) = 1.4e-13) is neither moved onto it nor owns it, alone or beside x = 800; its
+    # rows (near_potential_blocks) and SCTLPotential's coordinate of it are the same alone and beside it
     y = collect(P.points[6]) .+ [0.0, 0.0, 2e-12]
     for T in (reshape(y, 3, 1), hcat(y, far))
         Xs, ow = DB._snap_targets(one.panels, :all, T)
         @test Xs[:, 1] == y && isempty(ow[1])
     end
-    Ca = sctl_gl_potential_corrections(one, [1], reshape(y, 3, 1); tol = 1e-12)
-    Cb = sctl_gl_potential_corrections(one, [1], hcat(y, far); tol = 1e-12)
-    @test Ca[1, :] == Cb[1, :]
+    _, _, ta, ba = DB.near_potential_blocks(one, reshape(y, 3, 1); q = GCQPotential(far = :direct))
+    _, _, tb, bb = DB.near_potential_blocks(one, hcat(y, far); q = GCQPotential(far = :direct))
+    @test ta[1] == tb[1] == [1] && ba[1][1, :] == bb[1][1, :]
     @test DB._sctl_potential_targets(one.panels, Dict(1 => pp_elem_nodes(P, 4)), hcat(y, far))[:, 1] == y
 
-    # A random batch on the GCQ box (GCQ edges and corners, GL(4) panels: their own SCTL elements, gl = :sctl), the far
+    # A random batch on the GCQ box (GCQ edges and corners, GL(4) panels), the far
     # sum direct (itself independent of the batch): targets 0.05 … 5e-7 off nodes, 2e-12 off nodes, 2e-12 above points
     # of panels between their nodes, on such points, on nodes and 1e-15 off them (snapped), off the box, and one at
     # x = 800. Every target's value is the same, bit for bit, alone, in the batch and in the batch reversed (the near
@@ -728,9 +705,9 @@ end
     # scope decides where a target may be moved (the snapping), not what it lies on: a target equal to a stored node
     # owns it under :none and :gl as under :all, with the same (panel, node) order and records (Codex P4 3(b): under
     # :none it had none, so SCTL integrated it with its off-node rule at the node and its proxy-order check passed it).
-    # On a node of a GL(4) panel (its own SCTL element: the Duffy self row) and of a GCQ edge panel (its self row) the
-    # value is the same under every scope, bit for bit; on a node of a GL(3) panel (a proxy element of order 4) the same
-    # ArgumentError. A target 1e-15 off the GCQ node is moved and owns it under :all only
+    # On a node of a GL panel and of a GCQ edge panel (their self rows) the value is the same under every scope, bit for
+    # bit (GL(3) panels too: SCTL's proxies had no self row there, an ArgumentError). A target 1e-15 off the GCQ node is
+    # moved and owns it under :all only
     e = normalize([0.6, -0.48, 0.64])
     for nq in (4, 3)
         itf = pp_box(nq); ps = itf.panels
@@ -746,23 +723,9 @@ end
         end
         σ = randn(MersenneTwister(53), DB.num_points(itf))
         val(sc, Tt) = potential_operator(GCQPotential(far = :direct, scope = sc), itf, Tt) * σ
-        if nq == 4
-            ua = val(:all, T[:, [1, 2, 4]])
-            @test all(isfinite, ua)
-            @test val(:gl, T[:, [1, 2, 4]]) == ua && val(:none, T[:, [1, 2, 4]]) == ua
-        else
-            msg(sc) = try
-                val(sc, T[:, 1:1]); ""
-            catch err
-                err isa ArgumentError || rethrow()
-                sprint(showerror, err)
-            end
-            m = msg(:all)
-            @test occursin("proxy element", m)
-            @test msg(:gl) == m && msg(:none) == m
-            ua = val(:all, T[:, [2, 4]])
-            @test val(:gl, T[:, [2, 4]]) == ua && val(:none, T[:, [2, 4]]) == ua
-        end
+        ua = val(:all, T[:, [1, 2, 4]])
+        @test all(isfinite, ua)
+        @test val(:gl, T[:, [1, 2, 4]]) == ua && val(:none, T[:, [1, 2, 4]]) == ua
     end
 end
 
@@ -789,8 +752,8 @@ end
     @test_throws ArgumentError planar_slp_potential(itf, σ, T; far = :sctl)
     @test_throws ArgumentError planar_slp_potential(itf, σ, T; chunk = 0)
     q = PlanarProductNearQuad()
-    ev = GCQPotential(gl = :product, far = :direct, scope = :none, admission = :planar, assume_flat = true)
-    cf = DB._NearConfig(:planar, 1e-12, q.η, :max, :product, false, true, q.η_leaf, q.max_depth, false)
+    ev = GCQPotential(far = :direct, scope = :none, admission = :planar, assume_flat = true)
+    cf = DB._NearConfig(:planar, 1e-12, q.η, :max, false, true, q.η_leaf, q.max_depth, false)
     p = DB._near_potential(itf, T, ev; cf)
     # (the materialized blocks contracted as the potentials contract them, each row alone: the wrapper streams its rows,
     # pot_stream, to the same bits)
@@ -814,7 +777,7 @@ end
     # planar_slp_potential and potential_tensor keep no block (Codex P4 4(b): they held every near block of the whole
     # target set). In the order of a matched build (the targets snapped, the far operator and its policy at the snapped
     # coordinates) the builder contracts each batch's rows with σ as it produces them, minus the node rule under the
-    # policy (potential_tensor: the exact rows), and SCTL's blocks as they come (_near_panel_blocks' `contract`): one
+    # policy (potential_tensor: the exact rows) (_near_panel_blocks' `contract`): one
     # value per (panel, near target), the materialized row contracted alone (_row_dots), bit for bit, and its product
     # to rounding. The potential map contracts its stored blocks the same way (a row-wise BlockCorrection): streamed and
     # materialized potentials agree bit for bit
@@ -840,13 +803,13 @@ end
     @test potential_operator(GCQPotential(far = :direct), itf, T) * σ == pc.F * σ .+ DB._sum_pairs(m, pc.tsl, pc.vals)
     # potential_tensor: its direct replacement sum and the streamed exact rows, against the materialized composition
     # (the same sum, then each panel's exact block times σ) to the rounding of the products and sums: 16 eps × the sum
-    # of the terms' magnitudes (`floor`; near a node its node-rule and SCTL terms are far larger than the potential)
+    # of the terms' magnitudes (`floor`; near a node its node-rule and row terms are far larger than the potential)
     ut = DB.potential_tensor(itf, σ, [Tuple(T[:, t]) for t in axes(T, 2)])
     pm = DB._near_potential(itf, T, GCQPotential(far = :direct, scope = :gl); node_rule = false)
     ps = itf.panels
     uref = zeros(m); floor = zeros(m)
     for t in 1:m, (k, P) in enumerate(ps)
-        (is_gl_panel(P) || !insorted(t, pm.tsl[k])) || continue
+        insorted(t, pm.tsl[k]) && continue
         for (j, y) in enumerate(P.points)
             r2 = (pm.Xs[1, t] - y[1])^2 + (pm.Xs[2, t] - y[2])^2 + (pm.Xs[3, t] - y[3])^2
             r2 == 0 && continue
@@ -870,7 +833,7 @@ end
 
 @testset "pot_vs_old: the baseline's GCQPotential and potential_tensor (reported, not asserted [R4-7])" begin
     # 500 off-surface probes (nodes moved along their normals by 10^(-6 … 0) × 0.05 of the box) and 200 snapped targets
-    # (nodes ± 1e-15 of the box), on a box with GCQ edges and corners and SCTL elements: the new values against a
+    # (nodes ± 1e-15 of the box), on a box with GCQ edges and corners and GL(4) panels: the new values against a
     # test-local copy of 2e740d4's TensorPanel GCQPotential (tensor_near_row's rows, unmatched FMM3D) and against
     # potential_tensor's (its direct replacement sum); the differences carry the old engine's quadrature error and L1
     itf = pp_box(4)
@@ -936,10 +899,10 @@ end
     @test_throws ArgumentError DB.tensor_isfar(itf.panels[1], (5.0, 5.0, 5.0); gcq_far = :nearest)
 end
 
-@testset "GL panels: potential from SCTL" begin
+@testset "GL panels: potential by the product route" begin
     G(d) = 1 / (4π * sqrt(d[1]^2 + d[2]^2 + d[3]^2))
     rng = MersenneTwister(11)
-    # GL panels as proxies of order 4 (n_quad 3) and as SCTL elements themselves (n_quad 4)
+    # GL(3) and GL(4) panels (once proxies of SCTL order 4 and SCTL elements themselves)
     boxes = Dict(nq => pp_box(nq) for nq in (3, 4))
     for nq in (3, 4)
         itf = boxes[nq]
@@ -955,19 +918,18 @@ end
         T = X[:, idx] .+ (rand(rng, (-1, 1), 50) .* (5e-4 .+ 5e-4 .* rand(rng, 50)))' .* Nn[:, idx]
         Tt = [Tuple(T[:, t]) for t in axes(T, 2)]
         nr(x, k) = sum(ps[k].weights[j] * σ[offs[k] + j] * G(x .- ps[k].points[j]) for j in eachindex(ps[k].points))
-        # the GCQ panels: their node rule where tensor_isfar accepts the pair, else the product rows (the builder's,
-        # against the reference row _near_row_ref)
-        gcq_part(x, qt) = sum(gcqp) do k
+        # every panel, GL×GL and GCQ alike: its node rule where tensor_isfar accepts the pair, else the product rows
+        # (the builder's, against the reference row _near_row_ref)
+        part(x, qt) = sum(eachindex(ps)) do k
             xl = x .- ps[k].anchor
             DB.tensor_isfar(ps[k], xl; quad_tol = qt) ? nr(x, k) : dot(_near_row_ref(G, ps[k], xl), σ[offs[k]+1:offs[k+1]])
         end
         for qt in (1e-12, 1e-6)
             u = DB.potential_tensor(itf, σ, Tt; quad_tol = qt)
-            # the GL panels: their node rule plus SCTL's correction. The two cancel down to max|u| ~ 0.06 from terms of
-            # up to max|Cσ| ~ 2: the rounding is measured against that
-            Cσ = sctl_gl_potential_corrections(itf, gl, T; tol = qt) * σ
-            ref = [sum(k -> nr(x, k), gl) for x in Tt] .+ Cσ .+ [gcq_part(x, qt) for x in Tt]
-            @test maximum(abs, u - ref) < 1e-13 * maximum(abs, Cσ)
+            ref = [part(x, qt) for x in Tt]
+            # 2.7e-15, 2.3e-15 (n_quad 3), 1.6e-15, 2.4e-15 (n_quad 4) measured (relative to max|u|; with SCTL's GL
+            # rows the check was absolute, 1e-13 × max|Cσ|, Cσ SCTL's correction ~2)
+            @test maximum(abs, u - ref) / maximum(abs, ref) < 3e-14
         end
         u = DB.potential_tensor(itf, σ, Tt; quad_tol = 1e-12)
         P = potential_operator(GCQPotential(quad_tol = 1e-12), itf, T)
@@ -975,7 +937,7 @@ end
     end
 
     # on the surface: a target on a GL node and the same node moved by 1e-15 of the panel's size are snapped to the node,
-    # so the node rule (direct or by the FMM) and SCTL's correction skip the same pair (n_quad 4: SCTL's Duffy self row)
+    # so the node rule (direct or by the FMM) and the correction skip the same pair (the panel's self row)
     itf = boxes[4]
     ps = itf.panels
     σ = randn(rng, DB.num_points(itf))
@@ -998,7 +960,7 @@ end
     # nodes and targets, 3.6e-12: Codex P4 1(a)). A node moved by 1e-14 is snapped: the node's value. One moved by
     # 1e-13 or 1e-12 is not, alone or beside the far target: its value is the same bit for bit (the direct sums), the
     # matched FMM3D's is finite (FMM3D's band summed directly), and it differs from the node's by the cancellation of
-    # the node's term w σ / (4π δ) between the node rule and SCTL's row (L1), never by a pair skipped on one side
+    # the node's term w σ / (4π δ) between the node rule and the near row (L1), never by a pair skipped on one side
     far = [1000.0, 0.1, 0.2]
     k = gl[end ÷ 2]
     y = collect(ps[k].points[6])
@@ -1023,16 +985,20 @@ end
         end
         @test abs(ug[1] - un[1]) <= 1e-10 * abs(un[1])
     end
-    # on a node of a proxied GL panel (n_quad 3: proxy elements of order 4) SCTL has no self row
+    # on a node of a GL(3) panel (once an SCTL proxy without a self row, an ArgumentError): the product self row, as
+    # GCQPotential's
     p3 = boxes[3].panels[findfirst(is_gl_panel, boxes[3].panels)]
-    @test_throws ArgumentError DB.potential_tensor(boxes[3], randn(rng, DB.num_points(boxes[3])), [p3.points[1]])
+    σ3 = randn(rng, DB.num_points(boxes[3]))
+    u3 = DB.potential_tensor(boxes[3], σ3, [p3.points[1]])
+    u3g = potential_operator(GCQPotential(far = :direct), boxes[3], reshape(collect(p3.points[1]), 3, 1)) * σ3
+    @test isfinite(u3[1]) && abs(u3[1] - u3g[1]) <= 1e-14 * abs(u3[1])        # 1.7e-16 to 1.4e-15 measured (three σ)
 end
 
 @testset "GCQPotential on the box's surface nodes" begin
     # a target on a node of a GCQ edge or corner panel: its own panel's self row (the Duffy rectangle in its fine cell),
     # the node rule, the far field's and the correction's, skipping the pair at r = 0; potential_tensor, which snaps
     # onto GL nodes only, gives such a target the same Duffy row as an on-surface point of the panel. The GL nodes get
-    # SCTL's Duffy self row (n_quad 4). All nodes of an edge, a corner and a GL panel, and every 23rd node
+    # their panel's self row too. All nodes of an edge, a corner and a GL panel, and every 23rd node
     itf = pp_box(4)
     ps = itf.panels
     X, _ = DB._interface_targets_normals(itf)

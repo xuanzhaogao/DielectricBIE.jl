@@ -1,7 +1,6 @@
 using DielectricBIE
 import DielectricBIE as BI
 using LinearAlgebra, SparseArrays, Random
-using SCTL
 using Test
 
 # the rows of C with a nonzero in each panel's columns (sorted)

@@ -105,8 +105,8 @@ Two estimates of C are returned:
   ~5e-15, and runs with `n_quad ≥ 12`, `nlev ≥ 8` agree to about 2.3e-15 (n_quad 16 against 12 at nlev 8).
 - `C_point`: Q / (4π U(x)) at the interior `targets` (first order in the error of σ; ~2.2e-12 here).
 
-Sσ at the nodes of the Gauss-Legendre panels is SCTL's Duffy self row ([`potential_tensor`](@ref)): `n_quad` must be
-one of SCTL's orders (4, 8, 12, 16, 20; otherwise an `ArgumentError`).
+Sσ at a node is its panel's self row ([`potential_tensor`](@ref): the Duffy rectangle in the node's cell plus the
+traversal of the rest), on the Gauss-Legendre panels as on the GCQ ones.
 
 Returns `(; C, C_point, Q, σ, interface, orbit, reps)`, with `Q = wᵀσ` the discrete total charge.
 """
@@ -125,7 +125,7 @@ function box_capacitance_gcq(Lx::Real, Ly::Real, Lz::Real; nlev::Int = 8, n_quad
     σ = s[orbit]
     Q = dot(w, σ)
     X = reduce(vcat, [p.points for p in itf.panels])
-    # Sσ at one node per orbit and U at the interior targets, in one call (one set of SCTL elements and near lists)
+    # Sσ at one node per orbit and U at the interior targets, in one call (one set of near lists)
     no = length(reps)
     Uall = potential_tensor(itf, σ, vcat(X[reps], collect(targets)); quad_tol = 1e-16)
     E = sum(W[o] * s[o] * Uall[o] for o in eachindex(reps))    # ∫σ Sσ
