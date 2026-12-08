@@ -110,6 +110,8 @@ function _point_charge_fields(far::SCTLFarField, sources::AbstractMatrix, charge
     return out
 end
 
+# SCTLFarField: Laplace3D_FxU for the charges, Laplace3D_DxU (source normals) for the dipoles, one tree per kernel, nd
+# evaluations on it
 """
     layer_field(far::FarField, sources, normals, charges, dipoles, targets) -> nd × Nt
 
@@ -117,8 +119,6 @@ Free-space Laplace potentials of `nd` densities of point charges and normal dipo
 row f is `Σ_s charges[f, s] / (4π r) + dipoles[f, s] n_s · (x_t - x_s) / (4π r³)`, `r = |x_t - x_s|` (the node rule of
 single and double layers with source normals `normals`, 3 × Ns). Coincident points are skipped.
 """
-# SCTLFarField: Laplace3D_FxU for the charges, Laplace3D_DxU (source normals) for the dipoles, one tree per kernel, nd
-# evaluations on it
 function layer_field(far::SCTLFarField, sources::AbstractMatrix, normals::AbstractMatrix, charges::AbstractMatrix,
                      dipoles::AbstractMatrix, targets::AbstractMatrix)
     nd = size(charges, 1)

@@ -728,24 +728,20 @@ end
     # threads) and in fresh processes on 1 and 3 threads
     h = pnb_hash_builds()
     helper = joinpath(@__DIR__, "near_builder_meshes.jl")
-    # Complete each child before starting the next so the suite needs only one additional Julia process.
-    runs = map((1, 3)) do nt
+    procs = map((1, 3)) do nt
         cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -t $nt -e "include(\"$helper\"); println(\"HASH \", pnb_hash_builds())"`
         err = tempname()                               # (stderr kept: shown when the process fails)
-        pr = open(pipeline(addenv(cmd, "OMP_NUM_THREADS" => "1"); stderr = err))
-        out = read(pr, String)
-        passed = success(pr)
-        passed || println(stderr, "determinism subprocess failed; its stderr:\n", read(err, String))
+        (open(pipeline(addenv(cmd, "OMP_NUM_THREADS" => "1"); stderr = err)), err)
+    end
+    outs = map(((pr, _),) -> read(pr, String), procs)
+    for (pr, err) in procs
+        success(pr) || println(stderr, "determinism subprocess failed; its stderr:\n", read(err, String))
         rm(err; force = true)
-        return (; out, passed)
     end
-    @test all(r -> r.passed, runs)
-    hs = map(runs) do r
-        m = match(r"HASH (\d+)", r.out)
-        m === nothing ? nothing : parse(UInt32, m.captures[1])
-    end
+    @test all(((pr, _),) -> success(pr), procs)
+    hs = [(m = match(r"HASH (\d+)", o); m === nothing ? nothing : parse(UInt32, m.captures[1])) for o in outs]
     @info "builder hashes by thread count" threads = (Threads.nthreads(), 1, 3) hashes = (h, hs...)
-    @test hs == (h, h)
+    @test hs == [h, h]
 end
 
 # ---- the rectangular build (potentials: targets that are not the nodes) ----
