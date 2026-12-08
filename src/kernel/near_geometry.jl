@@ -15,11 +15,16 @@ struct _AffineGeom
     diam::Float64
 end
 
-# any other CurvedPanel: its methods (point map, frame, admissibility by sampling) come with the curved rows, Task 5.1
+# Any other CurvedPanel, its exact map y(u, v) = lmap(u, v): steps, tangents and Jacobians through the curved geometry
+# operations (curved_geometry_ops.jl). `diam` is its corners' largest distance (_curved_diam), the scale of the curved
+# rows' cutoffs (GCQ_CURVED_*); `η` the curved admission factor (GCQ_CURVED_ETA; gcq_curved_row's η), which takes the
+# place of the walk's (1 + 2 η_leaf) on this geometry (near_walk.jl)
 struct _CurvedGeom{P <: CurvedPanel}
     P::P
     diam::Float64
+    η::Float64
 end
+_CurvedGeom(P::CurvedPanel; η::Real = GCQ_CURVED_ETA) = _CurvedGeom(P, _curved_diam(P, 0.0, 1.0, 0.0, 1.0), Float64(η))
 
 # y(u + du, v + dv) - y(u, v), formed from the differences so that a small step near the edge keeps its relative precision
 _step(g::_AffineGeom, u, v, du, dv) = du .* g.a .+ dv .* g.b .+ (u * dv + v * du + du * dv) .* g.c
@@ -34,6 +39,12 @@ end
 # y(u, v) in the anchor frame
 _point(g::_AffineGeom, u, v) = g.o .+ u .* g.a .+ v .* g.b .+ (u * v) .* g.c
 
+# the same three of a curved panel: the step from the tangents' path integral (_curved_step), |y_u × y_v| from the
+# tangents, the point from its map
+_step(g::_CurvedGeom, u, v, du, dv) = _curved_step(g.P, (u, v), (du, dv))
+_jac(g::_CurvedGeom, u, v) = (t = _tangents(g.P, u, v); _norm3(_cross3(t[1], t[2])))
+_point(g::_CurvedGeom, u, v) = curved_lpoint(g.P, u, v)
+
 _corner_diam(f) = maximum(norm(f(u1, v1) .- f(u2, v2)) for (u1, v1) in ((0, 0), (1, 0), (0, 1), (1, 1)),
                                                           (u2, v2) in ((0, 0), (1, 0), (0, 1), (1, 1)))
 
@@ -45,8 +56,7 @@ function _near_geom(P::CurvedPanel{<:_BilinearMap})
     return _AffineGeom(o, a, b, c, _corner_diam(P.lmap))
 end
 
-# the diameter is that of the panel's four corners (a lower bound of the panel's, refined with the curved rows)
-_near_geom(P::CurvedPanel) = _CurvedGeom(P, _corner_diam(P.lmap))
+_near_geom(P::CurvedPanel) = _CurvedGeom(P)
 
 # ---- Targets of the near traversal ----
 # A target of panel P is x = y_P(ur, vr) + w in P's anchor frame: a foot (ur, vr) beside it and its offset w, so that
@@ -193,13 +203,22 @@ function _near_target(P, g::_AffineGeom, Pt, gt::_AffineGeom, at, ut::Float64, v
     return _near_point(P, g, x)
 end
 
+# A curved panel's targets: its own node at its parameters (w = 0), any other point by its closest point
+# (_curved_target: w from P's nearest node and the tangents, as the curved rows always formed it); no shared-side
+# placement (a side of a curved map is no line). An affine P's target on a curved Pt's node: by its foot (_near_point)
+_near_target(P, g::_CurvedGeom, Pt, gt, at, ut::Float64, vt::Float64, x; kw...) =
+    P === Pt ? (ut, vt, (0.0, 0.0, 0.0)) : _near_point(P, g, x)
+_near_target(P, g::_AffineGeom, Pt, gt::_CurvedGeom, at, ut::Float64, vt::Float64, x; kw...) =
+    P === Pt ? (ut, vt, (0.0, 0.0, 0.0)) : _near_point(P, g, x)
+
 """
     _near_point(P, g, x) -> (ur, vr, w)
 
 Any other point x (P's anchor frame) as a target of P. On a TensorPanel its projection on the panel's plane clamped to
 the panel, w the rest (tensor_near_row's, which the test reference copies: x to rounding of x's size, the height above
 the panel to relative precision in the panel's frame). On a polyhedron (affine) panel the foot by projection
-(_affine_foot: Gauss-Newton, clamped to the panel) and w = x - y(foot) error-free: x to rounding of w's size.
+(_affine_foot: Gauss-Newton, clamped to the panel) and w = x - y(foot) error-free: x to rounding of w's size. On a
+curved panel its closest point and w from the nearest node (_curved_target).
 """
 function _near_point(P::TensorPanel, g::_AffineGeom, x)
     r0 = x .- P.o
@@ -213,6 +232,11 @@ function _near_point(P, g::_AffineGeom, x)
     u, v = _affine_foot(g, xt)
     yh, yl = _point_dd(g, u, v)
     return u, v, (xt .- yh) .- yl
+end
+
+function _near_point(P::CurvedPanel, g::_CurvedGeom, x)
+    us, vs, _, w = _curved_target(P, NTuple{3, Float64}(x))
+    return us, vs, w
 end
 
 # The foot of x on an affine panel: Gauss-Newton on |x - y(u, v)|² from the centre (exact after one step on a
