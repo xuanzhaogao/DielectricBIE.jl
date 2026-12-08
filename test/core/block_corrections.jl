@@ -5,7 +5,7 @@ using SCTL
 using Test
 
 # the rows of C with a nonzero in each panel's columns (sorted)
-eachrow_lists(C, cols) = [sort!(unique(rowvals(C[:, c]))) for c in cols]
+bc_rows(C, cols) = [sort!(unique(rowvals(C[:, c]))) for c in cols]
 
 @testset "BlockCorrection" begin
     rng = MersenneTwister(2)
@@ -50,8 +50,8 @@ end
     cols = [(i - 1) * 50 + 1:i * 50 for i in 1:40]
     C = sprand(rng, m, n, 0.05)
     for rowwise in (false, true)
-        B = BI._block_correction(m, n, [Vector{Int}(r) for r in eachrow_lists(C, cols)], cols,
-                                 [Matrix(C[r, c]) for (r, c) in zip(eachrow_lists(C, cols), cols)]; rowwise)
+        B = BI._block_correction(m, n, [Vector{Int}(r) for r in bc_rows(C, cols)], cols,
+                                 [Matrix(C[r, c]) for (r, c) in zip(bc_rows(C, cols), cols)]; rowwise)
         @test B * ones(n) ≈ C * ones(n)
         for S in ([randn(rng, n) for _ in 1:4], [randn(rng, n, 3) for _ in 1:4])
             ref = [B * s for s in S]
@@ -67,7 +67,7 @@ end
     # row-wise (the potentials'): each row's product over its panel's nodes in node order (_row_dots), alone: the same
     # bits whatever rows a work unit holds (chunk), and those of the row contracted by itself; a BLAS product's rounding
     # of a row depends on the rows beside it
-    rs = eachrow_lists(C, cols); bl = [Matrix(C[r, c]) for (r, c) in zip(rs, cols)]
+    rs = bc_rows(C, cols); bl = [Matrix(C[r, c]) for (r, c) in zip(rs, cols)]
     x = randn(rng, n); X = randn(rng, n, 3)
     y2 = BI._block_correction(m, n, rs, cols, bl; chunk = 2, rowwise = true) * x
     y256 = BI._block_correction(m, n, rs, cols, bl; chunk = 256, rowwise = true) * x

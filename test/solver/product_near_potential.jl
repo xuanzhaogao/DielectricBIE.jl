@@ -464,6 +464,86 @@ end
     worst <= 1e-12 || @info "pot_on_surface: worst relative error" worst
 end
 
+@testset "pot_height_kept: an unowned target off the panel's plane keeps its height, however small" begin
+    # R-mm (Codex P4 verify 1, item 1): on the builder the height-zero on-surface row is a target's only when it owns a
+    # node of the panel (exact or snapped) or its height above the panel's plane is within the mesh's rounding floor hb
+    # (_snap_floor, 2^-48 × the nodes' extent). It was within max(1e-13 × the panel's diameter, hb), where the single
+    # layer at a weighted edge still changes like δ^(1 + p) with the height δ. Codex's PEC edge: a unit TensorPanel with
+    # the shipped u^-1/3 rule (edge_gcq_rule(Inf, 1.0), whose node values are the density), scope :none, the far sum
+    # direct, probes (0, 0.37, ±8e-14), unowned and off the plane, and (0, 0.37, 0) on the edge: the probes' values
+    # differ from the edge's by weighted_sl_big's change (8.04e-10 for σ = u^-1/3; it was 0), to 1e-14 of the potential
+    pec = DB.gcq_tensor_rule(edge_gcq_rule(Inf, 1.0)); g8 = DB.gl_tensor_rule(8)
+    P = pp_rect(pec, g8, 1.0, 1.0); one = pp_itf([P])
+    @test pec.pw ≈ -1 / 3
+    ev = GCQPotential(gl = :product, far = :direct, scope = :none)
+    T = [0.0 0.0 0.0; 0.37 0.37 0.37; 8e-14 -8e-14 0.0]
+    p = DB._near_potential(one, T, ev)
+    @test all(isempty, p.owners) && p.Xs == T && p.stats.self_rows == 0
+    for q in (0, 1)
+        σ = [u^pec.pw * (q == 0 ? 1.0 : v) for u in pec.x for v in g8.x]
+        u = potential_operator(ev, one, T) * σ
+        ref = [weighted_sl_big(T[:, t], 1.0, 1.0, pec.pw; q) for t in 1:3]
+        @test abs(ref[1] - ref[3]) > 2e-10
+        @test all(t -> abs((u[t] - u[3]) - (ref[t] - ref[3])) <= 1e-14 * abs(ref[3]), 1:2)
+        @test all(t -> abs(u[t] - ref[t]) <= 1e-13 * abs(ref[t]), 1:3)
+    end
+
+    # Heights in (hb, 1e-13 × the panel's diameter] and a little above, both signs, now off-surface rows (they were
+    # on-surface ones), at the off-surface floors: ≤ 1e-13 relative, plus at a point above a node under scope :none the
+    # cancellation of the node's term between the direct far sum and the correction (16 eps × Σ_j w_j |σ_j| / (4π r_j)):
+    # between the nodes of a GL(8) × GL(8) panel and above its node 21 (σ = 1, u, v against rect_sl_big), and on the
+    # PEC panel at u = s₁/4 inside the weighted edge segment and at u = 1e-3 (σ = u^-1/3 × (1, v) against
+    # weighted_sl_big). Within hb (± hb/2) a target is on the panel to rounding: the row at its foot, the value at the
+    # height 0 bit for bit (between nodes and by the edge, with the on-surface references there)
+    A, B = 0.25, 0.5
+    Pg = pp_rect(g8, g8, A, B; kind = :gl); Ig = pp_itf([Pg])
+    d = DB._gl_diam(Pg); hb = DB._snap_floor(Ig.panels)
+    hs = [2hb, 1e-14, 5e-14, 1e-13 * d, 3e-13 * d]
+    @test hb < 1e-14 && 5e-14 < 1e-13 * d
+    worst = Dict{String, Float64}()
+    for (name, x0, onp) in (("between nodes", [0.37A, 0.61B], true),
+                            ("above node 21", collect(Pg.points[21])[1:2], false))
+        hon = onp ? [0.0, 0.5hb, -0.5hb] : Float64[]
+        T = hcat(reduce(hcat, [[x0[1], x0[2], h] for h in hon]; init = zeros(3, 0)),
+                 reduce(hcat, [[x0[1], x0[2], s * h] for h in hs for s in (1, -1)]))
+        no = length(hon)
+        @test DB._near_potential(Ig, T, ev).stats.self_rows == no
+        for (σs, f) in ((:one, (u, v) -> 1.0), (:u, (u, v) -> u), (:v, (u, v) -> v))
+            σ = [f(u, v) for u in g8.x for v in g8.x]
+            val = potential_operator(ev, Ig, T) * σ
+            ref = [Float64(rect_sl_big(T[:, t], A, B, σs)) for t in no + 1:size(T, 2)]
+            fl = [sum(j -> abs(Pg.weights[j] * σ[j]) / (4π * norm(T[:, t] .- collect(Pg.points[j]))), eachindex(σ))
+                  for t in no + 1:size(T, 2)]
+            r = maximum(abs.(val[no + 1:end] .- ref) ./ (1e-13 .* abs.(ref) .+ 16eps() .* fl))
+            worst["$name, σ = $σs"] = r
+            @test r <= 1
+            onp || continue
+            @test val[2] === val[1] && val[3] === val[1]
+            # (on the panel, σ = 1 and v: weighted_sl_big with p = 0, as pot_on_surface)
+            σs === :u ||
+                @test abs(val[1] - weighted_sl_big([x0; 0.0], A, B, 0.0; q = σs === :v ? 1 : 0)) <= 1e-13 * abs(val[1])
+        end
+    end
+    dp = DB._gl_diam(P); hbp = DB._snap_floor(one.panels)
+    for u0 in (pec.segs[1][2] / 4, 1e-3)
+        hon = [0.0, 0.5hbp, -0.5hbp]
+        T = hcat(reduce(hcat, [[u0, 0.37, h] for h in hon]),
+                 reduce(hcat, [[u0, 0.37, s * h] for h in [2hbp, 1e-14, 5e-14, 1e-13 * dp, 3e-13 * dp]
+                               for s in (1, -1)]))
+        @test DB._near_potential(one, T, ev).stats.self_rows == 3
+        for q in (0, 1)
+            σ = [u^pec.pw * (q == 0 ? 1.0 : v) for u in pec.x for v in g8.x]
+            val = potential_operator(ev, one, T) * σ
+            @test val[2] === val[1] && val[3] === val[1]
+            ref = [Float64(weighted_sl_big(T[:, t], 1.0, 1.0, pec.pw; q)) for t in [1; 4:size(T, 2)]]
+            e = maximum(abs.(val[[1; 4:end]] .- ref) ./ abs.(ref))
+            worst["PEC edge, u = $u0, q = $q"] = e / 1e-13
+            @test e <= 1e-13
+        end
+    end
+    all(<=(1), values(worst)) || @info "pot_height_kept: errors in their floors" worst
+end
+
 @testset "pot_direct_close_probes: the direct and the FMM3D far sums near nodes" begin
     # Off-surface probes 1e-6 … 1e-3 of a panel's size from nodes of edge, corner and GL panels (both sides).
     # (1) FMM3D with its `close` set (the nodes with a probe closer than close summed directly, exactly as the

@@ -51,8 +51,8 @@ const GCQ_CURVED_HESS = 1e-1    # on-panel targets: n·(x - y) by _curved_nd_hes
 # P's diameter, the largest distance between its corners: the scale of the on-panel test and of the leaves' cutoffs
 _gcq_curved_diam(P::CurvedPanel) = _curved_diam(P, 0.0, 1.0, 0.0, 1.0)
 # the distance from P (of diameter `diam`) within which a target lies on P: GCQ_CURVED_ON × diam, or `hbox` when larger
-# (GCQPotential classifies its targets with the floor of its snap radius, at least the rows' own test: 2^-48 × the
-# nodes' extent on the builder, _snap_floor; 2^-48 × the extent of nodes and targets in the curved engine, _snap_hbox)
+# (the curved GCQPotential classifies its targets with the floor of its snap radius, 2^-48 × the extent of nodes and
+# targets, _snap_hbox, at least the rows' own test; the one builder uses the mesh's floor alone, _snap_floor [R-mm])
 _gcq_on_tol(diam::Real, hbox::Real = 0.0) = max(GCQ_CURVED_ON * diam, hbox)
 
 # whether the part (kseg, a, b) of one direction of a quadtree node is the whole weighted edge segment, which

@@ -209,9 +209,11 @@ with such panels needs `using SCTL`. A target within max(1e-13 × the GL panel's
 nodes) of one of its nodes is moved onto the node first (only GL panels' nodes: `scope = :gl`); a target on a node of
 any panel owns it (its self row). On a node of a GL panel whose `n_quad` is not one of SCTL's orders (4, 8, 12, 16, 20)
 there is no self row: an `ArgumentError`. A target on a GCQ panel at one of its nodes gets the panel's self row, at any
-other point of it the panel's row at its foot: the Duffy rectangle around it plus the traversal of the rest, or at a
-weighted rule's endpoint the traversal to its depth cap (see [`GCQPotential`](@ref)). The rows are contracted with σ
-batch by batch as the builder produces them, SCTL's blocks as they come: no near block of the target set is kept.
+other point of it (to the rounding of coordinates: within 2^-48 × the nodes' extent of its plane) the panel's row at its
+foot: the Duffy rectangle around it plus the traversal of the rest, or at a weighted rule's endpoint the traversal to
+its depth cap; a target any farther off keeps its height (see [`GCQPotential`](@ref)). The product panels' rows are
+contracted with σ batch by batch as the builder produces them, none kept; SCTL forms the GL×GL panels' blocks for the
+whole target set at once (as before the builder), which are contracted and released as they come.
 """
 function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ::AbstractVector,
                           targets::AbstractVector; quad_tol = 1e-12, η_gcq = 2.0,

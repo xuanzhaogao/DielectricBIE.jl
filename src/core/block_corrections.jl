@@ -259,16 +259,21 @@ function _mul_blocks!(Y::AbstractMatrix, B::BlockCorrection{T}, X::AbstractMatri
     K = size(X, 2)
     size(B.buf) == (B.off[end], K) || (B.buf = Matrix{T}(undef, B.off[end], K))
     buf = B.buf
-    # 1. each work unit: (its rows of a panel's block) * (the panel's nodal values), into the contiguous buffer
-    _blas_single() do
+    # 1. each work unit: (its rows of a panel's block) * (the panel's nodal values), into the contiguous buffer.
+    # Row-wise (_row_dots!) calls no BLAS, so it leaves the process-wide BLAS thread count alone (_blas_single changes
+    # it, and another map's application on another task may be running BLAS meanwhile); the BLAS products at one thread
+    # each
+    if B.rowwise
         Threads.@threads :dynamic for u in eachindex(B.chk_blk)
             b = B.chk_blk[u]; lo = B.chk_lo[u]; hi = B.chk_hi[u]
-            if B.rowwise
-                for k in 1:K
-                    _row_dots!(view(buf, B.off[b]+lo:B.off[b]+hi, k), view(B.blocks[b], lo:hi, :),
-                               view(X, B.cols[b], k))
-                end
-            else
+            for k in 1:K
+                _row_dots!(view(buf, B.off[b]+lo:B.off[b]+hi, k), view(B.blocks[b], lo:hi, :), view(X, B.cols[b], k))
+            end
+        end
+    else
+        _blas_single() do
+            Threads.@threads :dynamic for u in eachindex(B.chk_blk)
+                b = B.chk_blk[u]; lo = B.chk_lo[u]; hi = B.chk_hi[u]
                 mul!(view(buf, B.off[b]+lo:B.off[b]+hi, :), view(B.blocks[b], lo:hi, :), view(X, B.cols[b], :))
             end
         end

@@ -206,7 +206,7 @@ function _snap_owner(P, k::Int, j::Int, node)
     return _Owner(k, j, o.u, o.v, o.local_x, (Float64(y[1]), Float64(y[2]), Float64(y[3])))
 end
 
-# The floor of the snap radius and of the potentials' on-surface test (_gcq_on_tol): 2^-48 × the largest coordinate
+# The floor of the snap radius, and the builder's on-surface tolerance itself [R-mm]: 2^-48 × the largest coordinate
 # extent of all panels' nodes, the rounding scale of the mesh's coordinates (above 1e-13 × the size of the panels
 # smaller than ~0.035 of the mesh). The mesh's alone [Codex P4 1(a), ruling R-ll]: a target's snapping and its
 # on-surface test depend on its own coordinate and the mesh, never on the other targets of a batch (a floor of the
@@ -455,8 +455,11 @@ function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P, g::_AffineGeom, 
 end
 
 # On a TensorPanel in a single-layer build (hon ≥ 0), a target on the panel: its projection inside [0, 1]² and its
-# height within hon (_gcq_on_tol: max(1e-13 × the panel's diameter, the snapping's floor), the curved potential's test)
-# is placed at its foot with w = 0, its row the panel's integral at that point of the panel. Inside the panel it gets its
+# height within hon, the mesh's rounding floor (_snap_floor: coplanar to the rounding of coordinates), is placed at its
+# foot with w = 0, its row the panel's integral at that point of the panel [R-mm]. Not within the curved engine's
+# max(1e-13 × the panel's diameter, floor) (_gcq_on_tol): at a weighted edge the single layer changes like δ^(1 + p)
+# with the height δ (2e-9 of the potential at δ = 8e-14 by a u^-1/3 edge: Codex P4 verify 1, item 1), so a target any
+# farther off keeps its height, its row the off-surface one (_near_point's foot and w). Inside the panel it gets its
 # fine cell (_self_cell), so that its row is Task 1.5's self row: the Duffy rectangle around it plus the walk of the
 # rest (inside a weighted edge segment too, at a positive parameter: the rectangle's u-extent in [u0/2, 3u0/2]). At a
 # weighted rule's endpoint (u = 0 of a GCQ rule with pw ≠ 0, or v = 0; a GCQ × GCQ vertex: both), where the density's
@@ -546,8 +549,8 @@ decision of the far sum the blocks pair with, `node_rule_policy`); the panels no
 `nothing`); `owners[t]` the panel nodes target t lies on (_node_owners for a square build: the nodes; _snap_targets'
 for potentials: their local_x in the anchor frame is all the builder reads). `q` a `GCQNearQuad`,
 `PlanarProductNearQuad` or `GCQPotential` (or its _NearConfig). Single layer: a target without owners that lies on a
-TensorPanel (within max(1e-13 × its diameter, `hbox`), the snapping's floor: the mesh's, _snap_floor) is placed on it
-(_place_points!).
+TensorPanel to rounding (its height above the panel's plane within `hbox`: for potentials the mesh's rounding floor,
+_snap_floor; 0 by default) is placed on it (_place_points!), any other keeps its height [R-mm].
 `node_rule = false`: the product panels' blocks are the exact rows alone (potential_tensor's direct replacement sum;
 SCTL's are always (exact) − (node rule)). `batch`: the most targets of a panel's walk (≤ NEAR_BATCH; the rows do not
 depend on it). `contract = σ` (the one-shot potentials: the single layer without reuse): no block is kept, each batch
@@ -585,7 +588,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         throw(ArgumentError("near builder: sources must be panel indices in 1:$np"))
     1 <= batch <= NEAR_BATCH || throw(ArgumentError("near builder: batch must be in 1:$NEAR_BATCH, got $batch"))
     hbox >= 0 || throw(ArgumentError("near builder: hbox must be ≥ 0, got $hbox"))
-    cols = panel_column_ranges(itf)
+    cols = contract === nothing ? UnitRange{Int}[] : panel_column_ranges(itf)         # (contract's only)
     if contract !== nothing
         kernel === :sl || throw(ArgumentError("near builder: contract is the single layer's (the one-shot potentials)"))
         cf.reuse && throw(ArgumentError("near builder: contract keeps no row to share: it needs reuse = false"))
@@ -635,7 +638,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             k = prod[i]
             ts, z = _panel_list(ps, ps[k], k, sels[k], encl[k], tree, X, Nrm, owners, kernel, cf, gs[k])
             tsl[k] = ts; zero[k] = z
-            Ts[i] = _panel_targets(ps, gs, k, ts[.!z], X, Nrm, owners, kernel; hon = _gcq_on_tol(gs[k].diam, hbox))
+            Ts[i] = _panel_targets(ps, gs, k, ts[.!z], X, Nrm, owners, kernel; hon = Float64(hbox))
         end
     end
     t_lists = time() - t1 + t_targets                           # (with the caller's gathering of the targets)
@@ -869,8 +872,8 @@ end
 # stats), or with `contract = σ` (the one-shot wrappers) (F, policy, Xs, owners, tsl, vals, stats): the rows contracted
 # with σ as the builder produces them, no block kept (_near_panel_blocks). GCQPotential's, or a wrapper's configuration
 # (cf, scope, far: the planar potentials); node_rule = false for potential_tensor's exact rows, batch the wrappers'
-# chunk. The snapping's floor, also that of the on-surface test, is the mesh's (_snap_floor): a target's coordinate, its
-# owners and its rows depend on it and the mesh alone, not on the other targets [Codex P4 1(a)].
+# chunk. The snapping's floor, also the on-surface tolerance (R-mm), is the mesh's (_snap_floor): a target's coordinate,
+# its owners and its rows depend on it and the mesh alone, not on the other targets [Codex P4 1(a)].
 _near_potential(itf::DielectricInterface, X::AbstractMatrix, q::GCQPotential; kw...) =
     _near_potential(itf, X; cf = _near_config(q), scope = q.scope, far = q.far, kw...)
 
@@ -880,7 +883,7 @@ function _near_potential(itf::DielectricInterface, X::AbstractMatrix; cf::_NearC
     size(X, 1) == 3 || throw(DimensionMismatch("potential: the targets must be 3 × m, got $(size(X))"))
     t0 = time()
     X0 = Matrix{Float64}(X)
-    hb = _snap_floor(itf.panels)                     # (the snapping's floor, also that of the on-surface test)
+    hb = _snap_floor(itf.panels)                     # (the snapping's floor, also the on-surface tolerance)
     Xs, owners = _snap_targets(itf.panels, scope, X0; hbox = hb)
     t_targets = time() - t0
     F, policy = _matched_pottrg_far(far, itf, Xs)

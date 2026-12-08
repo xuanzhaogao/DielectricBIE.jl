@@ -894,8 +894,9 @@ interpolated to its nodes (exact); an interface with GCQ edge or corner panels i
 [`GCQPotential`](@ref)). On the surface: a target within max(1e-13 × the panel's size, 2^-48 × the extent of the
 nodes) of a node of a panel with 4, 8, 12, 16 or 20 nodes per direction (its own element) is moved onto the
 element's node, where SCTL's row is the Duffy self row; elsewhere, the proxies' nodes included, the near-singular rule
-(the single layer is continuous). The default evaluator of `evaluate_batch_potential`, `four_index_matrix` (both with
-`tol = lhs_tol`) and the campaign's eval phase. Needs `using SCTL`.
+(the single layer is continuous). One `potential_operator` map may be applied by several tasks at once: its
+applications run one at a time (SCTL's operator keeps its state). The default evaluator of `evaluate_batch_potential`,
+`four_index_matrix` (both with `tol = lhs_tol`) and the campaign's eval phase. Needs `using SCTL`.
 """
 Base.@kwdef struct SCTLPotential <: PotentialEvaluator
     tol::Float64 = 1e-10
@@ -924,7 +925,9 @@ as the coincident ones always are).
 
 - Snapping (`scope`): a target within max(1e-13 × a panel's size, 2^-48 × the extent of the nodes) of one of its nodes
   is moved onto the node first, so that the far field, the corrections and the node rule skip the same pairs. The
-  radius is the mesh's, so a target's place and value do not depend on the other targets. `scope = :all`: onto the
+  radius is the mesh's, so where a target is moved, what it owns and its near correction (its rows, each contracted
+  alone) do not depend on the other targets; FMM3D's matched far sum does, at the level of FMM3D's error (its cutoff
+  and the sources it sums directly come from the box of the nodes and all targets). `scope = :all`: onto the
   nodes of every panel; `:gl`: of the Gauss-Legendre × Gauss-Legendre panels only (`potential_tensor`'s); `:none`: no
   target is moved (the planar probes). Under every scope a target on a node owns every node at that coordinate
   (several panels, or nodes of one panel that round to one coordinate: each panel's row once, every coincident term
@@ -934,11 +937,14 @@ as the coincident ones always are).
   near traversal's rows for every (panel, target) pair that `DielectricBIE.gcq_near` calls near at `quad_tol` (`η_gcq`,
   `gcq_far` as for [`GCQNearQuad`](@ref); the planar admission: within `η_gcq` × a panel's diameter of one of its nodes).
   A target on a node gets its panel's self row (a Duffy rectangle in the node's fine cell plus the traversal of the
-  rest). A target on a `TensorPanel` but on no node (within max(1e-13 × its diameter, 2^-48 × the nodes' extent)) gets
-  the panel's row at its foot: the same Duffy rectangle around it, also at a positive parameter inside a weighted edge
-  segment; at the segment's endpoint (u = 0 of a GCQ rule, or a GCQ × GCQ vertex) the traversal to its depth cap,
-  where the density's factor u^p (v^q) is integrable against 1/r only for p > -1 (p + q > -1 at a vertex): an
-  `ArgumentError` otherwise. On a polyhedron panel such a target is resolved by the traversal (`planar_slp_potential`).
+  rest). A target on a `TensorPanel` but on no node, to the rounding of coordinates (its height above the panel's
+  plane within 2^-48 × the nodes' extent), gets the panel's row at its foot; any other target keeps its height, however
+  small (at a weighted edge the single layer changes like δ^(1 + p) with the height δ: 2e-9 of the potential at
+  δ = 8e-14 by a u^-1/3 edge). On the panel: the same Duffy rectangle around it, also at a positive parameter inside a
+  weighted edge segment; at the segment's endpoint (u = 0 of a GCQ rule, or a GCQ × GCQ vertex) the traversal to its
+  depth cap, where the density's factor u^p (v^q) is integrable against 1/r only for p > -1 (p + q > -1 at a vertex):
+  an `ArgumentError` otherwise. On a polyhedron panel such a target is resolved by the traversal
+  (`planar_slp_potential`).
   The Gauss-Legendre × Gauss-Legendre panels: SCTL's corrections (`gl = :sctl`, needs `using SCTL`: SCTL's Duffy self
   row at a target on a node, each panel's element given its own copy of the node, an `ArgumentError` on a node of a
   panel whose `n_quad` is not an SCTL order) or the traversal (`gl = :product`).
