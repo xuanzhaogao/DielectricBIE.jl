@@ -731,8 +731,8 @@ sctl_gl_corrections(interface, sources; kwargs...) =
 SCTL's near correction of the single-layer potential `∫ σ(y) / (4π |x − y|) dS_y` of the GL×GL panels `sources` at
 the points `targets` (`3 × Nt`): the `Nt × N` matrix of (SCTL's accurate block) − (the node rule
 `w_j / (4π |x − y_j|)`, zero where `x = y_j`), nonzero only in the columns of `sources`. Elements, proxies and near
-radii as for [`sctl_gl_corrections`](@ref); a target within max(1e-13 × a panel's size, 2^-48 × the extent of nodes and
-targets) of a node of a non-proxied panel lies on it (the potentials' snapping): it is passed to that panel's element
+radii as for [`sctl_gl_corrections`](@ref); a target within max(1e-13 × a panel's size, 2^-48 × the extent of the
+nodes) of a node of a non-proxied panel lies on it (the potentials' snapping): it is passed to that panel's element
 with the element's node coordinates and gets SCTL's Duffy self row (each element its own copy of a coordinate shared by
 panels), while the node rule is formed at the target as given. A target on a node of a proxied panel throws an
 `ArgumentError` (SCTL has no self row there), as do the cases listed for `sctl_gl_corrections`. Needs `using SCTL`.
@@ -891,8 +891,8 @@ distance `d` from a node costs about `1e-16 × (node spacing) / d` (1e-9 at `d =
 Gauss-Legendre panels ([`is_gl_panel`](@ref): `FlatPanel`s of any `n_quad` ≤ 20, GL `TensorPanel`s and
 `CurvedPanel`s): each is a proxy SCTL element of order 4, 8, 12, 16 or 20 with the panel's geometry, the density
 interpolated to its nodes (exact); an interface with GCQ edge or corner panels is an `ArgumentError` (use
-[`GCQPotential`](@ref)). On the surface: a target within max(1e-13 × the panel's size, 2^-48 × the extent of nodes
-and targets) of a node of a panel with 4, 8, 12, 16 or 20 nodes per direction (its own element) is moved onto the
+[`GCQPotential`](@ref)). On the surface: a target within max(1e-13 × the panel's size, 2^-48 × the extent of the
+nodes) of a node of a panel with 4, 8, 12, 16 or 20 nodes per direction (its own element) is moved onto the
 element's node, where SCTL's row is the Duffy self row; elsewhere, the proxies' nodes included, the near-singular rule
 (the single layer is continuous). The default evaluator of `evaluate_batch_potential`, `four_index_matrix` (both with
 `tol = lhs_tol`) and the campaign's eval phase. Needs `using SCTL`.
@@ -922,25 +922,29 @@ together under one pair decision (`DielectricBIE.node_rule_policy`; FMM3D's far 
 closer than 2^-48 × the extent of nodes and targets summed directly, the pairs below 2^-54 × it skipped on both sides,
 as the coincident ones always are).
 
-- Snapping (`scope`): a target within max(1e-13 × a panel's size, 2^-48 × the extent of nodes and targets) of one of
-  its nodes is moved onto the node first, so that the far field, the corrections and the node rule skip the same pairs,
-  and owns every node at that coordinate (several panels, or nodes of one panel that round to one coordinate: each
-  panel's row once, every coincident term skipped). `scope = :all`: the nodes of every panel; `:gl`: of the Gauss-Legendre
-  × Gauss-Legendre panels only (`potential_tensor`'s); `:none`: no target is moved (the planar probes).
+- Snapping (`scope`): a target within max(1e-13 × a panel's size, 2^-48 × the extent of the nodes) of one of its nodes
+  is moved onto the node first, so that the far field, the corrections and the node rule skip the same pairs. The
+  radius is the mesh's, so a target's place and value do not depend on the other targets. `scope = :all`: onto the
+  nodes of every panel; `:gl`: of the Gauss-Legendre × Gauss-Legendre panels only (`potential_tensor`'s); `:none`: no
+  target is moved (the planar probes). Under every scope a target on a node owns every node at that coordinate
+  (several panels, or nodes of one panel that round to one coordinate: each panel's row once, every coincident term
+  skipped).
 - `TensorPanel`s (`admission = :tensor`) and flat `CurvedPanel`s (polyhedron panels; any flat callable map with
   `assume_flat = true`) under `admission = :planar`: the one near builder (`DielectricBIE.near_potential_blocks`), the
   near traversal's rows for every (panel, target) pair that `DielectricBIE.gcq_near` calls near at `quad_tol` (`η_gcq`,
   `gcq_far` as for [`GCQNearQuad`](@ref); the planar admission: within `η_gcq` × a panel's diameter of one of its nodes).
   A target on a node gets its panel's self row (a Duffy rectangle in the node's fine cell plus the traversal of the
-  rest). A target on a `TensorPanel` but on no node (within max(1e-13 × its diameter, 2^-48 × the extent)) gets the
-  panel's row at its foot: the same Duffy rectangle around it, also at a positive parameter inside a weighted edge
+  rest). A target on a `TensorPanel` but on no node (within max(1e-13 × its diameter, 2^-48 × the nodes' extent)) gets
+  the panel's row at its foot: the same Duffy rectangle around it, also at a positive parameter inside a weighted edge
   segment; at the segment's endpoint (u = 0 of a GCQ rule, or a GCQ × GCQ vertex) the traversal to its depth cap,
   where the density's factor u^p (v^q) is integrable against 1/r only for p > -1 (p + q > -1 at a vertex): an
   `ArgumentError` otherwise. On a polyhedron panel such a target is resolved by the traversal (`planar_slp_potential`).
   The Gauss-Legendre × Gauss-Legendre panels: SCTL's corrections (`gl = :sctl`, needs `using SCTL`: SCTL's Duffy self
   row at a target on a node, each panel's element given its own copy of the node, an `ArgumentError` on a node of a
   panel whose `n_quad` is not an SCTL order) or the traversal (`gl = :product`).
-- `CurvedPanel`s under `admission = :tensor` (GCQ rule in u, the edge at u = 0): the GCQ panels' rows are
+- `CurvedPanel`s under `admission = :tensor` (GCQ rule in u, the edge at u = 0; its own snapping, onto every panel's
+  nodes within max(1e-13 × a panel's size, 2^-48 × the extent of nodes and targets), for its FMM3D far sum's sake): the
+  GCQ panels' rows are
   [`DielectricBIE.gcq_curved_row`](@ref)'s on the panel's exact map, for the targets within `η_gcq` × L of one of a
   panel's nodes (L and `gcq_far` as for [`GCQNearQuad`](@ref)) and those on it. A target lies on a GCQ panel within
   max(1e-13 × the panel's diameter, 2^-48 × the extent of nodes and targets) of its closest point there: it gets the
@@ -949,6 +953,8 @@ as the coincident ones always are).
   included) is an `ArgumentError`, raised before any row is computed. `gl = :sctl` and `scope = :all` only; FMM3D's far
   sum unmatched (the curved engine's, until it moves to the builder), and with `close = 0` only (an `ArgumentError`
   otherwise: its far sum would ignore it).
+
+One `potential_operator` map may be applied by several tasks at once: its applications run one at a time.
 
 A target off the surface near a node, but outside the snap radius, loses accuracy through the FMM far field, whose
 term of the node is off by ~3e-18 · wσ / δ² at distance δ (w the node's weight, σ the density there: ~1e-5 of the
@@ -1064,6 +1070,17 @@ function _fmm3d_sl_apply(σ::AbstractVector, S::Matrix{Float64}, w::Vector{Float
     return u
 end
 
+# A potential's LinearMap (m targets × n nodes) applying f to one density, one application at a time: a lock per map
+# around the whole apply [Codex P4 2(a)]. Its far evaluator and its BlockCorrection keep state across applications
+# (SCTL's PVFMM its tree and its density and output buffers, SCTL's BoundaryIntegralOp its own; the BlockCorrection its
+# products' buffer), which concurrent applications of one map would share. The lock rather than scratch per call:
+# PVFMM's evaluator is not safe under concurrency whatever the caller allocates, and each application is threaded
+# inside already, so queueing costs it no parallelism (the serial path pays one uncontended lock)
+function _serial_map(f, m::Integer, n::Integer)
+    lk = ReentrantLock()
+    return LinearMap{Float64}(σ -> lock(() -> f(σ), lk), m, n)
+end
+
 # whether GCQPotential's potential is the one builder's on this interface (as _on_builder for GCQNearQuad's Dᵀ):
 # TensorPanels, and CurvedPanels under the planar admission; CurvedPanels under admission = :tensor are the curved
 # engine's (until Task 5.2)
@@ -1101,7 +1118,7 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:C
     Cgcq = _gcq_curved_sl_corrections(ps, gcq, Xt, hit, near)
     C = Cgl === nothing ? Cgcq : _add_corrections(Cgcq, Cgl)     # (not reassigned: the closure below captures it)
     F = _pottrg_far(ev.far, interface, Xt)
-    return LinearMap{Float64}(σ -> F * σ .+ C * σ, size(Xt, 2), num_points(interface))
+    return _serial_map(σ -> F * σ .+ C * σ, size(Xt, 2), num_points(interface))
 end
 
 # target t (column of Xt) in the frame of panel P, x_t - P.anchor: from the panel and node it was moved onto

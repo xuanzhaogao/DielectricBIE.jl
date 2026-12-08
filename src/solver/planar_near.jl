@@ -197,10 +197,13 @@ panels share, at a vertex). The node rule everywhere, by direct summation (`far 
 left out) or FMM3D (`far = :fmm`, `FMM3DFarField(fmm_tol)`, matched: the pairs it may or may not skip summed directly);
 for a target within `q.η` × a panel's diameter of one of its nodes, that panel's node rule is replaced by its product
 integral (the one near builder, `GCQPotential`'s planar configuration with `scope = :none`: the targets evaluated where
-they are; at most `chunk` targets per walk, which changes no row), the target placed on the panel by its projection's
-foot. An on-surface target is resolved by the boxes around its foot halved `q.max_depth` times (2^-80 of the panel by
-default, whose integrable 1/r adds ~2^-80 of the potential); a target that coincides with a leaf's quadrature point is
-an error. Every near row is computed: no reuse between arbitrary targets (`q.symmetry` does not apply here). The direct
+they are, a target on a node owning it; at most `chunk` targets per walk, which changes no row), the target placed on
+the panel by its projection's foot. An on-surface target is resolved by the boxes around its foot halved
+`q.max_depth` times (2^-80 of the panel by default, whose integrable 1/r adds ~2^-80 of the potential); a target that
+coincides with a leaf's quadrature point is an error. Every near row is computed: no reuse between arbitrary targets
+(`q.symmetry` does not apply here). The rows are contracted with σ batch by batch as the builder produces them, none
+kept (the memory of the near lists and one batch per thread, whatever the number of targets): the value of
+`GCQPotential`'s operator of that configuration applied to σ, bit for bit. The direct
 sum is the default: the near correction subtracts the node terms exactly, so the node sum must be exact too, and a
 target δ from a node has a term ~ w σ / δ that FMM3D evaluates only to ~1e-8 relative (a 1e-6 error at δ = 1e-8).
 """
@@ -212,6 +215,10 @@ function planar_slp_potential(interface::DielectricInterface, σ::AbstractVector
     all(p -> p isa CurvedPanel, interface.panels) || throw(ArgumentError("PlanarProductNearQuad: CurvedPanels only"))
     farop = far === :fmm ? FMM3DFarField(fmm_tol) : far === :direct ? :direct :
             throw(ArgumentError("far must be :direct or :fmm"))
-    return _builder_potential_operator(interface, T; cf = _with_reuse(_near_config(q), false), scope = :none,
-                                       far = farop, batch = min(chunk, NEAR_BATCH)) * σ
+    # in the order of a matched build (the far operator and its policy at the targets, then the rows under it), each
+    # batch's rows contracted with σ as they come [Codex P4 4(b)]: F σ plus the pairs' values summed per target, as the
+    # operator's row-wise BlockCorrection sums them
+    p = _near_potential(interface, T; cf = _with_reuse(_near_config(q), false), scope = :none, far = farop,
+                        batch = min(chunk, NEAR_BATCH), contract = σ)
+    return p.F * σ .+ _sum_pairs(size(T, 2), p.tsl, p.vals)
 end

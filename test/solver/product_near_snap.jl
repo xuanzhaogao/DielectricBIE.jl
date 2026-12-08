@@ -106,16 +106,22 @@ end
     @test ref_snap_to_gl_nodes(ps, 1:3, X)[:, 3] == [2h, 0.0, 0.0]
     @test ref_snap_to_gl_nodes([P2, P1, P3], 1:3, X)[:, 3] == [0.0, 0.0, 0.0]
     # deterministic: the same for every order of `eligible`, every order of the targets, a target alone, and the threads
-    # (each target is decided alone, from its own candidates; the floor of the radius is the batch's, passed alike)
+    # (each target is decided alone, from its own candidates; the floor of the radius is the mesh's, _snap_floor: the
+    # nodes' extent, whatever the other targets are)
     rng = MersenneTwister(3)
     Xr = hcat(X, [2.5h .* rand(rng, 1, 200); 1e-13 .* rand(rng, 1, 200); zeros(1, 200)])
-    hb = DB._snap_floor(ps, Xr)
+    @test DB._snap_floor(ps) == 2.0^-48 * 2.0                # (the nodes span 2 in y)
     Xsr, owr = DB._snap_targets(ps, :all, Xr)
     @test DB._snap_targets(ps, :all, Xr; eligible = [3, 1, 2]) == (Xsr, owr)
+    @test DB._snap_targets(ps, :all, Xr; hbox = DB._snap_floor(ps)) == (Xsr, owr)
     p = randperm(rng, size(Xr, 2))
-    Xsp, owp = DB._snap_targets(ps, :all, Xr[:, p]; hbox = hb)
+    Xsp, owp = DB._snap_targets(ps, :all, Xr[:, p])
     @test Xsp == Xsr[:, p] && owp == owr[p]
-    @test all(t -> DB._snap_targets(ps, :all, Xr[:, t:t]; hbox = hb) == (Xsr[:, t:t], owr[t:t]), axes(Xr, 2))
+    @test all(t -> DB._snap_targets(ps, :all, Xr[:, t:t]) == (Xsr[:, t:t], owr[t:t]), axes(Xr, 2))
+    # a target far out (1e6) beside them changes none of them (the floor 2^-48 × the extent of nodes and targets, 3.6e-9
+    # with it, snapped them all onto a: Codex P4 1(a))
+    Xsf, owf = DB._snap_targets(ps, :all, hcat(Xr, [1e6, 0.0, 0.0]))
+    @test Xsf[:, 1:end - 1] == Xsr && owf[1:end - 1] == owr && isempty(owf[end])
     @test all(!isempty, owr)                    # every target here is within a's ball at least
 end
 
@@ -140,16 +146,20 @@ end
     @test okey.(owners) == [[(2, 1)], NTuple{2, Int}[], [(2, 1)]] && owners[1][1].elem_x == cp
     @test owners[1][1].local_x == DB._owner_of(ps[2], 2, 1, 1).local_x       # (the anchor frame's, whatever `node` says)
     @test DB._owner_elem_coords(Xs, owners) == [collect(cp) X[:, 2] collect(cp)]
-    # scope :none (planar probes): nothing moves and nothing is owned, not even a target on a node
+    # scope :none (planar probes): nothing moves; a target equal to a stored node owns it all the same, with the record
+    # of :all (scope decides where targets move, not what they lie on: Codex P4 3(b)), the others own nothing
     Xn, own = DB._snap_targets(ps, :none, Xc)
-    @test Xn == Xc && all(isempty, own)
+    @test Xn == Xc && okey.(own) == [[(2, 1)], NTuple{2, Int}[], NTuple{2, Int}[]]
+    @test own[1] == DB._snap_targets(ps, :all, Xc)[2][1]
+    @test DB._snap_targets(ps, :none, Xc; node)[2][1] == owners[1]          # (its element copy too)
     @test DB._snap_targets(ps, :all, zeros(3, 0)) == (zeros(3, 0), Vector{DB._Owner}[])
     @test_throws ArgumentError DB._snap_targets(ps, :some, X)
     @test_throws ArgumentError DB._snap_targets(ps, :all, X; eligible = [3])
     @test_throws DimensionMismatch DB._snap_targets(ps, :all, zeros(2, 1))
 
-    # scope :gl (potential_tensor's): only the GL×GL panels' nodes; a target on a GCQ edge panel's node (or 1e-15 of its
-    # size off it) is neither moved nor owned there, as under :all it is; the GL nodes under both
+    # scope :gl (potential_tensor's): moved onto the GL×GL panels' nodes only; a target 1e-15 of its size off a GCQ edge
+    # panel's node is neither moved onto it nor owns it, as under :all it does; one on that node owns it under both (and
+    # under :none), the same record; the GL nodes under both
     itf = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 1, n_quad = 4,
                                       rule = edge_gcq_rule(10.0, 1.0; tol = 1e-4))
     bp = itf.panels
@@ -157,12 +167,14 @@ end
     ye = collect(bp[ke].points[5]); yg = collect(bp[kg].points[5])
     e = normalize([0.6, -0.48, 0.64])
     Xb = [ye ye .+ 1e-15 * DB._gl_diam(bp[ke]) .* e yg yg .+ 1e-15 * DB._gl_diam(bp[kg]) .* e]
-    Xg, owg = DB._snap_targets(bp, :gl, Xb)
-    @test Xg[:, 1:2] == Xb[:, 1:2] && isempty(owg[1]) && isempty(owg[2])
-    @test Xg[:, 3:4] == [yg yg] && okey.(owg[3:4]) == [[(kg, 5)], [(kg, 5)]]
     Xa, owa = DB._snap_targets(bp, :all, Xb)
     @test Xa == [ye ye yg yg] && okey.(owa) == [[(ke, 5)], [(ke, 5)], [(kg, 5)], [(kg, 5)]]
     @test owa[1][1] == DB._owner_of(bp[ke], ke, 5, length(bp[ke].rv.x))
+    Xg, owg = DB._snap_targets(bp, :gl, Xb)
+    @test Xg[:, 1:2] == Xb[:, 1:2] && owg[1] == owa[1] && isempty(owg[2])
+    @test Xg[:, 3:4] == [yg yg] && owg[3:4] == owa[3:4]
+    Xn, own = DB._snap_targets(bp, :none, Xb)
+    @test Xn == Xb && own[1] == owa[1] && own[3] == owa[3] && isempty(own[2]) && isempty(own[4])
 end
 
 @testset "snap_sctl_local: shared coordinates, each owner its element-local copy" begin

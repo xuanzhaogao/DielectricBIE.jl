@@ -419,8 +419,8 @@ function DielectricBIE.sctl_gl_potential_corrections(interface::DielectricInterf
     n = num_points(interface)
     X = Matrix{Float64}(targets)
     nt = size(X, 2)
-    # a target within the snap radius of a node of a source panel (max(1e-13 × its size, 2^-48 × the extent of nodes
-    # and targets): _snap_targets, the potentials' snapping) lies on it, its owners every source node at that node's
+    # a target within the snap radius of a node of a source panel (max(1e-13 × its size, 2^-48 × the extent of the
+    # nodes): _snap_targets, the potentials' snapping) lies on it, its owners every source node at that node's
     # coordinate: SCTL's self rows of their elements, or an error on a proxy element. The target is not moved: the node
     # rule is formed at the caller's coordinate, where the caller's far sum is
     _, owners = DielectricBIE._snap_targets(ps, :all, X; eligible = sources)
@@ -464,7 +464,8 @@ function DielectricBIE.potential_operator(ev::DielectricBIE.SCTLPotential, inter
     op, Pm, Xt = _sctl_potential_op(ev, interface, targets)
     nt = size(Xt, 2)
     apply = σ -> nt == 0 ? Float64[] : compute_potential(op, Pm * σ)
-    return DielectricBIE.LinearMap{Float64}(apply, nt, size(Pm, 2))
+    # one application at a time: SCTL's operator keeps its state across applications (DielectricBIE._serial_map)
+    return DielectricBIE._serial_map(apply, nt, size(Pm, 2))
 end
 
 # SCTLPotential's operator (its element lists added, its targets set and set up), the map Pm of the density from the
@@ -526,7 +527,7 @@ end
 
 # SCTLPotential's targets (3 × Nt) for its monolithic evaluator. SCTL matches a target to an element node by exact
 # equality (then the Duffy self row): a target on a node of a panel that is its own element (`own`: panel => the
-# element's node coordinates), or within max(1e-13 × its size, 2^-48 × box) of one, is snapped onto it
+# element's node coordinates), or within max(1e-13 × its size, 2^-48 × the nodes' extent) of one, is snapped onto it
 # (DielectricBIE._snap_targets, the own elements eligible) and given the element's node (its first owner's
 # element-local copy), which the panel's stored node equals only to rounding; off it SCTL's near rule leaves the node
 # rule's 1/r uncancelled (0.5 off). A proxy's nodes are not the panel's: its targets stay, and SCTL's off-node rule is

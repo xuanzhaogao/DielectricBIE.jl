@@ -11,7 +11,8 @@ A near correction `C` (sparse, `Nt × N`: targets × interface nodes) stored as 
 block `k` maps the nodal values of panel `k` (columns `cols[k]`) to the targets near it (`rows[k]`, the rows with a
 nonzero in those columns). `mul!(Y, B, X, α, β)`, `B * x` and `B * X` apply it to a vector or an `N × K` block with
 Julia threads; `sparse(B)` converts back. Dense blocks hold each (panel, near target) row in full, like the builders
-produce them, and need no index per entry.
+produce them, and need no index per entry. Applications of one BlockCorrection run one at a time (it keeps its
+products' buffer): tasks applying it at once wait for each other and get the serial values.
 """
 mutable struct BlockCorrection{T}
     m::Int
@@ -28,6 +29,13 @@ mutable struct BlockCorrection{T}
     # contributions to target row r: buffer rows src[j] for j in ptr[r]:ptr[r+1]-1 (SCTL's sort-scatter by target)
     ptr::Vector{Int}
     src::Vector{Int}
+    # the products of the work units: BLAS's (false), or each row contracted alone (true: _row_dots!, the potentials',
+    # whose rows' bits must not depend on the rows beside them in a work unit, as a BLAS product's do)
+    rowwise::Bool
+    # held by an application from start to end [Codex P4 2(a)]: the buffer below is the BlockCorrection's, kept across
+    # applications (GMRES applies one many times), so concurrent applications queue on this lock rather than share it
+    # (each is threaded inside already: queueing costs them no parallelism, and the serial path one uncontended lock)
+    lock::ReentrantLock
     buf::Matrix{T}              # all block products, reused while the number of columns is unchanged
 end
 
@@ -87,9 +95,10 @@ end
 BlockCorrection(B::BlockCorrection, ::DielectricInterface; chunk::Integer = 256) = B
 
 # A BlockCorrection from its blocks: block k (rows[k] × cols[k]) of every panel, rows[k] strictly increasing; the
-# panels without rows dropped, the work units (`chunk` rows of a block) and the scatter by target row set up
+# panels without rows dropped, the work units (`chunk` rows of a block) and the scatter by target row set up; `rowwise`
+# the work units' products (see the struct)
 function _block_correction(m::Int, n::Int, rows::Vector{Vector{Int}}, cols::Vector{UnitRange{Int}},
-                           blocks::Vector{Matrix{T}}; chunk::Integer = 256) where T
+                           blocks::Vector{Matrix{T}}; chunk::Integer = 256, rowwise::Bool = false) where T
     np = length(cols)
     all(rs -> issorted(rs; lt = <=), rows) || throw(ArgumentError("_block_correction: the rows of a block must increase"))
     keep = findall(k -> !isempty(rows[k]), 1:np)
@@ -120,7 +129,8 @@ function _block_correction(m::Int, n::Int, rows::Vector{Vector{Int}}, cols::Vect
             src[fill_at[r]] = off[b] + l; fill_at[r] += 1
         end
     end
-    return BlockCorrection{T}(m, n, rows, bcols, blocks, chk_blk, chk_lo, chk_hi, off, ptr, src, Matrix{T}(undef, 0, 0))
+    return BlockCorrection{T}(m, n, rows, bcols, blocks, chk_blk, chk_lo, chk_hi, off, ptr, src, rowwise,
+                              ReentrantLock(), Matrix{T}(undef, 0, 0))
 end
 
 Base.size(B::BlockCorrection) = (B.m, B.n)
@@ -205,8 +215,47 @@ function _blas_single(f)
     end
 end
 
-function LinearAlgebra.mul!(Y::AbstractMatrix, B::BlockCorrection{T}, X::AbstractMatrix, α::Number, β::Number) where T
+"""
+    _row_dots!(v, B, x) -> v
+
+v[r] = Σ_j B[r, j] x[j], each row summed alone in the order of j (column by column over the rows: one multiply and one
+add per term): a row's bits are the same whatever rows B holds beside it, which a BLAS product's are not (its kernels
+block the rows, and the remainder rows round otherwise). The potentials' contraction of their near rows: a target's
+value is its own row's, in any batch, materialized (a row-wise BlockCorrection) or streamed (the one-shot wrappers).
+"""
+function _row_dots!(v::AbstractVector, B::AbstractMatrix, x::AbstractVector)
+    size(B) == (length(v), length(x)) ||
+        throw(DimensionMismatch("_row_dots!: B is $(size(B)), v $(length(v)), x $(length(x))"))
+    fill!(v, zero(eltype(v)))
+    @inbounds for j in axes(B, 2)
+        xj = x[j]
+        @simd for r in axes(B, 1)
+            v[r] += B[r, j] * xj
+        end
+    end
+    return v
+end
+_row_dots(B::AbstractMatrix, x::AbstractVector) =
+    _row_dots!(Vector{promote_type(eltype(B), eltype(x))}(undef, size(B, 1)), B, x)
+
+# The near part at m targets of per-pair values: vals[k][r] of target tsl[k][r] (a row of panel k contracted, a
+# streamed build's values), summed per target over the panels in panel order from zero: a row-wise BlockCorrection's
+# sum of the same rows, bit for bit (its scatter adds a target's block products in block order)
+function _sum_pairs(m::Integer, tsl::AbstractVector{<:AbstractVector{Int}}, vals::AbstractVector{<:AbstractVector})
+    u = zeros(m)
+    for k in eachindex(tsl), (r, t) in enumerate(tsl[k])
+        u[t] += vals[k][r]
+    end
+    return u
+end
+
+function LinearAlgebra.mul!(Y::AbstractMatrix, B::BlockCorrection, X::AbstractMatrix, α::Number, β::Number)
     size(X, 1) == B.n && size(Y, 1) == B.m && size(Y, 2) == size(X, 2) || throw(DimensionMismatch())
+    lock(() -> _mul_blocks!(Y, B, X, α, β), B.lock)         # one application at a time (the struct's `lock`)
+    return Y
+end
+
+function _mul_blocks!(Y::AbstractMatrix, B::BlockCorrection{T}, X::AbstractMatrix, α::Number, β::Number) where T
     K = size(X, 2)
     size(B.buf) == (B.off[end], K) || (B.buf = Matrix{T}(undef, B.off[end], K))
     buf = B.buf
@@ -214,7 +263,14 @@ function LinearAlgebra.mul!(Y::AbstractMatrix, B::BlockCorrection{T}, X::Abstrac
     _blas_single() do
         Threads.@threads :dynamic for u in eachindex(B.chk_blk)
             b = B.chk_blk[u]; lo = B.chk_lo[u]; hi = B.chk_hi[u]
-            mul!(view(buf, B.off[b]+lo:B.off[b]+hi, :), view(B.blocks[b], lo:hi, :), view(X, B.cols[b], :))
+            if B.rowwise
+                for k in 1:K
+                    _row_dots!(view(buf, B.off[b]+lo:B.off[b]+hi, k), view(B.blocks[b], lo:hi, :),
+                               view(X, B.cols[b], k))
+                end
+            else
+                mul!(view(buf, B.off[b]+lo:B.off[b]+hi, :), view(B.blocks[b], lo:hi, :), view(X, B.cols[b], :))
+            end
         end
     end
     # 2. each target row sums its contributions

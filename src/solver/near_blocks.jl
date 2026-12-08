@@ -88,53 +88,58 @@ on. The far sum and the node rule skip a target's pair with a node only at r = 0
 only to a target equal to its element's node: a target a rounding error off a node would keep the node rule's
 uncancelled ~1/r in one of them. Moved onto the node, all of them skip the same pairs, and its rows are the node's.
 
-A node may be snapped to when its panel is eligible: `scope` :all every panel, :gl the GL×GL ones (`is_gl_panel`;
-the legacy potential_tensor), :none none (the planar probes, evaluated where they are); `eligible` (panel ids, any
-order, repeats ignored) restricts that further (SCTLPotential: its own SCTL elements, never a proxy, whose nodes are
-not the panel's). A target equal to an eligible node's stored coordinate (`points[j]`) is kept; otherwise it moves
-onto the nearest eligible node within that node's snap radius, max(1e-13 × its panel's size (_gl_diam), `hbox`),
-`hbox` = 2^-48 × the extent of all panels' nodes and the targets (_snap_floor; FMM3D's skip band is ~2^-51 × its box)
-unless the caller passes it; two equally near nodes go to the lower (panel, node). Xs[:, t] is the common far
-coordinate: the node's stored coordinate, or the target's own if it lies within no radius.
+The panels whose nodes count are all of them, or `eligible` (panel ids, any order, repeats ignored; SCTLPotential: its
+own SCTL elements, never a proxy, whose nodes are not the panel's). `scope` decides only onto which of their nodes a
+target may be moved: :all every panel's, :gl the GL×GL ones' (`is_gl_panel`; the legacy potential_tensor), :none none
+(the planar probes, evaluated where they are). A target equal to a node's stored coordinate (`points[j]`) is kept
+there, whatever the scope; otherwise it moves onto the nearest node of the scope within that node's snap radius,
+max(1e-13 × its panel's size (_gl_diam), `hbox`), `hbox` the mesh's floor (_snap_floor: 2^-48 × the extent of all
+panels' nodes) unless the caller passes it; two equally near nodes go to the lower (panel, node). Xs[:, t] is the
+common far coordinate: the node's stored coordinate, or the target's own if it lies within no radius.
 
-`owners[t]`: every eligible (panel, node) whose stored coordinate equals Xs[:, t] exactly, ordered by (panel, node):
-the pairs the far sum skips. A node shared by panels has an owner on each; nodes of one panel that round to one
-coordinate are all owners, and that panel's row is integrated once, at the parameters of the lowest node index
-(_placing_owner), every coincident node term skipped; a target on no node owns none. Each owner is _owner_of's record
-(parameters, coordinates in the panel's anchor frame), with elem_x = `node(k, j)` when `node` is given: an
-element-local copy of the node, which may differ from the stored one by rounding (SCTLPotential: SCTL's element
-nodes), passed to a monolithic evaluator by _owner_elem_coords; local_x stays the anchor frame's, the builder's. A
-target's result depends only on its coordinate, the eligible nodes and `hbox`: not on the order of `eligible` or of the
-targets, nor on the threads.
+`owners[t]`: every (panel, node) whose stored coordinate equals Xs[:, t] exactly, ordered by (panel, node), under every
+scope (the scope moves coordinates; what a coordinate lies on is its own [Codex P4 3(b)]): the pairs the far sum skips.
+A node shared by panels has an owner on each; nodes of one panel that round to one coordinate are all owners, and that
+panel's row is integrated once, at the parameters of the lowest node index (_placing_owner), every coincident node term
+skipped; a target on no node owns none. Each owner is _owner_of's record (parameters, coordinates in the panel's anchor
+frame), with elem_x = `node(k, j)` when `node` is given: an element-local copy of the node, which may differ from the
+stored one by rounding (SCTLPotential: SCTL's element nodes), passed to a monolithic evaluator by _owner_elem_coords;
+local_x stays the anchor frame's, the builder's. A target's result depends only on its coordinate, the panels, `scope`,
+`eligible` and `hbox` (by default the mesh's): not on the other targets, their order or that of `eligible`, nor on the
+threads [Codex P4 1(a)].
 """
 function _snap_targets(panels, scope::Symbol, X::AbstractMatrix; eligible = nothing, node = nothing,
                        hbox::Union{Nothing, Real} = nothing)
     scope in (:all, :gl, :none) || throw(ArgumentError("_snap_targets: scope must be :all, :gl or :none, got :$scope"))
     size(X, 1) == 3 || throw(DimensionMismatch("_snap_targets: the targets must be 3 × m, got $(size(X))"))
     np = length(panels)
-    ks = scope === :all ? collect(1:np) : scope === :gl ? findall(is_gl_panel, panels) : Int[]
+    ks = collect(1:np)
     if eligible !== nothing
         el = Int[k for k in eligible]
         all(k -> 1 <= k <= np, el) || throw(ArgumentError("_snap_targets: eligible must hold panel ids in 1:$np"))
-        ks = sort!(intersect(ks, el))
+        ks = sort!(unique!(el))
     end
     Xs = Matrix{Float64}(X); m = size(Xs, 2)
     owners = [_Owner[] for _ in 1:m]
     (isempty(ks) || m == 0) && return Xs, owners
-    hb = hbox === nothing ? _snap_floor(panels, Xs) : Float64(hbox)
-    # the eligible nodes in (panel, node) order, each with its panel's snap radius
+    hb = hbox === nothing ? _snap_floor(panels) : Float64(hbox)
+    # the nodes in (panel, node) order, each with its panel's snap radius and whether the scope moves targets onto it
     nn = sum(k -> length(panels[k].points), ks)
     Y = Matrix{Float64}(undef, 3, nn); id = Vector{NTuple{2, Int}}(undef, nn); h = Vector{Float64}(undef, nn)
+    mv = falses(nn)
     i = 0
     for k in ks
+        i0 = i
         i = _snap_nodes!(Y, id, h, i, panels[k], k, hb)
+        mv[i0 + 1:i] .= scope === :all || (scope === :gl && is_gl_panel(panels[k]))
     end
     tree = KDTree(Y)
     # the KD search reaches twice the largest radius, so that its rounding never decides: each candidate's own test does
+    # (a node's coordinate itself is found whatever the radius)
     reach = 2 * maximum(h)
     _tforeach(cld(m, SNAP_CHUNK)) do c
         for t in SNAP_CHUNK * (c - 1) + 1:min(SNAP_CHUNK * c, m)
-            _snap_one!(Xs, owners, t, tree, Y, id, h, reach, panels, node)
+            _snap_one!(Xs, owners, t, tree, Y, id, h, mv, reach, panels, node)
         end
     end
     return Xs, owners
@@ -156,11 +161,12 @@ function _snap_nodes!(Y::Matrix{Float64}, id::Vector{NTuple{2, Int}}, h::Vector{
     return i
 end
 
-# target t of _snap_targets: kept on an eligible node it equals (the first in (panel, node) order), else moved onto the
-# nearest candidate within its own radius (strictly nearer replaces: a tie stays with the lower (panel, node)); then
-# every candidate at that coordinate an owner (all are candidates: their distance is the chosen one's, within reach)
+# target t of _snap_targets: kept on a node it equals (the first in (panel, node) order; any node, whatever the scope),
+# else moved onto the nearest candidate the scope moves onto (`mv`) within its own radius (strictly nearer replaces: a
+# tie stays with the lower (panel, node)); then every candidate at that coordinate an owner (all are candidates: their
+# distance is the chosen one's, within reach)
 function _snap_one!(Xs::Matrix{Float64}, owners::Vector{Vector{_Owner}}, t::Int, tree, Y::Matrix{Float64},
-                    id::Vector{NTuple{2, Int}}, h::Vector{Float64}, reach::Float64, panels, node)
+                    id::Vector{NTuple{2, Int}}, h::Vector{Float64}, mv::BitVector, reach::Float64, panels, node)
     x1, x2, x3 = Xs[1, t], Xs[2, t], Xs[3, t]
     cand = sort!(inrange(tree, SVector(x1, x2, x3), reach))
     best = 0
@@ -173,6 +179,7 @@ function _snap_one!(Xs::Matrix{Float64}, owners::Vector{Vector{_Owner}}, t::Int,
     if best == 0
         d2best = Inf
         for c in cand
+            mv[c] || continue
             d2 = (x1 - Y[1, c])^2 + (x2 - Y[2, c])^2 + (x3 - Y[3, c])^2
             if d2 <= h[c]^2 && d2 < d2best
                 best = c; d2best = d2
@@ -199,16 +206,29 @@ function _snap_owner(P, k::Int, j::Int, node)
     return _Owner(k, j, o.u, o.v, o.local_x, (Float64(y[1]), Float64(y[2]), Float64(y[3])))
 end
 
-# the snap radius's floor: 2^-48 × the largest coordinate extent of all panels' nodes and the targets X (3 × m). FMM3D
-# skips the pairs closer than ~2^-51 × its box: the floor covers that band on panels smaller than ~4e-3 × box, where
-# 1e-13 × the panel's size would not
-function _snap_floor(panels, X::AbstractMatrix)
-    size(X, 2) == 0 && return 0.0
-    lo = vec(minimum(X; dims = 2)); hi = vec(maximum(X; dims = 2))
-    for P in panels, y in P.points
-        lo .= min.(lo, y); hi .= max.(hi, y)
+# The floor of the snap radius and of the potentials' on-surface test (_gcq_on_tol): 2^-48 × the largest coordinate
+# extent of all panels' nodes, the rounding scale of the mesh's coordinates (above 1e-13 × the size of the panels
+# smaller than ~0.035 of the mesh). The mesh's alone [Codex P4 1(a), ruling R-ll]: a target's snapping and its
+# on-surface test depend on its own coordinate and the mesh, never on the other targets of a batch (a floor of the
+# nodes' and the targets' extent let a far target move every other one onto the surface). FMM3D skips the pairs closer
+# than ~2^-51 × its box, which holds the targets too: that band is the matched far operator's to settle
+# (_matched_pottrg_far sums its sources directly), not the snapping's. (The curved engine's unmatched FMM3D keeps the
+# old floor: _snap_hbox.)
+function _snap_floor(panels)
+    box = (Inf, Inf, Inf, -Inf, -Inf, -Inf)
+    for P in panels
+        box = _points_box(P.points, box)
     end
-    return 2.0^-48 * maximum(hi .- lo)
+    box[1] <= box[4] || return 0.0
+    return 2.0^-48 * max(box[4] - box[1], box[5] - box[2], box[6] - box[3])
+end
+# the box (lo..., hi...) widened by the points (a function barrier: the panels' types differ)
+function _points_box(pts, (l1, l2, l3, h1, h2, h3))
+    for y in pts
+        l1 = min(l1, y[1]); l2 = min(l2, y[2]); l3 = min(l3, y[3])
+        h1 = max(h1, y[1]); h2 = max(h2, y[2]); h3 = max(h3, y[3])
+    end
+    return (l1, l2, l3, h1, h2, h3)
 end
 
 # the targets of an evaluator that matches a target to its element's node by equality (SCTLPotential's monolithic
@@ -489,7 +509,8 @@ function _endpoint_check(P::TensorPanel, eu::Bool, ev::Bool, t::Int)
 end
 
 # B[rows[ix[b]], (i_u - 1) n_v + j_v] = R[i_u, b, j_v]: a batch's rows (R as _near_rows! writes them) into the block
-function _put_rows!(B::AbstractMatrix{Float64}, rows::Vector{Int}, ix::Vector{Int}, R::AbstractArray{Float64, 3})
+function _put_rows!(B::AbstractMatrix{Float64}, rows::AbstractVector{Int}, ix::AbstractVector{Int},
+                    R::AbstractArray{Float64, 3})
     nbu, m, nbv = size(R)
     @inbounds for iu in 1:nbu, jv in 1:nbv
         c = (iu - 1) * nbv + jv
@@ -516,7 +537,7 @@ _sctl_gl_blocks(itf, gl, kernel, X, Nrm, owners; kw...) = isempty(gl) ?
 
 """
     _near_panel_blocks(itf, kernel, X, Nrm, owners; sources = eachindex(itf.panels), q, policy, hbox = 0,
-                       node_rule = true, batch = NEAR_BATCH) -> (tsl, blocks, stats)
+                       node_rule = true, batch = NEAR_BATCH, contract = nothing) -> (tsl, blocks, stats)
 
 The one near builder [R3-7]: for every panel k of `sources` (indices; repeats and order ignored) its near targets
 tsl[k] (sorted columns of X) and its block (tsl[k] × the panel's nodes) = exact row - node rule under `policy` (the
@@ -525,10 +546,16 @@ decision of the far sum the blocks pair with, `node_rule_policy`); the panels no
 `nothing`); `owners[t]` the panel nodes target t lies on (_node_owners for a square build: the nodes; _snap_targets'
 for potentials: their local_x in the anchor frame is all the builder reads). `q` a `GCQNearQuad`,
 `PlanarProductNearQuad` or `GCQPotential` (or its _NearConfig). Single layer: a target without owners that lies on a
-TensorPanel (within max(1e-13 × its diameter, `hbox`), the snapping's floor) is placed on it (_place_points!).
+TensorPanel (within max(1e-13 × its diameter, `hbox`), the snapping's floor: the mesh's, _snap_floor) is placed on it
+(_place_points!).
 `node_rule = false`: the product panels' blocks are the exact rows alone (potential_tensor's direct replacement sum;
 SCTL's are always (exact) − (node rule)). `batch`: the most targets of a panel's walk (≤ NEAR_BATCH; the rows do not
-depend on it). See the file's header for the stages. `stats`: targets, near rows (all of tsl), analytic zero rows,
+depend on it). `contract = σ` (the one-shot potentials: the single layer without reuse): no block is kept, each batch
+of rows is contracted with σ (the interface's nodal values) as the traversal produces it, minus the node rule under
+`policy` unless `node_rule` is false (_contract_rows!), SCTL's blocks as they come; `blocks` is then `vals`, vals[k][r]
+the value of the pair (k, tsl[k][r]): the materialized block's row contracted alone (_row_dots), bit for bit. Peak
+memory: SCTL's blocks (as before the builder), the near lists and one batch's block per task, not every near block of
+the target set. See the file's header for the stages. `stats`: targets, near rows (all of tsl), analytic zero rows,
 delegated rows (SCTL's), eligible rows (the rest), rows computed, shared exactly or by the gated tier, uncertified
 gated shares, keys, self rows (targets with a Duffy rectangle), entries, and the stages' times (lists, keys, rows, sctl,
 assembly; `t_targets`, the caller's time to gather the targets and owners, counts in the lists). The blocks are the
@@ -537,7 +564,8 @@ same on any number of threads; an ArgumentError of a stage on the threads is thr
 function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::AbstractMatrix, Nrm,
                             owners::AbstractVector{Vector{_Owner}}; sources::AbstractVector{<:Integer} = eachindex(itf.panels),
                             q, policy::_NodeRulePolicy, t_targets::Float64 = 0.0, hbox::Real = 0.0,
-                            node_rule::Bool = true, batch::Int = NEAR_BATCH)
+                            node_rule::Bool = true, batch::Int = NEAR_BATCH,
+                            contract::Union{Nothing, AbstractVector{<:Real}} = nothing)
     cf = _near_config(q)
     _check_admission(cf.admission); _check_gcq_far(cf.gcq_far)
     kernel in (:dt, :sl) || throw(ArgumentError("near builder: kernel must be :dt or :sl, got :$kernel"))
@@ -557,11 +585,28 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         throw(ArgumentError("near builder: sources must be panel indices in 1:$np"))
     1 <= batch <= NEAR_BATCH || throw(ArgumentError("near builder: batch must be in 1:$NEAR_BATCH, got $batch"))
     hbox >= 0 || throw(ArgumentError("near builder: hbox must be ≥ 0, got $hbox"))
+    cols = panel_column_ranges(itf)
+    if contract !== nothing
+        kernel === :sl || throw(ArgumentError("near builder: contract is the single layer's (the one-shot potentials)"))
+        cf.reuse && throw(ArgumentError("near builder: contract keeps no row to share: it needs reuse = false"))
+        nn = last(cols[end])
+        length(contract) == nn ||
+            throw(DimensionMismatch("near builder: contract has $(length(contract)) values for the $nn nodes"))
+    end
+    σ = contract === nothing ? Float64[] : Vector{Float64}(contract)
     tstart = time()
     # the GL×GL source panels by SCTL first, so that a missing SCTL fails before any product row
     cf.gl in (:sctl, :product) || throw(ArgumentError("near builder: gl must be :sctl or :product, got :$(cf.gl)"))
     glp = cf.gl === :sctl ? filter(k -> is_gl_panel(ps[k]), srcs) : Int[]
     tsl, blocks = _sctl_gl_blocks(itf, glp, kernel, X, Nrm, owners; tol = cf.quad_tol, policy)
+    # contract: SCTL's blocks contracted as they come, then released
+    vals = [Float64[] for _ in 1:np]
+    if contract !== nothing
+        for k in glp
+            vals[k] = _row_dots(blocks[k], view(σ, cols[k]))
+            blocks[k] = Matrix{Float64}(undef, 0, 0)
+        end
+    end
     t_sctl = time() - tstart
     prod = setdiff(srcs, glp)
     stats0 = (delegated = sum(k -> length(tsl[k]), glp; init = 0),)
@@ -600,11 +645,15 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     plan = isempty(prod) ? nothing :
            _reuse_plan(psub, gsub, Ts, kernel; reuse = cf.reuse, η_leaf = cf.η_leaf, max_depth = cf.max_depth)
     t_keys = time() - t2
-    # the blocks: allocated here, then filled on the threads (hundreds of large allocations from all threads at once set
-    # off one stop-the-world collection after another)
+    # the blocks (contract: the pairs' values): allocated here, then filled on the threads (hundreds of large
+    # allocations from all threads at once set off one stop-the-world collection after another)
     t3 = time()
     for k in prod
-        blocks[k] = Matrix{Float64}(undef, length(tsl[k]), num_points(ps[k]))
+        if contract === nothing
+            blocks[k] = Matrix{Float64}(undef, length(tsl[k]), num_points(ps[k]))
+        else
+            vals[k] = Vector{Float64}(undef, length(tsl[k]))
+        end
     end
     rpos = [findall(.!zero[k]) for k in prod]                   # the block row of each pair
     # BLAS at one thread while the rows run on Julia's tasks: several tasks calling a threaded BLAS at once oversubscribe
@@ -612,18 +661,21 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     if plan !== nothing
         _blas_single() do
             _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch) do i, ix, R
-                _put_rows!(blocks[prod[i]], rpos[i], ix, R)
+                k = prod[i]
+                contract === nothing ? _put_rows!(blocks[k], rpos[i], ix, R) :
+                    _contract_rows!(vals[k], ps[k], view(rpos[i], ix), tsl[k], R, X, policy, node_rule,
+                                    view(σ, cols[k]))
             end
         end
-        # the shared rows from their representatives' blocks, once every computed row is in place
-        _tforeach(length(prod)) do i
+        # the shared rows from their representatives' blocks, once every computed row is in place (contract: no reuse)
+        contract === nothing && _tforeach(length(prod)) do i
             _copy_shared!(blocks, prod, rpos, plan.src[i], i)
         end
     end
     t_rows = time() - t3
-    # assembly: the analytic zero rows, then the node rule subtracted under the policy
+    # assembly: the analytic zero rows, then the node rule subtracted under the policy (contract: done batch by batch)
     t4 = time()
-    _tforeach(sortperm([length(blocks[k]) for k in prod]; rev = true)) do i
+    contract === nothing && _tforeach(sortperm([length(blocks[k]) for k in prod]; rev = true)) do i
         k = prod[i]
         _assemble_block!(blocks[k], zero[k], ps[k], tsl[k], X, Nrm, kernel, policy, node_rule)
     end
@@ -636,12 +688,29 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     stats = (targets = m, near_rows = nrows, analytic_zero = nzero, delegated = stats0.delegated,
              eligible = pc.eligible, computed = pc.computed, exact = pc.exact, gated = pc.gated,
              uncertified = pc.uncertified, keys = pc.keys,
-             self_rows = sum(T -> count(!=((0, 0)), T.cell), Ts; init = 0), entries = sum(length, blocks; init = 0),
+             self_rows = sum(T -> count(!=((0, 0)), T.cell), Ts; init = 0),
+             entries = sum(k -> length(tsl[k]) * num_points(ps[k]), eachindex(ps); init = 0),
              t_lists = t_lists, t_keys = t_keys, t_rows = t_rows, t_sctl = t_sctl, t_assembly = t_asm,
              t_total = time() - tstart + t_targets)
     # (the planar quadrature's log keys, which the study harness reads: near_rows, in_plane, distinct, ...)
     cf.verbose && @info "near builder" kernel near_rows = nrows in_plane = nzero distinct = pc.computed exact = pc.exact gated = pc.gated uncertified = pc.uncertified keys = pc.keys entries = stats.entries delegated = stats.delegated t_lists t_keys t_rows t_sctl t_assembly = t_asm t_total = stats.t_total
-    return tsl, blocks, stats
+    return tsl, contract === nothing ? blocks : vals, stats
+end
+
+# The sink of a contracting build (_near_panel_blocks' `contract`): a batch's rows of panel P (R as _near_rows! writes
+# them; rr their rows in the panel's block, ts = tsl[k] the panel's targets) into a block of their own, minus the node
+# rule under the policy unless node_rule is false (_sub_node_rule!: each entry as the materialized block's assembly
+# forms it), each row then contracted alone with the panel's nodal values σk (_row_dots!) into vals[rr]: every pair is
+# written by one batch, so the tasks never share an entry
+function _contract_rows!(vals::Vector{Float64}, P, rr::AbstractVector{Int}, ts::Vector{Int},
+                         R::AbstractArray{Float64, 3}, X::Matrix{Float64}, policy::_NodeRulePolicy, node_rule::Bool,
+                         σk::AbstractVector{Float64})
+    nb = length(rr)
+    B = Matrix{Float64}(undef, nb, num_points(P))
+    _put_rows!(B, Base.OneTo(nb), Base.OneTo(nb), R)
+    node_rule && _sub_node_rule!(B, P.points, P.weights, view(ts, rr), X, nothing, :sl, policy)
+    _row_dots!(view(vals, rr), B, σk)
+    return nothing
 end
 
 # the rows of product panel i (prod[i]) that the plan shares (src: (representative's index in prod, its pair)), copied
@@ -797,31 +866,38 @@ end
 
 # A potential build's parts [R3-3]: the targets snapped (scope), the far operator at the snapped coordinates and its
 # policy (built together, _matched_pottrg_far), the blocks under that policy. Returns (F, policy, Xs, owners, tsl, blocks,
-# stats). GCQPotential's, or a wrapper's configuration (cf, scope, far: the planar potentials); node_rule = false for
-# potential_tensor's exact rows, batch the wrappers' chunk.
+# stats), or with `contract = σ` (the one-shot wrappers) (F, policy, Xs, owners, tsl, vals, stats): the rows contracted
+# with σ as the builder produces them, no block kept (_near_panel_blocks). GCQPotential's, or a wrapper's configuration
+# (cf, scope, far: the planar potentials); node_rule = false for potential_tensor's exact rows, batch the wrappers'
+# chunk. The snapping's floor, also that of the on-surface test, is the mesh's (_snap_floor): a target's coordinate, its
+# owners and its rows depend on it and the mesh alone, not on the other targets [Codex P4 1(a)].
 _near_potential(itf::DielectricInterface, X::AbstractMatrix, q::GCQPotential; kw...) =
     _near_potential(itf, X; cf = _near_config(q), scope = q.scope, far = q.far, kw...)
 
 function _near_potential(itf::DielectricInterface, X::AbstractMatrix; cf::_NearConfig, scope::Symbol, far,
-                         node_rule::Bool = true, batch::Int = NEAR_BATCH)
+                         node_rule::Bool = true, batch::Int = NEAR_BATCH,
+                         contract::Union{Nothing, AbstractVector{<:Real}} = nothing)
     size(X, 1) == 3 || throw(DimensionMismatch("potential: the targets must be 3 × m, got $(size(X))"))
     t0 = time()
     X0 = Matrix{Float64}(X)
-    hb = _snap_floor(itf.panels, X0)                 # (the snapping's floor, also that of the on-surface test)
+    hb = _snap_floor(itf.panels)                     # (the snapping's floor, also that of the on-surface test)
     Xs, owners = _snap_targets(itf.panels, scope, X0; hbox = hb)
     t_targets = time() - t0
     F, policy = _matched_pottrg_far(far, itf, Xs)
-    tsl, blocks, stats = _near_panel_blocks(itf, :sl, Xs, nothing, owners; q = cf, policy, hbox = hb, node_rule, batch,
-                                            t_targets)
-    return (; F, policy, Xs, owners, tsl, blocks, stats)
+    tsl, out, stats = _near_panel_blocks(itf, :sl, Xs, nothing, owners; q = cf, policy, hbox = hb, node_rule, batch,
+                                         t_targets, contract)
+    return contract === nothing ? (; F, policy, Xs, owners, tsl, blocks = out, stats) :
+                                  (; F, policy, Xs, owners, tsl, vals = out, stats)
 end
 
 # The potential operator of a build on the builder: the far operator plus the blocks as a BlockCorrection (targets ×
-# the interface's nodes), applied to one density at a time
+# the interface's nodes), applied to one density at a time, one application at a time (_serial_map). The
+# BlockCorrection contracts each row alone (rowwise): a target's value is its own row's whatever other targets the map
+# holds, and the one-shot wrappers' streamed rows (_near_potential's `contract`) give the same bits
 function _builder_potential_operator(itf::DielectricInterface, X::AbstractMatrix; kw...)
     p = _near_potential(itf, X; kw...)
     n = num_points(itf); nt = size(p.Xs, 2)
-    C = _block_correction(nt, n, p.tsl, panel_column_ranges(itf), p.blocks)
+    C = _block_correction(nt, n, p.tsl, panel_column_ranges(itf), p.blocks; rowwise = true)
     F = p.F
-    return LinearMap{Float64}(σ -> F * σ .+ C * σ, nt, n)
+    return _serial_map(σ -> F * σ .+ C * σ, nt, n)
 end
