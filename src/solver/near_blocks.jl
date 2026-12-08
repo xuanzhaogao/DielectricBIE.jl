@@ -15,12 +15,13 @@
 #   admission (gcq_near's: the tensor rule of a TensorPanel, _CurvedNearSel of a CurvedPanel, formed once) and its
 #   enclosure, a KD search of the targets in it, each candidate decided by the rule;
 # - the analytic zero Dᵀ rows [R3-3]: a TensorPanel's targets on its plane (by the `plane` id of the target's panel)
-#   are no rows at all, as the box builder never had them (their node-rule terms are exactly zero: the coordinate
-#   across the plane is the same for every node of it); a flat CurvedPanel's targets certified in its plane (Codex P3
-#   item 2, rulings R-jj, R-nn: the height above it in its own frame, from the target's owner, within the mesh's
-#   rounding floor hb, with a parallel normal) are rows whose exact value is 0, so that their correction cancels the far
-#   sum's node-rule term (~1e-17 / r³ for a pair r apart; study 80). Any other near target, a resolved gap above hb
-#   included, gets a product row;
+#   are no rows at all where their node-rule terms are exactly zero, as the box builder never had them (an axis-aligned
+#   panel's: the coordinate across the plane is the same for every node of it), and zero rows where not (a turned
+#   panel's, its nodes' rounding; R-rr); a flat CurvedPanel's targets certified in its plane (Codex P3 item 2, rulings
+#   R-jj, R-nn, R-rr: the height above it in its own frame, from the target's owner, within the mesh's rounding floor
+#   hb, with a parallel normal) are zero rows too. A zero row's exact value is 0 and its block -(node rule), so that it
+#   cancels the far sum's node-rule term of the pair (~1e-17 / r³ for a pair r apart; study 80). Any other near target,
+#   a resolved gap above hb included, gets a product row;
 # - placement: a target on a panel node (its owner) as a node, its own panel's at its parameters (a self row for the
 #   single layer, and on a curved panel for Dᵀ too), another panel's through the side they share (_near_target; by its
 #   closest point on a curved panel), any other point by its foot (_near_point);

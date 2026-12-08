@@ -800,16 +800,16 @@ end
 
 The guarded-reuse plan of a build's pairs: panel k (`ps[k]`, its near geometry `gs[k]`) with the targets `Ts[k]`, one
 pair each, of the kernel :dt (normals in T.nrm; owned targets, self rows, on curved panels only) or :sl (owned targets
-for self rows). A curved panel's pairs are always computed (no key). Every affine
-panel gets its canonical frame. With `reuse`, the pairs are grouped by class (the rules, and the canonical diameter to
-2^-30) and, within a class, by their target's distance from the panel's centre and height above its plane
-(_group_cells), so that a class spreads over the threads; each group in its panels' order and their pairs' order: a
-pair takes the first representative of its exact key whose inputs are equal (_same_inputs), else, at the gate and not
-owned, the first of its gated key that passes _gated_match, else it is computed and becomes a representative of both.
-A gated share is provisional: it stands when the representative's walk certifies the leaves and its leaf count fits
-the rounding bound (_near_pair_rows!). The gated tier needs the build's `η_leaf` (its admission); `max_depth` is the
-walk's (a target admitted at the cap gets no certificate). A pair with a caller's exclusion (T.excl) is computed. The
-plan is the same on any number of threads. Without `reuse`, no key: every pair is computed.
+for self rows). A curved panel's pairs are always computed (no key). Every affine panel gets its canonical frame. With
+`reuse`, the pairs are grouped by class (the rules, and the canonical diameter to 2^-30) and, within a class, by their
+target's distance from the panel's centre and height above its plane (_group_cells), so that a class spreads over the
+threads; each group in its panels' order and their pairs' order: a pair takes the first representative of its exact
+key whose inputs are equal (_same_inputs), else, at the gate and not owned, the first of its gated key that passes
+_gated_match, else it is computed and becomes a representative of both. A gated share is provisional: it stands when
+the representative's walk certifies the leaves and its leaf count fits the rounding bound (_near_pair_rows!). The
+gated tier needs the build's `η_leaf` (its admission); `max_depth` is the walk's (a target admitted at the cap gets no
+certificate). A pair with a caller's exclusion (T.excl) is computed. The plan is the same on any number of threads.
+Without `reuse`, no key: every pair is computed.
 """
 function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets}, kernel::Symbol;
                      reuse::Bool = true, η_leaf::Real = 1.0, max_depth::Int = 120)
@@ -985,11 +985,11 @@ The rows of the computed pairs of `plan` (_reuse_plan of the same ps, gs, Ts and
 to `sink!(k, ix, R)` as it is produced: panel k, the batch's targets ix (indices into Ts[k], in their order) and R
 (nb_u × length(ix) × nb_v, as _near_rows! writes them), a buffer of the calling task that sink! must read before it
 returns (no row is kept here). The batches of a panel: its owned targets (its own nodes: the single layer's, and on a
-curved panel Dᵀ's) in their order,
-SELF_BATCH at a time by _self_rows!, then the others `batch` (≤ NEAR_BATCH) at a time by _near_rows!; an affine panel's in the frame
-plan.geom[k] (_canon_targets), a curved panel's in its own geometry gs[k]. The batches go over the threads, the owned
-ones (the Duffy rules) first, one workspace and row buffer per task; sink! is called from the threads, never twice for
-one pair. The rows do not depend on the number of threads: a batch is the same targets in the same order on any.
+curved panel Dᵀ's) in their order, SELF_BATCH at a time by _self_rows!, then the others `batch` (≤ NEAR_BATCH) at a
+time by _near_rows!; an affine panel's in the frame plan.geom[k] (_canon_targets), a curved panel's in its own
+geometry gs[k]. The batches go over the threads, the owned ones (the Duffy rules) first, one workspace and row buffer
+per task; sink! is called from the threads, never twice for one pair. The rows do not depend on the number of threads:
+a batch is the same targets in the same order on any.
 
 The gated shares' checks (see the header): the panels that hold representatives record their targets' gaps (the walk,
 plan.gap), leaf counts (plan.nleaf) and contraction scales (plan.scale, _rep_scale) while their rows are computed; then

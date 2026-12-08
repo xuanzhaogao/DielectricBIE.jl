@@ -434,9 +434,9 @@ end
     # (0.375, 0.45), with η = 0.05, a cluster box overlapping R is not near; against η = 1.5 the row moves by 1.4e-10
     # (coarse leaves: 1.3e-11 at η = 0.25, 7.8e-15 at 0.5, η = 1.5 within 4.5e-16 of η = 6; 4.9e-5 while held boxes
     # only peeled their clusters), by 0.18 when that box is a leaf (R counted twice; measured on the retired curved
-    # engine with the forced split taken out). The leaves at η = 0.05 tile the panel minus R exactly (curved_walk_tiles).
-    # x within 1e-13 × diam of curved_lpoint(P, on) is replaced by it (the row is the same); x farther, or n not normal
-    # to P at `on`, throws
+    # engine with the forced split taken out). The leaves at η = 0.05 tile the panel minus R exactly
+    # (curved_walk_tiles). x within 1e-13 × diam of curved_lpoint(P, on) is replaced by it (the row is the same); x
+    # farther, or n not normal to P at `on`, throws
     xh = BI.curved_lpoint(Pc, 0.375, 0.45)
     rh = BI.gcq_curved_row(:sl, Pc, xh; on = (0.375, 0.45))
     e_eta = maximum(abs, BI.gcq_curved_row(:sl, Pc, xh; on = (0.375, 0.45), η = 0.05) .- rh) / maximum(abs, rh)

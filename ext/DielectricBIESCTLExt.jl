@@ -348,7 +348,8 @@ function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::Abstr
                 plane = map(g.ids) do k
                     P = ps[k]
                     P isa Union{FlatPanel, DielectricBIE.TensorPanel} && return (P.normal, P.points[1], k)
-                    P isa DielectricBIE.CurvedPanel{<:DielectricBIE._BilinearMap} && return (P.normals[1], P.points[1], k)   # (flat)
+                    P isa DielectricBIE.CurvedPanel{<:DielectricBIE._BilinearMap} &&           # (flat: a polyhedron's)
+                        return (P.normals[1], P.points[1], k)
                     return nothing
                 end
                 nl = _gl_near_list(g, X, (e, t) -> begin

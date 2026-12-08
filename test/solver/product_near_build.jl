@@ -918,28 +918,29 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
     X, _ = DB._node_coords(itf); owners = DB._node_owners(itf)
     offs = cumsum([0; DB.num_points.(ps)])
     ks = [findfirst(p -> p.kind == :edge, ps), findfirst(DB.is_gl_panel, ps)]
-    tsl, blocks, st = DB._near_panel_blocks(itf, :sl, X, nothing, owners; sources = ks, q, policy = pol, node_rule = false)
+    tsl, blocks, st = DB._near_panel_blocks(itf, :sl, X, nothing, owners; sources = ks, q, policy = pol,
+                                            node_rule = false)
     @test st.self_rows == sum(k -> DB.num_points(ps[k]), ks)
     for k in ks
         P = ps[k]; nv = length(P.rv.x)
         @test !isempty(tsl[k])
         rows = map(tsl[k]) do t
             o = searchsortedlast(offs, t - 1); j = t - offs[o]
-            o == k ? DB.gcq_curved_row(:sl, P, P.lpoints[j]; on = (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[(j - 1) % nv + 1])) :
-                     DB.gcq_curved_row(:sl, P, (ps[o].anchor .- P.anchor) .+ ps[o].lpoints[j])
+            o == k || return DB.gcq_curved_row(:sl, P, (ps[o].anchor .- P.anchor) .+ ps[o].lpoints[j])
+            DB.gcq_curved_row(:sl, P, P.lpoints[j]; on = (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[(j - 1) % nv + 1]))
         end
         @test reduce(vcat, permutedims.(rows)) == blocks[k]
     end
 end
 
-# ---- certified coplanarity (Codex P3 item 2, rulings R-jj, R-nn): a resolved gap keeps its rows wherever the mesh is ----
-# Two parallel unit squares a resolved gap apart (B 1e-6 above A, shifted along the plane by (0.3, 0.2)) and C coplanar
-# with A beside it, the whole placed at T: B's nodes on A get product (SCTL) rows, C's are A's certified zero rows.
-# The old plane tests scaled their tolerance by the absolute position: at T = 1e8 (product) and 1e10 (SCTL) they took B
-# for coplanar (Codex: the zero row there, and SCTL's dropped correction, left 2.41e9 of node rule). The certificate is
-# now the mesh's floor, 2^-48 × the coordinates' magnitude at most (R-rr): 3.6e-7 at 1e8, below the gap; at 1e10
-# (3.6e-5, 16 ulps there, outside the scope's 1e3 diameters) a 1e-6 gap is the coordinates' rounding, in the plane by
-# design (R-nn), so the SCTL pair is checked at 1e8
+# ---- certified coplanarity (Codex P3 item 2, rulings R-jj, R-nn): a resolved gap keeps its rows wherever the mesh is
+# ---- Two parallel unit squares a resolved gap apart (B 1e-6 above A, shifted along the plane by (0.3, 0.2)) and C
+# coplanar with A beside it, the whole placed at T: B's nodes on A get product (SCTL) rows, C's are A's certified zero
+# rows. The old plane tests scaled their tolerance by the absolute position: at T = 1e8 (product) and 1e10 (SCTL) they
+# took B for coplanar (Codex: the zero row there, and SCTL's dropped correction, left 2.41e9 of node rule). The
+# certificate is now the mesh's floor, 2^-48 × the coordinates' magnitude at most (R-rr): 3.6e-7 at 1e8, below the
+# gap; at 1e10 (3.6e-5, 16 ulps there, outside the scope's 1e3 diameters) a 1e-6 gap is the coordinates' rounding, in
+# the plane by design (R-nn), so the SCTL pair is checked at 1e8
 function pnb_gap_pair(T, gap; flat = true, n = 4)
     ru = DB.gl_tensor_rule(n)
     if flat                                     # flat CurvedPanels (the product path's, with assume_flat)
@@ -947,20 +948,24 @@ function pnb_gap_pair(T, gap; flat = true, n = 4)
         ps = [pan((0.0, 0.0, 0.0)), pan((0.3, 0.2, gap)), pan((1.0, 0.0, 0.0))]
         return DielectricInterface{CurvedPanel, Float64}(ps, fill(2.0, 3), fill(1.0, 3))
     end
-    tp(o, plane) = TensorPanel((0.0, 0.0, 1.0), T .+ o, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 1.0, 1.0, ru, ru,
-                               :gl, plane)                # GL×GL TensorPanels (SCTL elements)
+    # GL×GL TensorPanels (SCTL elements)
+    tp(o, plane) = TensorPanel((0.0, 0.0, 1.0), T .+ o, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 1.0, 1.0,
+                               ru, ru, :gl, plane)
     ps = [tp((0.0, 0.0, 0.0), 1), tp((0.3, 0.2, gap), 2), tp((1.0, 0.0, 0.0), 1)]
     return DielectricInterface{TensorPanel{Float64}, Float64}(ps, fill(2.0, 3), fill(1.0, 3))
 end
 # the exact Dᵀ row sums (constant density) of B's nodes above A's interior: closed form -n·∇S of the unit square at
-# the node as the rows see it, in A's frame: from B's anchor and local point for the product rows (the absolute node is
-# rounded to the ulp of T, 1.5e-8 at 1e8, which moves the closed form by 1e-12), the absolute node less T for SCTL's
-function pnb_gap_sums(itf, T, gap, tsA, BA)
+# the node as the rows see it, in A's frame: for the product rows (`absolute = false`) from B's anchor and local point
+# ((anchor_B - anchor_A) + the local point, less A's origin; the absolute node is rounded to the ulp of T, 1.5e-8 at
+# 1e8, which moves the closed form by 1e-12), for SCTL's (`absolute = true`) the absolute node less T
+function pnb_gap_sums(itf, T, gap, tsA, BA; absolute::Bool = false)
     cols = panel_column_ranges(itf); X, Nrm = DB._node_coords(itf)
     A, B = itf.panels[1], itf.panels[2]
     out = Tuple{Float64, Float64}[]
     for (j, t) in enumerate(cols[2])
-        xl = B isa CurvedPanel ? collect((B.anchor .- A.anchor) .+ B.lpoints[j]) : X[:, t] .- collect(T)
+        xl = absolute ? X[:, t] .- collect(T) :
+             B isa CurvedPanel ? collect((B.anchor .- A.anchor) .+ B.lpoints[j]) :
+             collect((B.anchor .- A.anchor) .+ DB.tensor_local_points(B)[j] .- A.o)
         (0 < xl[1] < 1 && 0 < xl[2] < 1) || continue
         r = findfirst(==(t), tsA)
         r === nothing && return nothing
@@ -999,7 +1004,7 @@ end
         P = itf.panels[1]
         Bx = copy(B[1]); Nr = zeros(size(Bx)); DB._sub_node_rule!(Nr, P.points, P.weights, tsl[1], X, Nrm, :dt, pol)
         Bx .-= Nr                                       # the exact rows: block + node rule
-        sums = pnb_gap_sums(itf, T, gap, tsl[1], Bx)
+        sums = pnb_gap_sums(itf, T, gap, tsl[1], Bx; absolute = true)
         @test sums !== nothing && length(sums) >= 4
         @test maximum(((s, r),) -> abs(s - r) / abs(r), sums) <= (T[1] == 0 ? 1e-13 : 5e-12)
     end
@@ -1008,7 +1013,8 @@ end
     # sum's terms of those pairs are cancelled; an own node likewise
     R = Matrix(qr([0.8 0.1 0.3; -0.2 0.9 0.4; 0.1 -0.3 0.7]).Q)
     g4 = DB.gl_tensor_rule(4)
-    tt(o) = TensorPanel(Tuple(R[:, 3]), (0.1, -0.2, 0.3), Tuple(R * o), Tuple(R[:, 1]), Tuple(R[:, 2]), 0.25, 0.25, g4, g4, :gl, 1)
+    tt(o) = TensorPanel(Tuple(R[:, 3]), (0.1, -0.2, 0.3), Tuple(R * o), Tuple(R[:, 1]), Tuple(R[:, 2]), 0.25, 0.25,
+                        g4, g4, :gl, 1)
     itf = DielectricInterface{TensorPanel{Float64}, Float64}([tt([0.0, 0.0, 0.0]), tt([0.25, 0.0, 0.0])], fill(2.0, 2),
                                                              fill(1.0, 2))
     X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf); pol = DB._NodeRulePolicy(0.0)
@@ -1045,7 +1051,8 @@ end
 function pnb_inplane_rows(itf, k, tsl, B, X, Nrm, pol)
     P = itf.panels[k]
     n = P.normals[1]; y1 = P.points[1]
-    rows = [r for (r, t) in enumerate(tsl[k]) if abs(dot(n, X[:, t] .- collect(y1))) < 1e-9 && abs(dot(n, Nrm[:, t])) > 1 - 1e-12]
+    rows = [r for (r, t) in enumerate(tsl[k])
+            if abs(dot(n, X[:, t] .- collect(y1))) < 1e-9 && abs(dot(n, Nrm[:, t])) > 1 - 1e-12]
     Nr = zeros(length(tsl[k]), DB.num_points(P)); DB._sub_node_rule!(Nr, P.points, P.weights, tsl[k], X, Nrm, :dt, pol)
     return rows, all(r -> B[k][r, :] == Nr[r, :], rows)
 end
@@ -1080,7 +1087,9 @@ end
 @testset "coplanar_tensor_product: TensorPanels on the product route, a translated pair and turned coplanar panels" begin
     gap = 1e-6; pol = DB._NodeRulePolicy(0.0)
     # GL×GL TensorPanels (plane ids 1, 2, 1) on the product route at T = 0 and 1e8: B's nodes get product rows on A
-    # (their sums the closed form), C's and A's own are left out (axis-aligned: their node-rule terms are exactly zero)
+    # (their sums the closed form at the node in A's frame: 3.0e-15 and 1.7e-15 measured; against the absolute node
+    # less T, rounded at 1e8, 1.0e-12), C's and A's own are left out (axis-aligned: their node-rule terms are exactly
+    # zero)
     for T in ((0.0, 0.0, 0.0), (1e8, 0.0, 0.0))
         itf = pnb_gap_pair(T, gap; flat = false)
         X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf)
@@ -1090,17 +1099,19 @@ end
         @test st.analytic_zero == 0
         sums = pnb_gap_sums(itf, T, gap, tsl[1], B[1])
         @test sums !== nothing && length(sums) >= 4
-        @test maximum(((s, r),) -> abs(s - r) / abs(r), sums) <= (T[1] == 0 ? 3e-14 : 1e-7)
+        @test maximum(((s, r),) -> abs(s - r) / abs(r), sums) <= 3e-14
     end
-    # two turned coplanar GL TensorPanels of one plane id: their nodes' node-rule terms on each other are the rounding of
-    # the turned coordinates, not zero: the rows stay, -(node rule) (the next task moves such panels to this route)
+    # two turned coplanar GL TensorPanels of one plane id: their nodes' node-rule terms on each other are the rounding
+    # of the turned coordinates, not zero: the rows stay, -(node rule) (the next task moves such panels to this route)
     R = Matrix(qr([0.8 0.1 0.3; -0.2 0.9 0.4; 0.1 -0.3 0.7]).Q)
     g4 = DB.gl_tensor_rule(4)
-    tt(o) = TensorPanel(Tuple(R[:, 3]), (0.1, -0.2, 0.3), Tuple(R * o), Tuple(R[:, 1]), Tuple(R[:, 2]), 0.25, 0.25, g4, g4, :gl, 1)
+    tt(o) = TensorPanel(Tuple(R[:, 3]), (0.1, -0.2, 0.3), Tuple(R * o), Tuple(R[:, 1]), Tuple(R[:, 2]), 0.25, 0.25,
+                        g4, g4, :gl, 1)
     itf = DielectricInterface{TensorPanel{Float64}, Float64}([tt([0.0, 0.0, 0.0]), tt([0.25, 0.0, 0.0])], fill(2.0, 2),
                                                              fill(1.0, 2))
     X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf)
-    tsl, B, st = DB._near_panel_blocks(itf, :dt, X, Nrm, DB._node_owners(itf); q = GCQNearQuad(gl = :product), policy = pol)
+    tsl, B, st = DB._near_panel_blocks(itf, :dt, X, Nrm, DB._node_owners(itf); q = GCQNearQuad(gl = :product),
+                                       policy = pol)
     P = itf.panels[1]
     Nr = zeros(length(tsl[1]), DB.num_points(P)); DB._sub_node_rule!(Nr, P.points, P.weights, tsl[1], X, Nrm, :dt, pol)
     @test any(in(cols[2]), tsl[1]) && st.analytic_zero == sum(length, tsl) > 0
