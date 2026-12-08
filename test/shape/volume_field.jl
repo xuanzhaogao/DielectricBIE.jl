@@ -231,20 +231,22 @@ end
     src, q = DielectricBIE._volume_source_fmm_sources(gsrc)
     targets = [3.0 -3.0 4.0 0.0; 0.0 2.0 4.0 -5.0; 0.0 -2.0 4.0 1.0]
     direct = [sum(q[s] / (4π * norm(targets[:, t] - src[:, s])) for s in eachindex(q)) for t in axes(targets, 2)]
-    @test point_charge_field(FMM3DFarField(1e-13), src, q, targets) ≈ direct rtol = 1e-11
-    g = point_charge_field(FMM3DFarField(1e-13), src, q, targets; grad = true)
+    @test point_charge_field(SCTLFarField(tol = 1e-13), src, q, targets) ≈ direct rtol = 6e-14      # 5.2e-15 measured
+    g = point_charge_field(SCTLFarField(tol = 1e-13), src, q, targets; grad = true)
     gd = reduce(hcat, [sum(q[s] * (src[:, s] - targets[:, t]) / (4π * norm(targets[:, t] - src[:, s])^3) for s in eachindex(q))
                        for t in axes(targets, 2)])
-    @test g ≈ gd rtol = 1e-11
-    # the RHS with an explicit far-field evaluator equals rhs_dielectric_box3d_fmm3d
+    @test g ≈ gd rtol = 6e-14                                                                       # 5.7e-15 measured
+    # the RHS with an explicit far-field evaluator equals the direct sum's
     iface = DielectricBIE.single_dielectric_box3d(8.0, 8.0, 8.0, 3, 1.0, 4.0, 1.0)
-    @test rhs_dielectric_box3d(iface, gsrc, 2.0, FMM3DFarField(1e-12)) ≈ rhs_dielectric_box3d_fmm3d(iface, gsrc, 2.0, 1e-12) rtol = 1e-13
+    @test isapprox(rhs_dielectric_box3d(iface, gsrc, 2.0, SCTLFarField(tol = 1e-12)),
+                   rhs_dielectric_box3d(iface, gsrc, 2.0); rtol = 1e-13)
     # the hybrid's far part with an explicit evaluator equals the default
     normals = repeat([0.0, 0.0, 1.0], 1, 4)
     h = DielectricBIE._estimate_source_spacing(gsrc); kmax = DielectricBIE._estimate_tkm3dc_kmax(h)
     isn = DielectricBIE._classify_near_far_targets(targets, gsrc)
     a = first(DielectricBIE._rhs_volume_targets_hybrid(src, q, targets, normals, 1.0, 1e-10, kmax, isn))
-    b = first(DielectricBIE._rhs_volume_targets_hybrid(src, q, targets, normals, 1.0, 1e-10, kmax, isn; far = FMM3DFarField(1e-12)))
+    b = first(DielectricBIE._rhs_volume_targets_hybrid(src, q, targets, normals, 1.0, 1e-10, kmax, isn;
+                                                       far = SCTLFarField(tol = 1e-12)))
     @test a ≈ b rtol = 1e-9
 end
 

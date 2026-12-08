@@ -66,6 +66,7 @@ end
     p2 = m2.interface.panels; σ = randn(rng, BI.num_points(m2.interface))
     T = X[:, 1:40:end]
     uref = BI.potential_tensor(m2.interface, σ, [Tuple(T[:, t]) for t in axes(T, 2)]; quad_tol = 1e-8, gcq_far = :direction)
-    u = potential_operator(GCQPotential(quad_tol = 1e-8, gcq_far = :direction, far = FMM3DFarField(1e-13)), m2.interface, T) * σ
+    u = potential_operator(GCQPotential(quad_tol = 1e-8, gcq_far = :direction, far = SCTLFarField(tol = 1e-13)),
+                           m2.interface, T) * σ
     @test maximum(abs, u - uref) / maximum(abs, uref) < 1e-10
 end

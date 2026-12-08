@@ -2,7 +2,7 @@
 # by the old box walk (its leaf rules _tensor_leaf_map!, the clusters' moment tables), which the curved engine
 # (gcq_curved_near.jl) shares and the tests and the study harness keep as a reference engine (the potentials are the one
 # near builder's since Task 4.2); tensor_isfar, the complement of the near predicate gcq_near (solver/product_near.jl);
-# laplace3d_DT_tensor_corrections, the raw FMM3D pairing's Dᵀ correction, an adapter over the one near builder
+# laplace3d_DT_tensor_corrections, the box Dᵀ correction as one CSC matrix, an adapter over the one near builder
 # (solver/near_blocks.jl); the forwarding adapters of the old snapping (the curved GCQPotential's, until Task 5.3), and
 # potential_tensor, a wrapper of the builder's potentials.
 #
@@ -120,16 +120,13 @@ _tensor_dnG(nx, d) = -(nx[1] * d[1] + nx[2] * d[2] + nx[3] * d[3]) / (4π * sqrt
 """
     laplace3d_DT_tensor_corrections(interface; reuse=true, quad_tol=1e-12, η_gcq=2.0, gcq_far=:max, sources=nothing)
 
-Sparse correction C such that `laplace3d_DT_fmm3d(interface, tol) + C` is the near-corrected D^T operator in
-DielectricBIE's sign convention (entries laplace3d_grad(y_j, x_i, n_i) w_j): the one near builder's correction,
-`near_corrections(GCQNearQuad(; quad_tol, η_gcq, gcq_far, reuse), interface, sources)` (every block entry stored),
-under the raw FMM3D pairing's legacy cutoff whatever `default_far_field()` is: the node-rule term of a pair closer than
-2^-54 × box (box the largest coordinate extent of the nodes) is left out, as `laplace3d_DT_fmm3d` (FMM3D, which skips
-below ~2^-51 × its box) leaves it out; the pairs in the band [2^-54, 2^-48] × box, which FMM3D may or may not skip, keep
-it, and their count is a warning. A build that makes its far operator and its correction together settles the band
-(`dielectric_operator`, `lhs_dielectric_box3d_gcq_fmm3d`: the matched FMM3D operator). With `sources` (panel indices)
-only the columns of those source panels are computed, the others are zero. Returns (C, stats),
-`stats = (pairs, unique)`: the near pairs of the GCQ source panels and the rows computed for them (fewer with `reuse`).
+Sparse correction C such that the node rule (the far sum: SCTL's far field or a direct sum, the coincident pairs
+skipped) plus C is the near-corrected D^T operator in DielectricBIE's sign convention (entries
+laplace3d_grad(y_j, x_i, n_i) w_j): the one near builder's correction, `near_corrections(GCQNearQuad(; quad_tol,
+η_gcq, gcq_far, reuse), interface, sources)` (every block entry stored), the node rule subtracted under SCTL's policy
+(rcut = 0: the coincident pairs only). With `sources` (panel indices) only the columns of those source panels are
+computed, the others are zero. Returns (C, stats), `stats = (pairs, unique)`: the near pairs of the source panels and
+the rows computed for them (fewer with `reuse`).
 """
 function laplace3d_DT_tensor_corrections(interface::DielectricInterface{TensorPanel{T}, T};
                                          reuse::Bool = true, quad_tol = 1e-12, η_gcq = 2.0,
@@ -137,29 +134,10 @@ function laplace3d_DT_tensor_corrections(interface::DielectricInterface{TensorPa
     q = GCQNearQuad(; reuse, quad_tol, η_gcq, gcq_far)
     X, Nrm = _node_coords(interface)
     n = size(X, 2); cols = panel_column_ranges(interface)
-    policy = _NodeRulePolicy(_fmm3d_rcut(X))
-    tsl, blocks, st = _near_panel_blocks(interface, :dt, X, Nrm, _node_owners(interface); q, policy,
+    tsl, blocks, st = _near_panel_blocks(interface, :dt, X, Nrm, _node_owners(interface); q,
+                                         policy = node_rule_policy(SCTLFarField(), X),
                                          sources = sources === nothing ? eachindex(interface.panels) : collect(sources))
-    nband = _band_pairs(tsl, cols, X, policy, 2.0^-48 * _coord_box(X))
-    nband > 0 && @warn "$nband near pairs closer than 2^-48 × box size: FMM3D may or may not skip them"
     return _blocks_to_csc(n, n, tsl, cols, blocks; keep_zeros = true), (pairs = st.eligible, unique = st.computed)
-end
-
-# The near pairs (target t of tsl[k], node j of panel k: cols[k]) closer than `band` whose node-rule term the policy (a
-# _NodeRulePolicy, solver/backends.jl) keeps: those FMM3D may or may not skip. Only node pairs within `band` can be such,
-# so they are found by a KD search within 2 band (a superset whatever rounding the tree's distances carry), decided on r²
-function _band_pairs(tsl::Vector{Vector{Int}}, cols::Vector{UnitRange{Int}}, X::Matrix{Float64}, policy, band::Float64)
-    panel = zeros(Int, size(X, 2))
-    for (k, c) in enumerate(cols), j in c
-        panel[j] = k
-    end
-    cnt = 0
-    for (t, nb) in enumerate(inrange(KDTree(X), X, 2 * band)), j in nb
-        r2 = (X[1, t] - X[1, j])^2 + (X[2, t] - X[2, j])^2 + (X[3, t] - X[3, j])^2
-        (_skip_pair(r2, policy.rcut2) || r2 >= band^2) && continue
-        insorted(t, tsl[panel[j]]) && (cnt += 1)
-    end
-    return cnt
 end
 
 # Forwarding adapters over _snap_targets (solver/near_blocks.jl) for the caller not yet on the one builder (the curved
@@ -182,10 +160,8 @@ function _snap_to_gl_nodes(panels, gl, targets::AbstractMatrix; node = nothing, 
 end
 
 # The curved engine's snap radius's floor: 2^-48 × the largest coordinate extent of the panels' nodes and the targets
-# (3 × Nt), 2e740d4's. Not the mesh's (_snap_floor), because that engine's FMM3D far sum is unmatched: FMM3D skips the
-# pairs closer than ~2^-51 × its box, which holds the targets, while the engine's node rule skips r = 0 only, so every
-# such pair must be snapped onto r = 0 (a far target in the batch widens the box, and so must the radius). Deleted with
-# the engine (Task 5.3)
+# (3 × Nt), 2e740d4's (set for a far sum with a cutoff, none since Task 5.2; the engine keeps it until it is deleted,
+# Task 5.3, and its users then take the mesh's floor, _snap_floor)
 function _snap_hbox(panels, targets::AbstractMatrix)
     size(targets, 2) == 0 && return 0.0
     lo = vec(minimum(targets; dims = 2)); hi = vec(maximum(targets; dims = 2))

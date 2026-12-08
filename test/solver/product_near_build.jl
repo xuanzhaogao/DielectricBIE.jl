@@ -80,20 +80,13 @@ end
     @test_throws ArgumentError DB._sub_node_rule!(zeros(1, 1), pts[1:1], wts[1:1], [1], Xr, nothing, :dt, DB._NodeRulePolicy(0.0))
     @test_throws ArgumentError DB._sub_node_rule!(zeros(1, 1), pts[1:1], wts[1:1], [1], Xr, Nr, :x, DB._NodeRulePolicy(0.0))
 
-    # the policies of the far fields: SCTL's and direct sums rcut = 0; FMM3D's 2^-54 × the nodes' extent
-    X = [0.0 1.5 -0.25; 0.0 0.5 2.0; 1.0 -3.0 0.0]                     # extents 1.75, 2.0, 4.0
+    # the policies of the far fields: SCTL's and direct sums rcut = 0 (no built-in far field has a cutoff since Task
+    # 5.2)
+    X = [0.0 1.5 -0.25; 0.0 0.5 2.0; 1.0 -3.0 0.0]
     @test DB.node_rule_policy(SCTLFarField(), X).rcut == 0
     @test DB.node_rule_policy(:direct, X).rcut == 0
-    @test DB.node_rule_policy(FMM3DFarField(1e-12), X).rcut == 2.0^-54 * 4.0
     @test_throws ArgumentError DB.node_rule_policy(:fmm, X)
-    # an FMM3D operator's: a matched one its rcut, a direct sum (every node in close) too; an unmatched one (rcut 0)
-    # FMM3D's guaranteed skip without directly summed nodes, and none with some (its direct sum skips coincident pairs
-    # only, the FMM ~2^-51 × box)
-    w3 = ones(3); N3 = [0.0 0.0 0.0; 0.0 0.0 0.0; 1.0 1.0 1.0]
-    @test DB.node_rule_policy(DB.FMM3DDTFar(X, w3, N3, 1e-12, [1, 2], 0.25)).rcut == 0.25
-    @test DB.node_rule_policy(DB.FMM3DDTFar(X, w3, N3, 1e-12, [1, 2, 3], 0.0)).rcut == 0
-    @test DB.node_rule_policy(DB.FMM3DDTFar(X, w3, N3, 1e-12, Int[], 0.0)).rcut == 2.0^-54 * 4.0
-    @test_throws ArgumentError DB.node_rule_policy(DB.FMM3DDTFar(X, w3, N3, 1e-12, [1], 0.0))
+    @test_throws ArgumentError DB.node_rule_policy(SCTLFarField())          # (a backend's decision is its evaluator's)
 end
 
 @testset "_blocks_to_csc: the one CSC writer; sparse(::BlockCorrection)" begin
@@ -219,7 +212,7 @@ end
     # are compared outside the suite: results/.../110_near_quad_throughput/t32, structure identical, values ≤ 7.7e-14 of
     # a column's largest entry), and the sign of the correction (Codex Phase 1 item 7): Val(:dt) − plain has the sign of
     # the old -_tensor_dnG − plain wherever an entry is above 1e-3 of the sample's largest
-    C = near_corrections(GCQNearQuad(), itf; policy = DB.node_rule_policy(FMM3DFarField(1e-12), first(DB._node_coords(itf))))
+    C = near_corrections(GCQNearQuad(), itf)
     X, Nrm = DB._node_coords(itf); ps = itf.panels; cols = panel_column_ranges(itf)
     own = [(k, i) for k in eachindex(ps) for i in eachindex(cols[k])]
     rng = MersenneTwister(5); new = Float64[]; old = Float64[]
@@ -324,16 +317,32 @@ function pnb_stack()
     F = TensorPanel((0.0, -1.0, 0.0), (0.83, 0.47, 0.71), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.05, 0.07,
                     g3, g3, :gl, 6)
     base = [sq(0.0, 1), sq(0.0, 1), sq(1e-15, 3, s / 32), sq(-1e-13, 4, s / 4), E, F]
-    box = DB._coord_box(first(DB._node_coords(DielectricInterface(base, fill(2.0, 6), fill(1.0, 6)))))
+    box = pnb_coord_box(first(DB._node_coords(DielectricInterface(base, fill(2.0, 6), fill(1.0, 6)))))
     δ = 2.0^-55 * box
     ps = vcat(base[1:2], [sq(δ, 2)], base[3:end])
     return DielectricInterface(ps, fill(2.0, length(ps)), fill(1.0, length(ps))), δ, box
 end
 
+# the largest coordinate extent of the points (columns of X)
+pnb_coord_box(X) = maximum(d -> maximum(X[d, :]) - minimum(X[d, :]), 1:3)
+
+# A direct far sum that skips the pairs closer than rcut too, as an evaluator of the caller's would declare by its own
+# node_rule_policy (the FarField contract): the node rule of every pair with r² ≥ rcut² and r² > 0 (_close_direct!)
+struct PnbCutOp
+    X::Matrix{Float64}
+    Nrm::Matrix{Float64}
+    w::Vector{Float64}
+    rcut::Float64
+end
+pnb_cut_op(itf, rcut) = (c = DB._node_coords(itf); PnbCutOp(c[1], c[2], DB.all_weights(itf), rcut))
+DB.apply_far!(Y::AbstractMatrix, F::PnbCutOp, Xd::AbstractMatrix) =
+    DB._close_direct!(fill!(Y, 0.0), Xd, F.X, F.Nrm, F.w, collect(axes(F.X, 2)), F.rcut)
+DB.node_rule_policy(F::PnbCutOp) = DB._NodeRulePolicy(F.rcut)
+
 @testset "assembled_action_policy: far + C against the BigFloat sum with the exact rows" begin
     itf, δ, box = pnb_stack()
     X, Nrm = DB._node_coords(itf); n = size(X, 2); w = DB.all_weights(itf)
-    @test DB._coord_box(X) == box && 0.5 in DB.gl_tensor_rule(3).x
+    @test pnb_coord_box(X) == box && 0.5 in DB.gl_tensor_rule(3).x
     cols = panel_column_ranges(itf)
     mid = cols[1][5]; above = cols[3][5]                                 # A's middle node, at the origin; B's above it
     @test X[:, mid] == [0.0, 0.0, 0.0] && X[:, above] == [0.0, 0.0, δ] && X[:, cols[2][5]] == X[:, mid]
@@ -343,32 +352,28 @@ end
     @test δ < rcut && rcut < 1e-15 < 2.0^-48 * box && 1e-13 > 2.0^-48 * box
     σ = 1 .+ 0.5 .* sin.(1:n)
     q = GCQNearQuad(reuse = false)
-    # the direct far sum and FMM3D (`close` off and on), each with its policy: A's middle node is a source with a target
-    # below rcut and one in the band, so the matched FMM3D never sums it. The error within rounding of the terms both
-    # sides carry (S + K): a pair one side skips and the other keeps would leave its whole term (~1/eps of that)
-    direct = DB.FMM3DDTFar(X, w, Nrm, 1e-15, collect(1:n), rcut)
-    for (F, bound) in ((direct, 64eps()), (DB._matched_fmm3d_far(itf, FMM3DFarField(1e-15)), 1e-13),
-                       (DB._matched_fmm3d_far(itf, FMM3DFarField(1e-15; close = 0.05)), 1e-13))
-        F !== direct && @test mid in F.close && F.rcut == rcut
-        a = pnb_action(itf, F, q, σ)
-        e = maximum(a.err ./ (a.S .+ a.K))
-        @test a.pol.rcut == rcut
-        @info "assembled action vs BigFloat, stack" close = length(F.close) err_rel_S_plus_K = e err_at_B_node = a.err[above]
-        @test e < bound
-        # the ~1e29 term is skipped on both sides: it is in neither K nor the error at B's node above A
-        @test a.K[above] < 1e-6 * term && a.err[above] < 1e-4 * eps() * term
-    end
-    # without the cutoff on both sides (rcut = 0, the direct sum and the correction alike): consistent too, but the ~1e29
-    # term enters both, and its cancellation leaves an error of its rounding at B's node, ~eps × 1e29
-    F0 = DB.FMM3DDTFar(X, w, Nrm, 1e-15, collect(1:n), 0.0)
-    a0 = pnb_action(itf, F0, q, σ; pol = DB._NodeRulePolicy(0.0))
+    # a direct far sum with the cutoff rcut (an evaluator of the caller's declaring it: node_rule_policy), the blocks
+    # under its policy: A's middle node is a source with a target below rcut. The error within rounding of the terms
+    # both sides carry (S + K): a pair one side skips and the other keeps would leave its whole term (~1/eps of that)
+    direct = pnb_cut_op(itf, rcut)
     a1 = pnb_action(itf, direct, q, σ)
+    e = maximum(a1.err ./ (a1.S .+ a1.K))
+    @test a1.pol.rcut == rcut
+    @info "assembled action vs BigFloat, stack" err_rel_S_plus_K = e err_at_B_node = a1.err[above]
+    @test e < 64eps()
+    # the ~1e29 term is skipped on both sides: it is in neither K nor the error at B's node above A
+    @test a1.K[above] < 1e-6 * term && a1.err[above] < 1e-4 * eps() * term
+    # without the cutoff on both sides (rcut = 0, the direct sum and the correction alike: the built-in far fields'):
+    # consistent too, but the ~1e29 term enters both, and its cancellation leaves an error of its rounding at B's node,
+    # ~eps × 1e29
+    F0 = pnb_cut_op(itf, 0.0)
+    a0 = pnb_action(itf, F0, q, σ)
     @info "assembled action at B's node above A: rcut = 0 on both sides against the policy" err_rcut0 = a0.err[above] err_policy = a1.err[above] term
     @test a0.K[above] > term / 2 && a0.err[above] > 1e6 * a1.err[above]
     @test maximum(a0.err ./ (a0.S .+ a0.K)) < 64eps()
-    # the mismatch the policy and the matched far rule out: the far sum keeps the pair (its close sum at rcut = 0, as the
-    # unmatched FMM3D operator's) while the correction skips it (FMM3D's policy): the whole term is left
-    am = pnb_action(itf, F0, q, σ; pol = DB.node_rule_policy(FMM3DFarField(1e-15), X))
+    # the mismatch one pair decision rules out: the far sum keeps the pair (rcut = 0) while the correction skips it (a
+    # cutoff rcut): the whole term is left
+    am = pnb_action(itf, F0, q, σ; pol = DB._NodeRulePolicy(rcut))
     @info "assembled action, far sum and correction skipping different pairs" err_at_B_node = am.err[above]
     @test am.err[above] > term / 2
     # the sign convention, independent of the rows' code (Codex Phase 1 item 7): B's node δ above A's centre, normal +z,
@@ -428,7 +433,7 @@ end
     # coplanar parallel pairs): the far sum's terms of those pairs (~1e-17 / r³ from the rounding of the tilted nodes)
     # are cancelled by the blocks, bit for bit
     σ = 1 .+ 0.5 .* cos.(1:n)
-    e, _ = pnb_action_err(itf, DB.FMM3DDTFar(X, DB.all_weights(itf), Nrm, 1e-15, collect(1:n), 0.0), q, σ)
+    e, _ = pnb_action_err(itf, pnb_cut_op(itf, 0.0), q, σ)
     @info "assembled action vs BigFloat, tilted coplanar panels" err_rel_S_plus_K = e
     @test e < 64eps()
 end
@@ -472,16 +477,13 @@ end
                        eachindex(cols[k])), gl)
 end
 
-# ---- the box Dᵀ users' pairing: the matched build and the legacy raw pairing ----
+# ---- a stack of GCQ squares (the self-defined far field's test below) ----
 
-# Three equal squares (side 1/16) with a GCQ rule in u (the traversal's columns, as were SCTL's GL route's), stacked
-# over the origin, normal +z: A at
-# z = 0, B at z = δ = 2^-55 × box, D at z = 2^-52 × box. Every node of A has B's node δ above it (below rcut = 2^-54 ×
-# box: its node term w / (4π δ²), 2e25 and more, must be skipped on both sides) and D's 2^-52 × box above it (in the band
-# [2^-54, 2^-48] × box, and below FMM3D's own cutoff, 2^-51 × its box: FMM3D skips the pair, which a correction that
-# keeps it must not meet unmatched): each node of A is a source with one target below rcut and another in the band.
-# pnb_stack's GCQ edge panel (here its GCQ side the shorter, so that gcq_far = :direction measures another length than
-# :max) and GL panel elsewhere, offset and tilted against the stack, set box. Every panel ε_in inside, ε_out = 1 outside.
+# Three equal squares (side 1/16) with a GCQ rule in u, stacked over the origin, normal +z: A at z = 0, B at
+# z = δ = 2^-55 × box, D at z = 2^-52 × box (every node of A has B's node δ above it: a node term w / (4π δ²), 2e25 and
+# more, and D's 2^-52 × box above it: the pairs a far-field cutoff, none since Task 5.2, once decided). pnb_stack's GCQ
+# edge panel (here its GCQ side the shorter, so that gcq_far = :direction measures another length than :max) and GL
+# panel elsewhere, offset and tilted against the stack, set box. Every panel ε_in inside, ε_out = 1 outside.
 function pnb_gcq_stack(; eps_in = 2.0)
     s = 1 / 16; g3 = DB.gl_tensor_rule(3); rq = DB.gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-6))
     sq(z, plane) = TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, z), (-s / 2, -s / 2, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
@@ -491,120 +493,10 @@ function pnb_gcq_stack(; eps_in = 2.0)
     F = TensorPanel((0.0, -1.0, 0.0), (0.83, 0.47, 0.71), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.05, 0.07,
                     g3, g3, :gl, 6)
     A = sq(0.0, 1)
-    box = DB._coord_box(first(DB._node_coords(DielectricInterface([A, E, F], fill(2.0, 3), fill(1.0, 3)))))
+    box = pnb_coord_box(first(DB._node_coords(DielectricInterface([A, E, F], fill(2.0, 3), fill(1.0, 3)))))
     δ = 2.0^-55 * box; h = 2.0^-52 * box                       # (B and D, inside A's z extent, leave box as it is)
     ps = [A, sq(δ, 2), sq(h, 3), E, F]
     return DielectricInterface(ps, fill(Float64(eps_in), length(ps)), fill(1.0, length(ps))), δ, h, box
-end
-
-@testset "matched_fmm_pairing: the box operators (FMM3D and dense) and dielectric_operator(FMM3DFarField) against BigFloat" begin
-    # ε_in = -1, ε_out = 1: τ = 0 (-0.0), so A σ is (far + C) σ itself, with no rounding of a diagonal term (|τ σ| ~ 1
-    # against S + K ~ 1e-3 at F's nodes would hide the far sum's accuracy there)
-    itf, δ, h, box = pnb_gcq_stack(eps_in = -1.0)
-    @test all(iszero, DB._tensor_tau(itf))
-    X, _ = DB._node_coords(itf); n = size(X, 2); cols = panel_column_ranges(itf); w = DB.all_weights(itf)
-    rcut = 2.0^-54 * box
-    @test DB._coord_box(X) == box && δ < rcut < h < 2.0^-48 * box
-    @test all(j -> X[:, cols[2][j]] == X[:, cols[1][j]] .+ [0, 0, δ] && X[:, cols[3][j]] == X[:, cols[1][j]] .+ [0, 0, h],
-              eachindex(cols[1]))
-    @test !any(k -> is_gl_panel(itf.panels[k]), 1:3) && is_gl_panel(itf.panels[5])
-    term = minimum(j -> w[j] / (4π * δ^2), cols[1])           # A's node terms at B's nodes, the least of them
-    σ = 1 .+ 0.5 .* sin.(1:n)
-    # the references: the exact rows without and with reuse (symmetric_dense_operator's GCQNearQuad shares rows)
-    q = GCQNearQuad(reuse = false)                             # every column the traversal's
-    tsl, Bx, _ = pnb_rows(itf, :dt, q)
-    ref = pnb_ref_action(itf, tsl, Bx, σ, rcut^2)
-    tsr, Bxr, _ = pnb_rows(itf, :dt, GCQNearQuad())
-    refr = pnb_ref_action(itf, tsr, Bxr, σ, rcut^2)
-    A, st = lhs_dielectric_box3d_gcq_fmm3d(itf, 1e-15; reuse = false)
-    Aop = dielectric_operator(itf; far = FMM3DFarField(1e-15), near = q)
-    Ad = lhs_dielectric_box3d_gcq_dense(itf; reuse = false)
-    M = symmetric_dense_operator(itf, 1:n, 1:n)                # every node its own orbit: the dense operator itself
-    # the statistics kept: the near pairs of the source panels (the GL×GL one's too: the product route), every row
-    # computed
-    np = sum(length, tsl)
-    @test st == (pairs = np, unique = np)
-    # (far + C) σ within rounding of the terms both sides carry (S + K), the ≥ 2e25 terms of the pairs below rcut in
-    # neither: the matched FMM3D operator sums A's, B's and D's nodes directly under the policy, as the blocks subtract;
-    # the dense sums leave those pairs out of the node rule as their corrections do (without that, the whole term at B's
-    # nodes: 5.0e28)
-    for (what, y, (yr, S, K)) in (("lhs_dielectric_box3d_gcq_fmm3d", A * σ, ref), ("dielectric_operator", Aop * σ, ref),
-                                  ("lhs_dielectric_box3d_gcq_dense", Ad * σ, ref), ("symmetric_dense_operator", M * σ, refr))
-        err = abs.(y .- yr)
-        r = err ./ (S .+ K)
-        @info "assembled action vs BigFloat, GCQ stack: $what" err_rel_S_plus_K = maximum(r) err_at_B = maximum(err[cols[2]]) term
-        @test maximum(r) < 64eps()
-        @test maximum(err[cols[2]]) < 1e-6 * term
-    end
-end
-
-@testset "legacy_raw_pairing: laplace3d_DT_fmm3d + laplace3d_DT_tensor_corrections keep the legacy contract" begin
-    itf, _, _, box = pnb_gcq_stack()
-    X, _ = DB._node_coords(itf); n = size(X, 2); cols = panel_column_ranges(itf)
-    rcut = 2.0^-54 * box; legacy = DB._NodeRulePolicy(rcut)
-    @test default_far_field() isa SCTLFarField && DB.node_rule_policy(default_far_field(), X).rcut == 0     # (using SCTL)
-    # the band pairs (A's and B's nodes under D's) are counted and warned about
-    C, st = @test_logs (:warn, r"closer than 2\^-48 × box size") match_mode = :any laplace3d_DT_tensor_corrections(itf; reuse = false)
-    # the builder's CSC under the legacy cutoff 2^-54 × box, whatever default_far_field() says
-    q = GCQNearQuad(reuse = false)
-    Cb = near_corrections(q, itf; policy = legacy)
-    @test C.colptr == Cb.colptr && C.rowval == Cb.rowval && reinterpret(UInt64, C.nzval) == reinterpret(UInt64, Cb.nzval)
-    # the plain term skipped below the cutoff only: against the default policy's CSC (rcut = 0), C differs exactly in the
-    # entries of the pairs closer than rcut, and there it is the exact row's entry (no node term subtracted)
-    tsl, Bx, _ = pnb_rows(itf, :dt, q)
-    C0 = near_corrections(q, itf)
-    I, J, V = findnz(C); I0, J0, V0 = findnz(C0)
-    @test I == I0 && J == J0
-    below = Set((t, j) for (t, j) in zip(I, J) if 0 < sum(abs2, X[:, t] .- X[:, j]) < rcut^2)
-    @test length(below) == length(cols[1]) + length(cols[2])          # A's nodes under B's, B's over A's
-    @test Set(zip(I[V .!= V0], J[V .!= V0])) == below
-    @test all(j -> C[cols[2][j], cols[1][j]] == Bx[1][findfirst(==(cols[2][j]), tsl[1]), j], eachindex(cols[1]))
-    # (pairs, unique): the near pairs of the source panels and the rows computed, with and without reuse
-    np = sum(length, tsl)
-    @test st == (pairs = np, unique = np)
-    _, sr = with_logger(() -> laplace3d_DT_tensor_corrections(itf), NullLogger())
-    _, _, br = DB._near_panel_blocks(itf, :dt, X, DB._node_coords(itf)[2], DB._node_owners(itf); q = GCQNearQuad(),
-                                     policy = legacy)
-    @test sr == (pairs = np, unique = br.computed) && br.computed < np
-    # every keyword reaches the builder: the same CSC as near_corrections with it, and another than without it (η_gcq and
-    # gcq_far at quad_tol 1e-3: at 1e-12 the GL direction's reach puts every node near every panel of the stack)
-    legacy_csc(kw) = first(with_logger(() -> laplace3d_DT_tensor_corrections(itf; reuse = false, kw...), NullLogger()))
-    for (base, kw) in (((;), (quad_tol = 1e-6,)), ((quad_tol = 1e-3,), (η_gcq = 6.0,)), ((quad_tol = 1e-3,), (gcq_far = :direction,)),
-                       ((;), (reuse = true,)), ((;), (sources = [1, 4, 5],)))
-        k = only(keys(kw))
-        Ck = legacy_csc(merge(base, kw))
-        qk = GCQNearQuad(; reuse = false, base..., (k == :sources ? (;) : kw)...)
-        ref = near_corrections(qk, itf, k == :sources ? kw.sources : eachindex(itf.panels); policy = legacy)
-        @test Ck.colptr == ref.colptr && Ck.rowval == ref.rowval && reinterpret(UInt64, Ck.nzval) == reinterpret(UInt64, ref.nzval)
-        @test k == :reuse || Ck != legacy_csc(base)
-    end
-    # the raw pairing's action: at the nodes without band pairs (E's and F's) the BigFloat sum within FMM3D's accuracy.
-    # At the stack's, the band's hazard the warning names, reported, not asserted: it rests on FMM3D's internal cutoff
-    # (~2^-51 × its box in FMM3D 1.0.1), below which it skips D's pairs while C subtracts their node terms, leaving the
-    # whole term (1.0 of S + K at A's nodes with 1.0.1; the matched build of the test above rules it out)
-    σ = 1 .+ 0.5 .* sin.(1:n)
-    yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, rcut^2)
-    r = abs.(laplace3d_DT_fmm3d(itf, 1e-15) * σ .+ C * σ .- yr) ./ (S .+ K)
-    @info "raw pairing vs BigFloat, GCQ stack" err_rel_S_plus_K_EF = maximum(r[vcat(cols[4], cols[5])]) err_rel_S_plus_K_A = maximum(r[cols[1]])
-    @test maximum(r[vcat(cols[4], cols[5])]) < 64eps()
-end
-
-# The stack of pnb_gcq_stack as Gauss-Legendre CurvedPanels with callable maps (order 4: SCTL's own elements): A at
-# z = 0, B at 2^-55 × box, D at 2^-52 × box, every node of A a source with one target below rcut = 2^-54 × box and
-# another in the band below FMM3D's own cutoff (a CurvedPanel has no in-plane filter in SCTL's near list: B's and D's
-# nodes get SCTL rows on A), and a GL panel elsewhere that sets box. SCTLNearCorrection's interface, and GCQNearQuad's
-# legacy curved branch (CurvedPanels under admission = :tensor), whose GL×GL panels are SCTL's too. (Its curved engine
-# cannot take these pairs: a target within 1e-13 of a GCQ panel's diameter is on the panel for it, an error for another
-# panel's node, and one 2.5e-11 of the panel's size above it costs seconds a row.)
-function pnb_curved_stack(; eps_in = 2.0)
-    s = 1 / 16; g4 = DB.gl_tensor_rule(4)
-    sq(z) = CurvedPanel((0.0, 0.0, z), (u, v) -> ((u - 0.5) * s, (v - 0.5) * s, 0.0), g4, g4; kind = :gl)
-    F = CurvedPanel((0.83, 0.47, 0.71), (u, v) -> (0.05 * u, 0.0, 0.07 * v), g4, g4; kind = :gl)
-    A = sq(0.0)
-    box = DB._coord_box(first(DB._node_coords(DielectricInterface{CurvedPanel, Float64}([A, F], [2.0, 2.0], [1.0, 1.0]))))
-    δ = 2.0^-55 * box; h = 2.0^-52 * box
-    ps = [A, sq(δ), sq(h), F]
-    return DielectricInterface{CurvedPanel, Float64}(ps, fill(Float64(eps_in), 4), fill(1.0, 4)), δ, h, box
 end
 
 # Two parallel GCQ CurvedPanels (GCQ in u, Gauss-Legendre in v), one 0.3 of its side above the other and shifted: the
@@ -623,33 +515,7 @@ function pnb_csc_blocks(C, itf)
     return tsl, [Matrix(C[t, c]) for (t, c) in zip(tsl, cols)]
 end
 
-@testset "matched_fmm_pairing: SCTLNearCorrection and the curved GCQNearQuad with FMM3DFarField against BigFloat" begin
-    # ε_in = -1: τ = 0, so A σ is (far + C) σ itself (as in the box test above)
-    itf, δ, h, box = pnb_curved_stack(eps_in = -1.0)
-    X, Nrm = DB._node_coords(itf); n = size(X, 2); cols = panel_column_ranges(itf); w = DB.all_weights(itf)
-    rcut = 2.0^-54 * box
-    @test all(iszero, DB._tensor_tau(itf)) && DB._coord_box(X) == box && δ < rcut < h < 2.0^-48 * box
-    @test all(j -> X[:, cols[2][j]] == X[:, cols[1][j]] .+ [0, 0, δ] && X[:, cols[3][j]] == X[:, cols[1][j]] .+ [0, 0, h],
-              eachindex(cols[1]))
-    term = minimum(j -> w[j] / (4π * δ^2), cols[1])            # A's node terms at B's nodes, the least of them
-    σ = 1 .+ 0.5 .* sin.(1:n)
-    # the exact rows: SCTL's blocks with no node rule (rcut = Inf), the same for both quadratures (tol 1e-12)
-    tsl, Bx = DB._sctl_gl_blocks(itf, eachindex(itf.panels), :dt, X, Nrm, DB._node_owners(itf); tol = 1e-12,
-                                 policy = DB._NodeRulePolicy(Inf))
-    @test issubset(cols[2], tsl[1]) && issubset(cols[3], tsl[1])                # B's and D's nodes: rows on A
-    yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, rcut^2)
-    for (what, q) in (("SCTLNearCorrection", SCTLNearCorrection(tol = 1e-12)),
-                      ("GCQNearQuad, the curved branch", GCQNearQuad(quad_tol = 1e-12)))
-        Aop = dielectric_operator(itf; far = FMM3DFarField(1e-15), near = q)
-        @test Aop.far isa DB.FMM3DDTFar && Aop.far.rcut == rcut && issubset(cols[1], Aop.far.close)   # matched
-        err = abs.(Aop * σ .- yr); r = err ./ (S .+ K)
-        @info "assembled action vs BigFloat, curved GL stack: $what" err_rel_S_plus_K = maximum(r) err_at_B = maximum(err[cols[2]]) term
-        @test maximum(r) < 64eps()
-        @test maximum(err[cols[2]]) < 1e-6 * term
-    end
-end
-
-@testset "the curved branch of GCQNearQuad: the curved engine's subtraction under the policy, matched FMM3D" begin
+@testset "the curved branch of GCQNearQuad: the curved engine's subtraction under the policy, SCTL's far field" begin
     itf, s = pnb_curved_gcq_pair(eps_in = -1.0)
     X, Nrm = DB._node_coords(itf); n = size(X, 2); cols = panel_column_ranges(itf)
     q = GCQNearQuad(quad_tol = 1e-12)
@@ -665,13 +531,13 @@ end
     @test t0 == t1 && C1 != C0
     nsk, ok = pnb_cutoff_diff(itf, eachindex(itf.panels), t0, B0, B1, X, Nrm, rc)
     @test nsk > 0 && ok
-    # through dielectric_operator with FMM3D: the matched far operator, far + C against the BigFloat sum with the exact
-    # rows (rcut = Inf)
-    Aop = dielectric_operator(itf; far = FMM3DFarField(1e-15), near = q)
-    @test Aop.far isa DB.FMM3DDTFar && Aop.far.rcut == DB._fmm3d_rcut(X)
+    # through dielectric_operator with SCTL's far field (rcut = 0): far + C against the BigFloat sum with the exact rows
+    # (rcut = Inf)
+    Aop = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = q)
+    @test Aop.far isa DB.SCTLDTFar && DB.node_rule_policy(Aop.far).rcut == 0
     tsl, Bx = pnb_csc_blocks(near_corrections(q, itf; policy = DB._NodeRulePolicy(Inf)), itf)
     σ = 1 .+ 0.5 .* sin.(1:n)
-    yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, Aop.far.rcut^2)
+    yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, 0.0)
     r = abs.(Aop * σ .- yr) ./ (S .+ K)
     @info "assembled action vs BigFloat, two curved GCQ panels" err_rel_S_plus_K = maximum(r) skipped_below_rc = nsk
     @test maximum(r) < 64eps()
@@ -785,10 +651,10 @@ end
         kernel == :dt && @test near_corrections(pnb_planar(), itf) == C1
     end
     # dielectric_operator with PlanarProductNearQuad: its correction is the blocks of near_corrections
-    A = dielectric_operator(itf; far = FMM3DFarField(1e-12; close = 1e-4), near = PlanarProductNearQuad())
+    A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = PlanarProductNearQuad())
     @test A.corrections isa BlockCorrection
     @test sparse(A.corrections) == dropzeros(DB.near_corrections(PlanarProductNearQuad(), itf))
-    @test A.far.rcut == 2.0^-54 * DB._coord_box(first(DB._node_coords(itf)))  # the matched FMM3D operator
+    @test A.far isa DB.SCTLDTFar && DB.node_rule_policy(A.far).rcut == 0
 end
 
 @testset "PlanarProductNearQuad Dᵀ: zero between two points of one flat face" begin

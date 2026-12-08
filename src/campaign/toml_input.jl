@@ -100,13 +100,13 @@ end
     campaign_backend(c) -> (far, near)
 
 Operator backends of the solve phase, from the optional `[backend]` table of the campaign
-`.toml` (`nothing` = the default of [`solve_dielectric_box3d_block`](@ref): FMM3D far field, SCTL's near
+`.toml` (`nothing` = the default of [`solve_dielectric_box3d_block`](@ref): SCTL's far field at `fmm_tol`, SCTL's near
 correction `SCTLNearCorrection(tol = solve.lhs_tol)`):
 
 ```toml
 [backend]
-far = "sctl"        # "fmm3d" (default) or "sctl": SCTLFarField(tol = solve.lhs_tol)
-near = "upsampled"  # "upsampled" (default, a former name kept) or "sctl": SCTLNearQuad() (needs far = "sctl")
+far = "sctl"        # "sctl" (the only one): SCTLFarField(tol = solve.lhs_tol); "fmm3d" (FMM3D, removed) is an error
+near = "upsampled"  # "upsampled" (default, a former name kept) or "sctl": SCTLNearQuad() (SCTL's whole operator)
 potential = "sctl"  # eval phase: "sctl" (default): SCTLPotential(tol = solve.lhs_tol)
 ```
 
@@ -115,16 +115,17 @@ Both phases use SCTL's quadrature (the near corrections of the solve, `SCTLPoten
 """
 function campaign_backend(c::CampaignInput)
     b = isfile(c.toml_path) ? get(TOML.parsefile(c.toml_path), "backend", Dict()) : Dict()
-    far_s = get(b, "far", "fmm3d")
+    far_s = get(b, "far", nothing)
     near_s = get(b, "near", "upsampled")
-    far = far_s == "fmm3d" ? nothing :
+    far_s == "fmm3d" &&
+        throw(ArgumentError("$(c.toml_path): [backend] far = \"fmm3d\": FMM3D was removed; the far field is SCTL's " *
+                            "(far = \"sctl\", the default)"))
+    far = far_s === nothing ? nothing :
           far_s == "sctl"  ? SCTLFarField(c.solve["lhs_tol"]) :
-          error("$(c.toml_path): [backend] far must be \"fmm3d\" or \"sctl\", got \"$far_s\"")
+          error("$(c.toml_path): [backend] far must be \"sctl\", got \"$far_s\"")
     near = near_s == "upsampled" ? nothing :
            near_s == "sctl"      ? SCTLNearQuad() :
            error("$(c.toml_path): [backend] near must be \"upsampled\" or \"sctl\", got \"$near_s\"")
-    near isa SCTLNearQuad && !(far isa SCTLFarField) &&
-        error("$(c.toml_path): [backend] near = \"sctl\" needs far = \"sctl\"")
     return far, near
 end
 

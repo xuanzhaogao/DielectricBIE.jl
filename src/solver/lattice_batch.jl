@@ -188,8 +188,8 @@ Total potential `Φ_a = u_inc[ρ_a] + u[σ_a]` of a solved batch at arbitrary ta
 - `u_inc[rho_a]`: batch-level near/far split on the Section 3 padded near region
   B_pad (Eq. 3.9), `h_n = c_pad * ||A_rho||_2`. Near targets: TKM via
   PrecomputedVolumeField per source, on the paper's Fourier geometry
-  (Eqs. 3.11, 3.16). Far targets: ONE `nd = K` point-charge FMM (potential/4pi)
-  over the screened quadrature points.
+  (Eqs. 3.11, 3.16). Far targets: point charges over the screened quadrature points by SCTL's FMM at
+  `volume_tol`, one tree for the K densities (`_point_charge_fields`).
 
 `c_pad` is DIMENSIONLESS, a multiple of the lattice spacing; default 5.0.
 
@@ -252,10 +252,10 @@ function evaluate_batch_potential(interface, Σ::AbstractMatrix,
         end
     end
 
-    # far targets: one nd=K batched point-charge FMM, potential / (4π)
+    # far targets: point charges, the K densities on one ParticleFMM tree (1/(4π r))
     if !isempty(far_idx)
         far_targets = targets[:, far_idx]
-        # screened sources share positions; build nd=K charge matrix
+        # screened sources share positions; the K × n charge matrix
         sa1 = screened[1]
         n_src = length(sa1.weights)
         charges = Matrix{Float64}(undef, K, n_src)
@@ -265,13 +265,7 @@ function evaluate_batch_potential(interface, Σ::AbstractMatrix,
                 charges[a, s] = sa.weights[s] * sa.density[s]
             end
         end
-        vals = lfmm3d(volume_tol, sa1.positions;
-            charges = charges, targets = far_targets, pgt = 1, nd = K)
-        # vals.pottarg is (K, n_far) for nd=K
-        pt = reshape(vals.pottarg, K, length(far_idx))
-        for a in 1:K
-            Φ[far_idx, a] .+= pt[a, :] ./ (4π)
-        end
+        Φ[far_idx, :] .+= _point_charge_fields(SCTLFarField(tol = volume_tol), sa1.positions, charges, far_targets)
     end
 
     return Φ

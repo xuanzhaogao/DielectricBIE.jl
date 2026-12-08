@@ -8,11 +8,12 @@ using Test
     r = edge_gcq_rule(ε, 1.0; tol = 1e-3)
     itf = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, ε, 1.0; nlev = 1, n_quad = 3, rule = r)
     b = rhs_dielectric_box3d(itf, PointSource((0.1, 0.15, 0.2), 1.0), ε)
-    # FMM-corrected operator agrees with the dense corrected matrix
-    A, st = lhs_dielectric_box3d_gcq_fmm3d(itf, 1e-12)
+    # the operator (SCTL's far field) agrees with the dense corrected matrix
+    A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12))
     Ad = lhs_dielectric_box3d_gcq_dense(itf)
     x = randn(length(b))
-    @test norm(A * x - Ad * x) / norm(Ad * x) < 1e-10
+    @test norm(A * x - Ad * x) / norm(Ad * x) < 1e-13               # 8.9e-15 measured
+    _, st = laplace3d_DT_tensor_corrections(itf; reuse = true)
     @test st.unique < st.pairs                       # near rows are reused
     # reuse does not change the corrections
     C1, _ = laplace3d_DT_tensor_corrections(itf; reuse = true)
@@ -57,8 +58,8 @@ end
         C, _ = laplace3d_DT_tensor_corrections(itf)
         @test nnz(C[:, glc]) > 0 && C[:, glc] == first(laplace3d_DT_tensor_corrections(itf; sources = gl))[:, glc]
         @test C[:, .!glc] == first(laplace3d_DT_tensor_corrections(itf; sources = gcq))[:, .!glc]
-        F = BI.laplace3d_DT_fmm3d(itf, 1e-13)
-        Dt = σ -> F * σ .+ C * σ
+        F = BI.far_field_operator(SCTLFarField(tol = 1e-13), itf)
+        Dt = σ -> BI.apply_far!(zeros(N, 1), F, reshape(σ, N, 1))[:, 1] .+ C * σ
         w = BI.all_weights(itf)
         σ = [sin(97y[1] - 89y[2] + 83y[3] + 1) for P in itf.panels for y in P.points]
         σg = zeros(N); σg[glc] .= σ[glc]

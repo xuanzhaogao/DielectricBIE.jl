@@ -175,7 +175,7 @@ end
     free(c, σ) = abs(dot(c.g, σ[c.nodes])) / dot(abs.(c.g), abs.(σ[c.nodes]))
     function check(boxes, epses, src)
         m = multi_dielectric_box3d_gcq(cube.(boxes), epses; nlev = 0, n_quad = 3, tol = 1e-4)
-        A = dielectric_operator(m.interface; far = FMM3DFarField(1e-12), near = GCQNearQuad(quad_tol = 1e-12))
+        A = dielectric_operator(m.interface; far = SCTLFarField(tol = 1e-12), near = GCQNearQuad(quad_tol = 1e-12))
         b = rhs_dielectric_box3d(m.interface, PointSource(src, 1.0), 1.0)
         cons = box_charge_constraints(m, PointSource(src, 1.0))
         σ, st = solve_dielectric_box3d_gcq(A, b, m.interface; rtol = 1e-10, constraints = cons)
@@ -303,7 +303,7 @@ end
           for s in (-0.25, 0.25)]                                                    # inside A and C
     res = map((nothing, f)) do rhs
         m = multi_dielectric_box3d_gcq(boxes, epses; nlev = 0, n_quad = 3, tol = 1e-4, rhs, rhs_atol = 2e-3)
-        A = dielectric_operator(m.interface; far = FMM3DFarField(1e-10), near = GCQNearQuad(quad_tol = 1e-10))
+        A = dielectric_operator(m.interface; far = SCTLFarField(tol = 1e-10), near = GCQNearQuad(quad_tol = 1e-10))
         b = rhs_dielectric_box3d(m.interface, PointSource(src, 1.0), 1.0)
         σ, st = solve_dielectric_box3d_gcq(A, b, m.interface; rtol = 1e-10,
                                            constraints = box_charge_constraints(m, PointSource(src, 1.0)))

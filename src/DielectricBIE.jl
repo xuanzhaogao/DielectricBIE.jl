@@ -10,7 +10,7 @@ using NearestNeighbors
 using ForwardDiff
 using TOML
 
-using FMM2D, FMM3D
+using FMM2D
 import FFTW, FINUFFT
 # SCTL.jl: the far field (ParticleFMM, PVFMM) and the near quadrature of Gauss-Legendre panels; the names used, not its
 # exports (they include gmres, order and dim)
@@ -50,7 +50,6 @@ export laplace2d_S_fmm2d, laplace2d_DT_fmm2d, laplace2d_D_fmm2d, laplace2d_pottr
 
 export laplace3d_pot, laplace3d_grad
 export laplace3d_S, laplace3d_D, laplace3d_DT, laplace3d_pottrg
-export laplace3d_S_fmm3d, laplace3d_DT_fmm3d, laplace3d_D_fmm3d, laplace3d_pottrg_fmm3d
 export laplace3d_DT_tensor_corrections, tensor_near_row, potential_tensor
 
 # shapes
@@ -65,14 +64,14 @@ export read_obj, orient_outward, polyhedron_patches, polyhedron_quad_rects, poly
 # solvers
 export lhs_dielectric_box2d, lhs_dielectric_box2d_fmm2d, rhs_dielectric_box2d
 export Lhs_dielectric_box2d, Lhs_dielectric_box2d_fmm2d, Rhs_dielectric_box2d
-export lhs_dielectric_box3d, lhs_dielectric_box3d_fmm3d
-export rhs_dielectric_box3d, rhs_dielectric_box3d_fmm3d, rhs_dielectric_box3d_hybrid
-export Lhs_dielectric_box3d, Lhs_dielectric_box3d_fmm3d
-export Rhs_dielectric_box3d, Rhs_dielectric_box3d_fmm3d, Rhs_dielectric_box3d_hybrid
+export lhs_dielectric_box3d
+export rhs_dielectric_box3d, rhs_dielectric_box3d_hybrid
+export Lhs_dielectric_box3d
+export Rhs_dielectric_box3d, Rhs_dielectric_box3d_hybrid
 
 # linear algebra
 export solve_lu, solve_gmres
-export lhs_dielectric_box3d_gcq_fmm3d, lhs_dielectric_box3d_gcq_dense, solve_dielectric_box3d_gcq,
+export lhs_dielectric_box3d_gcq_dense, solve_dielectric_box3d_gcq,
        solve_dielectric_box3d_gcq_block
 export join_bodies, source_permittivity, box_charge_constraints, ChargeConstraint, solve_dielectric_boxes_gcq
 export box_node_orbits, symmetric_dense_operator, box_capacitance_gcq
@@ -81,11 +80,10 @@ export density_centroid
 
 # multi-rhs solver
 export pair_density_source
-export batched_lhs_dielectric_box3d_fmm3d_corrected, BatchedDielectricOperator
 export solve_dielectric_box3d_block, dielectric_diagonal_scaling
 
 # operator backends (far field x near quadrature)
-export FarField, FMM3DFarField, SCTLFarField, far_field_operator, apply_far!, point_charge_field, layer_field
+export FarField, SCTLFarField, far_field_operator, apply_far!, point_charge_field, layer_field
 export NearQuadrature, near_corrections, GCQNearQuad, SCTLNearQuad, CorrectionMatrix, FunctionNearQuad
 export default_near_quadrature, default_far_field, DielectricOperator, dielectric_operator
 export BlockCorrection, panel_column_ranges
@@ -95,9 +93,7 @@ export PotentialEvaluator, SCTLPotential, GCQPotential, potential_operator
 export four_index_matrix
 
 # kept for old scripts: thin wrappers over the operators above (src/deprecated.jl)
-export lhs_dielectric_box3d_fmm3d_corrected, Lhs_dielectric_box3d_fmm3d_corrected
-export laplace3d_DT_fmm3d_corrected, laplace3d_DT_fmm3d_corrected_hcubature, laplace3d_D_fmm3d_corrected
-export laplace3d_pottrg_fmm3d_corrected_hcubature, laplace3d_pottrg_near, SCTLCurvedNearQuad
+export laplace3d_pottrg_near, SCTLCurvedNearQuad
 
 # lattice batch
 export lattice_grid_steps, OrbitalInstance

@@ -55,9 +55,8 @@ function symmetric_dense_operator(interface::DielectricInterface{TensorPanel{Flo
     Nx = reduce(vcat, [fill(p.normal, num_points(p)) for p in interface.panels])
     w = all_weights(interface); τ = _tensor_tau(interface)
     N = length(X); no = length(reps)
-    # one pair decision for the node sum and the corrections (_box_direct_policy: the diagonal and the pairs closer
-    # than 2^-54 × box left out of both)
-    policy = _box_direct_policy(first(_node_coords(interface)))
+    # one pair decision for the node sum and the corrections (_box_direct_policy: the coincident pairs left out of both)
+    policy = _box_direct_policy()
     M = zeros(no, no)
     Threads.@threads :dynamic for o in 1:no
         i = reps[o]; xi = X[i]; ni = Nx[i]

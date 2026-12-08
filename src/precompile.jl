@@ -56,7 +56,7 @@ end
 # whether the CPU has AVX-512 (libsctljl, built -march=native, needs it)
 _avx512() = Sys.islinux() && occursin("avx512f", read("/proc/cpuinfo", String))
 
-# the campaign with loose tolerances (far = :fmm3d or :sctl)
+# the campaign with loose tolerances (far = :sctl)
 _precompile_four_index(toml, far) =
     gcq_four_index(load_campaign(toml); far, nlev = 0, n_quad = 3, quad_tol = 1e-4, edge_tol = 1e-3, rhs_tol = 1e-2,
                    lhs_tol = 1e-4, gmres_rtol = 1e-6, tau = 1e-6, fg_tol = 1e-6, verbose = false)
@@ -84,19 +84,21 @@ _precompile_four_index(toml, far) =
         @compile_workload begin
             src = PointSource((0.1, 0.15, 0.2), 1.0)
             T = [0.0 0.3 2.0; 0.0 0.2 0.0; 0.55 0.0 0.0]
-            # FlatPanel box: the default near correction (sctl_gl_corrections) with FMM3D, the whole D^T by SCTL,
-            # the off-surface potential
+            # FlatPanel box: the default near correction (sctl_gl_corrections), the whole D^T by SCTL, the off-surface
+            # potential
             itf = single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64)
             b = rhs_dielectric_box3d(itf, src, 4.0)
-            σ = dielectric_operator(itf; far = FMM3DFarField(1e-6)) * b
+            σ = dielectric_operator(itf; far = SCTLFarField(tol = 1e-6)) * b
             dielectric_operator(itf; far = SCTLFarField(tol = 1e-6), near = SCTLNearQuad()) * b
             potential_operator(SCTLPotential(tol = 1e-6), itf, T) * σ
-            # GCQ box: FMM3D's and SCTL's far field (the default), the GCQ potential, the point-charge field
+            # GCQ box: SCTL's far field (the default and at another tolerance), the GCQ potential, the point-charge
+            # field
             gi = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 0, n_quad = 3,
                                              rule = edge_gcq_rule(10.0, 1.0; tol = 1e-3))
             bi = rhs_dielectric_box3d(gi, src, 10.0)
-            σi, _ = solve_dielectric_box3d_gcq(dielectric_operator(gi; far = FMM3DFarField(1e-6)), bi, gi; rtol = 1e-6)
-            potential_operator(GCQPotential(far = FMM3DFarField(1e-6)), gi, T) * σi
+            σi, _ = solve_dielectric_box3d_gcq(dielectric_operator(gi; far = SCTLFarField(tol = 1e-6)), bi, gi;
+                                               rtol = 1e-6)
+            potential_operator(GCQPotential(far = SCTLFarField(tol = 1e-6)), gi, T) * σi
             solve_dielectric_box3d_gcq(dielectric_operator(gi), bi, gi; rtol = 1e-6)
             point_charge_field(SCTLFarField(), rand(3, 20), rand(20), rand(3, 5))
             # curved sphere with GCQ edge panels: GCQNearQuad (the GCQ rows in Julia, SCTL's for the GL panels)
@@ -104,11 +106,9 @@ _precompile_four_index(toml, far) =
             solve_dielectric_box3d_gcq(dielectric_operator(m.interface; near = GCQNearQuad(quad_tol = 1e-6)),
                                        rhs_dielectric_box3d(m.interface, PointSource((0.0, 0.0, 2.0), 1.0), 1.0),
                                        m.interface; rtol = 1e-6)
-            # the campaign with either far field
-            for far in (:fmm3d, :sctl)
-                mktempdir() do dir
-                    _precompile_four_index(_precompile_campaign(dir), far)
-                end
+            # the campaign
+            mktempdir() do dir
+                _precompile_four_index(_precompile_campaign(dir), :sctl)
             end
         end
     end

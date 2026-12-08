@@ -201,7 +201,7 @@ end
 
 # Hessian (6 × n: xx, yy, zz, xy, xz, yz) of the volume potential of sv at the points X: TKM near the source, point
 # charges elsewhere
-function _gcq_volume_hessian(sv, X; tol, c_pad, far = FMM3DFarField)
+function _gcq_volume_hessian(sv, X; tol, c_pad, far = tol -> SCTLFarField(tol = tol))
     fld = PrecomputedVolumeField(sv; tol, c_pad, compute_grad = false)
     return volume_field_hessian(fld, X; far = far(tol))
 end
@@ -307,8 +307,8 @@ function _gcq_balance(costs, n)
 end
 
 _gcq_far(kind::Symbol) = kind === :sctl ? (tol -> SCTLFarField(tol = tol)) :
-                         kind === :fmm3d ? (tol -> FMM3DFarField(tol)) :
-                         throw(ArgumentError("far must be :sctl or :fmm3d, got :$kind"))
+    kind === :fmm3d ? throw(ArgumentError("far = :fmm3d: FMM3D was removed; the far field is SCTL's (far = :sctl)")) :
+    throw(ArgumentError("far must be :sctl, got :$kind"))
 
 function _gcq_put(sync, part, name, x)
     mkpath(sync)
@@ -330,8 +330,8 @@ The four-index matrix of campaign `c` on one GCQ interface (see the file header)
 
 - `pairs`: the pair list (default: as `prepare`, `pair_overrides` or every pair within `neighbor_cutoff`).
 - `support`: the truncation of the pair densities (`:global` or `:pair`, see [`gcq_pair_shapes`](@ref)).
-- `far = :sctl` (SCTL's ParticleFMM) or `:fmm3d`, for the operator and for every point-charge
-  field.
+- `far = :sctl` (SCTL's ParticleFMM, the only one; `:fmm3d`, FMM3D, was removed: an `ArgumentError`), for the
+  operator and for every point-charge field.
 - Tolerances: `n_quad`, `rhs_tol`, `lhs_tol` (operator far field), `gmres_rtol` and `volume_tol` default to the
   campaign's `[solve]` values. `quad_tol` and `edge_tol` set the GCQ near quadrature and edge rules, `fg_tol` the F
   and G fields, `tau` the low-rank truncation (relative to the largest singular value of W^{1/2} F).

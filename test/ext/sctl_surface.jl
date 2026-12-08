@@ -1,7 +1,7 @@
 # The incident field g = grad N[a rho] by the surface corrections of the GCQ campaign mode (gcq_surface.jl, SCTL's
 # quadrature) at points on the faces of boxes, against an independent reference: for a Gaussian rho and a box,
 # 1/(4 pi r) = int_0^inf (4 pi t)^(-3/2) exp(-r^2 / 4t) dt gives N[chi_box rho](y) = int_0^inf prod_d E_d(t, y_d) dt,
-# E_d a Gaussian times an erf difference. (Included by test/ext/sctl.jl when SCTL is installed.)
+# E_d a Gaussian times an erf difference. (Included by test/ext/sctl.jl.)
 using DielectricBIE, SCTL, Test, LinearAlgebra
 import DielectricBIE as BI
 
@@ -40,7 +40,7 @@ import DielectricBIE as BI
     h = 0.1; R = 7σ; n = ceil(Int, 2R / h) + 1
     Xs = reduce(hcat, [[cρ[1] - R + (i - 0.63) * h, cρ[2] - R + (j - 0.79) * h, cρ[3] - R + (k - 0.57) * h] for i in 1:n, j in 1:n, k in 1:n])
     sv = BI.VolumeSource(Xs, fill(h^3, size(Xs, 2)), [ρf(x) for x in eachcol(Xs)]; lattice_basis = ((h, 0.0, 0.0), (0.0, h, 0.0), (0.0, 0.0, h)))
-    ψt(Z) = BI._gcq_volume_gradient(sv, Z; tol = 1e-12, c_pad = 5.0, far = BI._gcq_far(:fmm3d))
+    ψt(Z) = BI._gcq_volume_gradient(sv, Z; tol = 1e-12, c_pad = 5.0, far = BI._gcq_far(:sctl))
     Ht(Z) = BI._gcq_volume_hessian(sv, Z; tol = 1e-12, c_pad = 5.0)
     # the same from one window-derivative field (one scalar grid, reused for every batch)
     fw = PrecomputedVolumeField(sv; tol = 1e-12, c_pad = 5.0, window_derivatives = true)
@@ -76,8 +76,8 @@ end
 include(joinpath(@__DIR__, "..", "campaign", "fixture_cut.jl"))
 @testset "GCQ campaign mode: cut densities, :surface (SCTL)" begin
     # four of the pairs (cut ones and the uncut onsite pair of the orbital above the face), to keep the solves few
-    # (SCTL's far field: the FMM3D one is covered by test/campaign/gcq*.jl; at these tolerances the checks below
-    # measure 3.8e-5, 1.5e-6 and 2.4e-11, with either far field)
+    # (SCTL's far field, the only one since Task 5.2; at these tolerances the checks below measured 3.8e-5, 1.5e-6 and
+    # 2.4e-11 with it, as with the removed one)
     kw = (; far = :sctl, nlev = 1, quad_tol = 1e-6, edge_tol = 1e-6, tau = 1e-8, fg_tol = 1e-9, verbose = false,
           pairs = [(1, 1), (1, 2), (2, 4), (4, 4)])
     # one horizontal face cutting the orbitals: the surface corrections and the half-space formula agree

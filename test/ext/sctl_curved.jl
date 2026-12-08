@@ -9,14 +9,14 @@ using Test
 
 include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
 
-# Dᵀ alone: FMM far field plus the near correction
+# Dᵀ alone: SCTL's far field plus the near correction
 function dt_operator(itf, q::BI.NearQuadrature)
     return dt_operator(itf, near_corrections(q, itf))
 end
 function dt_operator(itf, Cm::AbstractMatrix)
-    F = BI.laplace3d_DT_fmm3d(itf, 1e-12)
+    F = BI.far_field_operator(SCTLFarField(tol = 1e-12), itf)
     C = BlockCorrection(Cm, itf)
-    return x -> F * x .+ C * x
+    return x -> BI.apply_far!(zeros(length(x), 1), F, reshape(x, :, 1))[:, 1] .+ C * x
 end
 nodes_of(itf) = reduce(vcat, [p.points for p in itf.panels])
 # the lens (θ1 = θ2 = π/3, singular rim) with its corrections at tol = 1e-12: built once, used by the Gauss-identity
@@ -205,7 +205,7 @@ function u_ind(itf, σ, T)
     return [sum(w[j] * σ[j] / (4π * norm(collect(t .- X[j]))) for j in eachindex(X)) for t in T]
 end
 curved_operator(m; tol = 1e-10) =
-    dielectric_operator(m.interface; far = FMM3DFarField(1e-12), near = GCQNearQuad(quad_tol = tol))
+    dielectric_operator(m.interface; far = SCTLFarField(tol = 1e-12), near = GCQNearQuad(quad_tol = tol))
 function solve_point(A, m, src)
     itf = m.interface
     b = BI.rhs_dielectric_box3d(itf, PointSource(src, 1.0), 1.0)
@@ -270,8 +270,8 @@ end
     # + O(δ²) checks the rows of targets on a panel (the Duffy region) against those of targets off it (the quadtree),
     # below the GL floor (at points away from the GL panels: not at u = 1). δσ(x) takes σ = z, not its interpolant on
     # the panel, which below the first u-node (4e-5) extrapolates with u^pw: that difference gives δ(σ_h - z)/2,
-    # linear in δ (3.1e-11 at δ = 1e-7 for u = 2.6e-7, 3.5e-14 at 1e-10, 8e-16 at 1e-12). Not at nodes: FMM3D's term
-    # of a node δ from the target is off by ~3e-18 wσ / δ² (1.1 at δ = 1e-10, next to a node with wσ = 3.4e-3)
+    # linear in δ (3.1e-11 at δ = 1e-7 for u = 2.6e-7, 3.5e-14 at 1e-10, 8e-16 at 1e-12). Not at nodes: the node rule
+    # minus the correction of a node δ from the target cancels its term ~wσ / δ only to rounding (limitation L1)
     δ = 1e-12
     Y = [S; B[gg]]; nY = [nS; nB[gg]]
     Yp = [y .+ δ .* n for (y, n) in zip(Y, nY)]; Ym = [y .- δ .* n for (y, n) in zip(Y, nY)]
@@ -334,7 +334,7 @@ end
     for name in ("lens", "split sphere")
         if name == "lens"                             # the Gauss-identity test's mesh and corrections
             g, m, Cm = sctl_curved_lens()
-            A = dielectric_operator(m.interface; far = FMM3DFarField(1e-12), near = Cm)
+            A = dielectric_operator(m.interface; far = SCTLFarField(tol = 1e-12), near = Cm)
         else
             g = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 2.0, 8.0, 1.0))
             m = curved_gcq_mesh(g; nlev = 0, n_quad = 8, tol = 1e-6)

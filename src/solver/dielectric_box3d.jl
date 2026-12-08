@@ -17,33 +17,6 @@ function lhs_dielectric_box3d(interface::DielectricInterface{P, T}) where {P <: 
 end
 const Lhs_dielectric_box3d = lhs_dielectric_box3d # backward compat
 
-function lhs_dielectric_box3d_fmm3d(interface::DielectricInterface{P, T}, tol::Float64 = 1e-6) where {P <: AbstractPanel, T}
-    D_transpose = laplace3d_DT_fmm3d(interface, tol)
-
-    function g(x)
-        Dx = D_transpose * x
-
-        offset = 0
-        for i in 1:length(interface.panels)
-            panel = interface.panels[i]
-            eps_in = interface.eps_in[i]
-            eps_out = interface.eps_out[i]
-            n_pts = num_points(panel)
-            t = dielectric_tau(eps_in, eps_out)
-            for j in 1:n_pts
-                Dx[offset + j] += t * x[offset + j]
-            end
-            offset += n_pts
-        end
-
-        return Dx
-    end
-
-    Lhs = LinearMap{T}(g, num_points(interface), num_points(interface))
-    return Lhs
-end
-const Lhs_dielectric_box3d_fmm3d = lhs_dielectric_box3d_fmm3d # backward compat
-
 function rhs_dielectric_box3d(interface::DielectricInterface{P, T}, ps::PointSource{T, 3}, eps_src::T) where {P <: AbstractPanel, T}
     src = ps.point
     q = ps.charge
@@ -80,9 +53,8 @@ const Rhs_dielectric_box3d = rhs_dielectric_box3d # backward compat
     rhs_dielectric_box3d(interface, vs::VolumeSource, eps_src, far::FarField)
 
 Right-hand side of a volume source (its quadrature points as point charges) at the interface nodes, by the
-far-field evaluator `far` ([`point_charge_field`](@ref)): `FMM3DFarField(tol)` is `rhs_dielectric_box3d_fmm3d`,
-`SCTLFarField(tol = tol)` SCTL's FMM. Accurate where the nodes are well separated from the source support (point
-charges); near it use `PrecomputedVolumeField`.
+far-field evaluator `far` ([`point_charge_field`](@ref)): `SCTLFarField(tol = tol)`, SCTL's FMM. Accurate where the
+nodes are well separated from the source support (point charges); near it use `PrecomputedVolumeField`.
 """
 function rhs_dielectric_box3d(interface::DielectricInterface{P, Float64}, vs::VolumeSource{Float64, 3},
                               eps_src::Float64, far::FarField) where {P <: AbstractPanel}
@@ -93,41 +65,6 @@ function rhs_dielectric_box3d(interface::DielectricInterface{P, Float64}, vs::Vo
     return [(normals[1, i] * g[1, i] + normals[2, i] * g[2, i] + normals[3, i] * g[3, i]) / eps_src
             for i in axes(targets, 2)]
 end
-
-function rhs_dielectric_box3d_fmm3d(
-    interface::DielectricInterface{P, Float64},
-    vs::VolumeSource{Float64, 3},
-    eps_src::Float64,
-    thresh::Float64,
-) where {P <: AbstractPanel}
-    n_sources = length(vs.density)
-    n_sources == 0 && return zeros(Float64, num_points(interface))
-    sources = Matrix{Float64}(vs.positions)
-    charges = Vector{Float64}(undef, n_sources)
-    @inbounds for s in 1:n_sources
-        charges[s] = vs.weights[s] * vs.density[s]
-    end
-
-    n_points = num_points(interface)
-    targets, normals = _interface_targets_normals(interface)
-
-    vals = lfmm3d(thresh, sources, charges = charges, targets = targets, pgt = 2)
-    grad = vals.gradtarg
-    Rhs = zeros(Float64, n_points)
-    for i in 1:n_points
-        Rhs[i] = dot(normals[:, i], grad[:, i]) / (4π * eps_src)
-    end
-    return Rhs
-end
-
-function rhs_dielectric_box3d_fmm3d(
-    interface::DielectricInterface{P, Float64},
-    vs::VolumeSource{Float64, 3},
-    thresh::Float64,
-) where {P <: FlatPanel{Float64, 3}}
-    return rhs_dielectric_box3d_fmm3d(interface, screened_volume_source(interface, vs, SharpScreening()), 1.0, thresh)
-end
-const Rhs_dielectric_box3d_fmm3d = rhs_dielectric_box3d_fmm3d # backward compat
 
 function rhs_dielectric_box3d_hybrid(
     interface::DielectricInterface{P, Float64},
@@ -162,7 +99,7 @@ function rhs_dielectric_box3d_hybrid(
     )
 
     @info "rhs box3d hybrid evaluation, source points: $n_sources, near targets: $n_near, far targets: $n_far"
-    # Match the sign convention used by rhs_dielectric_box3d / rhs_dielectric_box3d_fmm3d.
+    # Match the sign convention used by rhs_dielectric_box3d.
     return -rhs
 end
 const Rhs_dielectric_box3d_hybrid = rhs_dielectric_box3d_hybrid # backward compat
@@ -174,8 +111,7 @@ Dielectric-interface RHS assembled from a `PrecomputedVolumeField`
 (in-box targets: type-2 NUFFT on stored coefficients; out-of-box: FMM at the
 field tolerance). Drop-in alternative to `rhs_dielectric_box3d_hybrid`
 when the same source density is used for many assemblies/evaluations.
-Returns the same sign convention as `rhs_dielectric_box3d` /
-`rhs_dielectric_box3d_fmm3d` (an internal negation is applied to match).
+Returns the same sign convention as `rhs_dielectric_box3d` (an internal negation is applied to match).
 """
 function rhs_dielectric_box3d_field(
     interface::DielectricInterface{P, Float64},
@@ -185,7 +121,7 @@ function rhs_dielectric_box3d_field(
     targets, normals = _interface_targets_normals(interface)
     # _rhs_volume_targets_field returns the same sign as _rhs_volume_targets_hybrid;
     # negate to match the sign convention of rhs_dielectric_box3d_hybrid (and
-    # rhs_dielectric_box3d / rhs_dielectric_box3d_fmm3d).
+    # rhs_dielectric_box3d).
     return -_rhs_volume_targets_field(field, targets, normals, eps_src)
 end
 
@@ -199,17 +135,6 @@ function rhs_dielectric_box3d(
     vs::VolumeSource{T, 3},
 ) where {T, P <: FlatPanel{T, 3}}
     return rhs_dielectric_box3d(interface, screened_volume_source(boxes, epses, eps_out, vs, SharpScreening()), one(T))
-end
-
-function rhs_dielectric_box3d_fmm3d(
-    interface::DielectricInterface{P, Float64},
-    boxes::Vector{<:NamedTuple},
-    epses::Vector{Float64},
-    eps_out::Float64,
-    vs::VolumeSource{Float64, 3},
-    thresh::Float64,
-) where {P <: FlatPanel{Float64, 3}}
-    return rhs_dielectric_box3d_fmm3d(interface, screened_volume_source(boxes, epses, eps_out, vs, SharpScreening()), 1.0, thresh)
 end
 
 function rhs_dielectric_box3d_hybrid(

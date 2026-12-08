@@ -15,7 +15,7 @@
     FarField
 
 Backend that evaluates the node-rule adjoint double layer `D^T_nodes X` (for a vector or an `N × K` block `X`).
-Available: [`SCTLFarField`](@ref) (default) and [`FMM3DFarField`](@ref). A backend
+Available: [`SCTLFarField`](@ref) (the default; SCTL.jl's PVFMM), or a backend of your own. A backend
 implements `far_field_operator(far, interface)`, returning an object `F` with
 `apply_far!(Y, F, X)` (`Y = D^T_nodes X`, both `N × K`).
 
@@ -31,29 +31,6 @@ self-defined `NearQuadrature`) carries no pair decision: the caller matches it t
 [`NearQuadrature`](@ref)).
 """
 abstract type FarField end
-
-"""
-    FMM3DFarField(tol; close = 0.0)
-
-Far field by FMM3D's `lfmm3d` at tolerance `tol`; a block of `K` densities is one vectorized FMM (`nd = K`).
-FMM3D's direct sum between two points a distance r apart carries a relative error ~1e-17/r (its tree scales the
-coordinates by 1/(their largest extent), which rounds them unless that extent is a power of two), far above rounding for the node pairs a GCQ rule puts on both sides of an edge (r ~ 1e-13:
-1e-4), where the near correction must cancel that term to many digits. With `close` > 0 the nodes that have another
-node closer than `close` are no FMM sources: their contributions are summed directly, with the same arithmetic as the
-node-rule term the near corrections subtract (`dt_node_rule_block`), so the cancellation is exact up to rounding.
-
-As the far field of a single-layer potential at targets ([`GCQPotential`](@ref) on `TensorPanel` and flat panels,
-`planar_slp_potential`, `planar_slp_nodes`), `close` means the targets: the nodes with a target closer than `close`
-are no FMM sources, and are summed directly at every target. FMM3D's term of a node a distance δ from a target errs by
-~3e-18 wσ / δ² (w its weight, σ the density there: its frame's rounding), which the near correction does not cancel;
-a `close` above the targets' distances from the nodes removes it. The curved `GCQPotential` (`CurvedPanel`s under
-`admission = :tensor`) has no matched FMM3D far sum and takes `close = 0` only.
-"""
-struct FMM3DFarField <: FarField
-    tol::Float64
-    close::Float64
-end
-FMM3DFarField(tol::Real; close::Real = 0.0) = FMM3DFarField(Float64(tol), Float64(close))
 
 """
     SCTLFarField(; tol = 1e-10, close = nothing)
@@ -87,17 +64,9 @@ Free-space Laplace field of point charges, kernel `1/(4π r)`: the potential `Σ
 targets (a vector), its gradient (`grad = true`, `3 × Nt`) or its Hessian (`hess = true`, `6 × Nt`, rows ∂xx, ∂yy,
 ∂zz, ∂xy, ∂xz, ∂yz). `sources` and `targets` are `3 × N` matrices. Used
 for volume sources (their quadrature points and masses) away from the source support: right-hand sides and
-the far part of `PrecomputedVolumeField`. `FMM3DFarField` uses `lfmm3d`; `SCTLFarField` SCTL's `ParticleFMM`, whose
-cost is set mostly by the points actually present rather than by a fixed source tree.
+the far part of `PrecomputedVolumeField`. `SCTLFarField`: SCTL's `ParticleFMM` (`fmm_eval`, an exact direct sum below
+40000 targets), whose cost is set mostly by the points actually present rather than by a fixed source tree.
 """
-function point_charge_field(far::FMM3DFarField, sources::AbstractMatrix, charges::AbstractVector,
-                            targets::AbstractMatrix; grad::Bool = false, hess::Bool = false)
-    (grad && hess) && throw(ArgumentError("ask for the gradient or the Hessian"))
-    size(targets, 2) == 0 && return hess ? zeros(6, 0) : grad ? zeros(3, 0) : zeros(0)
-    v = lfmm3d(far.tol, Matrix{Float64}(sources); charges = Vector{Float64}(charges),
-               targets = Matrix{Float64}(targets), pgt = hess ? 3 : grad ? 2 : 1)
-    return hess ? v.hesstarg ./ (4π) : grad ? v.gradtarg ./ (4π) : v.pottarg ./ (4π)   # FMM3D's kernel is 1/r
-end
 function point_charge_field(far::SCTLFarField, sources::AbstractMatrix, charges::AbstractVector,
                             targets::AbstractMatrix; grad::Bool = false, hess::Bool = false)
     (grad && hess) && throw(ArgumentError("ask for the gradient or the Hessian"))
@@ -117,6 +86,29 @@ end
 # at 12 -> 4e-10 to 3.5e-9, 15 -> 8e-13
 _pcf_digits(tol::Real) = clamp(ceil(Int, -log10(tol)) + 5, 1, 15)
 
+# The fields of K densities of point charges on the same sources (`charges`: K × Ns) at the targets, Nt × K (potentials)
+# or 3 × Nt × K (gradients): point_charge_field's kernel and digits on one ParticleFMM tree, evaluated K times (as one
+# vectorized FMM once did)
+function _point_charge_fields(far::SCTLFarField, sources::AbstractMatrix, charges::AbstractMatrix,
+                              targets::AbstractMatrix; grad::Bool = false)
+    K = size(charges, 1); nt = size(targets, 2)
+    out = grad ? zeros(3, nt, K) : zeros(nt, K)
+    (nt == 0 || K == 0) && return out
+    fmm = ParticleFMM(grad ? Laplace3D_FxdU() : Laplace3D_FxU(); digits = _pcf_digits(far.tol))
+    try
+        set_sources!(fmm, Matrix{Float64}(sources)); set_targets!(fmm, Matrix{Float64}(targets))
+        U = Matrix{Float64}(undef, grad ? 3 : 1, nt)
+        for k in 1:K
+            set_density!(fmm, Vector{Float64}(charges[k, :]))
+            fmm_evaluate!(U, fmm)
+            grad ? (out[:, :, k] .= U) : (out[:, k] .= vec(U))
+        end
+    finally
+        close(fmm)
+    end
+    return out
+end
+
 """
     layer_field(far::FarField, sources, normals, charges, dipoles, targets) -> nd × Nt
 
@@ -124,18 +116,6 @@ Free-space Laplace potentials of `nd` densities of point charges and normal dipo
 row f is `Σ_s charges[f, s] / (4π r) + dipoles[f, s] n_s · (x_t - x_s) / (4π r³)`, `r = |x_t - x_s|` (the node rule of
 single and double layers with source normals `normals`, 3 × Ns). Coincident points are skipped.
 """
-function layer_field(far::FMM3DFarField, sources::AbstractMatrix, normals::AbstractMatrix, charges::AbstractMatrix,
-                     dipoles::AbstractMatrix, targets::AbstractMatrix)
-    nd, ns = size(charges)
-    size(targets, 2) == 0 && return zeros(nd, 0)
-    dip = zeros(nd, 3, ns)
-    for i in 1:ns, f in 1:nd, d in 1:3
-        dip[f, d, i] = dipoles[f, i] * normals[d, i]
-    end
-    v = lfmm3d(far.tol, Matrix{Float64}(sources); charges = Matrix{Float64}(charges), dipvecs = dip,
-               targets = Matrix{Float64}(targets), pgt = 1, nd = nd)
-    return reshape(v.pottarg, nd, :) ./ (4π)                  # FMM3D: q/r and d·(t - s)/r³
-end
 # SCTLFarField: Laplace3D_FxU for the charges, Laplace3D_DxU (source normals) for the dipoles, one tree per kernel, nd
 # evaluations on it
 function layer_field(far::SCTLFarField, sources::AbstractMatrix, normals::AbstractMatrix, charges::AbstractMatrix,
@@ -212,22 +192,6 @@ function apply_far!(Y::AbstractMatrix, f::SCTLDTFar, X::AbstractMatrix)
     return _close_direct!(Y, X, f.sources, f.norms, f.weights, f.close)
 end
 
-struct FMM3DDTFar
-    sources::Matrix{Float64}
-    weights::Vector{Float64}
-    norms::Matrix{Float64}
-    tol::Float64
-    close::Vector{Int}          # nodes summed directly instead of by the FMM (FMM3DFarField's `close`)
-    rcut::Float64               # the direct sum of `close` skips the pairs below it (_skip_pair; 0: coincident only)
-end
-
-function far_field_operator(far::FMM3DFarField, interface::DielectricInterface)
-    sources, norms = _interface_targets_normals(interface)
-    S = Matrix{Float64}(sources)
-    return FMM3DDTFar(S, Vector{Float64}(all_weights(interface)), Matrix{Float64}(norms), far.tol,
-                      _close_nodes(S, far.close), 0.0)
-end
-
 # ---- the node-rule policy: one pair decision for the far sum and the near subtraction ----
 
 """
@@ -253,41 +217,19 @@ end
 # whether a pair at squared distance r2 is skipped (no branch: the far sum's SIMD loop calls it)
 @inline _skip_pair(r2::Float64, rcut2::Float64) = (r2 < rcut2) | (r2 == 0)
 
-# the largest coordinate extent of the points (columns of X)
-function _coord_box(X::AbstractMatrix)
-    size(X, 2) == 0 && return 0.0
-    return maximum(d -> (lo = hi = Float64(X[d, 1]);
-                         for i in axes(X, 2); lo = min(lo, X[d, i]); hi = max(hi, X[d, i]); end; hi - lo), 1:3)
-end
-
-# FMM3D's rcut: 2^-54 × the nodes' extent, the old box correction's guaranteed skip (FMM3D skips pairs below ~2^-51 ×
-# its box; between 2^-54 and 2^-48 × box it may or may not, which only a matched far operator settles)
-_fmm3d_rcut(X::AbstractMatrix) = 2.0^-54 * _coord_box(X)
-
 """
     node_rule_policy(F) -> _NodeRulePolicy
     node_rule_policy(far, X) -> _NodeRulePolicy
 
 The pair decision (_NodeRulePolicy) of the far-field evaluator F (`far_field_operator`'s), or of the backend `far` (a
 `FarField`, or `:direct` for a direct node sum) summing over the nodes X (3 × N): `SCTLFarField` (PVFMM, whose close
-pairs SCTL sums exactly from the original coordinates) and direct sums skip coincident pairs only, `rcut = 0`;
-`FMM3DFarField`'s operator `rcut = 2^-54 × box`, box the largest coordinate extent of the nodes. A build pairs its
-blocks with the far evaluator it is added to: `_dt_parts` takes the policy of the operator it builds (a matched one
-for FMM3D, `_matched_fmm3d_far`); `near_corrections` without a policy that of `default_far_field()` on the nodes.
-An FMM3D operator: a matched one (`_matched_fmm3d_far`) carries its rcut, and so does a direct sum (every node in
-`close`); an unmatched one (`far_field_operator`'s, rcut 0) has one decision only without directly summed nodes (FMM3D's
-guaranteed skip, 2^-54 × box), and with some (coincident pairs skipped among them, ~2^-51 × box by the FMM elsewhere)
-none: an `ArgumentError`.
+pairs SCTL sums exactly from the original coordinates) and direct sums skip coincident pairs only, `rcut = 0`: every
+built-in far field has no cutoff, so the node rule a near correction subtracts, and with it a fixed row's correction,
+does not depend on the targets beside it. A build pairs its blocks with the far evaluator it is added to: `_dt_parts`
+takes the policy of the operator it builds; `near_corrections` without a policy that of `default_far_field()` on the
+nodes. A self-defined evaluator that skips other pairs says so by its own method (see [`FarField`](@ref)).
 """
-function node_rule_policy(F::FMM3DDTFar)
-    (F.rcut > 0 || length(F.close) == length(F.weights)) && return _NodeRulePolicy(F.rcut)
-    isempty(F.close) ||
-        throw(ArgumentError("node_rule_policy: an FMM3D operator with directly summed nodes and rcut = 0 skips one " *
-                            "pair differently in its direct sum and in the FMM; build it matched (_matched_fmm3d_far)"))
-    return _NodeRulePolicy(_fmm3d_rcut(F.sources))
-end
 node_rule_policy(::SCTLDTFar) = _NodeRulePolicy(0.0)
-node_rule_policy(::FMM3DFarField, X::AbstractMatrix) = _NodeRulePolicy(_fmm3d_rcut(X))
 node_rule_policy(::SCTLFarField, X::AbstractMatrix) = _NodeRulePolicy(0.0)
 node_rule_policy(far::Symbol, X::AbstractMatrix) = far === :direct ? _NodeRulePolicy(0.0) :
     throw(ArgumentError("node_rule_policy: a far field is a FarField or :direct, got :$far"))
@@ -296,29 +238,9 @@ node_rule_policy(F, X::AbstractMatrix) = node_rule_policy(F)
 # nodes at the same position included (the FarField contract); one that skips other pairs overrides this method
 node_rule_policy(F) = _NodeRulePolicy(0.0)
 # (a built-in backend, not its evaluator: its decision depends on the nodes)
-node_rule_policy(far::Union{FMM3DFarField, SCTLFarField}) =
-    throw(ArgumentError("node_rule_policy: the pair decision of a $(nameof(typeof(far))) depends on the nodes: " *
+node_rule_policy(far::SCTLFarField) =
+    throw(ArgumentError("node_rule_policy: the pair decision of a backend is its evaluator's: " *
                         "node_rule_policy(far, X), or node_rule_policy(far_field_operator(far, interface))"))
-
-"""
-    _matched_fmm3d_far(interface, far::FMM3DFarField) -> FMM3DDTFar
-
-The FMM3D far operator of a matched build, one that constructs its far evaluator and its near blocks together under
-this operator's policy (`node_rule_policy`: rcut = 2^-54 × box) [R5-2]: its `close` set is `far.close`'s plus every
-node with another node within 2^-48 × box, and its direct sum of them skips the pairs below rcut, as the subtraction
-does. So FMM3D decides no pair in the band [2^-54, 2^-48] × box where its own cutoff (~2^-51 × its box) may or may not
-skip: such a pair's source is summed directly, at all its targets, by the policy; every pair FMM3D sums is at least
-2^-48 × box apart, and the subtraction keeps it too. `far_field_operator(::FMM3DFarField, ...)` is unchanged for
-every other caller.
-"""
-function _matched_fmm3d_far(interface::DielectricInterface, far::FMM3DFarField)
-    sources, norms = _interface_targets_normals(interface)
-    S = Matrix{Float64}(sources)
-    box = _coord_box(S)
-    close = sort!(union(_close_nodes(S, far.close), _close_nodes(S, 2.0^-48 * box)))
-    return FMM3DDTFar(S, Vector{Float64}(all_weights(interface)), Matrix{Float64}(norms), far.tol, close,
-                      2.0^-54 * box)
-end
 
 """
     _sub_node_rule!(B, points, weights, ts, X, Nrm, kind, policy; normals = nothing) -> B
@@ -411,28 +333,6 @@ function _close_direct!(Y::AbstractMatrix, X::AbstractMatrix, sources::AbstractM
     return Y
 end
 
-function apply_far!(Y::AbstractMatrix, F::FMM3DDTFar, X::AbstractMatrix)
-    n = length(F.weights); K = size(X, 2)
-    charges = Matrix{Float64}(undef, K, n)
-    Threads.@threads for i in 1:n
-        @inbounds for k in 1:K
-            charges[k, i] = F.weights[i] * X[i, k]
-        end
-    end
-    charges[:, F.close] .= 0
-    vals = lfmm3d(F.tol, F.sources, charges = charges, pg = 2, nd = K)
-    grad = reshape(vals.grad, K, 3, n)    # (K, 3, n); also for nd == 1
-    Threads.@threads for i in 1:n
-        @inbounds begin
-            n1 = F.norms[1, i]; n2 = F.norms[2, i]; n3 = F.norms[3, i]
-            for k in 1:K
-                Y[i, k] = -(n1 * grad[k, 1, i] + n2 * grad[k, 2, i] + n3 * grad[k, 3, i]) / (4π)
-            end
-        end
-    end
-    return _close_direct!(Y, X, F.sources, F.norms, F.weights, F.close, F.rcut)
-end
-
 # ---------------------------------------------------------------------------------------------------------------
 # near quadrature
 # ---------------------------------------------------------------------------------------------------------------
@@ -470,20 +370,15 @@ given as `near`) to the far evaluator `far_field_operator(far, interface)` as it
 decision of its own. So `C` must omit the node-rule term for exactly the pairs whose node-rule term the selected
 evaluator omits (a near pair keeps its accurate quadrature value either way):
 
-- `SCTLFarField`, and a direct evaluator (`node_rule_policy`'s default), omit the node-rule term only for the pairs at
-  zero separation (`r = 0`, distinct nodes at one position included): a coincident-only correction, one that subtracts
-  the node-rule term of every other near pair (as [`dt_node_rule_block`](@ref), [`sctl_gl_corrections`](@ref) and
-  `near_corrections` of the built-in quadratures under SCTL's far field do), pairs with them safely;
-- `FMM3DFarField`'s operator (`far_field_operator`, unmatched): for the sources the FMM evaluates it omits the node-rule
-  term for the pairs closer than about 2^-51 × the largest extent of the nodes, and decides the pairs in the band
-  [2^-54, 2^-48] × that extent either way; the sources of its `close` set are summed directly and omit it only at zero
-  separation. A correction for it must have no near pair of an FMM-evaluated source in that band, and omit the
-  node-rule term for those below it (as `laplace3d_DT_tensor_corrections`' legacy cutoff does, warning about the
-  band), and only at zero separation for a `close` source.
+`SCTLFarField`, and a direct evaluator (`node_rule_policy`'s default), omit the node-rule term only for the pairs at
+zero separation (`r = 0`, distinct nodes at one position included): a coincident-only correction, one that subtracts
+the node-rule term of every other near pair (as [`dt_node_rule_block`](@ref), [`sctl_gl_corrections`](@ref) and
+`near_corrections` of the built-in quadratures do), pairs with them safely. An evaluator of your own that skips other
+pairs declares it (see [`FarField`](@ref)), and a correction for it must skip the same pairs.
 
 The built-in quadratures (`GCQNearQuad`, `PlanarProductNearQuad`, `SCTLNearCorrection`) need none of this:
 `dielectric_operator` builds their far operator and their correction together, under one pair decision
-(`node_rule_policy`; FMM3D's operator matched).
+(`node_rule_policy`).
 """
 abstract type NearQuadrature end
 
@@ -709,9 +604,9 @@ direction): [`sctl_gl_corrections`](@ref)`(interface, panels; tol)`, SCTL's near
 quadrature, each panel one SCTL element (a proxy element of the next SCTL order when its node count is not one), minus
 the node rule. A GCQ panel, and a `TensorPanel` interface (its GL×GL panels are [`GCQNearQuad`](@ref)'s, by product
 integration), throw an `ArgumentError`. The default for `FlatPanel` interfaces; unlike
-[`SCTLNearQuad`](@ref) it combines with any far field (`FMM3DFarField` too): in `dielectric_operator` its blocks omit
-the node-rule term for exactly the pairs the far operator omits it for (`node_rule_policy`; FMM3D's operator matched,
-as for `GCQNearQuad`), `near_corrections` subtracts it for every pair but coincident ones.
+[`SCTLNearQuad`](@ref) it combines with any far field: in `dielectric_operator` its blocks omit the node-rule term for
+exactly the pairs the far operator omits it for (`node_rule_policy`, as for `GCQNearQuad`), `near_corrections`
+subtracts it for every pair but coincident ones.
 """
 Base.@kwdef struct SCTLNearCorrection <: NearQuadrature
     tol::Float64 = 1e-10
@@ -767,8 +662,8 @@ end
 SCTL's near correction of the GL×GL panels `sources` (panel indices, [`is_gl_panel`](@ref)): the `N × N` matrix,
 rows = interface nodes, nonzero only in the columns of `sources`, of (SCTL's accurate block) − (DielectricBIE's node
 rule) for every target near a source panel. `kernel = :DT` is `Dᵀ` (`w_j n_i·(x_i − y_j) / (4π r³)`, the node rule
-[`dt_node_rule_block`](@ref)); `kernel = :D` the double layer with the sign of `laplace3d_D_fmm3d`
-(`w_j n_j·(y_j − x_i) / (4π r³)`). Added to the node rule (the far field) it gives the accurate operator.
+[`dt_node_rule_block`](@ref)); `kernel = :D` the double layer `w_j n_j·(y_j − x_i) / (4π r³)`. Added to the node rule
+(the far field) it gives the accurate operator.
 
 Each source panel is one SCTL element (`QuadElemList`) over its parameter square, with the panel's map:
 - order `n`, the panel's node count per direction, when `n` is one of SCTL's orders 4, 8, 12, 16, 20 (the same in u
@@ -897,7 +792,7 @@ Examples:
 
 ```julia
 A = dielectric_operator(interface)                                     # default far field and near quadrature
-A = dielectric_operator(interface; far = FMM3DFarField(1e-12; close = 1e-4))    # FMM3D
+A = dielectric_operator(interface; far = SCTLFarField(tol = 1e-12))          # SCTL's FMM at another tolerance
 A = dielectric_operator(interface; far = SCTLFarField(), near = SCTLNearQuad())  # all SCTL (FlatPanel)
 A = dielectric_operator(gcq_interface; far = SCTLFarField(), near = GCQNearQuad(quad_tol = 1e-12))
 A = dielectric_operator(gcq_interface; near = MyQuad(...))             # a self-defined quadrature
@@ -976,21 +871,18 @@ apply it per column; `P * Σ` is a lazy map).
 function potential_operator end
 
 """
-    GCQPotential(; quad_tol = 1e-12, η_gcq = 2.0, gcq_far = :max, far = FMM3DFarField(1e-12), scope = :all,
+    GCQPotential(; quad_tol = 1e-12, η_gcq = 2.0, gcq_far = :max, far = SCTLFarField(tol = 1e-12), scope = :all,
                  admission = :tensor, assume_flat = false)
 
 Single-layer potential for `TensorPanel` and `CurvedPanel` (GCQ) interfaces, off and on the surface, accurate near
-edges and corners: the node rule over all nodes by the far field `far` ([`FMM3DFarField`](@ref),
-[`SCTLFarField`](@ref), or `:direct`, the direct node sum), plus near corrections, (accurate row) − (node rule), built
-together under one pair decision (`DielectricBIE.node_rule_policy`; FMM3D's far sum matched: its sources with a target
-closer than 2^-48 × the extent of nodes and targets summed directly, the pairs below 2^-54 × it skipped on both sides,
-as the coincident ones always are).
+edges and corners: the node rule over all nodes by the far field `far` ([`SCTLFarField`](@ref), or `:direct`, the
+direct node sum), plus near corrections, (accurate row) − (node rule), built together under one pair decision
+(`DielectricBIE.node_rule_policy`: the coincident pairs skipped on both sides, no other cutoff).
 
 - Snapping (`scope`): a target within max(1e-13 × a panel's size, 2^-48 × the extent or magnitude of the nodes'
   coordinates) of one of its nodes is moved onto the node first, so that the far field, the corrections and the node
-  rule skip the same pairs. The radius is the mesh's, so where a target is moved, what it owns and its near correction
-  (its rows, each contracted alone) do not depend on the other targets; FMM3D's matched far sum does, at the level of
-  FMM3D's error (its cutoff and the sources it sums directly come from the box of the nodes and all targets).
+  rule skip the same pairs. The radius is the mesh's and the far fields have no cutoff, so where a target is moved,
+  what it owns and its near correction (its rows, each contracted alone) do not depend on the other targets.
   `scope = :all`: onto the nodes of every panel; `:gl`: of the Gauss-Legendre × Gauss-Legendre panels only
   (`potential_tensor`'s); `:none`: no target is moved (the planar probes). Under every scope a target on a node owns
   every node at that coordinate (several panels, or nodes of one panel that round to one coordinate: each panel's row
@@ -1010,25 +902,21 @@ as the coincident ones always are).
   (`planar_slp_potential`).
   The Gauss-Legendre × Gauss-Legendre panels likewise: the traversal's rows, the self row at a target on a node.
 - `CurvedPanel`s under `admission = :tensor` (GCQ rule in u, the edge at u = 0; its own snapping, onto every panel's
-  nodes within max(1e-13 × a panel's size, 2^-48 × the extent of nodes and targets), for its FMM3D far sum's sake): the
-  GCQ panels' rows are
+  nodes within max(1e-13 × a panel's size, 2^-48 × the extent of nodes and targets)): the GCQ panels' rows are
   [`DielectricBIE.gcq_curved_row`](@ref)'s on the panel's exact map, for the targets within `η_gcq` × L of one of a
   panel's nodes (L and `gcq_far` as for [`GCQNearQuad`](@ref)) and those on it. A target lies on a GCQ panel within
   max(1e-13 × the panel's diameter, 2^-48 × the extent of nodes and targets) of its closest point there: it gets the
   panel's on-surface row at those parameters (the Duffy region around it), from every panel it lies on (a boundary
   shared by panels). A target on a GCQ panel in its weighted edge segment [0, 2^-K] (`ru.pw ≠ 0`; the edge u = 0
   included) is an `ArgumentError`, raised before any row is computed. The GL×GL panels' rows are SCTL's
-  ([`sctl_gl_potential_corrections`](@ref)). `scope = :all` only; FMM3D's far
-  sum unmatched (the curved engine's, until it moves to the builder), and with `close = 0` only (an `ArgumentError`
-  otherwise: its far sum would ignore it).
+  ([`sctl_gl_potential_corrections`](@ref)). `scope = :all` only.
 
 One `potential_operator` map may be applied by several tasks at once: its applications run one at a time.
 
-A target off the surface near a node, but outside the snap radius, loses accuracy through the FMM far field, whose
-term of the node is off by ~3e-18 · wσ / δ² at distance δ (w the node's weight, σ the density there: ~1e-5 of the
-potential at 1e-6 of a panel's size from a node of a unit box, 1e-11 at 1e-3), and through the cancellation of that
-term between the far sum and the correction (~1e-16 wσ / δ); the direct sum (`far = :direct`), and FMM3D with `close`
-(`FMM3DFarField(tol; close)`: the nodes with a target closer than `close` summed directly), have the second only.
+A target off the surface near a node, but outside the snap radius, loses accuracy through the cancellation of the
+node's term between the far sum and the correction (~1e-16 wσ / δ at distance δ, w the node's weight, σ the density
+there; limitation L1). SCTL's far field sums such close pairs exactly from the original coordinates
+(`SCTL.has_feature(:EXACT_NEAR)`), as the direct sum (`far = :direct`) does.
 `quad_tol` or `η_gcq` not positive, and `gcq_far`, `far`, `scope` or `admission` other than listed, are
 `ArgumentError`s.
 """
@@ -1043,7 +931,7 @@ struct GCQPotential{F} <: PotentialEvaluator
 end
 
 function GCQPotential(; quad_tol::Real = 1e-12, η_gcq::Real = 2.0, gcq_far::Symbol = :max,
-                      far = FMM3DFarField(1e-12), scope::Symbol = :all, admission::Symbol = :tensor,
+                      far = SCTLFarField(tol = 1e-12), scope::Symbol = :all, admission::Symbol = :tensor,
                       assume_flat::Bool = false)
     _check_gcq_far(gcq_far); _check_admission(admission)
     quad_tol > 0 && η_gcq > 0 || throw(ArgumentError("GCQPotential: quad_tol and η_gcq must be positive"))
@@ -1053,10 +941,8 @@ function GCQPotential(; quad_tol::Real = 1e-12, η_gcq::Real = 2.0, gcq_far::Sym
     return GCQPotential(Float64(quad_tol), Float64(η_gcq), gcq_far, far, scope, admission, assume_flat)
 end
 
-# node-rule single-layer potential from the interface nodes to the targets (Nt × N LinearMap), unmatched (the curved
-# engine's GCQPotential): FMM3D's lfmm3d, SCTL's PVFMM (ParticleFMM, its tree built once), or the direct sum
-_pottrg_far(far::FMM3DFarField, interface::DielectricInterface, targets::AbstractMatrix) =
-    laplace3d_pottrg_fmm3d(interface, Matrix{Float64}(targets), far.tol)
+# node-rule single-layer potential from the interface nodes to the targets (Nt × N LinearMap): SCTL's PVFMM
+# (ParticleFMM, its tree built once), or the direct sum
 function _pottrg_far(far::SCTLFarField, interface::DielectricInterface, targets::AbstractMatrix)
     X, _ = _interface_targets_normals(interface)
     w = Vector{Float64}(all_weights(interface))
@@ -1082,27 +968,8 @@ snapped coordinates of a potential build) as a LinearMap F, and its pair decisio
 - `:direct`: the direct sum (`_pn_direct_slp`), the coincident pairs skipped: rcut = 0;
 - `SCTLFarField`: SCTL's PVFMM (its close pairs exact with `SCTL.has_feature(:EXACT_NEAR)`), coincident pairs skipped:
   rcut = 0;
-- `FMM3DFarField`: FMM3D matched. Its box holds the nodes and the targets (`box` their largest coordinate extent);
-  FMM3D skips the pairs below ~2^-51 × its box and may or may not skip those in [2^-54, 2^-48] × box. Every source with
-  a target at 0 < r < 2^-48 × box is summed directly instead, at every target, skipping the pairs below rcut =
-  2^-54 × box (or at r = 0) as the subtraction does (_skip_pair); every pair FMM3D sums is at least 2^-48 × box apart or
-  coincident (which it skips: identical coordinates stay identical in its frame), and the subtraction keeps or skips it
-  alike. A target on a node (snapped) makes nothing direct. With `far.close` > 0 every source with a target at
-  0 < r < `far.close` is summed directly too (FMM3DFarField's `close`, here against the targets): FMM3D's term of a
-  source a distance r from a target errs by ~1e-17 × box / r relative (its frame's rounding; ~3e-18 wσ / r² for a node
-  of weight w), which the correction does not cancel (limitation L1), the direct term exactly as the subtraction's.
 - any other `FarField`: its `_pottrg_far`, rcut = 0.
 """
-function _matched_pottrg_far(far::FMM3DFarField, interface::DielectricInterface, X::AbstractMatrix)
-    S, _ = _node_coords(interface)
-    w = Vector{Float64}(all_weights(interface))
-    T = Matrix{Float64}(X); n = size(S, 2); m = size(T, 2)
-    box = _coord_box(hcat(S, T))
-    policy = _NodeRulePolicy(2.0^-54 * box)
-    close = _close_sources(S, T, max(2.0^-48 * box, far.close))
-    F = LinearMap{Float64}(σ -> _fmm3d_sl_apply(σ, S, w, T, far.tol, close, policy), m, n)
-    return F, policy
-end
 function _matched_pottrg_far(far::Symbol, interface::DielectricInterface, X::AbstractMatrix)
     far === :direct || throw(ArgumentError("a potential's far field is a FarField or :direct, got :$far"))
     S, _ = _node_coords(interface)
@@ -1112,41 +979,6 @@ function _matched_pottrg_far(far::Symbol, interface::DielectricInterface, X::Abs
 end
 _matched_pottrg_far(far::FarField, interface::DielectricInterface, X::AbstractMatrix) =
     (_pottrg_far(far, interface, X), _NodeRulePolicy(0.0))
-
-# the sources (columns of S) with a target (a column of T) at 0 < r < band: r decided on r², as the policy decides,
-# among the KD tree's candidates within 2 band (a superset whatever the tree's rounding)
-function _close_sources(S::Matrix{Float64}, T::Matrix{Float64}, band::Float64)
-    (size(T, 2) == 0 || band <= 0) && return Int[]
-    nb = inrange(KDTree(T), S, 2 * band)
-    b2 = band^2
-    return [j for j in axes(S, 2) if any(t -> (r2 = (S[1, j] - T[1, t])^2 + (S[2, j] - T[2, t])^2 + (S[3, j] - T[3, t])^2;
-                                              0 < r2 < b2), nb[j])]
-end
-
-# the matched FMM3D single layer at the targets T: FMM3D over the sources but `close`, then the `close` sources at every
-# target directly, the pairs the policy skips left out (_skip_pair; each term w_j / (4π r) times σ_j, the arithmetic of
-# the node rule the blocks subtract, _sub_node_rule!)
-function _fmm3d_sl_apply(σ::AbstractVector, S::Matrix{Float64}, w::Vector{Float64}, T::Matrix{Float64}, tol::Float64,
-                         close::Vector{Int}, policy::_NodeRulePolicy)
-    m = size(T, 2)
-    m == 0 && return zeros(0)
-    c = w .* σ
-    c[close] .= 0
-    u = lfmm3d(tol, S; charges = c, targets = T, pgt = 1).pottarg ./ (4π)          # FMM3D's kernel is 1/r
-    isempty(close) && return u
-    s1 = S[1, close]; s2 = S[2, close]; s3 = S[3, close]; wc = w[close]; σc = Vector{Float64}(σ[close])
-    rc2 = policy.rcut2
-    Threads.@threads for t in 1:m
-        x1, x2, x3 = T[1, t], T[2, t], T[3, t]
-        acc = 0.0
-        @inbounds @simd for j in eachindex(wc)
-            r2 = (x1 - s1[j])^2 + (x2 - s2[j])^2 + (x3 - s3[j])^2
-            acc += ifelse(_skip_pair(r2, rc2), 0.0, wc[j] / (4π * sqrt(r2)) * σc[j])
-        end
-        @inbounds u[t] += acc
-    end
-    return u
-end
 
 # A potential's LinearMap (m targets × n nodes) applying f to one density, one application at a time: a lock per map
 # around the whole apply [Codex P4 2(a)]. Its far evaluator and its BlockCorrection keep state across applications
@@ -1177,9 +1009,6 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:C
     ev.scope === :all ||
         throw(ArgumentError("GCQPotential on CurvedPanels under admission = :tensor (the curved rows): scope = :all " *
                             "only, got scope = :$(ev.scope)"))
-    ev.far isa FMM3DFarField && ev.far.close > 0 &&
-        throw(ArgumentError("GCQPotential on CurvedPanels under admission = :tensor (the curved rows): its FMM3D far " *
-                            "sum is not matched and takes close = 0 only, got close = $(ev.far.close)"))
     ps = interface.panels
     gl = findall(is_gl_panel, ps); gcq = findall(!is_gl_panel, ps)
     foreach(k -> _gcq_check_vrule(ps[k], "GCQPotential"), gcq)

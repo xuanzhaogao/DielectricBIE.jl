@@ -32,12 +32,12 @@ end
     c = load_campaign(toml)
     # (solver tolerances: the checks below hold to the same margins as at gmres_rtol = 1e-10, lhs_tol = 1e-9,
     # tau = fg_tol = 1e-10, which they were first written for)
-    kw = (; far = :fmm3d, nlev = 1, n_quad = 4, rhs_tol = 1e-4, lhs_tol = 1e-8, gmres_rtol = 1e-8, volume_tol = 1e-8,
+    kw = (; far = :sctl, nlev = 1, n_quad = 4, rhs_tol = 1e-4, lhs_tol = 1e-8, gmres_rtol = 1e-8, volume_tol = 1e-8,
             quad_tol = 1e-6, edge_tol = 1e-6, tau = 1e-8, fg_tol = 1e-9, verbose = false)
 
     # two cooperating parts, part 2 in a separate process (started first: its start-up overlaps part 1's)
     sync = mktempdir()
-    code = "using DielectricBIE, SCTL; gcq_four_index(load_campaign(\"$toml\"); far = :fmm3d, nlev = 1, n_quad = 4, " *
+    code = "using DielectricBIE; gcq_four_index(load_campaign(\"$toml\"); far = :sctl, nlev = 1, n_quad = 4, " *
            "rhs_tol = 1e-4, lhs_tol = 1e-8, gmres_rtol = 1e-8, volume_tol = 1e-8, quad_tol = 1e-6, edge_tol = 1e-6, " *
            "tau = 1e-8, fg_tol = 1e-9, verbose = false, part = 2, nparts = 2, sync = \"$sync\")"
     cmd = addenv(`$(Base.julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`,
@@ -77,13 +77,13 @@ end
     centers = BI.enumerate_centers(c)
     shapes, shape_of, delta, dg = gcq_pair_shapes(c, centers, pids)
     X, env = BI._gcq_targets(shapes, shape_of, delta, dg)
-    ff = BI._gcq_far(:fmm3d)
+    ff = BI._gcq_far(:sctl)
     skin = res.stats.target_skin
     itf = BI.gcq_campaign_interface(c, X, env, dg; nlev = 1, n_quad = 4, rhs_tol = 1e-4, edge_tol = 1e-6, quad_tol = 1e-6,
                                     target_skin = skin, far = ff, refine_targets = false)
     @test BI.num_points(itf) == res.stats.N
     A = dielectric_operator(itf; far = ff(1e-9), near = GCQNearQuad(quad_tol = 1e-6, η_gcq = 2.0, gcq_far = :direction))
-    ev = GCQPotential(quad_tol = 1e-6, η_gcq = 2.0, gcq_far = :direction, far = FMM3DFarField(1e-12))
+    ev = GCQPotential(quad_tol = 1e-6, η_gcq = 2.0, gcq_far = :direction, far = SCTLFarField(tol = 1e-12))
     pts = [BI._grid_positions(dg, [g .+ delta[p] for g in shapes[shape_of[p]].gidx]) for p in 1:P]
     tws = [shapes[shape_of[p]].tw for p in 1:P]
     # every pair's points in one target set (one field evaluation per source pair)
@@ -93,7 +93,7 @@ end
     for b in 1:P
         isempty(tws[b]) && continue                      # the empty pair: zero row and column
         svb = BI._gcq_shape_source(c, dg, shapes[shape_of[b]], delta[b])
-        F = rhs_dielectric_box3d(itf, svb, 1.0, FMM3DFarField(1e-12))
+        F = rhs_dielectric_box3d(itf, svb, 1.0, SCTLFarField(tol = 1e-12))
         σ, _ = solve_dielectric_box3d_gcq(A, F, itf; rtol = 1e-9)
         φvol = BI._gcq_volume_potential(svb, Xall; tol = 1e-8, c_pad = c.c_pad, far = ff); φlay = Sall * σ
         for a in 1:P

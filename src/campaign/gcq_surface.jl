@@ -166,7 +166,7 @@ Hessian (`Hs`, 6 × nodes) at the source nodes: the node rule by the far field `
 dipoles along the normals: [`layer_field`](@ref)) plus SCTL's near corrections.
 """
 function _gcq_surface_layers(S::GCQSurface, Y::AbstractMatrix, Ψs::AbstractMatrix, Hs::AbstractMatrix;
-                             tol = 1e-12, far::FarField = FMM3DFarField(tol))
+                             tol = 1e-12, far::FarField = SCTLFarField(tol = tol))
     Sd = _gcq_surface_sdensity(Hs, S.Nrm)
     cw = S.coef .* S.W
     L = layer_field(far, S.X, S.Nrm, .-(cw' .* Sd), cw' .* Ψs, Y)

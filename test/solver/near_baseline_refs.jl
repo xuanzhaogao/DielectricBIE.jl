@@ -212,14 +212,13 @@ function ref_snap_hbox(panels, targets::AbstractMatrix)
 end
 
 # ---- the TensorPanel GCQPotential at 2e740d4 (src/solver/backends.jl:722-771), verbatim but for the names (ref_
-# prefix), the DB. of package functions and its far operator (the unmatched one of 2e740d4: FMM3D's lfmm3d as
-# laplace3d_pottrg_fmm3d, SCTL's _pottrg_far). The package functions it calls keep their 2e740d4 algorithm:
+# prefix), the DB. of package functions and its far operator (the unmatched one of 2e740d4: SCTL's _pottrg_far, the
+# only far field since Task 5.2). The package functions it calls keep their 2e740d4 algorithm:
 # tensor_near_row (the old box walk; its fine-grid fallback, for rules without clusters only, is the multiple roots
 # now) and tensor_isfar. One change: 2e740d4 took its GL×GL panels' rows from SCTL (sctl_gl_potential_corrections),
 # which refuses TensorPanels since Task 5.2: here they are tensor_near_row's too, as its GCQ panels'. The reference of
 # product_near_potential.jl's pot_vs_old ----
 
-ref_pottrg_far(far::FMM3DFarField, interface, targets) = laplace3d_pottrg_fmm3d(interface, Matrix{Float64}(targets), far.tol)
 ref_pottrg_far(far::SCTLFarField, interface, targets) = DB._pottrg_far(far, interface, targets)
 
 function ref_gcq_potential_tensor(ev::GCQPotential, interface::DB.DielectricInterface{TensorPanel{T}, T},

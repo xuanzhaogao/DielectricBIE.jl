@@ -98,8 +98,8 @@ _sctl_no_tensor(interface::DielectricInterface, what::AbstractString) =
         throw(ArgumentError("$what: a TensorPanel interface's GL×GL panels are integrated by GCQNearQuad (the " *
                             "product route; GCQPotential for the single layer), not by SCTL"))
 
-# dielectric_operator with SCTLNearCorrection and any far field: the far operator a matched build makes (FMM3D's:
-# _matched_fmm3d_far), then SCTL's blocks with the node rule subtracted under its policy, as one BlockCorrection
+# dielectric_operator with SCTLNearCorrection and any far field: the far operator, then SCTL's blocks with the node
+# rule subtracted under its policy, as one BlockCorrection
 function _dt_parts(far::FarField, q::SCTLNearCorrection, interface::DielectricInterface)
     _sctl_no_tensor(interface, "SCTLNearCorrection")
     F = _matched_far(far, interface)
@@ -255,8 +255,8 @@ end
 SCTL's near and Duffy self rows of the GL×GL panels `gl` (panel indices) at the targets X (3 × m; their normals Nrm
 for Dᵀ, `nothing` otherwise), minus DielectricBIE's node rule under `policy` (_sub_node_rule!), as per-panel blocks:
 tsl[k] the targets near panel k (sorted, SCTL's near list), blocks[k] = tsl[k] × its nodes; the other panels empty.
-`kernel = :dt` (Dᵀ at the nodes), `:d` (the double layer at the nodes, `laplace3d_D_fmm3d`'s sign) or `:sl` (the single
-layer at any targets). `owners[t]`: the panel nodes target t lies on (_Owner). SCTL matches a target to
+`kernel = :dt` (Dᵀ at the nodes), `:d` (the double layer at the nodes, w_j n_j·(y_j − x_t) / (4π r³)) or `:sl` (the
+single layer at any targets). `owners[t]`: the panel nodes target t lies on (_Owner). SCTL matches a target to
 an element node by exact equality, so a target on a node of a panel that is its own SCTL element is passed to that
 element with the element's node coordinates (equal to rounding; its Duffy self row), each element its own copy: the
 owners of one target (a coordinate shared by panels) may have different copies, and their order does not matter

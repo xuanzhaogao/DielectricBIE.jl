@@ -217,9 +217,7 @@ end
 # 1e-9-diameter gap, the smallest the scope's meshes have, stays far above it). The mesh's alone [Codex P4 1(a),
 # ruling R-ll]: a target's snapping and its on-surface test depend on its own coordinate and the mesh, never on the
 # other targets of a batch (a floor of the nodes' and the targets' extent let a far target move every other one onto
-# the surface). FMM3D skips the pairs closer than ~2^-51 × its box, which holds the targets too: that band is the
-# matched far operator's to settle (_matched_pottrg_far sums its sources directly), not the snapping's. (The curved
-# engine's unmatched FMM3D keeps the old floor: _snap_hbox.)
+# the surface). (The curved engine keeps its old floor, _snap_hbox, until it goes: Task 5.3.)
 function _snap_floor(panels)
     box = (Inf, Inf, Inf, -Inf, -Inf, -Inf)
     for P in panels
@@ -832,13 +830,12 @@ function _node_blocks(q, itf::DielectricInterface, kernel::Symbol; policy::_Node
                               t_targets = time() - t0)
 end
 
-# The far operator a matched build adds its blocks to, built for the same nodes: FMM3D matched (_matched_fmm3d_far),
-# any other backend's own
-_matched_far(far::FMM3DFarField, itf::DielectricInterface) = _matched_fmm3d_far(itf, far)
+# The far operator a matched build adds its blocks to, built for the same nodes: the backend's own (every built-in far
+# field skips the coincident pairs only, so no build needs a far operator of its own)
 _matched_far(far::FarField, itf::DielectricInterface) = far_field_operator(far, itf)
 
 # A matched build's parts from the builder [R3-3]: the targets (the nodes), the far operator for them, its policy, then
-# the blocks as a BlockCorrection, and the builder's stats (dielectric_operator, lhs_dielectric_box3d_gcq_fmm3d)
+# the blocks as a BlockCorrection, and the builder's stats (dielectric_operator)
 function _builder_dt_parts(far::FarField, q, itf::DielectricInterface)
     F = _matched_far(far, itf)
     C, st = _near_block_correction(q, itf, :dt; policy = node_rule_policy(F))
@@ -852,7 +849,7 @@ The near correction of Dᵀ at the nodes as an `N × N` sparse matrix, nonzero o
 `sources` (positional; repeats ignored; full dimensions): the one builder (`_near_panel_blocks`) for `TensorPanel`
 interfaces and for `CurvedPanel` ones under `admission = :planar`, every block entry stored (`_blocks_to_csc`). The
 node rule is subtracted under `policy`, by default that of `default_far_field()` on the nodes
-(`node_rule_policy(default_far_field(), X)`: rcut = 0 with SCTL loaded, 2^-54 × the nodes' extent for FMM3D): the far
+(`node_rule_policy(default_far_field(), X)`: rcut = 0, the coincident pairs only): the far
 sum this correction is meant for. `CurvedPanel` interfaces under `admission = :tensor`: the curved engine
 (`gcq_curved_row`) and SCTL's GL×GL blocks, the node rule subtracted under the same `policy`.
 """

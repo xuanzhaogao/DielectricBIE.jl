@@ -20,7 +20,7 @@ coefficients — near the source support this spectral evaluation is the only
 accurate option (point-charge summation has O(1%) quadrature error there);
 the FFT dimensions never change, so FFTW planning is reused. Targets outside
 B are well separated from the support and are evaluated with the FMM
-(`lfmm3d` at the field tolerance) — equivalent to the exact point sum within
+(SCTL's PVFMM at the field tolerance) — equivalent to the exact point sum within
 tolerance and asymptotically scalable in the batch size.
 
 This removes the dominant cost of the RHS-adaptive mesh build, where the
@@ -40,7 +40,7 @@ so a small Slurm allocation (4-8 CPUs) doesn't oversubscribe — a strict
 improvement over `ltkm3dc`'s unconditional default, not a divergence from
 it; `Sys.CPU_THREADS` reports the machine total and can over-report inside a
 cgroup-limited allocation, so `TKM3D_FINUFFT_NTHREADS` remains the precise
-control for batch jobs. The FMM branch (`lfmm3d`, out-of-box targets) is
+control for batch jobs. The FMM branch (out-of-box targets) is
 unaffected.
 
 Memory: `coeff` holds `prod(nmodes)` complex doubles and `grad_coeff` three
@@ -626,7 +626,7 @@ The requested ones of the potential (vector), gradient (3 × n) and Hessian (6 �
 the field at `targets` (3 × n), the others `nothing`. With a window-derivative field (`window_derivatives = true`)
 the in-box targets take one fused gathering from the scalar grid; otherwise each quantity is evaluated as by
 [`volume_field_potential`](@ref), [`volume_field_gradient`](@ref) and [`volume_field_hessian`](@ref). Out-of-box
-targets: point charges through `far` (default `FMM3DFarField(field.tol)`).
+targets: point charges through `far` (default `SCTLFarField(tol = field.tol)`).
 """
 function volume_field_derivatives(f::PrecomputedVolumeField{T}, targets::AbstractMatrix{<:Real};
                                   pot::Bool = true, grad::Bool = true, hess::Bool = true, far = nothing) where {T}
@@ -650,17 +650,10 @@ function volume_field_derivatives(f::PrecomputedVolumeField{T}, targets::Abstrac
         pot && (P[bidx] .= pb); grad && (Gr[:, bidx] .= gb); hess && (H[:, bidx] .= hb)
     end
     if !isempty(oidx)
-        fr = something(far, FMM3DFarField(f.tol)); To = trg[:, oidx]
-        if fr isa FMM3DFarField                                     # one FMM for every requested quantity
-            v = lfmm3d(fr.tol, Matrix{Float64}(f.sources); charges = Vector{Float64}(f.charges), targets = Matrix{Float64}(To),
-                       pgt = hess ? 3 : grad ? 2 : 1)
-            pot && (P[oidx] .= v.pottarg ./ (4π)); grad && (Gr[:, oidx] .= v.gradtarg ./ (4π))
-            hess && (H[:, oidx] .= v.hesstarg ./ (4π))
-        else
-            pot && (P[oidx] .= point_charge_field(fr, f.sources, f.charges, To))
-            grad && (Gr[:, oidx] .= point_charge_field(fr, f.sources, f.charges, To; grad = true))
-            hess && (H[:, oidx] .= point_charge_field(fr, f.sources, f.charges, To; hess = true))
-        end
+        fr = something(far, SCTLFarField(tol = f.tol)); To = trg[:, oidx]
+        pot && (P[oidx] .= point_charge_field(fr, f.sources, f.charges, To))
+        grad && (Gr[:, oidx] .= point_charge_field(fr, f.sources, f.charges, To; grad = true))
+        hess && (H[:, oidx] .= point_charge_field(fr, f.sources, f.charges, To; hess = true))
     end
     return (; pot = P, grad = Gr, hess = H)
 end
@@ -683,7 +676,7 @@ end
 
 Potential of the precomputed field at `targets` (3 x n), free-space
 `1/(4π r)` normalization. In-box targets via type-2 NUFFT, out-of-box via
-the far-field evaluator `far` ([`point_charge_field`](@ref); default `FMM3DFarField(field.tol)`).
+the far-field evaluator `far` ([`point_charge_field`](@ref); default `SCTLFarField(tol = field.tol)`).
 """
 function volume_field_potential(f::PrecomputedVolumeField{T}, targets::AbstractMatrix{<:Real}; far = nothing) where {T}
     size(targets, 1) == 3 || throw(ArgumentError("targets must have shape (3, n)"))
@@ -705,7 +698,8 @@ function volume_field_potential(f::PrecomputedVolumeField{T}, targets::AbstractM
         end
     end
     if !isempty(oidx)
-        vals = point_charge_field(something(far, FMM3DFarField(f.tol)), f.sources, f.charges, trg[:, oidx])
+        vals = point_charge_field(something(far, SCTLFarField(tol = f.tol)), f.sources, f.charges,
+                                  trg[:, oidx])
         for (k, i) in enumerate(oidx)
             out[i] = vals[k]
         end
@@ -718,7 +712,7 @@ end
 
 Gradient of the precomputed field at `targets` (3 x n), free-space
 `1/(4π r)` normalization. In-box targets via type-2 NUFFT, out-of-box via
-the far-field evaluator `far` ([`point_charge_field`](@ref); default `FMM3DFarField(field.tol)`).
+the far-field evaluator `far` ([`point_charge_field`](@ref); default `SCTLFarField(tol = field.tol)`).
 """
 function volume_field_gradient(f::PrecomputedVolumeField{T}, targets::AbstractMatrix{<:Real}; far = nothing) where {T}
     size(targets, 1) == 3 || throw(ArgumentError("targets must have shape (3, n)"))
@@ -742,7 +736,8 @@ function volume_field_gradient(f::PrecomputedVolumeField{T}, targets::AbstractMa
         end
     end
     if !isempty(oidx)
-        vals = point_charge_field(something(far, FMM3DFarField(f.tol)), f.sources, f.charges, trg[:, oidx]; grad = true)
+        vals = point_charge_field(something(far, SCTLFarField(tol = f.tol)), f.sources, f.charges, trg[:, oidx];
+                                  grad = true)
         for (k, i) in enumerate(oidx)
             out[1, i] = vals[1, k]; out[2, i] = vals[2, k]; out[3, i] = vals[3, k]
         end
@@ -756,7 +751,7 @@ end
 Hessian of the precomputed field at `targets` (3 x n), free-space `1/(4π r)` normalization, rows ∂xx, ∂yy, ∂zz,
 ∂xy, ∂xz, ∂yz. In-box targets via a type-2 NUFFT of the spectral second derivatives (needs the potential
 coefficients: `compute_pot = true`, `cache_fft = false`), out-of-box targets by point charges through the
-far-field evaluator `far` ([`point_charge_field`](@ref); default `FMM3DFarField(field.tol)`).
+far-field evaluator `far` ([`point_charge_field`](@ref); default `SCTLFarField(tol = field.tol)`).
 """
 function volume_field_hessian(f::PrecomputedVolumeField{T}, targets::AbstractMatrix{<:Real}; far = nothing) where {T}
     size(targets, 1) == 3 || throw(ArgumentError("targets must have shape (3, n)"))
@@ -787,7 +782,8 @@ function volume_field_hessian(f::PrecomputedVolumeField{T}, targets::AbstractMat
         end
     end
     if !isempty(oidx)
-        out[:, oidx] .= point_charge_field(something(far, FMM3DFarField(f.tol)), f.sources, f.charges, trg[:, oidx]; hess = true)
+        out[:, oidx] .= point_charge_field(something(far, SCTLFarField(tol = f.tol)), f.sources, f.charges,
+                                          trg[:, oidx]; hess = true)
     end
     return out
 end
@@ -798,7 +794,7 @@ end
 Dielectric-interface RHS values `-(n · ∇φ) / eps_src` at `targets` from a
 precomputed field (free-space normalization, matching the TKM branch of
 `_rhs_volume_targets_hybrid`). Replaces the per-call KDTree classify +
-lfmm3d/ltkm3dc pair with one field evaluation.
+FMM/ltkm3dc pair with one field evaluation.
 """
 function _rhs_volume_targets_field(
     field::PrecomputedVolumeField{T},

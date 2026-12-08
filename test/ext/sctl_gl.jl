@@ -12,11 +12,16 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
 gl_sphere = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 4.0, 4.0, 1.0))
 gl_nodes(itf) = reduce(hcat, [collect(y) for p in itf.panels for y in p.points])
 
-# node rule (FMM3D) plus the correction, for Dᵀ or D
+# node rule (SCTL's far field: a direct sum below 40000 nodes) plus the correction, for Dᵀ or D (the double layer by
+# normal dipoles, layer_field, whose sign n_s·(x_t - x_s) is the negative of D's)
 function gl_apply(itf, C; kernel = :DT)
-    F = kernel == :DT ? BI.laplace3d_DT_fmm3d(itf, 1e-13) : BI.laplace3d_D_fmm3d(itf, 1e-13)
-    B = BlockCorrection(C, itf)
-    return x -> F * x .+ B * x
+    B = BlockCorrection(C, itf); N = BI.num_points(itf); far = SCTLFarField(tol = 1e-13)
+    if kernel == :DT
+        F = BI.far_field_operator(far, itf)
+        return x -> BI.apply_far!(zeros(N, 1), F, reshape(x, N, 1))[:, 1] .+ B * x
+    end
+    X, Nr = BI._interface_targets_normals(itf); w = BI.all_weights(itf)
+    return x -> -vec(layer_field(far, X, Nr, zeros(1, N), reshape(w .* x, 1, N), X)) .+ B * x
 end
 
 # today's SCTLNearCorrection assembly for a FlatPanel interface (copied, so that this reference stays independent

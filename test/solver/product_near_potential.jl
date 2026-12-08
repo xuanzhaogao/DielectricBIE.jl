@@ -5,7 +5,7 @@
 # a shared coordinate whatever the order of its owners; the integrated rows of the snapping (shared coordinates, rounding
 # aliases) on TensorPanel and polyhedron interfaces; the absolute accuracy against closed forms (rect_sl_big,
 # weighted_sl_big, the polygon's) off the surface, on it inside a weighted edge segment and at its endpoint; the direct
-# and the FMM3D far sums; the planar call forms; the differences from the baseline's potentials (reported, not asserted
+# and SCTL's far sums; the planar call forms; the differences from the baseline's potentials (reported, not asserted
 # [R4-7]; the real nearbase is compared outside the suite: results/polyhedra3d/110_near_quad_throughput/t42/). Absorbs
 # gcq_batched_potential.jl.
 using DielectricBIE
@@ -91,7 +91,7 @@ pp_okey(ow) = [(o.panel, o.node) for o in ow]
     @test (ev.quad_tol, ev.η_gcq, ev.gcq_far, ev.scope, ev.admission, ev.assume_flat) ==
           (1e-12, 2.0, :max, :all, :tensor, false)
     @test !hasfield(GCQPotential, :gl) && !hasfield(GCQNearQuad, :gl)     # one GL×GL route: the product one
-    @test ev.far isa FMM3DFarField && ev.far.tol == 1e-12
+    @test ev.far isa SCTLFarField && ev.far.tol == 1e-12
     @test GCQPotential(far = :direct).far === :direct
     @test GCQPotential(far = SCTLFarField(tol = 1e-11)).far isa SCTLFarField
     for kw in ((far = :fmm,), (scope = :some,), (admission = :curved,), (gcq_far = :nearest,),
@@ -116,12 +116,10 @@ pp_okey(ow) = [(o.panel, o.node) for o in ow]
                   eachindex(tsl))
         sc === :all && @test count(!isempty, owners) == length(1:97:size(X, 2))      # every 1e-15 target snapped
     end
-    # the far operator and its pair decision, built together at the targets: FMM3D matched (rcut 2^-54 × the extent of
-    # the nodes and the targets: FMM3D's box holds both), SCTL's PVFMM and the direct sum rcut 0; the blocks subtract the
-    # node rule under that decision
+    # the far operator and its pair decision, built together at the targets: SCTL's PVFMM and the direct sum, rcut 0 (no
+    # cutoff since Task 5.2); the blocks subtract the node rule under that decision
     Xs, owners, _, _ = DB.near_potential_blocks(itf, T; q = GCQPotential())
-    box = maximum(maximum(hcat(X, Xs); dims = 2) .- minimum(hcat(X, Xs); dims = 2))
-    for (far, rc) in ((FMM3DFarField(1e-13), 2.0^-54 * box), (SCTLFarField(tol = 1e-12), 0.0), (:direct, 0.0))
+    for (far, rc) in ((SCTLFarField(tol = 1e-12), 0.0), (:direct, 0.0))
         F, pol = DB._matched_pottrg_far(far, itf, Xs)
         @test size(F) == (size(Xs, 2), DB.num_points(itf)) && pol.rcut == rc
         p = DB._near_potential(itf, T, GCQPotential(; far))
@@ -130,13 +128,11 @@ pp_okey(ow) = [(o.panel, o.node) for o in ow]
     # no targets: an empty operator
     @test isempty(potential_operator(GCQPotential(), itf, zeros(3, 0)) * randn(DB.num_points(itf)))
     # CurvedPanels under admission = :tensor are the curved engine's (potential_operator routes them there):
-    # near_potential_blocks, the builder's near part, refuses them rather than give other rows than the operator uses;
-    # and that engine's FMM3D far sum is unmatched, so it refuses a `close` it would ignore
+    # near_potential_blocks, the builder's near part, refuses them rather than give other rows than the operator uses
     oct = pp_octahedron(nlev = 0, n_quad = 4, tol = 1e-8)
     To = reshape([0.2, 0.3, 1.1], 3, 1)
     @test_throws "curved engine" DB.near_potential_blocks(oct, To; q = GCQPotential())
     @test size(DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :planar))[1]) == (3, 1)
-    @test_throws "close = 0 only" potential_operator(GCQPotential(far = FMM3DFarField(1e-12; close = 1e-3)), oct, To)
 end
 
 @testset "pot_owner_frames: an owner's anchor-frame coordinates and its element copy are two fields" begin
@@ -520,42 +516,36 @@ end
     all(<=(1), values(worst)) || @info "pot_height_kept: errors in their floors" worst
 end
 
-@testset "pot_direct_close_probes: the direct and the FMM3D far sums near nodes" begin
+@testset "pot_direct_close_probes: the direct and SCTL's far sums near nodes" begin
     # Off-surface probes 1e-6 … 1e-3 of a panel's size from nodes of edge, corner and GL panels (both sides).
-    # (1) FMM3D with its `close` set (the nodes with a probe closer than close summed directly, exactly as the
-    # subtraction) against the direct sum ≤ 1e-11 of max |u| plus the floor of far + correction, 16 eps of the probe's
-    # node-term sum Σ_j w_j |σ_j| / (4π r_j) (the near node's term cancels between the two: L1; 1.6e4 against |u| ~ 0.05
-    # at 1e-6 of a panel's size here).
-    # (2) GCQPotential()'s own far sum, FMM3DFarField(1e-12) without close, pinned at every probe to 4 × a model (ruling
-    # R-kk: the plan's L1 boundary restated as FMM3D's near-source error): the δ⁻² model 3e-18 Σ_j w_j |σ_j| / r_j² (its
-    # frame's rounding of every source's term) plus the cancellation floor 16 eps Σ_j w_j |σ_j| / (4π r_j). Measured
-    # |Δu| / model 0.15 … 1.32 here (its maxima per kind and distance 0.33 … 1.32), so a regression of an order of
-    # magnitude fails; the error itself reaches ~2e-5 of max |u| at 1e-6 of a panel's size and ~1e-11 at 1e-3 (the
-    # brief's 1e-11 down to 1e-6 holds only with `close`).
-    # (3) Closer probes (1e-9, 1e-12) only with the direct sum, against the closed form on a single panel, to the
+    # (1) GCQPotential()'s own far sum, SCTL's (SCTLFarField(tol = 1e-12): a direct sum below 40000 targets, its close
+    # pairs from the original coordinates with SCTL.has_feature(:EXACT_NEAR)) against the direct sum ≤ 1e-11 of max |u|
+    # plus the floor of the far sum, 400 eps of the probe's node-term sum fl = Σ_j w_j |σ_j| / (4π r_j): the two
+    # potentials differ by their far sums only (the same corrections, rcut = 0 both), and those by SCTL's kernel
+    # arithmetic of the near node's term w σ / (4π δ), which the correction cancels (L1). Measured up to 39 eps fl (a GL
+    # node at 1e-6 of the panel's size; 23 at an edge node, 13 at a corner node), 7.9e-10 of max |u|; the bound is 10×.
+    # (The removed far field needed a `close` set, those nodes summed with Julia's arithmetic, for 16 eps fl; without it
+    # its frame's rounding left ~3e-18 Σ_j w_j |σ_j| / r_j², ~2e-5 of max |u| at 1e-6 of a panel's size.)
+    # (2) Closer probes (1e-9, 1e-12) only with the direct sum, against the closed form on a single panel, to the
     # cancellation of the node's own term
     itf = pp_box(4)
     ps = itf.panels
     X, Nn = DB._interface_targets_normals(itf); X = Matrix{Float64}(X); Nn = Matrix{Float64}(Nn)
     cols = panel_column_ranges(itf); w = DB.all_weights(itf)
     σ = randn(MersenneTwister(2), DB.num_points(itf))
-    @test GCQPotential().far == FMM3DFarField(1e-12)
-    worst = 0.0; ratio = Dict{Tuple{Symbol, Float64}, Float64}()
+    @test GCQPotential().far == SCTLFarField(tol = 1e-12)
+    worst = 0.0
     for kd in (:edge, :corner, :gl)
         k = findfirst(p -> p.kind == kd, ps); L = max(ps[k].Lu, ps[k].Lv)
         for δ in (1e-6, 1e-5, 1e-4, 1e-3)
             T = reduce(hcat, [X[:, t] .+ (s * δ * L) .* Nn[:, t] for t in cols[k][[1, 7, 13]] for s in (1, -1)])
             ud = potential_operator(GCQPotential(far = :direct), itf, T) * σ
-            uc = potential_operator(GCQPotential(far = FMM3DFarField(1e-14; close = 1e-2)), itf, T) * σ
             uf = potential_operator(GCQPotential(), itf, T) * σ
             fl = DB._pn_direct_slp(X, w .* abs.(σ), Matrix{Float64}(T))                  # Σ_j w_j |σ_j| / (4π r_j)
-            m2 = [sum(j -> w[j] * abs(σ[j]) / sum(abs2, T[:, t] .- X[:, j]), axes(X, 2)) for t in axes(T, 2)]
-            worst = max(worst, maximum(abs.(uc .- ud) ./ (1e-11 * maximum(abs, ud) .+ 16eps() .* fl)))
-            ratio[(kd, δ)] = maximum(abs.(uf .- ud) ./ (3e-18 .* m2 .+ 16eps() .* fl))
+            worst = max(worst, maximum(abs.(uf .- ud) ./ (1e-11 * maximum(abs, ud) .+ 400eps() .* fl)))
         end
     end
-    @test worst <= 1
-    @test all(<=(4), values(ratio))
+    @test worst <= 1                                         # 0.1 measured
     # closer: one GL × GL rectangle, σ = 1, the direct sum against rect_sl_big, to the cancellation of the node's own term
     # w / (4π δ) in (far sum) + (row − node rule) (L1: ~eps of it)
     P = pp_rect(DB.gl_tensor_rule(8), DB.gl_tensor_rule(8), 0.25, 0.5; kind = :gl)
@@ -565,35 +555,8 @@ end
     floor_l1 = [sum(j -> P.weights[j] / (4π * norm(Tc[:, t] .- collect(P.points[j]))), 1:64) for t in axes(Tc, 2)]
     ec = maximum(abs.(uc .- ref) ./ (1e-13 .* ref .+ 16eps() .* floor_l1))
     @test ec <= 1
-    (worst <= 1 && ec <= 1 && all(<=(4), values(ratio))) ||
-        @info "pot_direct_close_probes" fmm3d_close_vs_direct_in_floors = worst default_fmm3d_over_model = sort(collect(ratio)) direct_close_vs_closed_form_in_floors = ec
-end
-
-@testset "pot_matched_fmm: targets in FMM3D's undecided band and below its cutoff, unsnapped" begin
-    # With scope :none a target stays where it is. One 2^-56 × box from a node (below the policy's rcut = 2^-54 × box):
-    # FMM3D skips the pair, and so do the matched direct sum of the node (its source summed directly: a target within
-    # 2^-48 × box) and the subtraction: the value is the node's (the single layer is continuous). The unmatched FMM3D
-    # with a coincident-only correction subtracted that node's ~wσ/(4π r) term, which FMM3D had skipped. One 2^-50 × box
-    # off (in the band [2^-54, 2^-48] × box): the term is kept on both sides, as by the direct far sum
-    itf = pp_box(4)
-    ps = itf.panels
-    X, Nn = DB._interface_targets_normals(itf); X = Matrix{Float64}(X); Nn = Matrix{Float64}(Nn)
-    σ = randn(MersenneTwister(3), DB.num_points(itf))
-    box = maximum(maximum(X; dims = 2) .- minimum(X; dims = 2))
-    # a node on a face normal to z with a small x (so that a step of 2^-56 × box along x is representable), moved
-    # along x: on the surface, off the node
-    t0 = first(t for t in axes(X, 2) if abs(Nn[3, t]) == 1 && 1e-3 < abs(X[1, t]) < 0.05)
-    T = hcat(X[:, t0], X[:, t0] .+ [2.0^-56 * box, 0.0, 0.0], X[:, t0] .+ [2.0^-50 * box, 0.0, 0.0])
-    @test T[:, 2] != T[:, 1] && T[:, 3] != T[:, 1]
-    @test DB._snap_floor(ps) > 2.0^-50 * box               # scope :all would snap them; :none keeps them
-    uf = potential_operator(GCQPotential(far = FMM3DFarField(1e-13), scope = :none), itf, T) * σ
-    ud = potential_operator(GCQPotential(far = :direct, scope = :none), itf, T) * σ
-    un = potential_operator(GCQPotential(far = FMM3DFarField(1e-13)), itf, T[:, 1:1]) * σ    # on the node
-    @test all(isfinite, uf)
-    @test abs(uf[2] - un[1]) <= 1e-12 * abs(un[1])
-    # the band: both far sums keep the node's term; what is left of it after the cancellation is rounding of wσ/(4π r)
-    w = DB.all_weights(itf)[t0]; term = abs(w * σ[t0]) / (4π * 2.0^-50 * box)
-    @test abs(uf[3] - ud[3]) <= 64eps() * term + 1e-12 * abs(un[1])
+    (worst <= 1 && ec <= 1) ||
+        @info "pot_direct_close_probes" sctl_vs_direct_in_floors = worst direct_close_vs_closed_form_in_floors = ec
 end
 
 # ---- a target's value is its own: the batch, the scope, concurrent applications (the Codex review of Phase 4) ----
@@ -733,7 +696,8 @@ end
 
 @testset "pot_planar_call_forms: planar_slp_potential and planar_slp_nodes on the builder" begin
     # The old call forms run: planar_slp_potential(itf, σ, T; q, far = :direct | :fmm, fmm_tol, chunk) (scope :none,
-    # FMM3DFarField(fmm_tol) for :fmm, chunk the batch bound) and planar_slp_nodes(itf, σ; q, far = :direct | a FarField)
+    # SCTLFarField(tol = fmm_tol) for :fmm, chunk the batch bound) and planar_slp_nodes(itf, σ; q, far = :direct |
+    # a FarField)
     # (scope :all at the nodes); the forms agree, chunk changes no bit, and they are the builder's (GCQPotential with
     # the planar configuration). Against nearbase: outside the suite (t42/pot_vs_old.jl)
     itf = pp_octahedron(nlev = 1, n_quad = 6, tol = 1e-10)
@@ -746,9 +710,9 @@ end
     u = planar_slp_potential(itf, σ, T)
     @test u == planar_slp_potential(itf, σ, T; far = :direct, chunk = 7)
     uf = planar_slp_potential(itf, σ, T; far = :fmm, fmm_tol = 1e-14)
-    # (FMM3D's term of a node 5e-6 … 0.05 from a probe errs by ~3e-18 wσ / δ², L1: 2.2e-11 of max |u| measured, the
-    # same before the migration, d1b1ad0)
-    @test maximum(abs, uf .- u) <= 1e-10 * maximum(abs, u)
+    # (SCTL's far field against the direct sum: 1.8e-14 of max |u| measured, the near nodes' terms by SCTL's kernel
+    # arithmetic; the removed far field's term of a node 5e-6 … 0.05 from a probe erred by ~3e-18 wσ / δ², 2.2e-11)
+    @test maximum(abs, uf .- u) <= 2e-13 * maximum(abs, u)
     @test_throws ArgumentError planar_slp_potential(itf, σ, T; far = :sctl)
     @test_throws ArgumentError planar_slp_potential(itf, σ, T; chunk = 0)
     q = PlanarProductNearQuad()
@@ -834,7 +798,7 @@ end
 @testset "pot_vs_old: the baseline's GCQPotential and potential_tensor (reported, not asserted [R4-7])" begin
     # 500 off-surface probes (nodes moved along their normals by 10^(-6 … 0) × 0.05 of the box) and 200 snapped targets
     # (nodes ± 1e-15 of the box), on a box with GCQ edges and corners and GL(4) panels: the new values against a
-    # test-local copy of 2e740d4's TensorPanel GCQPotential (tensor_near_row's rows, unmatched FMM3D) and against
+    # test-local copy of 2e740d4's TensorPanel GCQPotential (tensor_near_row's rows, SCTL's far field) and against
     # potential_tensor's (its direct replacement sum); the differences carry the old engine's quadrature error and L1
     itf = pp_box(4)
     X, Nn = DB._interface_targets_normals(itf); X = Matrix{Float64}(X); Nn = Matrix{Float64}(Nn)
@@ -843,7 +807,7 @@ end
     ioff = rand(rng, 1:size(X, 2), 500); isn = rand(rng, 1:size(X, 2), 200)
     Toff = X[:, ioff] .+ ((rand(rng, (-1, 1), 500) .* 10.0 .^ (-6 .* rand(rng, 500))) .* 0.05)' .* Nn[:, ioff]
     Tsn = X[:, isn] .+ 1e-15 .* randn(rng, 3, 200)
-    ev = GCQPotential(far = FMM3DFarField(1e-13))
+    ev = GCQPotential(far = SCTLFarField(tol = 1e-13))
     rep = Dict{String, Float64}()
     for (name, T) in (("off", Toff), ("snapped", Tsn))
         new = potential_operator(ev, itf, T) * σ
@@ -879,12 +843,12 @@ end
     σ = randn(rng, DB.num_points(itf))
     T = hcat(rand(rng, 3, 40) .* 2 .- 1, [0.5 + 1e-3, 0.5 + 2e-4, 0.3], [0.501, 0.499, 0.4999], X[:, 1:47:end] .+ 1e-3 .* Nn[:, 1:47:end])
     uref = DB.potential_tensor(itf, σ, [Tuple(T[:, t]) for t in axes(T, 2)])
-    P = potential_operator(GCQPotential(far = FMM3DFarField(1e-13)), itf, T)
+    P = potential_operator(GCQPotential(far = SCTLFarField(tol = 1e-13)), itf, T)
     @test size(P) == (size(T, 2), DB.num_points(itf))
     @test maximum(abs, P * σ - uref) / maximum(abs, uref) < 1e-11
 
     # gcq_far = :direction: the near distance of edge panels against their GCQ direction; same results at the tolerance
-    Pd = potential_operator(GCQPotential(far = FMM3DFarField(1e-13), gcq_far = :direction), itf, T)
+    Pd = potential_operator(GCQPotential(far = SCTLFarField(tol = 1e-13), gcq_far = :direction), itf, T)
     @test maximum(abs, Pd * σ - uref) / maximum(abs, uref) < 1e-9
     ud = DB.potential_tensor(itf, σ, [Tuple(T[:, t]) for t in axes(T, 2)]; gcq_far = :direction)
     @test maximum(abs, ud - uref) / maximum(abs, uref) < 1e-9
@@ -893,8 +857,8 @@ end
     @test nnz(Cd) <= nnz(Cm)
     A = DB.laplace3d_DT(itf)                       # node rule, dense
     @test norm((A + Cd) * σ - (A + Cm) * σ) / norm((A + Cm) * σ) < 1e-9
-    L1 = first(DB.lhs_dielectric_box3d_gcq_fmm3d(itf, 1e-13))
-    L2 = first(DB.lhs_dielectric_box3d_gcq_fmm3d(itf, 1e-13; gcq_far = :direction))
+    L1 = dielectric_operator(itf; far = SCTLFarField(tol = 1e-13))
+    L2 = dielectric_operator(itf; far = SCTLFarField(tol = 1e-13), near = GCQNearQuad(gcq_far = :direction))
     @test norm(L2 * σ - L1 * σ) / norm(L1 * σ) < 1e-9
     @test_throws ArgumentError DB.tensor_isfar(itf.panels[1], (5.0, 5.0, 5.0); gcq_far = :nearest)
 end
@@ -949,28 +913,28 @@ end
         Tn = [y y .+ 1e-15 * diam(ps[k]) .* e]
         @test Tn[:, 2] != Tn[:, 1]
         un = DB.potential_tensor(itf, σ, [Tuple(Tn[:, t]) for t in 1:2]; quad_tol = 1e-12)
-        ug = potential_operator(GCQPotential(quad_tol = 1e-12, far = FMM3DFarField(1e-13)), itf, Tn) * σ
+        ug = potential_operator(GCQPotential(quad_tol = 1e-12, far = SCTLFarField(tol = 1e-13)), itf, Tn) * σ
         @test all(isfinite, un) && all(isfinite, ug)
         @test abs(un[2] - un[1]) <= 1e-10 * abs(un[1])
         @test abs(ug[2] - ug[1]) <= 1e-10 * abs(ug[1])
         @test abs(ug[1] - un[1]) <= 1e-10 * abs(un[1])
     end
-    # beside a far target (x = 1000: FMM3D's box ~1000, its own cutoff ~2^-51 × it = 4.4e-13) the snap radius stays the
-    # mesh's, max(1e-13 × the panel's size, 2^-48 × the nodes' extent) = 2e-14 (R-ll; its floor was 2^-48 × the box of
-    # nodes and targets, 3.6e-12: Codex P4 1(a)). A node moved by 1e-14 is snapped: the node's value. One moved by
-    # 1e-13 or 1e-12 is not, alone or beside the far target: its value is the same bit for bit (the direct sums), the
-    # matched FMM3D's is finite (FMM3D's band summed directly), and it differs from the node's by the cancellation of
-    # the node's term w σ / (4π δ) between the node rule and the near row (L1), never by a pair skipped on one side
+    # beside a far target (x = 1000) the snap radius stays the mesh's, max(1e-13 × the panel's size, 2^-48 × the nodes'
+    # extent) = 2e-14 (R-ll; its floor was 2^-48 × the box of nodes and targets, 3.6e-12: Codex P4 1(a)). A node moved
+    # by 1e-14 is snapped: the node's value. One moved by 1e-13 or 1e-12 is not, alone or beside the far target: its
+    # value is the same bit for bit (the direct sums), SCTL's far sum's is finite, and it differs from the node's by the
+    # cancellation of the node's term w σ / (4π δ) between the node rule and the near row (L1), never by a pair skipped
+    # on one side
     far = [1000.0, 0.1, 0.2]
     k = gl[end ÷ 2]
     y = collect(ps[k].points[6])
     term(δ) = abs(ps[k].weights[6] * σ[panel_column_ranges(itf)[k][6]]) / (4π * δ)
-    @test 1e-14 < 1e-13 * diam(ps[k]) < 1e-13 < 2.0^-51 * 1000
+    @test 1e-14 < 1e-13 * diam(ps[k]) < 1e-13
     for δ in (1e-14, 1e-13, 1e-12)
         Tn = [y y .+ δ .* e far]
         @test Tn[:, 2] != Tn[:, 1]
         un = DB.potential_tensor(itf, σ, [Tuple(Tn[:, t]) for t in axes(Tn, 2)]; quad_tol = 1e-12)
-        ug = potential_operator(GCQPotential(quad_tol = 1e-12, far = FMM3DFarField(1e-13)), itf, Tn) * σ
+        ug = potential_operator(GCQPotential(quad_tol = 1e-12, far = SCTLFarField(tol = 1e-13)), itf, Tn) * σ
         ud = potential_operator(GCQPotential(quad_tol = 1e-12, far = :direct), itf, Tn) * σ
         @test all(isfinite, un) && all(isfinite, ug) && all(isfinite, ud)
         @test DB.potential_tensor(itf, σ, [Tuple(Tn[:, 2])]; quad_tol = 1e-12)[1] === un[2]
@@ -1008,7 +972,7 @@ end
     T = X[:, sel]
     σ = randn(MersenneTwister(12), DB.num_points(itf))
     uref = DB.potential_tensor(itf, σ, [Tuple(T[:, t]) for t in axes(T, 2)])
-    u = potential_operator(GCQPotential(far = FMM3DFarField(1e-13)), itf, T) * σ
+    u = potential_operator(GCQPotential(far = SCTLFarField(tol = 1e-13)), itf, T) * σ
     @test all(isfinite, uref) && all(isfinite, u)
     @test maximum(abs, u - uref) / maximum(abs, uref) < 3e-13
 end
@@ -1016,8 +980,8 @@ end
 @testset "GCQPotential: targets within the snap radius of GCQ nodes (box)" begin
     # a target within max(1e-13 × the panel's size, 2^-48 × the extent of the nodes) of a node of a GCQ edge or corner
     # panel is moved onto the node, as onto GL nodes, so that the far field and the node rule skip the same pair:
-    # the node's own value. Left where it is, it would keep FMM3D's term of that node, off by ~3e-18 wσ / δ² (δ the
-    # distance), against the node rule's exact one
+    # the node's own value (left where it is, the node's term would cancel between the far sum and the node rule only
+    # to rounding of w σ / (4π δ), δ the distance: L1)
     itf = pp_box(4)
     ps = itf.panels
     σ = randn(MersenneTwister(13), DB.num_points(itf))
@@ -1027,7 +991,7 @@ end
         y = collect(P.points[cld(DB.num_points(P), 2)])
         T = reduce(hcat, [[y]; [y .+ s * 1e-14 .* (1:3 .== i) for i in 1:3 for s in (-1, 1)]])
         @test all(t -> T[:, t] != y, 2:7)
-        u = potential_operator(GCQPotential(far = FMM3DFarField(1e-13)), itf, T) * σ
+        u = potential_operator(GCQPotential(far = SCTLFarField(tol = 1e-13)), itf, T) * σ
         @test all(isfinite, u) && all(==(u[1]), u)
     end
 end

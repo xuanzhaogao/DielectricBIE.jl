@@ -191,7 +191,7 @@ Requirements and tolerances:
     6e-2 at every h.
 - The tolerances default to the campaign's `[solve]` values. Further keywords: `nlev`, `quad_tol`, `edge_tol`, `tau`,
   `fg_tol`, `refine_targets`, `target_skin`, `cut_rhs`, `cut_order`, `cut_κ`, `cut_L0`, `cut_tol`, and `far = :sctl`
-  or `:fmm3d`.
+  (the one far field: `:fmm3d`, FMM3D, was removed and is an `ArgumentError`).
 
 For the Sec. 5.3 campaign (198 graphene orbitals, 2623 pairs, Si|SiO₂ substrate), the comparison is:
 

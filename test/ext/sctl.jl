@@ -59,32 +59,34 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     n = BI.num_points(itf)
     X = randn(rng, n, 3)
 
-    # FMM3D + SCTL's near correction reproduces the batched operator
-    ref_op = BI.batched_lhs_dielectric_box3d_fmm3d_corrected(itf, 1e-12, 1e-10, 16)
-    A = dielectric_operator(itf; far = FMM3DFarField(1e-12), near = SCTLNearCorrection(tol = 1e-10))
-    Yref = ref_op * X
-    @test relerr(A * X, Yref) < 1e-12
-    @test relerr(A * X[:, 2], Yref[:, 2]) < 1e-12            # vector = one column of the block
-
+    # SCTL's far field and SCTL's near correction: the dense direct node rule plus the correction (a direct sum below
+    # 40000 nodes, 2560 here); a vector is one column of the block
+    A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = SCTLNearCorrection(tol = 1e-10))
     q = SCTLNearCorrection(tol = 1e-10)
     C = BI.near_corrections(q, itf)
-    A2 = dielectric_operator(itf; far = FMM3DFarField(1e-12), near = WrappedQuad(q))
+    τ = reduce(vcat, [fill(dielectric_tau(itf.eps_in[i], itf.eps_out[i]), BI.num_points(p))
+                      for (i, p) in enumerate(itf.panels)])
+    Yref = BI.laplace3d_DT(itf) * X .+ C * X .+ τ .* X
+    @test relerr(A * X, Yref) < 1e-13                        # 7e-16 measured
+    @test A * X[:, 2] == (A * X)[:, 2]                       # vector = one column of the block
+
+    A2 = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = WrappedQuad(q))
     @test relerr(A2 * X - A * X, C * X) < 1e-10
     # ... or a matrix, or a function of the interface
-    @test relerr(dielectric_operator(itf; far = FMM3DFarField(1e-12), near = C) * X, A * X) < 1e-14
-    @test relerr(dielectric_operator(itf; far = FMM3DFarField(1e-12), near = i -> C) * X, A * X) < 1e-14
+    @test relerr(dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = C) * X, A * X) < 1e-14
+    @test relerr(dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = i -> C) * X, A * X) < 1e-14
     @test_throws DimensionMismatch dielectric_operator(itf; near = spzeros(3, 3))
-    @test_throws ErrorException dielectric_operator(itf; far = FMM3DFarField(1e-12), near = SCTLNearQuad())
+    @test_throws ErrorException BI.near_corrections(SCTLNearQuad(), itf)   # (SCTL's whole operator, no correction)
     @test default_far_field() isa SCTLFarField              # SCTL's: the default pairs with SCTLNearQuad
 
-    # GCQ interface: same operator as lhs_dielectric_box3d_gcq_fmm3d
+    # GCQ interface: the same operator as the dense one (lhs_dielectric_box3d_gcq_dense: the node rule summed directly)
     ε = 10.0
     gcq = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, ε, 1.0; nlev = 1, n_quad = 4,
                                       rule = edge_gcq_rule(ε, 1.0; tol = 1e-4))
     xg = randn(rng, BI.num_points(gcq))
-    Ag_ref, _ = lhs_dielectric_box3d_gcq_fmm3d(gcq, 1e-12)
-    Ag = dielectric_operator(gcq; far = FMM3DFarField(1e-12))           # default near: GCQNearQuad()
-    @test relerr(Ag * xg, Ag_ref * xg) < 1e-12
+    Ag_ref = lhs_dielectric_box3d_gcq_dense(gcq)
+    Ag = dielectric_operator(gcq)                            # default far and near: SCTLFarField(), GCQNearQuad()
+    @test relerr(Ag * xg, Ag_ref * xg) < 7e-13               # 7.3e-14 measured
     # corrections restricted to source panels: the GCQ method and the generic fallback (drop the other columns)
     gl = findall(is_gl_panel, gcq.panels); other = setdiff(eachindex(gcq.panels), gl)
     Cg_all = BI.near_corrections(GCQNearQuad(), gcq)
@@ -109,18 +111,17 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
         @test BI.campaign_backend(cfg("")) == (nothing, nothing)
         far, near = BI.campaign_backend(cfg("\n[backend]\nfar = \"sctl\"\nnear = \"sctl\"\n"))
         @test far isa SCTLFarField && near isa SCTLNearQuad
-        @test_throws ErrorException BI.campaign_backend(cfg("\n[backend]\nnear = \"sctl\"\n"))
+        # (SCTL's far field by default)
+        @test BI.campaign_backend(cfg("\n[backend]\nnear = \"sctl\"\n")) == (nothing, SCTLNearQuad())
+        @test_throws ArgumentError BI.campaign_backend(cfg("\n[backend]\nfar = \"fmm3d\"\n"))   # removed
         @test_throws ErrorException BI.campaign_backend(cfg("\n[backend]\nfar = \"fmm2d\"\n"))
         @test BI.campaign_potential(cfg("")) isa SCTLPotential          # the default (also for "hcubature")
         @test BI.campaign_potential(cfg("\n[backend]\npotential = \"sctl\"\n")) isa SCTLPotential
         @test_throws ErrorException BI.campaign_potential(cfg("\n[backend]\npotential = \"fmm\"\n"))
     end
 
-    # SCTL's FMM for the node rule: a direct sum below 40000 nodes, so equal to FMM3D at tight tolerance
-    As = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = SCTLNearCorrection(tol = 1e-10))
-    @test relerr(As * X, A * X) < 1e-10
     # all of SCTL: its whole operator (BoundaryIntegralOp, quadrature at tol / 100) against its near correction as a
-    # sparse matrix with FMM3D's far field
+    # sparse matrix
     Aq = dielectric_operator(itf; far = SCTLFarField(tol = 1e-10), near = SCTLNearQuad())
     @test relerr(Aq * X, A * X) < 1e-8          # quadratures at 1e-10 vs 1e-12
     # mixed orders (one element list per order, nodes permuted back)
@@ -132,14 +133,11 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     mixed = BI.DielectricInterface(vcat(far_box.panels, two.panels), vcat(far_box.eps_in, two.eps_in),
                                    vcat(far_box.eps_out, two.eps_out))
     xm = randn(rng, BI.num_points(mixed))
-    Am_ref = dielectric_operator(mixed; far = FMM3DFarField(1e-12), near = SCTLNearCorrection(tol = 1e-11))
+    Am_ref = dielectric_operator(mixed; far = SCTLFarField(tol = 1e-12), near = SCTLNearCorrection(tol = 1e-11))
     Am = dielectric_operator(mixed; far = SCTLFarField(tol = 1e-11), near = SCTLNearQuad())
     @test relerr(Am * xm, Am_ref * xm) < 1e-7
     @test_throws ArgumentError dielectric_operator(BI.single_dielectric_box3d(1.0, 1.0, 1.0, 6, 0.5, 2.0, 1.0, Float64);
                                                    far = SCTLFarField(), near = SCTLNearQuad())
-    # GCQ with SCTL's FMM
-    Ags = dielectric_operator(gcq; far = SCTLFarField(tol = 1e-12))
-    @test relerr(Ags * xg, Ag_ref * xg) < 1e-10
 
     # SCTL's GL routine refuses a TensorPanel interface, its GL×GL panels included: they are GCQNearQuad's (the product
     # route), and the error says so
@@ -178,8 +176,8 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     plain = [dt_node_rule_block(small, k, SCTL.near_targets(nl, k)) for k in eachindex(small.panels)]
     Cj = SCTL.assemble_near_correction(nl, acc, [BI.num_points(p) for p in small.panels]; subtract = plain)
     xs = randn(rng, BI.num_points(small))
-    Aj = dielectric_operator(small; far = FMM3DFarField(1e-13), near = Cj)
-    As_ = dielectric_operator(small; far = FMM3DFarField(1e-13), near = SCTLNearCorrection(tol = 1e-12))
+    Aj = dielectric_operator(small; far = SCTLFarField(tol = 1e-13), near = Cj)
+    As_ = dielectric_operator(small; far = SCTLFarField(tol = 1e-13), near = SCTLNearCorrection(tol = 1e-12))
     @test relerr(Aj * xs, As_ * xs) < 1e-9
     @test sctl_near_list(small; radius = 0.0).trg == Int[]
     @test_throws DimensionMismatch sctl_near_list(small; radius = [1.0])
@@ -222,8 +220,8 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     bitf = multi_dielectric_box3d_rhs_adaptive(4, 2.0, [(center = (0.0, 0.0, 0.0), Lx = 4.0, Ly = 4.0, Lz = 4.0)],
                                                [11.7], vss, 1e-2; eps_out = 1.0)
     kw = (fmm_tol = 1e-10, up_tol = 1e-10, rtol = 1e-11, itmax = 300)
-    Σ0, _ = solve_dielectric_box3d_block(bitf, vss; kw...)
-    Σ1, _ = solve_dielectric_box3d_block(bitf, vss; kw..., far = SCTLFarField(tol = 1e-10))
+    Σ0, _ = solve_dielectric_box3d_block(bitf, vss; kw...)                     # SCTLFarField(tol = fmm_tol)
+    Σ1, _ = solve_dielectric_box3d_block(bitf, vss; kw..., far = SCTLFarField(tol = 1e-12))
     Σ2, _ = solve_dielectric_box3d_block(bitf, vss; kw..., far = SCTLFarField(tol = 1e-10), near = SCTLNearQuad())
     @test size(Σ1) == size(Σ0) == (BI.num_points(bitf), 2)
     @test relerr(Σ1, Σ0) < 1e-8
@@ -245,38 +243,40 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
           maximum(abs, sref) < 1e-12
 end
 
-@testset "point_charge_field: SCTL vs FMM3D" begin
+@testset "point_charge_field: SCTL's PVFMM against the direct sum" begin
     rng = MersenneTwister(21)
     S = rand(rng, 3, 50000); q = randn(rng, 50000); T = rand(rng, 3, 45000) .+ [1.5, 0.0, 0.0]   # 95k points: the FMM
-    u0 = point_charge_field(FMM3DFarField(1e-14), S, q, T); g0 = point_charge_field(FMM3DFarField(1e-14), S, q, T; grad = true)
+    # the reference: the direct sums at 600 of the targets
+    it = sort!(randperm(rng, size(T, 2))[1:600])
+    u0 = [sum(q[s] / (4π * norm(T[:, t] .- S[:, s])) for s in eachindex(q)) for t in it]
+    g0 = reduce(hcat, [sum(q[s] .* (S[:, s] .- T[:, t]) ./ (4π * norm(T[:, t] .- S[:, s])^3) for s in eachindex(q))
+                       for t in it])
     for tol in (1e-6, 1e-10)
         u = point_charge_field(SCTLFarField(tol = tol), S, q, T); g = point_charge_field(SCTLFarField(tol = tol), S, q, T; grad = true)
-        @test size(u) == size(u0) && size(g) == size(g0)
-        @test maximum(abs, u - u0) < tol * maximum(abs, u0)
-        # the gradient to 2 tol (was tol): the random inputs are another stream on Julia 1.10 (lts) than on 1.13; at tol = 1e-10
-        # the error is 1.15 tol max|g0| on lts (1.166e-9) and 0.73 on 1.13, and 0.33 to 1.31 over seeds 1:6 on 1.13
-        @test maximum(abs, g - g0) < 2 * tol * maximum(abs, g0)
+        @test size(u) == (size(T, 2),) && size(g) == size(T)
+        # the requested tolerance (measured: 1.1e-4 tol max|u0| at tol 1e-6, 3.5e-3 at 1e-10)
+        @test maximum(abs, u[it] - u0) < tol * maximum(abs, u0)
+        # the gradient to 2 tol (measured: 6.0e-3 tol max|g0| at tol 1e-6, 0.15 at 1e-10)
+        @test maximum(abs, g[:, it] - g0) < 2 * tol * maximum(abs, g0)
     end
     @test size(point_charge_field(SCTLFarField(), S, q, zeros(3, 0); grad = true)) == (3, 0)
-    # the RHS of a volume source through either evaluator
+    # the RHS of a volume source by SCTL's far field and by the direct sum
     gsrc = BI.GaussianVolumeSource((0.0, 0.0, 0.0), 0.3, 12, 1e-6)
     iface = BI.single_dielectric_box3d(8.0, 8.0, 8.0, 3, 1.0, 4.0, 1.0)
-    r0 = rhs_dielectric_box3d(iface, gsrc, 2.0, FMM3DFarField(1e-12))
+    r0 = rhs_dielectric_box3d(iface, gsrc, 2.0)
     @test maximum(abs, rhs_dielectric_box3d(iface, gsrc, 2.0, SCTLFarField(tol = 1e-10)) - r0) < 1e-10 * maximum(abs, r0)
 end
 
-@testset "GCQ campaign mode: SCTL and FMM3D far fields agree" begin
-    include(joinpath(@__DIR__, "..", "campaign", "fixture_campaign.jl"))
-    dir = mktempdir(); toml = write_fixture_campaign(dir); txt = read(toml, String)
-    two = "[[orbital]]\ntype = 1\nx = 5.4\ny = 1.8\nz = 1.8\n"
-    write(toml, replace(txt, two => "[[orbital]]\ntype = 1\nx = 3.6\ny = 1.8\nz = 1.8\n\n" * two))
-    c = load_campaign(toml)
-    kw = (; nlev = 1, n_quad = 4, rhs_tol = 1e-4, lhs_tol = 1e-8, gmres_rtol = 1e-8, volume_tol = 1e-8,
-            quad_tol = 1e-6, edge_tol = 1e-6, tau = 1e-8, fg_tol = 1e-9, verbose = false)
-    rf = gcq_four_index(c; kw..., far = :fmm3d)
-    rs = gcq_four_index(c; kw..., far = :sctl)
-    @test rs.stats.N == rf.stats.N
-    @test maximum(abs, rs.V - rf.V) < 1e-10 * maximum(abs, rf.V)                # 7.8e-13 measured
+@testset "FMM3D is removed: no FMM3DFarField, far = :fmm3d and TOML far = \"fmm3d\" are ArgumentErrors" begin
+    @test !isdefined(DielectricBIE, :FMM3DFarField) && !isdefined(DielectricBIE, :laplace3d_DT_fmm3d)
+    @test_throws "FMM3D was removed" BI._gcq_far(:fmm3d)
+    @test_throws ArgumentError BI._gcq_far(:fmm3d)
+    @test BI._gcq_far(:sctl)(1e-9) == SCTLFarField(tol = 1e-9)
+    mktempdir() do dir
+        base = read(joinpath(@__DIR__, "..", "fixtures", "system_small.toml"), String)
+        f = joinpath(dir, "c.toml"); write(f, base * "\n[backend]\nfar = \"fmm3d\"\n")
+        @test_throws "FMM3D was removed" BI.campaign_backend(load_campaign(f))
+    end
 end
 
 # the surface corrections of cut densities in the GCQ campaign mode (SCTL's quadrature)

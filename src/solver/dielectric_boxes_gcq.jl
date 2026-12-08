@@ -96,7 +96,7 @@ charge grows like the contrast (see `solve_dielectric_box3d_gcq`).
 
 `far` and `near` select the operator backends (see [`dielectric_operator`](@ref)): e.g.
 `far = SCTLFarField(tol = 1e-12)` for SCTL's FMM, or `near = q` for a
-self-defined [`NearQuadrature`](@ref) `q`. Unset, they are `FMM3DFarField(fmm_tol)` and
+self-defined [`NearQuadrature`](@ref) `q`. Unset, they are `SCTLFarField(tol = fmm_tol)` and
 `GCQNearQuad(; quad_tol, η_gcq, gcq_far)`.
 """
 function solve_dielectric_boxes_gcq(parts::AbstractVector{<:DielectricInterface}, sources; deflate::Bool = true, kw...)
@@ -124,12 +124,9 @@ end
 function _solve_boxes_gcq(interface, bodies, srcs, epsat, constraints; fmm_tol::Real = 1e-13,
                           quad_tol::Real = 1e-12, η_gcq::Real = 2.0, gcq_far::Symbol = :max, rtol::Real = 1e-13, itmax::Int = 1000,
                           far::Union{Nothing, FarField} = nothing, near = nothing)
-    A = if far === nothing && near === nothing
-        first(lhs_dielectric_box3d_gcq_fmm3d(interface, Float64(fmm_tol); quad_tol, η_gcq, gcq_far))
-    else
-        dielectric_operator(interface; far = something(far, FMM3DFarField(Float64(fmm_tol))),
-            near = something(near, GCQNearQuad(; quad_tol = Float64(quad_tol), η_gcq = Float64(η_gcq), gcq_far)))
-    end
+    A = dielectric_operator(interface; far = something(far, SCTLFarField(tol = Float64(fmm_tol))),
+                            near = something(near, GCQNearQuad(; quad_tol = Float64(quad_tol), η_gcq = Float64(η_gcq),
+                                                               gcq_far)))
     b = zeros(Float64, num_points(interface))
     for s in srcs
         b .+= rhs_dielectric_box3d(interface, s, Float64(epsat(s.point)))

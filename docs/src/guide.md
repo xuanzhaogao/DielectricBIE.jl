@@ -45,7 +45,7 @@ eps_in = 10.0
 rule = edge_gcq_rule(eps_in, 1.0; tol = 1e-12)          # 28 nodes
 interface = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, eps_in, 1.0;
                                         nlev = 3, n_quad = 8, rule)
-A, stats = lhs_dielectric_box3d_gcq_fmm3d(interface, 1e-12)
+A = dielectric_operator(interface; far = SCTLFarField(tol = 1e-12))   # SCTL's FMM + GCQNearQuad()
 rhs = rhs_dielectric_box3d(interface, PointSource((0.1, 0.15, 0.2), 1.0), eps_in)
 sigma, _ = solve_dielectric_box3d_gcq(A, rhs, interface; rtol = 1e-12)
 dot(BI.all_weights(interface), sigma) - (1 - 1 / eps_in)   # ≈ 5e-9
@@ -263,14 +263,13 @@ The 3D operator `τ I + Dᵀ` is assembled from two interchangeable parts:
 
 - **`far`, a [`FarField`](@ref)**, evaluates the adjoint double layer with the smooth node rule (the
   interface's quadrature points and weights):
-  - [`SCTLFarField`](@ref)`(tol = …)` is SCTL.jl's FMM, the default once SCTL is loaded. It uses PVFMM with
-    OpenMP and no MPI, and keeps its octree across GMRES iterations;
-  - [`FMM3DFarField`](@ref)`(tol)` is FMM3D.
+  - [`SCTLFarField`](@ref)`(tol = …)` is SCTL.jl's FMM, the one far field and the default. It uses PVFMM with
+    OpenMP and no MPI, and keeps its octree across GMRES iterations. (FMM3D, the former alternative, was removed.)
 - **`near`, a [`NearQuadrature`](@ref)**, returns the sparse correction `C` (accurate minus node rule) for
   nearby panel pairs:
   - [`SCTLNearCorrection`](@ref) is the default for `FlatPanel` interfaces: SCTL's near and singular quadrature
-    of every panel ([`sctl_gl_corrections`](@ref)), with either far field (in `dielectric_operator` the far field
-    and the correction omit the node-rule term for the same pairs, as for `GCQNearQuad` below);
+    of every panel ([`sctl_gl_corrections`](@ref)), with any far field (in `dielectric_operator` the far field and the
+    correction omit the node-rule term for the same pairs, as for `GCQNearQuad` below);
   - [`GCQNearQuad`](@ref) is the default for GCQ `TensorPanel` and `CurvedPanel` interfaces: product integration in
     Julia for every panel, the GCQ edge and corner panels and the Gauss–Legendre × Gauss–Legendre ones alike
     ([`DielectricBIE.gcq_curved_row`](@ref) on a curved panel's exact map, whose Gauss–Legendre panels are still
@@ -278,9 +277,8 @@ The 3D operator `τ I + Dᵀ` is assembled from two interchangeable parts:
     curved default at 1e-10, is `GCQNearQuad(quad_tol = t)`).
     On `TensorPanel` interfaces (and flat `CurvedPanel` ones with `admission = :planar`) the correction comes from
     one builder of per-panel blocks: `dielectric_operator` keeps the blocks, and the far field and the correction
-    omit the node-rule term for the same pairs (FMM3D's matched operator below 2^-54 × the extent of the nodes,
-    SCTL's and direct sums' only coincident ones); `near_corrections(q, interface)` subtracts the node rule as
-    `default_far_field()` sums it;
+    omit the node-rule term for the same pairs (the coincident ones only: SCTL's far field and direct sums have no
+    cutoff); `near_corrections(q, interface)` subtracts the node rule as `default_far_field()` sums it;
   - [`SCTLNearQuad`](@ref) is SCTL's whole operator (its own FMM and singular quadrature), for `FlatPanel`
     interfaces with `n_quad` in 4, 8, 12, 16 or 20, combined with `SCTLFarField`;
   - your own quadrature works too, as described below.
@@ -319,9 +317,9 @@ maximum relative error of `Dᵀσ` for a smooth density. The GMRES runs took 14�
 | 80,896 (8, 0.05) | SCTL + `SCTLNearQuad` | 0.34 s | 0.050 s | 0.73 s | 1.2e-10 |
 | 288,256 (8, 0.02) | SCTL + `SCTLNearQuad` | 1.3 s | 0.128 s | 1.97 s | 1.1e-10 |
 
-In the same runs an application with the FMM3D far field (and DielectricBIE's former near correction) took 0.49 s
-and 2.0 s. `SCTLNearCorrection` uses SCTL's near and self quadrature too, stored as a sparse correction, and
-combines with either far field.
+In the same runs an application with the FMM3D far field (removed since) and DielectricBIE's former near correction
+took 0.49 s and 2.0 s. `SCTLNearCorrection` uses SCTL's near and self quadrature too, stored as a sparse correction,
+and combines with any far field.
 
 Things to know about the SCTL backends:
 
@@ -346,10 +344,9 @@ sigma, stats = solve_dielectric_box3d_block(interface, vss; rtol = 1e-8,
                                             far = SCTLFarField(tol = 1e-10), near = SCTLNearQuad())
 ```
 
-Without `far` and `near` the operator is FMM3D's far field at `fmm_tol` plus `SCTLNearCorrection(tol = up_tol)`.
-FMM3D evaluates the `K` densities in one vectorized FMM. SCTL's FMM evaluates them one after another on the
-same octree. For a [lattice campaign](campaign.md), add a `[backend]` table to the `.toml`
-(`far = "sctl"`, optionally `near = "sctl"`; see [`campaign_backend`](@ref)).
+Without `far` and `near` the operator is SCTL's far field at `fmm_tol` plus `SCTLNearCorrection(tol = up_tol)`.
+SCTL's FMM evaluates the `K` densities one after another on the same octree. For a [lattice campaign](campaign.md),
+add a `[backend]` table to the `.toml` (`far = "sctl"`, optionally `near = "sctl"`; see [`campaign_backend`](@ref)).
 
 ### Self-defined near quadratures (e.g. for GCQ panels)
 
@@ -369,11 +366,8 @@ far operator and correction are built together, a self-defined `C` carries no pa
 node-rule term for exactly those pairs whose node-rule term the evaluator omits (a near pair keeps its accurate
 quadrature value either way). `SCTLFarField` (and a direct sum) omits it only for pairs at zero separation, distinct
 nodes at one position included: a coincident-only correction, one that subtracts the node rule of every other near
-pair (as `dt_node_rule_block` below), pairs with it safely. `FMM3DFarField`'s FMM omits it, for the sources it
-evaluates, for the pairs closer than about 2^-51 × the extent of the nodes, and decides those in the band
-[2^-54, 2^-48] × that extent either way; the sources of its `close` set are summed directly and omit it only at zero
-separation. A correction for it must have no near pair of an FMM-evaluated source in that band (see
-[`NearQuadrature`](@ref)). `GCQNearQuad`'s
+pair (as `dt_node_rule_block` below), pairs with it safely; a far evaluator of your own that skips other pairs
+declares it (see [`FarField`](@ref)), and a correction for it must skip the same ones. `GCQNearQuad`'s
 correction, which the example below wraps, follows the pair decision of `default_far_field()`: SCTL's, as the
 example's far field.
 
@@ -512,7 +506,7 @@ F, vol = orient_outward(V, F)                                 # closed and consi
 patches, quads = polyhedron_patches(V, F; eps_in = 2.0)
 itf, rules, powers = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 2, n_quad = 8, tol = 1e-8,
                                      corner = :gcq)
-A = dielectric_operator(itf; far = FMM3DFarField(1e-12), near = PlanarProductNearQuad())
+A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = PlanarProductNearQuad())
 σ, st = solve_dielectric_box3d_gcq(A, rhs_dielectric_box3d(itf, PointSource((0.1, 0.2, 0.15), 1.0), 2.0), itf)
 u = planar_slp_potential(itf, σ, T)                           # Sσ at the targets T (3 × m), near the surface too
 ```
@@ -561,8 +555,8 @@ cardinal row of a 12-node Gauss–Legendre cell at the admission distance). The 
 on cardinal rows the scaled rule erred by up to ~1e-5.
 
 `planar_slp_potential` evaluates the single-layer potential with the same product rows near the
-panels. Its node sum is exact (direct summation by default): FMM3D's ~1e-8 relative error on
-terms ~wσ/δ would spoil targets at distance δ ≪ the node spacing.
+panels. Its node sum is exact (direct summation by default; `far = :fmm`: SCTL's FMM at `fmm_tol`), as the near
+correction subtracts the node terms exactly, so that targets at a distance δ ≪ the node spacing keep their accuracy.
 
 **On the surface.** `planar_slp_nodes(itf, σ)` is `u = Sσ` at the interface's own nodes. It is
 the node sum without the coincident node plus the near correction `planar_slp_corrections(itf) * σ`:
@@ -671,17 +665,16 @@ campaign's eval phase. They are computed by a [`PotentialEvaluator`](@ref) throu
   count is not one of SCTL's orders is a proxy element of the next order, as above. A target on a node of a panel
   that is its own element (4, 8, 12, 16 or 20 nodes per direction) gets SCTL's Duffy self row.
 - **[`GCQPotential`](@ref)`(quad_tol = …)`** is the evaluator for GCQ (`TensorPanel` and `CurvedPanel`) interfaces,
-  off and on the surface: the node rule by a far field (`far`: FMM3D, SCTL's PVFMM, or `:direct`), built with its near
-  corrections under one pair decision, the product integration of every panel: on `TensorPanel`s (and polyhedron
-  panels with `admission = :planar`) the one near builder's rows, which the Dᵀ corrections use too (a target on a node
-  gets the Duffy self row of its panel, a target on a `TensorPanel` but on no node the Duffy row at its foot), on
-  `CurvedPanel`s [`DielectricBIE.gcq_curved_row`](@ref)'s, whose targets on a panel get its Duffy-region row at their
+  off and on the surface: the node rule by a far field (`far`: SCTL's PVFMM, the default, or `:direct`), built with
+  its near corrections under one pair decision, the product integration of every panel: on `TensorPanel`s (and
+  polyhedron panels with `admission = :planar`) the one near builder's rows, which the Dᵀ corrections use too (a target
+  on a node gets the Duffy self row of its panel, a target on a `TensorPanel` but on no node the Duffy row at its foot),
+  on `CurvedPanel`s [`DielectricBIE.gcq_curved_row`](@ref)'s, whose targets on a panel get its Duffy-region row at their
   parameters (and SCTL's corrections for their GL×GL panels). [`potential_tensor`](@ref) is the `TensorPanel`
-  quadrature summed directly (the near rows replacing the node rule), and also works on the surface. Near a node,
-  FMM3D's far sum carries
-  a scaling error ~3e-18 wσ/δ² (δ the distance; ~1e-5 of the potential at 1e-6 of a panel's size from a node of a unit
-  box): use `far = :direct` or `FMM3DFarField(tol; close)` (the nodes with a target closer than `close` summed directly)
-  for targets that close.
+  quadrature summed directly (the near rows replacing the node rule), and also works on the surface. Near a node the
+  far sum and the near row cancel the node's term ~wσ/δ (δ the distance) to its rounding only (limitation L1); SCTL's
+  far field sums such close pairs exactly from the original coordinates (`SCTL.has_feature(:EXACT_NEAR)`), as the
+  direct sum does.
 
 ```julia
 using DielectricBIE

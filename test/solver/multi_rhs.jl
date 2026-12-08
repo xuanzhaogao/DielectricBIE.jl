@@ -37,31 +37,30 @@ using Krylov
         DielectricBIE.envelope_volume_source(b), RTOL_REFINE; eps_out = c.eps_out)
     vss = DielectricBIE.batch_volume_sources(b)
     Np = DielectricBIE.num_points(interface)
-    op = batched_lhs_dielectric_box3d_fmm3d_corrected(interface, FT, UT, MO)
-    F  = rhs_dielectric_box3d_fmm3d(interface, vss, FT)
+    # the operator solve_dielectric_box3d_block builds (SCTL's far field at fmm_tol, its K columns one after another on
+    # one tree) and its multi-source RHS
+    op = dielectric_operator(interface; far = SCTLFarField(tol = FT), near = SCTLNearCorrection(tol = UT))
+    F  = DielectricBIE._rhs_volume_sources(interface, vss, SCTLFarField(tol = FT))
 
     @testset "batched RHS == single-RHS (K=1 regression)" begin
         @test size(F) == (Np, 1)
-        f_ref = rhs_dielectric_box3d_fmm3d(interface, vss[1], FT)
+        sv = DielectricBIE.screened_volume_source(interface, vss[1], DielectricBIE.SharpScreening())
+        f_ref = rhs_dielectric_box3d(interface, sv, 1.0, SCTLFarField(tol = FT))
         @test maximum(abs.(F[:, 1] .- f_ref)) < 1e-6
     end
 
-    @testset "batched matvec == columnwise (Unit 5)" begin
-        ref = dielectric_operator(interface; far = FMM3DFarField(FT), near = SCTLNearCorrection(tol = UT))
+    @testset "block matvec == columnwise (Unit 5)" begin
         x = collect(range(0.1, 1.0; length = Np))
-        ref_x = ref * x                      # reused for column 1 below (X[:, 1] == x)
-        @test maximum(abs.(op * x .- ref_x)) < 1e-9
         X = hcat(x, reverse(x), fill(0.5, Np))
         Y = op * X
         @test size(Y) == size(X)
         for c in 1:size(X, 2)
-            ref_c = c == 1 ? ref_x : ref * X[:, c]
-            @test maximum(abs.(Y[:, c] .- ref_c)) < 1e-8
+            @test Y[:, c] == op * X[:, c]
         end
     end
 
     @testset "block solve == looped single solves (Unit 6)" begin
-        Σ, _ = DielectricBIE._block_gmres_solve(op, F; rtol = GTOL, itmax = 200)
+        Σ, _ = Krylov.block_gmres(op, F; rtol = GTOL, itmax = 200)
         @test size(Σ) == size(F)
         for c in 1:size(F, 2)
             xc, _ = Krylov.gmres(op, F[:, c]; rtol = GTOL, itmax = 200)

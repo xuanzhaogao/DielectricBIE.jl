@@ -76,7 +76,7 @@ end
     @test norm(C1 - C0, Inf) < 1e-12 * norm(C0, Inf)
     # a charge inside: the total induced charge is 1 - 1/ε
     src = PointSource((0.1, 0.05, 0.02), 1.0)
-    A = dielectric_operator(itf; far = FMM3DFarField(1e-12), near = PlanarProductNearQuad())
+    A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = PlanarProductNearQuad())
     σ, st = solve_dielectric_box3d_gcq(A, rhs_dielectric_box3d(itf, src, 2.0), itf; rtol = 1e-12)
     @test st.solved
     @test abs(dot(DB.all_weights(itf), σ) / 0.5 - 1) < 1e-4
