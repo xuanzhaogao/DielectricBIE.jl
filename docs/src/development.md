@@ -28,7 +28,7 @@ BI_RUN_FULL_TESTS=1 OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.j
 ## Documentation
 
 ```sh
-julia --project=docs -e 'using Pkg; Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl");
+julia --project=docs -e 'using Pkg; Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl"); Pkg.build("SCTL");
     Pkg.develop(path = "."); Pkg.instantiate()'
 julia --project=docs docs/make.jl
 ```

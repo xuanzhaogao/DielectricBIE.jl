@@ -283,8 +283,9 @@ The 3D operator `τ I + Dᵀ` is assembled from two interchangeable parts:
     interfaces with `n_quad` in 4, 8, 12, 16 or 20, combined with `SCTLFarField`;
   - your own quadrature works too, as described below.
 
-Every Gauss–Legendre × Gauss–Legendre panel gets its near and self corrections from SCTL (see "SCTL's quadrature
-for Gauss–Legendre panels" below).
+On `TensorPanel` interfaces, the product builder computes the near and self corrections for Gauss–Legendre ×
+Gauss–Legendre panels. SCTL provides those corrections for `FlatPanel` interfaces and for the curved path
+(`CurvedPanel` with `admission = :tensor`).
 
 The result, a [`DielectricOperator`](@ref), supports `A * x` and `A * X` for an `N × K` block, so it serves
 both `Krylov.gmres` and `Krylov.block_gmres`.
@@ -655,26 +656,29 @@ Potentials at points off the interface are needed for `evaluate_batch_potential`
 campaign's eval phase. They are computed by a [`PotentialEvaluator`](@ref) through
 [`potential_operator`](@ref)`(ev, interface, targets)`:
 
-- **[`SCTLPotential`](@ref)`(tol = …)`**, the default (with `tol = lhs_tol`), is SCTL's `BoundaryIntegralOp` for the
-  single layer with the targets set:
+- **[`SCTLPotential`](@ref)`(tol = …)`**, the `FlatPanel` default (with `tol = lhs_tol`), is SCTL's
+  `BoundaryIntegralOp` for the single layer with the targets set:
   1. a near test per node (the Bernstein radius at `tol`);
   2. for each near target, the panel split at the target's closest point and refined dyadically toward it;
   3. PVFMM for the far field, with the octree built once for all densities.
 
-  It needs Gauss–Legendre × Gauss–Legendre panels ([`is_gl_panel`](@ref)). A panel whose node
-  count is not one of SCTL's orders is a proxy element of the next order, as above. A target on a node of a panel
-  that is its own element (4, 8, 12, 16 or 20 nodes per direction) gets SCTL's Duffy self row.
+  It accepts Gauss–Legendre × Gauss–Legendre `FlatPanel` and `CurvedPanel` interfaces ([`is_gl_panel`](@ref)).
+  A panel whose node count is not one of SCTL's orders is a proxy element of the next order, as above. A target on
+  a node of a panel that is its own element (4, 8, 12, 16 or 20 nodes per direction) gets SCTL's Duffy self row.
 - **[`GCQPotential`](@ref)`(quad_tol = …)`** is the evaluator for GCQ (`TensorPanel` and `CurvedPanel`) interfaces,
-  off and on the surface: the node rule by a far field (`far`: SCTL's PVFMM, the default, or `:direct`), built with
-  its near corrections under one pair decision, the product integration of every panel: on `TensorPanel`s (and
-  polyhedron panels with `admission = :planar`) the one near builder's rows, which the Dᵀ corrections use too (a target
-  on a node gets the Duffy self row of its panel, a target on a `TensorPanel` but on no node the Duffy row at its foot),
-  on `CurvedPanel`s [`DielectricBIE.gcq_curved_row`](@ref)'s, whose targets on a panel get its Duffy-region row at their
+  off and on the surface. On `TensorPanel` interfaces, both batch helpers default to
+  `GCQPotential(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))`. It evaluates the node rule by SCTL's
+  PVFMM (default) or the direct sum (`far = :direct`) under the same pair decision as its near corrections.
+  On `TensorPanel`s and on polyhedron panels with `admission = :planar`, both the single layer and Dᵀ use the
+  planar builder's rows (a target
+  on a node gets the Duffy self row of its panel, and a target elsewhere on a `TensorPanel` gets the Duffy row at
+  its foot). In the curved path, [`DielectricBIE.gcq_curved_row`](@ref) evaluates targets on a panel at their
   parameters (and SCTL's corrections for their GL×GL panels). [`potential_tensor`](@ref) is the `TensorPanel`
-  quadrature summed directly (the near rows replacing the node rule), and also works on the surface. Near a node the
-  far sum and the near row cancel the node's term ~wσ/δ (δ the distance) to its rounding only (limitation L1); SCTL's
-  far field sums such close pairs exactly from the original coordinates (`SCTL.has_feature(:EXACT_NEAR)`), as the
-  direct sum does.
+  quadrature summed directly (the near rows replacing the node rule), and also works on the surface. In the planar
+  builder a target's snapping, ownership and near correction are independent of the other targets in its batch.
+  Near a node, the far sum and correction cancel the contribution ~wσ/δ (δ the distance) to about 40 eps of the
+  node's term (limitation L1). The direct sum and SCTL with `SCTL.has_feature(:EXACT_NEAR)` use the original coordinates.
+  Other SCTL builds sum close sources directly by default.
 
 ```julia
 using DielectricBIE

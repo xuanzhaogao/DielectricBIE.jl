@@ -376,15 +376,23 @@ DB.node_rule_policy(F::PnbCutOp) = DB._NodeRulePolicy(F.rcut)
     am = pnb_action(itf, F0, q, σ; pol = DB._NodeRulePolicy(rcut))
     @info "assembled action, far sum and correction skipping different pairs" err_at_B_node = am.err[above]
     @test am.err[above] > term / 2
-    # the sign convention, independent of the rows' code (Codex Phase 1 item 7): B's node δ above A's centre, normal +z,
-    # sees A under half the solid angle, n·(x - y) > 0: its row sums to +1/2 (DielectricBIE's Dᵀ, w n·(x - y) / (4π r³));
-    # A's node δ below B's centre to -1/2
+    # B's height δ is below the mesh floor, so both accurate rows are zero. The retained corrections still
+    # cancel the node terms when the far policy includes them.
     tsl, Bx, _ = pnb_rows(itf, :dt, q)
-    @test abs(sum(Bx[1][findfirst(==(above), tsl[1]), :]) - 0.5) < 1e-12
-    @test abs(sum(Bx[3][findfirst(==(mid), tsl[3]), :]) + 0.5) < 1e-12
-    # the exact duplicates (A and A2, one plane): no rows between them (Dᵀ vanishes in the plane, the plane id says so)
+    @test all(iszero, @view Bx[1][findfirst(==(above), tsl[1]), :])
+    @test all(iszero, @view Bx[3][findfirst(==(mid), tsl[3]), :])
+    # Check both signs at the resolved gap between A and Cc against the rectangle's normal derivative.
+    below = cols[5][5]
+    for (k, t) in ((1, below), (5, mid))
+        P = itf.panels[k]
+        xl = (P.Lu / 2, P.Lv / 2, X[3, t] - P.anchor[3])
+        ref = -Float64(rect_dt_big(xl, P.Lu, P.Lv, :one)[3])
+        row_sum = sum(Bx[k][findfirst(==(t), tsl[k]), :])
+        @info "resolved stack row sign" row_sum ref
+        @test abs(row_sum - ref) < 1e-12
+    end
     @test isempty(intersect(tsl[1], cols[2])) && isempty(intersect(tsl[2], cols[1]))
-    @test issubset(cols[4], tsl[1]) && issubset(cols[5], tsl[1])        # the 1e-15 and 1e-13 faces: product rows
+    @test issubset(cols[4], tsl[1]) && issubset(cols[5], tsl[1])        # retained subfloor and resolved faces
 end
 
 # Tilted coplanar flat panels (callable maps, assume_flat): P1, a neighbour P2 sharing its side (parallel normal),
@@ -720,20 +728,24 @@ end
     # threads) and in fresh processes on 1 and 3 threads
     h = pnb_hash_builds()
     helper = joinpath(@__DIR__, "near_builder_meshes.jl")
-    procs = map((1, 3)) do nt
+    # Complete each child before starting the next so the suite needs only one additional Julia process.
+    runs = map((1, 3)) do nt
         cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -t $nt -e "include(\"$helper\"); println(\"HASH \", pnb_hash_builds())"`
         err = tempname()                               # (stderr kept: shown when the process fails)
-        (open(pipeline(addenv(cmd, "OMP_NUM_THREADS" => "1"); stderr = err)), err)
-    end
-    outs = map(((pr, _),) -> read(pr, String), procs)
-    for (pr, err) in procs
-        success(pr) || println(stderr, "determinism subprocess failed; its stderr:\n", read(err, String))
+        pr = open(pipeline(addenv(cmd, "OMP_NUM_THREADS" => "1"); stderr = err))
+        out = read(pr, String)
+        passed = success(pr)
+        passed || println(stderr, "determinism subprocess failed; its stderr:\n", read(err, String))
         rm(err; force = true)
+        return (; out, passed)
     end
-    @test all(((pr, _),) -> success(pr), procs)
-    hs = [(m = match(r"HASH (\d+)", o); m === nothing ? nothing : parse(UInt32, m.captures[1])) for o in outs]
+    @test all(r -> r.passed, runs)
+    hs = map(runs) do r
+        m = match(r"HASH (\d+)", r.out)
+        m === nothing ? nothing : parse(UInt32, m.captures[1])
+    end
     @info "builder hashes by thread count" threads = (Threads.nthreads(), 1, 3) hashes = (h, hs...)
-    @test hs == [h, h]
+    @test hs == (h, h)
 end
 
 # ---- the rectangular build (potentials: targets that are not the nodes) ----
@@ -959,4 +971,33 @@ end
     Nr = zeros(length(tsl[1]), DB.num_points(P)); DB._sub_node_rule!(Nr, P.points, P.weights, tsl[1], X, Nrm, :dt, pol)
     @test any(in(cols[2]), tsl[1]) && st.analytic_zero == sum(length, tsl) > 0
     @test any(!iszero, Nr) && B[1] == Nr
+end
+
+@testset "coplanar_tensor_product: public GL boxes with a rounded plane ID collision" begin
+    side = 1e-6; gap = 2e-13
+    box(z) = single_dielectric_box3d_gcq(side, side, side, 2.0, 1.0; nlev = 0, n_quad = 4, corner = :gl,
+                                        center = (0.0, 0.0, z))
+    a, b = box(-side / 2), box(side / 2 + gap)
+    ps = vcat(a.panels, b.panels)
+    k = findfirst(p -> p.normal[3] == 1, a.panels)
+    l = length(a.panels) + findfirst(p -> p.normal[3] == -1, b.panels)
+    P, Q = ps[k], ps[l]
+    @test P.plane == Q.plane && gap > DB._snap_floor(ps)
+    itf = DielectricInterface(ps, vcat(a.eps_in, b.eps_in), vcat(a.eps_out, b.eps_out))
+    X, Nrm = DB._node_coords(itf); cols = panel_column_ranges(itf)
+    tsl, B, _ = DB._near_panel_blocks(itf, :dt, X, Nrm, DB._node_owners(itf); q = GCQNearQuad(reuse = false),
+                                     policy = DB._NodeRulePolicy(0.0), node_rule = false)
+    for (src, trg) in ((k, l), (l, k))
+        A, T = ps[src], ps[trg]
+        sums = map(enumerate(cols[trg])) do (j, t)
+            dx = (T.anchor .- A.anchor) .+ DB.tensor_local_points(T)[j] .- A.o
+            xl = (dot(A.eu, dx), dot(A.ev, dx), dot(A.normal, dx))
+            ref = -dot(A.normal, T.normal) * Float64(rect_dt_big(xl, A.Lu, A.Lv, :one)[3])
+            r = findfirst(==(t), tsl[src])
+            return (r === nothing ? 0.0 : sum(@view B[src][r, :]), ref)
+        end
+        err = maximum(((s, r),) -> abs(s - r) / abs(r), sums)
+        @info "rounded plane ID collision" src trg sample = sums[6] max_rel_error = err
+        @test err <= 3e-14
+    end
 end

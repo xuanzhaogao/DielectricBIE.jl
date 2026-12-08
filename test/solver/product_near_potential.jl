@@ -520,10 +520,10 @@ end
     # Off-surface probes 1e-6 … 1e-3 of a panel's size from nodes of edge, corner and GL panels (both sides).
     # (1) GCQPotential()'s own far sum, SCTL's (SCTLFarField(tol = 1e-12): a direct sum below 40000 targets, its close
     # pairs from the original coordinates with SCTL.has_feature(:EXACT_NEAR)) against the direct sum ≤ 1e-11 of max |u|
-    # plus the floor of the far sum, 400 eps of the probe's node-term sum fl = Σ_j w_j |σ_j| / (4π r_j): the two
+    # plus 100 eps of the probe's node-term sum fl = Σ_j w_j |σ_j| / (4π r_j): the two
     # potentials differ by their far sums only (the same corrections, rcut = 0 both), and those by SCTL's kernel
     # arithmetic of the near node's term w σ / (4π δ), which the correction cancels (L1). Measured up to 39 eps fl (a GL
-    # node at 1e-6 of the panel's size; 23 at an edge node, 13 at a corner node), 7.9e-10 of max |u|; the bound is 10×.
+    # node at 1e-6 of the panel's size; 23 at an edge node, 13 at a corner node), 7.9e-10 of max |u|.
     # (The removed far field needed a `close` set, those nodes summed with Julia's arithmetic, for 16 eps fl; without it
     # its frame's rounding left ~3e-18 Σ_j w_j |σ_j| / r_j², ~2e-5 of max |u| at 1e-6 of a panel's size.)
     # (2) Closer probes (1e-9, 1e-12) only with the direct sum, against the closed form on a single panel, to the
@@ -534,7 +534,7 @@ end
     cols = panel_column_ranges(itf); w = DB.all_weights(itf)
     σ = randn(MersenneTwister(2), DB.num_points(itf))
     @test GCQPotential().far == SCTLFarField(tol = 1e-12)
-    worst = 0.0
+    worst = 0.0; worst_eps = 0.0
     for kd in (:edge, :corner, :gl)
         k = findfirst(p -> p.kind == kd, ps); L = max(ps[k].Lu, ps[k].Lv)
         for δ in (1e-6, 1e-5, 1e-4, 1e-3)
@@ -542,10 +542,13 @@ end
             ud = potential_operator(GCQPotential(far = :direct), itf, T) * σ
             uf = potential_operator(GCQPotential(), itf, T) * σ
             fl = DB._pn_direct_slp(X, w .* abs.(σ), Matrix{Float64}(T))                  # Σ_j w_j |σ_j| / (4π r_j)
-            worst = max(worst, maximum(abs.(uf .- ud) ./ (1e-11 * maximum(abs, ud) .+ 400eps() .* fl)))
+            err = abs.(uf .- ud)
+            worst = max(worst, maximum(err ./ (1e-11 * maximum(abs, ud) .+ 100eps() .* fl)))
+            worst_eps = max(worst_eps, maximum(err ./ (eps() .* fl)))
         end
     end
-    @test worst <= 1                                         # 0.1 measured
+    @info "small close probes" error_in_eps_of_node_sum = worst_eps error_in_allowed_floor = worst
+    @test worst <= 1
     # closer: one GL × GL rectangle, σ = 1, the direct sum against rect_sl_big, to the cancellation of the node's own term
     # w / (4π δ) in (far sum) + (row − node rule) (L1: ~eps of it)
     P = pp_rect(DB.gl_tensor_rule(8), DB.gl_tensor_rule(8), 0.25, 0.5; kind = :gl)
@@ -557,6 +560,40 @@ end
     @test ec <= 1
     (worst <= 1 && ec <= 1) ||
         @info "pot_direct_close_probes" sctl_vs_direct_in_floors = worst direct_close_vs_closed_form_in_floors = ec
+end
+
+@testset "pot_close_fallback: close SCTL sources above the PVFMM threshold" begin
+    g = DB.gl_tensor_rule(8)
+    P = TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, 0.3), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
+                    0.25, 0.5, g, g, :gl, 1)
+    itf = pp_itf([P])
+    j = 28
+    near = collect(P.points[j]) .+ [0.0, 0.0, 1e-9]
+    T = hcat(near, reduce(hcat, ([2.0 + i / 200, 3.0 + k / 200, 4.0] for i in 1:200 for k in 1:200)))
+    @test size(T, 2) == 40001 && SCTL.has_feature(:PVFMM)
+    σ = ones(DB.num_points(itf))
+    far = SCTLFarField(tol = 1e-12)
+    p = DB._near_potential(itf, T, GCQPotential(far = :direct))
+    C = DB._block_correction(size(T, 2), length(σ), p.tsl, panel_column_ranges(itf), p.blocks; rowwise = true)
+    corr = C * σ
+    direct = p.F * σ + corr
+    exact_near = SCTL.has_feature(:EXACT_NEAR)
+    F, policy = exact_near ? DB._matched_pottrg_far(far, itf, p.Xs; exact_near = false) :
+                             DB._matched_pottrg_far(far, itf, p.Xs)
+    @test policy.rcut == p.policy.rcut == 0.0
+    u = F * σ + corr
+    err = abs(u[1] - direct[1])
+    @info "PVFMM close single layer" exact_near probe_error = err
+    @test err <= 1e-10
+    @test maximum(abs, u[2:end] .- direct[2:end]) <= 1e-12
+
+    # An explicit positive radius must take precedence even when EXACT_NEAR is available. Only the close source
+    # carries density here, so the entire far map must agree with the Julia direct sum.
+    override = SCTLFarField(tol = far.tol, close = 1e-8)
+    G, policy = DB._matched_pottrg_far(override, itf, p.Xs; exact_near = true)
+    σclose = zeros(length(σ)); σclose[j] = 1.0
+    @test F * σclose == G * σclose == p.F * σclose
+    @test policy.rcut == 0.0
 end
 
 # ---- a target's value is its own: the batch, the scope, concurrent applications (the Codex review of Phase 4) ----

@@ -394,6 +394,7 @@ end
 function sctl_gl_corrections(interface::DielectricInterface, sources::AbstractVector{<:Integer}; tol::Real,
                              kernel::Symbol = :DT)
     kernel in (:DT, :D) || throw(ArgumentError("sctl_gl_corrections: kernel must be :DT or :D, got :$kernel"))
+    _sctl_no_tensor(interface, "sctl_gl_corrections")
     X, Nrm = _node_coords(interface)
     n = size(X, 2)
     tsl, blocks = _sctl_gl_blocks(interface, sources, kernel === :DT ? :dt : :d, X, Nrm, _node_owners(interface); tol,
@@ -403,6 +404,7 @@ end
 
 function sctl_gl_potential_corrections(interface::DielectricInterface, sources::AbstractVector{<:Integer},
                                        targets::AbstractMatrix; tol::Real)
+    _sctl_no_tensor(interface, "sctl_gl_potential_corrections")
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
     ps = interface.panels
     n = num_points(interface)
@@ -431,11 +433,12 @@ end
 # interface's nodes to SCTL's element nodes, and the target coordinates Xt: the very array passed to set_target_coord!
 # (a test observes it)
 function _sctl_potential_op(ev::SCTLPotential, interface::DielectricInterface, targets::AbstractMatrix)
+    _sctl_no_tensor(interface, "SCTLPotential")
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
     ps = interface.panels
     all(is_gl_panel, ps) ||
-        throw(ArgumentError("SCTLPotential needs Gauss-Legendre × Gauss-Legendre panels (is_gl_panel: FlatPanels, " *
-                            "GL TensorPanels and CurvedPanels); GCQ edge and corner panels are not"))
+        throw(ArgumentError("SCTLPotential needs Gauss-Legendre × Gauss-Legendre FlatPanels or CurvedPanels " *
+                            "(is_gl_panel). Use GCQPotential for GCQ panels."))
     # one SCTL element list per proxy order: the smallest order at least the panel's nodes per direction. The density
     # is interpolated from the panel's nodes to the proxy's (exact for its polynomial), so any n_quad works.
     offs = cumsum([0; [num_points(P) for P in ps]])

@@ -169,7 +169,9 @@ Four-index contraction `V[a,b] = ∫ ρ_a (u_inc[ρ_b] + u[σ_b])` for `K` sourc
 interface. `Σ` is the `N × K` density matrix from [`solve_dielectric_box3d_block`](@ref).
 The incident term `u_inc` is evaluated with a [`PrecomputedVolumeField`](@ref) of each
 screened source (tolerance `volume_tol`, padding `c_pad`); the induced term `u[σ]` by
-`potential`, a [`PotentialEvaluator`](@ref), by default [`SCTLPotential`](@ref)`(tol = lhs_tol)`.
+`potential`, a [`PotentialEvaluator`](@ref). The default is [`SCTLPotential`](@ref)`(tol = lhs_tol)` for
+`FlatPanel` interfaces and [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))` for
+`TensorPanel` interfaces.
 `range_factor` (of the former HCubature evaluator) is accepted and ignored. Targets are the quadrature points of
 `sources[1]`, so all sources must share one grid.
 """
@@ -179,7 +181,8 @@ function four_index_matrix(interface, sources::Vector{<:VolumeSource{Float64, 3}
     K = length(sources)
     K == 0 && return zeros(Float64, 0, 0)
     targets = sources[1].positions
-    pottrg = potential_operator(something(potential, SCTLPotential(tol = lhs_tol)), interface, targets)
+    ev = potential === nothing ? _default_potential(interface, lhs_tol) : potential
+    pottrg = potential_operator(ev, interface, targets)
     u_inc = Vector{Vector{Float64}}(undef, K)
     for b in 1:K
         sb = screened_volume_source(interface, sources[b], SharpScreening())

@@ -47,7 +47,8 @@ built with our SCTL and pvfmm forks sums those interactions itself from the orig
 (`SCTL.has_feature(:EXACT_NEAR)`, dmalhotra/pvfmm#39), and then everything goes through `ParticleFMM`. With an SCTL.jl
 without it, the nodes with a neighbour closer than `close` are summed directly instead, with the arithmetic of the
 node-rule term the near corrections subtract. `close = nothing` (default): none with `:EXACT_NEAR`, else 1e-4 times
-the diameter of the node set; `close = 0`: everything through PVFMM.
+the diameter of the node set; `close = 0`: everything through PVFMM. The planar single-layer builder uses the
+same policy for sources with a noncoincident target within that distance.
 """
 struct SCTLFarField <: FarField
     tol::Float64
@@ -170,7 +171,7 @@ function far_field_operator(far::SCTLFarField, interface::DielectricInterface)
     set_targets!(fmm, X)
     # close pairs: through ParticleFMM when it sums them at full precision (SCTL.has_feature(:EXACT_NEAR)), else
     # directly
-    close = (far.close === nothing && SCTL.has_feature(:EXACT_NEAR)) ? 0.0 : far.close
+    close = _sctl_close(far, SCTL.has_feature(:EXACT_NEAR))
     return SCTLDTFar(fmm, X, Vector{Float64}(all_weights(interface)), Matrix{Float64}(Nrm), _close_nodes(X, close),
                      Matrix{Float64}(undef, 1, n), Matrix{Float64}(undef, 3, n))
 end
@@ -223,9 +224,9 @@ end
 
 The pair decision (_NodeRulePolicy) of the far-field evaluator F (`far_field_operator`'s), or of the backend `far` (a
 `FarField`, or `:direct` for a direct node sum) summing over the nodes X (3 × N): `SCTLFarField` (PVFMM, whose close
-pairs SCTL sums exactly from the original coordinates) and direct sums skip coincident pairs only, `rcut = 0`: every
-built-in far field has no cutoff, so the node rule a near correction subtracts, and with it a fixed row's correction,
-does not depend on the targets beside it. A build pairs its blocks with the far evaluator it is added to: `_dt_parts`
+pairs are summed using the original coordinates with `:EXACT_NEAR` or direct fallback) and direct sums skip
+coincident pairs only, `rcut = 0`. In the planar builder, a fixed target's coordinates, accurate row and node-rule
+subtraction are independent of the other targets. A build pairs its blocks with the far evaluator it is added to: `_dt_parts`
 takes the policy of the operator it builds; `near_corrections` without a policy that of `default_far_field()` on the
 nodes. A self-defined evaluator that skips other pairs says so by its own method (see [`FarField`](@ref)).
 """
@@ -295,10 +296,15 @@ function _sub_node_rule!(B::AbstractMatrix{Float64}, points::AbstractVector{NTup
     return B
 end
 
+_sctl_close(far::SCTLFarField, exact_near::Bool) = far.close === nothing && exact_near ? 0.0 : far.close
+
+_close_radius(X::AbstractMatrix, close) =
+    close === nothing ? 1e-4 * norm(vec(maximum(X, dims = 2) .- minimum(X, dims = 2))) : close
+
 # the nodes (columns of X) with another node closer than `close` (none for close <= 0); `nothing`: 1e-4 times the
 # diameter of the node set
 function _close_nodes(X::AbstractMatrix, close)
-    c = close === nothing ? 1e-4 * norm(vec(maximum(X, dims = 2) .- minimum(X, dims = 2))) : close
+    c = _close_radius(X, close)
     c > 0 || return Int[]
     return [i for (i, nb) in enumerate(inrange(KDTree(X), X, c)) if length(nb) > 1]
 end
@@ -421,8 +427,9 @@ panels' corrections are SCTL's ([`sctl_gl_corrections`](@ref) at `quad_tol`).
   its blocks, `dielectric_operator` takes them as a `BlockCorrection`). A pair is near when `DielectricBIE.gcq_near`
   says so at `quad_tol` (`admission = :tensor`); `gcq_far = :direction` measures the near distance of edge panels
   against their GCQ direction instead of their larger side; `reuse` shares the rows of congruent pairs (the guarded
-  reuse of `solver/product_near.jl`); targets on a source panel's plane get no row (Dᵀ vanishes there). The rows are
-  the near traversal's: a box of a panel is a leaf once the target is (1 + 2 `η_leaf`) circumradii from it, or after
+  reuse of `solver/product_near.jl`). A target certified on the source panel's plane with a parallel normal has
+  a zero accurate Dᵀ row. Its correction is −(node rule) and can be omitted when that rule is zero too. The rows
+  are the near traversal's: a box of a panel is a leaf once the target is (1 + 2 `η_leaf`) circumradii from it, or after
   `max_depth` halvings. The node rule is subtracted under the far field's pair decision (`node_rule_policy`).
 - `CurvedPanel`s with `admission = :planar`: the same builder with the planar rule (a target within `η_gcq` × a
   panel's diameter of one of its nodes; a target in a panel's plane with a parallel normal gets a zero Dᵀ row), flat
@@ -833,9 +840,9 @@ Base.:*(op::DielectricOperator, x::AbstractVector) = mul!(Vector{Float64}(undef,
 
 How the single-layer potential `u(x) = ∫ G(x - y) σ(y) dS_y` of a solved density is evaluated at targets off (or
 near) the interface: [`potential_operator`](@ref)`(ev, interface, targets)` returns a `LinearMap` `P` (`Nt × N`),
-applied to one density at a time (`P * σ`). Available: [`SCTLPotential`](@ref) (the default of
-`evaluate_batch_potential`, `four_index_matrix` and the campaign's eval phase) for Gauss-Legendre × Gauss-Legendre
-interfaces, and [`GCQPotential`](@ref) for `TensorPanel` and `CurvedPanel` (GCQ) interfaces, off and on the surface.
+applied to one density at a time (`P * σ`). [`SCTLPotential`](@ref) accepts Gauss-Legendre × Gauss-Legendre
+`FlatPanel` and `CurvedPanel` interfaces. [`GCQPotential`](@ref) accepts `TensorPanel` and `CurvedPanel` (GCQ)
+interfaces, off and on the surface.
 """
 abstract type PotentialEvaluator end
 
@@ -847,15 +854,15 @@ radius at `tol`), its near-singular rule (each target's closest point on the pan
 PVFMM for the far field, the octree kept for all densities. Accurate to about `tol` at any distance from the surface,
 except for rounding: the near correction cancels the node rule's term of the nearest node, which for a target at
 distance `d` from a node costs about `1e-16 × (node spacing) / d` (1e-9 at `d = 5e-9`). Gauss-Legendre ×
-Gauss-Legendre panels ([`is_gl_panel`](@ref): `FlatPanel`s of any `n_quad` ≤ 20, GL `TensorPanel`s and
-`CurvedPanel`s): each is a proxy SCTL element of order 4, 8, 12, 16 or 20 with the panel's geometry, the density
-interpolated to its nodes (exact); an interface with GCQ edge or corner panels is an `ArgumentError` (use
-[`GCQPotential`](@ref)). On the surface: a target within max(1e-13 × the panel's size, 2^-48 × the extent of the
+Gauss-Legendre panels ([`is_gl_panel`](@ref)) on `FlatPanel` interfaces of any `n_quad` ≤ 20 and on
+`CurvedPanel` interfaces: each is a proxy SCTL element of order 4, 8, 12, 16 or 20 with the panel's geometry, the
+density interpolated to its nodes (exact). `TensorPanel` interfaces and curved interfaces with GCQ edge or corner
+panels require [`GCQPotential`](@ref). On the surface: a target within max(1e-13 × the panel's size, 2^-48 × the extent of the
 nodes) of a node of a panel with 4, 8, 12, 16 or 20 nodes per direction (its own element) is moved onto the
 element's node, where SCTL's row is the Duffy self row; elsewhere, the proxies' nodes included, the near-singular rule
 (the single layer is continuous). One `potential_operator` map may be applied by several tasks at once: its
-applications run one at a time (SCTL's operator keeps its state). The default evaluator of `evaluate_batch_potential`,
-`four_index_matrix` (both with `tol = lhs_tol`) and the campaign's eval phase.
+applications run one at a time (SCTL's operator keeps its state). The `FlatPanel` default of
+`evaluate_batch_potential` and `four_index_matrix` (both with `tol = lhs_tol`), and the campaign's default for eval.
 """
 Base.@kwdef struct SCTLPotential <: PotentialEvaluator
     tol::Float64 = 1e-10
@@ -879,10 +886,10 @@ edges and corners: the node rule over all nodes by the far field `far` ([`SCTLFa
 direct node sum), plus near corrections, (accurate row) − (node rule), built together under one pair decision
 (`DielectricBIE.node_rule_policy`: the coincident pairs skipped on both sides, no other cutoff).
 
-- Snapping (`scope`): a target within max(1e-13 × a panel's size, 2^-48 × the extent or magnitude of the nodes'
-  coordinates) of one of its nodes is moved onto the node first, so that the far field, the corrections and the node
-  rule skip the same pairs. The radius is the mesh's and the far fields have no cutoff, so where a target is moved,
-  what it owns and its near correction (its rows, each contracted alone) do not depend on the other targets.
+- Snapping in the planar builder (`scope`): a target within max(1e-13 × a panel's size, 2^-48 × the extent or
+  magnitude of the nodes' coordinates) of one of its nodes is moved onto the node first, so the far sum and the
+  node-rule subtraction skip the same pairs. The mesh alone sets the radius. A target's snapped coordinates,
+  ownership and near correction are independent of the other targets.
   `scope = :all`: onto the nodes of every panel; `:gl`: of the Gauss-Legendre × Gauss-Legendre panels only
   (`potential_tensor`'s); `:none`: no target is moved (the planar probes). Under every scope a target on a node owns
   every node at that coordinate (several panels, or nodes of one panel that round to one coordinate: each panel's row
@@ -913,10 +920,9 @@ direct node sum), plus near corrections, (accurate row) − (node rule), built t
 
 One `potential_operator` map may be applied by several tasks at once: its applications run one at a time.
 
-A target off the surface near a node, but outside the snap radius, loses accuracy through the cancellation of the
-node's term between the far sum and the correction (~1e-16 wσ / δ at distance δ, w the node's weight, σ the density
-there; limitation L1). SCTL's far field sums such close pairs exactly from the original coordinates
-(`SCTL.has_feature(:EXACT_NEAR)`), as the direct sum (`far = :direct`) does.
+In the planar builder, at an off-surface target outside the snap radius, the far sum and the correction cancel
+a close node's contribution to about 40 eps of the node's term (limitation L1). The direct sum and SCTL with
+`SCTL.has_feature(:EXACT_NEAR)` use the original coordinates. Other SCTL builds sum close sources directly by default.
 `quad_tol` or `η_gcq` not positive, and `gcq_far`, `far`, `scope` or `admission` other than listed, are
 `ArgumentError`s.
 """
@@ -941,19 +947,45 @@ function GCQPotential(; quad_tol::Real = 1e-12, η_gcq::Real = 2.0, gcq_far::Sym
     return GCQPotential(Float64(quad_tol), Float64(η_gcq), gcq_far, far, scope, admission, assume_flat)
 end
 
-# node-rule single-layer potential from the interface nodes to the targets (Nt × N LinearMap): SCTL's PVFMM
-# (ParticleFMM, its tree built once), or the direct sum
-function _pottrg_far(far::SCTLFarField, interface::DielectricInterface, targets::AbstractMatrix)
+_default_potential(interface::DielectricInterface, tol::Real) =
+    any(p -> p isa TensorPanel, interface.panels) ? GCQPotential(quad_tol = tol, far = SCTLFarField(tol = tol)) :
+                                                  SCTLPotential(tol = tol)
+
+# The planar builder supplies a close radius when PVFMM needs help with source–target distances. A source needs
+# direct summation if any target in that radius differs from its coordinates. Coincidences contribute zero.
+function _close_potential_sources(X::Matrix{Float64}, T::Matrix{Float64}, close)
+    (isempty(X) || isempty(T)) && return Int[]
+    radius = _close_radius(X, close)
+    radius > 0 || return Int[]
+    tree = KDTree(T)
+    return findall(axes(X, 2)) do j
+        x = view(X, :, j)
+        y = (x[1], x[2], x[3])
+        any(t -> (T[1, t], T[2, t], T[3, t]) != y, inrange(tree, x, radius))
+    end
+end
+
+# Node-rule single-layer potential (Nt × N LinearMap) with a persistent ParticleFMM tree. The matched planar
+# build selects `close`; the curved path uses the default all-source PVFMM.
+function _pottrg_far(far::SCTLFarField, interface::DielectricInterface, targets::AbstractMatrix; close = 0.0)
     X, _ = _interface_targets_normals(interface)
+    X = convert(Matrix{Float64}, X)
+    T = Matrix{Float64}(targets)
     w = Vector{Float64}(all_weights(interface))
-    nt = size(targets, 2); n = length(w)
+    nt = size(T, 2); n = length(w)
+    direct = _close_potential_sources(X, T, close)
+    Xdirect = X[:, direct]
     fmm = ParticleFMM(Laplace3D_FxU(); digits = _digits(far.tol))
-    set_sources!(fmm, X); set_targets!(fmm, Matrix{Float64}(targets))
+    set_sources!(fmm, X); set_targets!(fmm, T)
     F = Matrix{Float64}(undef, 1, n); U = Matrix{Float64}(undef, 1, nt)
     return LinearMap{Float64}(nt, n) do σ
         F[1, :] .= w .* σ
+        charges = isempty(direct) ? nothing : F[1, direct]
+        F[1, direct] .= 0
         set_density!(fmm, F)
-        vec(copy(fmm_evaluate!(U, fmm)))
+        u = vec(copy(fmm_evaluate!(U, fmm)))
+        charges === nothing || (u .+= _pn_direct_slp(Xdirect, charges, T))
+        return u
     end
 end
 _pottrg_far(far::Symbol, interface::DielectricInterface, targets::AbstractMatrix) =
@@ -966,8 +998,7 @@ The node-rule single layer Σ_j w_j σ_j / (4π |x − y_j|) from the interface'
 snapped coordinates of a potential build) as a LinearMap F, and its pair decision (`_NodeRulePolicy`), built together
 [R3-3, R5-2]: the blocks the caller pairs with F subtract the node rule under that policy.
 - `:direct`: the direct sum (`_pn_direct_slp`), the coincident pairs skipped: rcut = 0;
-- `SCTLFarField`: SCTL's PVFMM (its close pairs exact with `SCTL.has_feature(:EXACT_NEAR)`), coincident pairs skipped:
-  rcut = 0;
+- `SCTLFarField`: SCTL's PVFMM with the backend's close-source policy, coincident pairs skipped: rcut = 0;
 - any other `FarField`: its `_pottrg_far`, rcut = 0.
 """
 function _matched_pottrg_far(far::Symbol, interface::DielectricInterface, X::AbstractMatrix)
@@ -976,6 +1007,10 @@ function _matched_pottrg_far(far::Symbol, interface::DielectricInterface, X::Abs
     w = Vector{Float64}(all_weights(interface))
     T = Matrix{Float64}(X)
     return LinearMap{Float64}(σ -> _pn_direct_slp(S, w .* σ, T), size(T, 2), size(S, 2)), _NodeRulePolicy(0.0)
+end
+function _matched_pottrg_far(far::SCTLFarField, interface::DielectricInterface, X::AbstractMatrix;
+                             exact_near::Bool = SCTL.has_feature(:EXACT_NEAR))
+    return _pottrg_far(far, interface, X; close = _sctl_close(far, exact_near)), _NodeRulePolicy(0.0)
 end
 _matched_pottrg_far(far::FarField, interface::DielectricInterface, X::AbstractMatrix) =
     (_pottrg_far(far, interface, X), _NodeRulePolicy(0.0))

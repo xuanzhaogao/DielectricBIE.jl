@@ -102,10 +102,9 @@ jobs:
         run: |
           using Pkg
           Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")   # the package's dependency, unregistered
+          Pkg.build("SCTL")
           Pkg.develop(PackageSpec(path=pwd()))
           Pkg.instantiate()
-          Pkg.build("SCTL")
-      - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-docdeploy@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

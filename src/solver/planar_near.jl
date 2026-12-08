@@ -147,7 +147,7 @@ planar_slp_corrections(interface::DielectricInterface; q::PlanarProductNearQuad 
 The single-layer potential Sσ at the interface's own nodes: the node rule without the coincident node, plus
 `planar_slp_corrections`. With the weights w, ∫σ Sσ dA = dot(w .* σ, u). The node rule by direct summation
 (`far = :direct`) or by a far field such as [`SCTLFarField`](@ref) (`far = SCTLFarField(tol = 1e-12)`: PVFMM, which
-needs the close node pairs to rounding: `SCTL.has_feature(:EXACT_NEAR)`; it skips the coincident node too). The one
+uses original coordinates for close pairs with `:EXACT_NEAR` or the direct fallback and skips coincident pairs). The one
 near builder's single layer at the nodes (`GCQPotential`'s planar configuration, `scope = :all`), rows shared between
 congruent pairs with `q.symmetry`, built with its far operator under one pair decision.
 """
@@ -160,8 +160,8 @@ function planar_slp_nodes(interface::DielectricInterface, σ::AbstractVector; q:
 end
 
 # The planar builds on the one builder (solver/near_blocks.jl): Dᵀ (kernel = :dt) or the single layer (:slp) at the
-# nodes, as one CSC matrix or as a BlockCorrection (`blocks`). Dᵀ under the policy of default_far_field() (rcut = 0
-# with SCTL loaded, as before; the operator path, _dt_parts, takes its far operator's); the single layer under
+# nodes, as one CSC matrix or as a BlockCorrection (`blocks`). Dᵀ uses the policy of default_far_field() (rcut = 0);
+# the operator path (_dt_parts) uses its far operator's policy. The single layer is built under
 # rcut = 0, the coincident node only, as the direct node sum (_pn_direct_slp) and PVFMM skip it (the potentials build
 # theirs with their far operator: _near_potential). The study harness (110_gates.jl, G3/G4) times this entry.
 function _pn_corrections(q::PlanarProductNearQuad, interface::DielectricInterface, kernel::Symbol; blocks::Bool = false)
@@ -203,9 +203,10 @@ halved `q.max_depth` times (2^-80 of the panel by default, whose integrable 1/r 
 that coincides with a leaf's quadrature point is an error. Every near row is computed: no reuse between arbitrary
 targets (`q.symmetry` does not apply here). The rows are contracted with σ batch by batch as the builder produces them,
 none kept (the memory of the near lists and one batch per thread, whatever the number of targets): the value of
-`GCQPotential`'s operator of that configuration applied to σ, bit for bit. The direct sum is the default: the near
-correction subtracts the node terms exactly, so the node sum must be exact too (SCTL's FMM is a direct sum below 40000
-targets and sums its close pairs exactly with `SCTL.has_feature(:EXACT_NEAR)`).
+`GCQPotential`'s operator of that configuration applied to σ, bit for bit. The direct sum is the default.
+Near the surface, the far sum and correction cancel a close node's contribution to about 40 eps of the node's term.
+SCTL sums directly below 40000 targets and uses original coordinates for close pairs with `:EXACT_NEAR` or the
+direct close-source fallback.
 """
 function planar_slp_potential(interface::DielectricInterface, σ::AbstractVector, T::AbstractMatrix;
                               q::PlanarProductNearQuad = PlanarProductNearQuad(), far::Symbol = :direct,

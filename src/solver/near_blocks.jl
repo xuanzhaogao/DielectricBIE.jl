@@ -14,14 +14,10 @@
 #   `assume_flat`) or, for any other CurvedPanel under admission :tensor, curved (_CurvedGeom), the near rule of the
 #   admission (gcq_near's: the tensor rule of a TensorPanel, _CurvedNearSel of a CurvedPanel, formed once) and its
 #   enclosure, a KD search of the targets in it, each candidate decided by the rule;
-# - the analytic zero Dᵀ rows [R3-3]: a TensorPanel's targets on its plane (by the `plane` id of the target's panel)
-#   are no rows at all where their node-rule terms are exactly zero, as the box builder never had them (an axis-aligned
-#   panel's: the coordinate across the plane is the same for every node of it), and zero rows where not (a turned
-#   panel's, its nodes' rounding; R-rr); a flat CurvedPanel's targets certified in its plane (Codex P3 item 2, rulings
-#   R-jj, R-nn, R-rr: the height above it in its own frame, from the target's owner, within the mesh's rounding floor
-#   hb, with a parallel normal) are zero rows too. A zero row's exact value is 0 and its block -(node rule), so that it
-#   cancels the far sum's node-rule term of the pair (~1e-17 / r³ for a pair r apart; study 80). Any other near target,
-#   a resolved gap above hb included, gets a product row;
+# - the analytic zero Dᵀ rows [R3-3]: for a TensorPanel or flat CurvedPanel, certify the plane by the panel-local
+#   height (within the mesh floor hb) and a parallel target normal [R-jj, R-nn, R-rr]. A TensorPanel can omit the
+#   row when all its node terms are zero. A retained zero row contributes -(node rule), which cancels the far
+#   sum's term. A target at a resolved gap gets a product row.
 # - placement: a target on a panel node (its owner) as a node, its own panel's at its parameters (a self row for the
 #   single layer, and on a curved panel for Dᵀ too), another panel's through the side they share (_near_target; by its
 #   closest point on a curved panel), any other point by its foot (_near_point);
@@ -353,27 +349,25 @@ end
 _owns(ow::Vector{_Owner}, k::Int) = any(o -> o.panel == k, ow)
 
 # The near targets of source panel k (sorted) and which are analytic zero Dᵀ rows (`zero`), among the candidates of
-# the KD tree in the enclosure (c, R): see the file's header. Behind this function barrier P is concrete. (A TensorPanel
-# needs neither k, its selector (gcq_near decides) nor its geometry.) A TensorPanel's Dᵀ targets on its plane (the
-# mesher's plane id: the box builder's) have zero rows; they are left out where their node-rule terms are zero too (an
-# axis-aligned panel's: the coordinate across the plane is the same for every node, _dt_node_terms_zero), else (a turned
-# panel's, whose node terms are the coordinates' rounding) kept as zero rows when near, -(node rule) in the block, so
-# that they cancel the far sum's terms of the pairs [Codex P3 item 2, R-rr]
+# the KD tree in the enclosure (c, R). Certify TensorPanel coplanarity from the panel-local height and parallel
+# normals, as for a flat CurvedPanel. The mesher's rounded plane ID can be shared by distinct planes. Omit a
+# certified zero row only if its node terms vanish too. Otherwise keep the row so it cancels the far sum's
+# rounded node terms [Codex P3 item 2, R-rr].
 function _panel_list(ps, P::TensorPanel, _, _, (c, R), tree, X::Matrix{Float64}, Nrm, owners, kernel::Symbol,
-                     cf::_NearConfig, _, _)
+                     cf::_NearConfig, _, hb::Float64)
     cand = sort!(inrange(tree, collect(c), R))
     ts = Int[]; zero = falses(0)
     ax = kernel === :dt ? _axis_plane(P) : 0
     for t in cand
-        ow = owners[t]
+        xl = _target_local(ps, P, X, owners[t], t)
         inplane = false
-        if kernel === :dt
-            o = ow[1]
-            Pt = ps[o.panel]
-            inplane = Pt isa TensorPanel && Pt.plane == P.plane
+        if kernel === :dt && abs(_dot3(P.normal, xl .- P.o)) <= hb
+            m = (Nrm[1, t], Nrm[2, t], Nrm[3, t])
+            cross = _cross3(P.normal, m)
+            inplane = _dot3(cross, cross) <= 1e-24
             inplane && _dt_node_terms_zero(P, ax, X, Nrm, t) && continue
         end
-        _gcq_isnear(P, _target_local(ps, P, X, ow, t); quad_tol = cf.quad_tol, η_gcq = cf.η, gcq_far = cf.gcq_far) &&
+        _gcq_isnear(P, xl; quad_tol = cf.quad_tol, η_gcq = cf.η, gcq_far = cf.gcq_far) &&
             (push!(ts, t); push!(zero, inplane))
     end
     return ts, zero

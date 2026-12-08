@@ -280,7 +280,7 @@ struct SoftMixInversePermittivity{T} <: AbstractScreeningMode
     end
 end
 
-function _interface_box_bounds(interface::DielectricInterface{P, T}) where {T, P <: FlatPanel{T, 3}}
+function _interface_box_bounds(interface::DielectricInterface{P, T}) where {T, P <: Union{FlatPanel{T, 3}, TensorPanel{T}}}
     isempty(interface.panels) && throw(ArgumentError("interface must contain at least one panel"))
 
     min_corner = (typemax(T), typemax(T), typemax(T))
@@ -303,7 +303,7 @@ function _interface_box_bounds(interface::DielectricInterface{P, T}) where {T, P
     return min_corner, max_corner
 end
 
-function _uniform_interface_eps(interface::DielectricInterface{P, T}) where {T, P <: FlatPanel{T, 3}}
+function _uniform_interface_eps(interface::DielectricInterface{P, T}) where {T, P <: Union{FlatPanel{T, 3}, TensorPanel{T}}}
     isempty(interface.panels) && throw(ArgumentError("interface must contain at least one panel"))
     eps_in = interface.eps_in[1]
     eps_out = interface.eps_out[1]
@@ -398,7 +398,7 @@ function screened_volume_source(
             abs(max_corner[3] - min_corner[3]),
         )
     end,
-) where {T, P <: FlatPanel{T, 3}}
+) where {T, P <: Union{FlatPanel{T, 3}, TensorPanel{T}}}
     min_corner, max_corner = _interface_box_bounds(interface)
     eps_in, eps_out = _uniform_interface_eps(interface)
     rho = _screened_volume_density(vs, min_corner, max_corner, eps_in, eps_out, mode, tol)

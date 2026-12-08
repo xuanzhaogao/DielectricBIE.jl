@@ -182,8 +182,9 @@ end
 Total potential `Φ_a = u_inc[ρ_a] + u[σ_a]` of a solved batch at arbitrary targets.
 
 - `u[σ_a]`: the layer-potential map of `potential`, a [`PotentialEvaluator`](@ref), by
-  default [`SCTLPotential`](@ref)`(tol = lhs_tol)`, built ONCE for the
-  target set, applied per column of Σ. `range_factor` (of the former HCubature evaluator) is
+  default [`SCTLPotential`](@ref)`(tol = lhs_tol)` for `FlatPanel` interfaces and
+  [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))` for `TensorPanel` interfaces.
+  The map is built once for the target set and applied per column of Σ. `range_factor` (of the former HCubature evaluator) is
   accepted and ignored.
 - `u_inc[rho_a]`: batch-level near/far split on the Section 3 padded near region
   B_pad (Eq. 3.9), `h_n = c_pad * ||A_rho||_2`. Near targets: TKM via
@@ -226,7 +227,8 @@ function evaluate_batch_potential(interface, Σ::AbstractMatrix,
     Φ = Matrix{Float64}(undef, nt, K)
 
     # scattered part: build the corrected map once, apply per column
-    pottrg = potential_operator(something(potential, SCTLPotential(tol = lhs_tol)), interface, targets)
+    ev = potential === nothing ? _default_potential(interface, lhs_tol) : potential
+    pottrg = potential_operator(ev, interface, targets)
     for a in 1:K
         Φ[:, a] = pottrg * Σ[:, a]
     end

@@ -24,8 +24,8 @@
 #
 # Each edge may have its own rule (`edge_rule`), e.g. when several boxes meet along
 # an edge; a GCQ × GCQ corner panel then takes, in each direction, the rule of the
-# edge it is measured from. Plane ids are geometric (axis, coordinate), so faces of
-# different boxes lying in one plane are recognised as coplanar (D^T vanishes).
+# edge it is measured from. Plane IDs encode the axis and rounded coordinate.
+# The near builder certifies coplanarity using the panel-local geometry.
 
 """
     single_dielectric_box3d_gcq(Lx, Ly, Lz, eps_in, eps_out; nlev=2, n_quad=8,

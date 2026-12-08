@@ -290,3 +290,28 @@ using LinearAlgebra
             res_e.sources, targets; lhs_tol = 1e-6, volume_tol = 1e-8, far_pad = 0.1)
     end
 end
+
+@testset "TensorPanel batch potentials use the product evaluator" begin
+    itf = single_dielectric_box3d_gcq(2.0, 2.0, 2.0, 4.0, 1.0; nlev = 0, n_quad = 4, corner = :gl)
+    @test all(is_gl_panel, itf.panels)
+    _, grid = DielectricBIE.read_xsf(joinpath(@__DIR__, "..", "fixtures", "orb_lat.xsf"))
+    sources = [VolumeSource(grid)]
+    T = only(sources).positions
+    Σ = ones(DielectricBIE.num_points(itf), 1)
+    tol = 1e-8
+    opts = (; lhs_tol = tol, volume_tol = tol)
+    sources_panels = eachindex(itf.panels)
+    @test_throws ArgumentError potential_operator(SCTLPotential(), itf, T)
+    @test_throws "GCQPotential" potential_operator(SCTLPotential(), itf, T)
+    @test_throws "GCQPotential" sctl_gl_corrections(itf, sources_panels; tol)
+    @test_throws "GCQPotential" sctl_gl_potential_corrections(itf, sources_panels, zeros(2, 1); tol)
+    product = GCQPotential(quad_tol = tol, far = SCTLFarField(tol = tol))
+    Φ = evaluate_batch_potential(itf, Σ, sources, T; opts..., potential = product)
+    @test evaluate_batch_potential(itf, Σ, sources, T; opts...) == Φ
+    V = four_index_matrix(itf, sources, Σ; opts..., potential = product)
+    @test four_index_matrix(itf, sources, Σ; opts...) == V
+    source = only(sources)
+    @test only(V) ≈ dot(source.weights .* source.density, vec(Φ))
+    @test laplace3d_pottrg_near(itf, Tuple(T[:, 1]), vec(Σ), tol) ==
+          only(potential_operator(product, itf, T[:, 1:1]) * vec(Σ))
+end
