@@ -95,7 +95,7 @@ the plain system; it is accurate only at moderate contrast, since its error in e
 charge grows like the contrast (see `solve_dielectric_box3d_gcq`).
 
 `far` and `near` select the operator backends (see [`dielectric_operator`](@ref)): e.g.
-`far = SCTLFarField(tol = 1e-12)` for SCTL's FMM (after `using SCTL`), or `near = q` for a
+`far = SCTLFarField(tol = 1e-12)` for SCTL's FMM, or `near = q` for a
 self-defined [`NearQuadrature`](@ref) `q`. Unset, they are `FMM3DFarField(fmm_tol)` and
 `GCQNearQuad(; quad_tol, η_gcq, gcq_far)`.
 """

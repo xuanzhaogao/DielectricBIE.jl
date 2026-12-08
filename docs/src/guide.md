@@ -38,7 +38,7 @@ refinement toward the vertices only. Near-singular interactions are a sparse cor
 added to the FMM operator.
 
 ```julia
-using DielectricBIE, SCTL, LinearAlgebra   # SCTL: the near quadrature of the Gauss–Legendre panels
+using DielectricBIE, LinearAlgebra
 import DielectricBIE as BI
 
 eps_in = 10.0
@@ -68,7 +68,7 @@ FMM operator and the right-hand side (each point charge scaled by the permittivi
 region containing it), and solves with one total-charge constraint per body:
 
 ```julia
-using DielectricBIE, SCTL, LinearAlgebra
+using DielectricBIE, LinearAlgebra
 
 R = 1e4                                                   # contrast; Inf = perfect conductor
 rule = edge_gcq_rule(R, 1.0; tol = 1e-12, qmax = 24.0)
@@ -162,7 +162,7 @@ is reduced to one unknown per node orbit, using `box_node_orbits` and
 corrections) and solved by LU. For the unit cube with N = 150k nodes that is 3.2k unknowns.
 
 ```julia
-using DielectricBIE, SCTL
+using DielectricBIE
 
 c = box_capacitance_gcq(1.0, 1.0, 1.0)       # nlev = 8, n_quad = 12, tol = 1e-14: ~25 s on 8 threads
 c.C          # 0.660678154099568: the Thomson energy Q² / (4π ∫σ Sσ)
@@ -248,7 +248,7 @@ For several sources sharing one interface, assemble and block-solve all right-ha
 at once, then contract into the four-index Coulomb matrix `V[a, b]`:
 
 ```julia
-using DielectricBIE, SCTL
+using DielectricBIE
 
 # vss::Vector{VolumeSource} on a shared interface that resolves all of them
 # (e.g. built with multi_dielectric_box3d_rhs_adaptive)
@@ -286,14 +286,13 @@ The 3D operator `τ I + Dᵀ` is assembled from two interchangeable parts:
   - your own quadrature works too, as described below.
 
 Every Gauss–Legendre × Gauss–Legendre panel gets its near and self corrections from SCTL (see "SCTL's quadrature
-for Gauss–Legendre panels" below), so any interface with such panels, a `FlatPanel` interface in particular, needs
-`using SCTL`.
+for Gauss–Legendre panels" below).
 
 The result, a [`DielectricOperator`](@ref), supports `A * x` and `A * X` for an `N × K` block, so it serves
 both `Krylov.gmres` and `Krylov.block_gmres`.
 
-SCTL.jl is a separate, unregistered package with a C++ part. Install it once, then load it next to
-DielectricBIE:
+SCTL.jl is a dependency of DielectricBIE, an unregistered package with a C++ part: install it once, before
+DielectricBIE (`using DielectricBIE` then loads it):
 
 ```julia
 using Pkg
@@ -302,7 +301,7 @@ Pkg.build("SCTL")                                             # compiles the C++
 ```
 
 ```julia
-using DielectricBIE, SCTL, Krylov
+using DielectricBIE, Krylov
 
 interface = single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.05, 4.0, 1.0, Float64)
 rhs = rhs_dielectric_box3d(interface, PointSource((0.1, 0.1, 0.1), 1.0), 4.0)
@@ -350,8 +349,7 @@ sigma, stats = solve_dielectric_box3d_block(interface, vss; rtol = 1e-8,
 Without `far` and `near` the operator is FMM3D's far field at `fmm_tol` plus `SCTLNearCorrection(tol = up_tol)`.
 FMM3D evaluates the `K` densities in one vectorized FMM. SCTL's FMM evaluates them one after another on the
 same octree. For a [lattice campaign](campaign.md), add a `[backend]` table to the `.toml`
-(`far = "sctl"`, optionally `near = "sctl"`; see [`campaign_backend`](@ref)). `run_phase` loads SCTL.jl on
-every worker.
+(`far = "sctl"`, optionally `near = "sctl"`; see [`campaign_backend`](@ref)).
 
 ### Self-defined near quadratures (e.g. for GCQ panels)
 
@@ -407,7 +405,7 @@ the panel, as are the targets of a box off the panel's plane. Targets in the pan
 since `Dᵀ` vanishes there:
 
 ```julia
-using DielectricBIE, SCTL
+using DielectricBIE, SCTL                    # SCTL's functions are called directly here
 import DielectricBIE as BI
 using LinearAlgebra
 
@@ -466,8 +464,7 @@ Every Gauss–Legendre × Gauss–Legendre panel ([`is_gl_panel`](@ref): a `Flat
 in Julia, for the GCQ edge and corner panels, whose densities are singular (on `TensorPanel` and `CurvedPanel`
 interfaces alike: one path per panel family). The same holds for the single-layer potential
 ([`sctl_gl_potential_corrections`](@ref); [`SCTLPotential`](@ref), [`GCQPotential`](@ref) and
-[`potential_tensor`](@ref) use SCTL's elements alike). So SCTL is required for any interface with such panels: without
-`using SCTL` these calls throw an error naming the package.
+[`potential_tensor`](@ref) use SCTL's elements alike).
 
 Each panel is one SCTL element over its parameter square:
 - **Elements.** When the panel's node count per direction is one of SCTL's orders 4, 8, 12, 16 or 20, the element
@@ -671,7 +668,7 @@ campaign's eval phase. They are computed by a [`PotentialEvaluator`](@ref) throu
   2. for each near target, the panel split at the target's closest point and refined dyadically toward it;
   3. PVFMM for the far field, with the octree built once for all densities.
 
-  It needs Gauss–Legendre × Gauss–Legendre panels ([`is_gl_panel`](@ref)) and `using SCTL`. A panel whose node
+  It needs Gauss–Legendre × Gauss–Legendre panels ([`is_gl_panel`](@ref)). A panel whose node
   count is not one of SCTL's orders is a proxy element of the next order, as above. A target on a node of a panel
   that is its own element (4, 8, 12, 16 or 20 nodes per direction) gets SCTL's Duffy self row.
 - **[`GCQPotential`](@ref)`(quad_tol = …)`** is the evaluator for GCQ (`TensorPanel` and `CurvedPanel`) interfaces,
@@ -688,7 +685,7 @@ campaign's eval phase. They are computed by a [`PotentialEvaluator`](@ref) throu
   for targets that close.
 
 ```julia
-using DielectricBIE, SCTL
+using DielectricBIE
 
 Φ = evaluate_batch_potential(interface, Σ, sources, targets; lhs_tol = 1e-8, volume_tol = 1e-8)   # SCTLPotential(tol = 1e-8)
 V = four_index_matrix(interface, sources, Σ; lhs_tol = 1e-8, volume_tol = 1e-8, potential = SCTLPotential(tol = 1e-10))

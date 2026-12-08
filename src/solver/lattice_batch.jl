@@ -182,7 +182,7 @@ end
 Total potential `Φ_a = u_inc[ρ_a] + u[σ_a]` of a solved batch at arbitrary targets.
 
 - `u[σ_a]`: the layer-potential map of `potential`, a [`PotentialEvaluator`](@ref), by
-  default [`SCTLPotential`](@ref)`(tol = lhs_tol)` (needs `using SCTL`), built ONCE for the
+  default [`SCTLPotential`](@ref)`(tol = lhs_tol)`, built ONCE for the
   target set, applied per column of Σ. `range_factor` (of the former HCubature evaluator) is
   accepted and ignored.
 - `u_inc[rho_a]`: batch-level near/far split on the Section 3 padded near region

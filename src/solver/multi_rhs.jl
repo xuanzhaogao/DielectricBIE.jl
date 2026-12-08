@@ -63,7 +63,7 @@ Base.eltype(::BatchedDielectricOperator) = Float64
 
 The dielectric operator `τ I + Dᵀ` for blocks of densities: one FMM3D call at `fmm_tol` (`nd = K`) for the node rule
 of all `K` columns, plus SCTL's near and self corrections of every panel,
-[`sctl_gl_corrections`](@ref)`(interface, 1:npanels; tol = up_tol)` (needs `using SCTL`). The same operator as
+[`sctl_gl_corrections`](@ref)`(interface, 1:npanels; tol = up_tol)`. The same operator as
 `dielectric_operator(interface; far = FMM3DFarField(fmm_tol), near = SCTLNearCorrection(tol = up_tol))`. `max_order`
 and the keywords of the former upsampling quadrature (`correct_edges`, `adaptive_*`) are accepted and ignored.
 """
@@ -257,7 +257,7 @@ Low-level multi-RHS solve on a prebuilt shared interface: builds the batched ope
 N×K RHS, then block-GMRES solves A Σ = F for the layer densities Σ (N×K).
 
 The near and self corrections are SCTL's ([`SCTLNearCorrection`](@ref)`(tol = up_tol)`, every panel, edges
-included), so the solve needs `using SCTL`. `max_order` and `correct_edges`, of the former upsampling quadrature,
+included). `max_order` and `correct_edges`, of the former upsampling quadrature,
 are accepted for compatibility and ignored.
 
 `precondition` (default `true`) applies the diagonal contrast scaling of
@@ -303,9 +303,9 @@ Four-index contraction `V[a,b] = ∫ ρ_a (u_inc[ρ_b] + u[σ_b])` for `K` sourc
 interface. `Σ` is the `N × K` density matrix from [`solve_dielectric_box3d_block`](@ref).
 The incident term `u_inc` is evaluated with a [`PrecomputedVolumeField`](@ref) of each
 screened source (tolerance `volume_tol`, padding `c_pad`); the induced term `u[σ]` by
-`potential`, a [`PotentialEvaluator`](@ref), by default [`SCTLPotential`](@ref)`(tol = lhs_tol)`
-(needs `using SCTL`). `range_factor` (of the former HCubature evaluator) is accepted and
-ignored. Targets are the quadrature points of `sources[1]`, so all sources must share one grid.
+`potential`, a [`PotentialEvaluator`](@ref), by default [`SCTLPotential`](@ref)`(tol = lhs_tol)`.
+`range_factor` (of the former HCubature evaluator) is accepted and ignored. Targets are the quadrature points of
+`sources[1]`, so all sources must share one grid.
 """
 function four_index_matrix(interface, sources::Vector{<:VolumeSource{Float64, 3}},
         Σ::AbstractMatrix; lhs_tol::Float64, volume_tol::Float64, c_pad::Float64 = 5.0,

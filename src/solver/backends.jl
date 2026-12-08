@@ -15,7 +15,7 @@
     FarField
 
 Backend that evaluates the node-rule adjoint double layer `D^T_nodes X` (for a vector or an `N × K` block `X`).
-Available: [`FMM3DFarField`](@ref) (default) and [`SCTLFarField`](@ref) (needs `using SCTL`). A backend
+Available: [`SCTLFarField`](@ref) (default) and [`FMM3DFarField`](@ref). A backend
 implements `far_field_operator(far, interface)`, returning an object `F` with
 `apply_far!(Y, F, X)` (`Y = D^T_nodes X`, both `N × K`).
 
@@ -60,8 +60,8 @@ FMM3DFarField(tol::Real; close::Real = 0.0) = FMM3DFarField(Float64(tol), Float6
 
 Far field by SCTL.jl's `ParticleFMM` (PVFMM, OpenMP, no MPI) at relative accuracy `tol`, keeping the octree across
 applications; with fewer than 40000 nodes it is an exact direct sum. PVFMM's gradients lose about 1.5 digits, so it
-runs with `-log10(tol) + 2` digits (at most 15; PVFMM reaches about 1e-11 at best). Needs `using SCTL` (the
-`DielectricBIESCTLExt` extension). A block of `K` densities is `K` evaluations on the same tree.
+runs with `-log10(tol) + 2` digits (at most 15; PVFMM reaches about 1e-11 at best). A block of `K` densities is `K`
+evaluations on the same tree.
 
 Close node pairs (the GCQ nodes on both sides of an edge, 1e-10 apart and less) must come out of the far field to
 rounding, as the near corrections cancel their node-rule terms. PVFMM works in its unit box, whose coordinates are
@@ -87,8 +87,8 @@ Free-space Laplace field of point charges, kernel `1/(4π r)`: the potential `Σ
 targets (a vector), its gradient (`grad = true`, `3 × Nt`) or its Hessian (`hess = true`, `6 × Nt`, rows ∂xx, ∂yy,
 ∂zz, ∂xy, ∂xz, ∂yz). `sources` and `targets` are `3 × N` matrices. Used
 for volume sources (their quadrature points and masses) away from the source support: right-hand sides and
-the far part of `PrecomputedVolumeField`. `FMM3DFarField` uses `lfmm3d`; `SCTLFarField` SCTL's `ParticleFMM`
-(after `using SCTL`), whose cost is set mostly by the points actually present rather than by a fixed source tree.
+the far part of `PrecomputedVolumeField`. `FMM3DFarField` uses `lfmm3d`; `SCTLFarField` SCTL's `ParticleFMM`, whose
+cost is set mostly by the points actually present rather than by a fixed source tree.
 """
 function point_charge_field(far::FMM3DFarField, sources::AbstractMatrix, charges::AbstractVector,
                             targets::AbstractMatrix; grad::Bool = false, hess::Bool = false)
@@ -98,8 +98,24 @@ function point_charge_field(far::FMM3DFarField, sources::AbstractMatrix, charges
                targets = Matrix{Float64}(targets), pgt = hess ? 3 : grad ? 2 : 1)
     return hess ? v.hesstarg ./ (4π) : grad ? v.gradtarg ./ (4π) : v.pottarg ./ (4π)   # FMM3D's kernel is 1/r
 end
-point_charge_field(far::SCTLFarField, sources, charges, targets; grad::Bool = false, hess::Bool = false) =
-    error("SCTLFarField needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
+function point_charge_field(far::SCTLFarField, sources::AbstractMatrix, charges::AbstractVector,
+                            targets::AbstractMatrix; grad::Bool = false, hess::Bool = false)
+    (grad && hess) && throw(ArgumentError("ask for the gradient or the Hessian"))
+    size(targets, 2) == 0 && return hess ? zeros(6, 0) : grad ? zeros(3, 0) : zeros(0)
+    if hess                                    # Laplace3D_Fxd2U: row-major 3x3 per target -> xx, yy, zz, xy, xz, yz
+        U = fmm_eval(Laplace3D_Fxd2U(), Matrix{Float64}(sources), Vector{Float64}(charges), Matrix{Float64}(targets);
+                     digits = _pcf_digits(far.tol))
+        return U[[1, 5, 9, 2, 3, 6], :]
+    end
+    U = fmm_eval(grad ? Laplace3D_FxdU() : Laplace3D_FxU(), Matrix{Float64}(sources), Vector{Float64}(charges),
+                 Matrix{Float64}(targets); digits = _pcf_digits(far.tol))
+    return grad ? U : vec(U)
+end
+
+# PVFMM needs about 5 digits more than requested for a max error (relative to the largest value) below tol on point
+# charges, measured with 1e5 random points: gradients at digits 10 -> 2.5e-6, 12 -> 1.5e-8, 15 -> 7.8e-11; potentials
+# at 12 -> 4e-10 to 3.5e-9, 15 -> 8e-13
+_pcf_digits(tol::Real) = clamp(ceil(Int, -log10(tol)) + 5, 1, 15)
 
 """
     layer_field(far::FarField, sources, normals, charges, dipoles, targets) -> nd × Nt
@@ -120,8 +136,21 @@ function layer_field(far::FMM3DFarField, sources::AbstractMatrix, normals::Abstr
                targets = Matrix{Float64}(targets), pgt = 1, nd = nd)
     return reshape(v.pottarg, nd, :) ./ (4π)                  # FMM3D: q/r and d·(t - s)/r³
 end
-layer_field(far::SCTLFarField, sources, normals, charges, dipoles, targets) =
-    error("SCTLFarField needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
+# SCTLFarField: Laplace3D_FxU for the charges, Laplace3D_DxU (source normals) for the dipoles, one tree per kernel, nd
+# evaluations on it
+function layer_field(far::SCTLFarField, sources::AbstractMatrix, normals::AbstractMatrix, charges::AbstractMatrix,
+                     dipoles::AbstractMatrix, targets::AbstractMatrix)
+    nd = size(charges, 1)
+    size(targets, 2) == 0 && return zeros(nd, 0)
+    d = _pcf_digits(far.tol)
+    Xs = Matrix{Float64}(sources); Xn = Matrix{Float64}(normals); Xt = Matrix{Float64}(targets)
+    U = zeros(nd, size(Xt, 2))
+    for f in 1:nd
+        U[f, :] .= vec(fmm_eval(Laplace3D_FxU(), Xs, Vector{Float64}(charges[f, :]), Xt; digits = d)) .+
+                   vec(fmm_eval(Laplace3D_DxU(), Xs, Xn, Matrix{Float64}(reshape(dipoles[f, :], 1, :)), Xt; digits = d))
+    end
+    return U
+end
 
 """
     far_field_operator(far::FarField, interface) -> F
@@ -137,8 +166,51 @@ function far_field_operator end
 """
 function apply_far! end
 
-far_field_operator(far::SCTLFarField, interface) =
-    error("SCTLFarField needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
+# ---- SCTLFarField's Dᵀ: ParticleFMM (Laplace3D_FxdU), sources = targets = the nodes, the tree kept ----
+
+# PVFMM's gradients (Laplace3D_FxdU) lose about 1.5 digits relative to the requested accuracy: ask for 2 more
+const _EXTRA_DIGITS = 2
+_digits(tol::Real) = clamp(ceil(Int, -log10(tol)) + _EXTRA_DIGITS, 1, 15)
+
+struct SCTLDTFar
+    fmm::ParticleFMM{Laplace3D_FxdU}
+    sources::Matrix{Float64}
+    weights::Vector{Float64}
+    norms::Matrix{Float64}
+    close::Vector{Int}   # nodes summed directly instead of by PVFMM (SCTLFarField's `close`)
+    F::Matrix{Float64}   # 1 × N density buffer
+    G::Matrix{Float64}   # 3 × N gradient buffer
+end
+
+function far_field_operator(far::SCTLFarField, interface::DielectricInterface)
+    X, Nrm = _interface_targets_normals(interface)
+    X = Matrix{Float64}(X); n = size(X, 2)
+    fmm = ParticleFMM(Laplace3D_FxdU(); digits = _digits(far.tol))
+    set_sources!(fmm, X)
+    set_targets!(fmm, X)
+    # close pairs: through ParticleFMM when it sums them at full precision (SCTL.has_feature(:EXACT_NEAR)), else
+    # directly
+    close = (far.close === nothing && SCTL.has_feature(:EXACT_NEAR)) ? 0.0 : far.close
+    return SCTLDTFar(fmm, X, Vector{Float64}(all_weights(interface)), Matrix{Float64}(Nrm), _close_nodes(X, close),
+                     Matrix{Float64}(undef, 1, n), Matrix{Float64}(undef, 3, n))
+end
+
+# SCTL's Laplace3D_FxdU is ∇_x 1/(4π|x-y|) = -(x-y)/(4π r³) (zero at r = 0), so D^T = -n·U.
+function apply_far!(Y::AbstractMatrix, f::SCTLDTFar, X::AbstractMatrix)
+    n = length(f.weights)
+    for k in axes(X, 2)
+        @inbounds for i in 1:n
+            f.F[1, i] = f.weights[i] * X[i, k]
+        end
+        f.F[1, f.close] .= 0
+        set_density!(f.fmm, f.F)
+        fmm_evaluate!(f.G, f.fmm)
+        Threads.@threads for i in 1:n
+            @inbounds Y[i, k] = -(f.norms[1, i] * f.G[1, i] + f.norms[2, i] * f.G[2, i] + f.norms[3, i] * f.G[3, i])
+        end
+    end
+    return _close_direct!(Y, X, f.sources, f.norms, f.weights, f.close)
+end
 
 struct FMM3DDTFar
     sources::Matrix{Float64}
@@ -214,6 +286,7 @@ function node_rule_policy(F::FMM3DDTFar)
                             "pair differently in its direct sum and in the FMM; build it matched (_matched_fmm3d_far)"))
     return _NodeRulePolicy(_fmm3d_rcut(F.sources))
 end
+node_rule_policy(::SCTLDTFar) = _NodeRulePolicy(0.0)
 node_rule_policy(::FMM3DFarField, X::AbstractMatrix) = _NodeRulePolicy(_fmm3d_rcut(X))
 node_rule_policy(::SCTLFarField, X::AbstractMatrix) = _NodeRulePolicy(0.0)
 node_rule_policy(far::Symbol, X::AbstractMatrix) = far === :direct ? _NodeRulePolicy(0.0) :
@@ -372,12 +445,10 @@ Near-field quadrature of the dielectric operator: [`near_corrections`](@ref)`(q,
 
 Built in:
 - [`SCTLNearCorrection`](@ref): SCTL's near and singular quadrature of Gauss-Legendre × Gauss-Legendre panels
-  ([`sctl_gl_corrections`](@ref)) as a sparse correction, with any far field (`FlatPanel` interfaces, default;
-  `using SCTL`);
+  ([`sctl_gl_corrections`](@ref)) as a sparse correction, with any far field (`FlatPanel` interfaces, default);
 - [`GCQNearQuad`](@ref): the product-integration rules of the GCQ edge and corner panels, SCTL's for the
   Gauss-Legendre ones (`TensorPanel` and `CurvedPanel` interfaces, default);
-- [`SCTLNearQuad`](@ref): SCTL's singular quadrature of `QuadElemList` as its whole operator (needs `SCTLFarField`
-  and `using SCTL`);
+- [`SCTLNearQuad`](@ref): SCTL's singular quadrature of `QuadElemList` as its whole operator (needs `SCTLFarField`);
 - [`CorrectionMatrix`](@ref) (a precomputed `C`) and [`FunctionNearQuad`](@ref) (`C = f(interface)`).
 
 A self-defined quadrature is a subtype with a `near_corrections` method:
@@ -447,8 +518,8 @@ end
 
 Near corrections of GCQ interfaces, `TensorPanel` and `CurvedPanel` ones: DielectricBIE's product integration for
 the GCQ edge and corner panels, in Julia, and SCTL's quadrature ([`sctl_gl_corrections`](@ref) at `quad_tol`) for the
-Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref); `gl = :sctl`, which needs `using SCTL` when the
-interface has any), or the same product integration for them too (`gl = :product`). `η_gcq`, `reuse` and `gcq_far`
+Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref); `gl = :sctl`), or the same product integration for
+them too (`gl = :product`). `η_gcq`, `reuse` and `gcq_far`
 concern the product-integrated panels.
 
 - `TensorPanel`s: the one near builder (`DielectricBIE._near_panel_blocks`; `near_corrections` keeps every entry of
@@ -624,14 +695,14 @@ end
 SCTL's singular and near-singular quadrature (`QuadElemList`, `BoundaryIntegralOp`) for `FlatPanel` interfaces with
 `n_quad` in 4, 8, 12, 16, 20. It replaces the whole `D^T_nodes + C` by SCTL's operator, so it only combines with
 [`SCTLFarField`](@ref); `tol` (default: the far-field tolerance) is the target accuracy (SCTL's operator gets
-`tol / 100`, as its FMM loses about two digits). Needs `using SCTL`.
+`tol / 100`, as its FMM loses about two digits).
 """
 Base.@kwdef struct SCTLNearQuad <: NearQuadrature
     tol::Union{Nothing, Float64} = nothing
 end
 
 near_corrections(::SCTLNearQuad, interface) =
-    error("SCTLNearQuad is SCTL's whole operator; use it with far = SCTLFarField() (and `using SCTL`)")
+    error("SCTLNearQuad is SCTL's whole operator; use it with far = SCTLFarField()")
 
 """
     SCTLNearCorrection(; tol = 1e-10)
@@ -643,14 +714,11 @@ near-singular quadrature, each panel one SCTL element (a proxy element of the ne
 not one), minus the node rule. A GCQ panel throws an `ArgumentError`. The default for `FlatPanel` interfaces; unlike
 [`SCTLNearQuad`](@ref) it combines with any far field (`FMM3DFarField` too): in `dielectric_operator` its blocks omit
 the node-rule term for exactly the pairs the far operator omits it for (`node_rule_policy`; FMM3D's operator matched,
-as for `GCQNearQuad`), `near_corrections` subtracts it for every pair but coincident ones. Needs `using SCTL`.
+as for `GCQNearQuad`), `near_corrections` subtracts it for every pair but coincident ones.
 """
 Base.@kwdef struct SCTLNearCorrection <: NearQuadrature
     tol::Float64 = 1e-10
 end
-
-near_corrections(::SCTLNearCorrection, interface) =
-    error("SCTLNearCorrection needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
 
 """
     sctl_near_list(interface; tol = 1e-10, radius = nothing, targets = nothing) -> SCTL.NearList
@@ -661,7 +729,7 @@ interface nodes (indices in node order).
 
 `radius` is one radius per node (a vector), or one for all (a number), so any panel type works (e.g. `TensorPanel`).
 Without it, `FlatPanel` interfaces get SCTL's radius at accuracy `tol`: the distance at which the panel's
-Gauss-Legendre node rule reaches `tol` (Bernstein ellipse). Needs `using SCTL`.
+Gauss-Legendre node rule reaches `tol` (Bernstein ellipse).
 
 With [`dt_node_rule_block`](@ref) and `SCTL.assemble_near_correction` this is the scaffolding of a near quadrature
 written in Julia (see the guide).
@@ -720,10 +788,9 @@ targets in its plane: those rows are zero.
 
 Throws an `ArgumentError` for a non-GL panel in `sources`, a GL panel above [`GL_MAX_ASPECT`](@ref)
 ([`check_gl_aspect`](@ref)), a `CurvedPanel` whose node counts differ in u and v or are not an SCTL order (or whose
-nodes are not SCTL's), and more than 20 nodes per direction. Needs `using SCTL`.
+nodes are not SCTL's), and more than 20 nodes per direction.
 """
-sctl_gl_corrections(interface, sources; kwargs...) =
-    error("sctl_gl_corrections needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
+function sctl_gl_corrections end
 
 """
     sctl_gl_potential_corrections(interface, sources, targets; tol) -> SparseMatrixCSC{Float64, Int}
@@ -736,10 +803,9 @@ magnitude of the nodes' coordinates) of a node of a non-proxied panel lies on it
 passed to that panel's element with the element's node coordinates and gets SCTL's Duffy self row (each element its
 own copy of a coordinate shared by panels), while the node rule is formed at the target as given. A target on a node
 of a proxied panel throws an `ArgumentError` (SCTL has no self row there), as do the cases listed for
-`sctl_gl_corrections`. Needs `using SCTL`.
+`sctl_gl_corrections`.
 """
-sctl_gl_potential_corrections(interface, sources, targets; kwargs...) =
-    error("sctl_gl_potential_corrections needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
+function sctl_gl_potential_corrections end
 
 """
     CorrectionMatrix(C)
@@ -783,7 +849,7 @@ _near_quadrature(f::Function) = FunctionNearQuad(f)
 
 [`SCTLNearCorrection`](@ref)`()` for `FlatPanel` interfaces, [`GCQNearQuad`](@ref)`()` for `TensorPanel` and
 `CurvedPanel` ones: the GCQ panels' rows in Julia, the Gauss-Legendre × Gauss-Legendre panels' corrections SCTL's
-([`sctl_gl_corrections`](@ref), at `quad_tol = 1e-12` under `GCQNearQuad()`), which need `using SCTL`.
+([`sctl_gl_corrections`](@ref), at `quad_tol = 1e-12` under `GCQNearQuad()`).
 """
 default_near_quadrature(::DielectricInterface{<:FlatPanel}) = SCTLNearCorrection()
 default_near_quadrature(::DielectricInterface{<:TensorPanel}) = GCQNearQuad()
@@ -792,10 +858,9 @@ default_near_quadrature(::DielectricInterface{<:CurvedPanel}) = GCQNearQuad()
 """
     default_far_field() -> FarField
 
-`SCTLFarField()` (PVFMM, tol 1e-10) when SCTL is loaded (`using SCTL`), else `FMM3DFarField(1e-9)`.
+`SCTLFarField()` (PVFMM, tol 1e-10).
 """
-default_far_field() =
-    Base.get_extension(@__MODULE__, :DielectricBIESCTLExt) === nothing ? FMM3DFarField(1e-9) : SCTLFarField()
+default_far_field() = SCTLFarField()
 
 # The two operator parts (far-field evaluator, correction or `nothing`); a backend that computes the whole D^T
 # (SCTL's operator for SCTLNearQuad) overrides this for its (far, near) pair, and the built-in quadratures build a
@@ -877,7 +942,6 @@ near) the interface: [`potential_operator`](@ref)`(ev, interface, targets)` retu
 applied to one density at a time (`P * σ`). Available: [`SCTLPotential`](@ref) (the default of
 `evaluate_batch_potential`, `four_index_matrix` and the campaign's eval phase) for Gauss-Legendre × Gauss-Legendre
 interfaces, and [`GCQPotential`](@ref) for `TensorPanel` and `CurvedPanel` (GCQ) interfaces, off and on the surface.
-`SCTLPotential` needs `using SCTL`, and so does `GCQPotential` on an interface with GL×GL panels.
 """
 abstract type PotentialEvaluator end
 
@@ -897,7 +961,7 @@ nodes) of a node of a panel with 4, 8, 12, 16 or 20 nodes per direction (its own
 element's node, where SCTL's row is the Duffy self row; elsewhere, the proxies' nodes included, the near-singular rule
 (the single layer is continuous). One `potential_operator` map may be applied by several tasks at once: its
 applications run one at a time (SCTL's operator keeps its state). The default evaluator of `evaluate_batch_potential`,
-`four_index_matrix` (both with `tol = lhs_tol`) and the campaign's eval phase. Needs `using SCTL`.
+`four_index_matrix` (both with `tol = lhs_tol`) and the campaign's eval phase.
 """
 Base.@kwdef struct SCTLPotential <: PotentialEvaluator
     tol::Float64 = 1e-10
@@ -910,8 +974,7 @@ The single-layer potential operator at targets off or on the surface (as each ev
 size `size(targets, 2) × num_points(interface)`, for densities in the interface's node order: `P * σ` (for a block
 apply it per column; `P * Σ` is a lazy map).
 """
-potential_operator(::SCTLPotential, interface, targets) =
-    error("SCTLPotential needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
+function potential_operator end
 
 """
     GCQPotential(; quad_tol = 1e-12, η_gcq = 2.0, gcq_far = :max, gl = :sctl, far = FMM3DFarField(1e-12), scope = :all,
@@ -946,7 +1009,7 @@ as the coincident ones always are).
   depth cap, where the density's factor u^p (v^q) is integrable against 1/r only for p > -1 (p + q > -1 at a vertex):
   an `ArgumentError` otherwise. On a polyhedron panel such a target is resolved by the traversal
   (`planar_slp_potential`).
-  The Gauss-Legendre × Gauss-Legendre panels: SCTL's corrections (`gl = :sctl`, needs `using SCTL`: SCTL's Duffy self
+  The Gauss-Legendre × Gauss-Legendre panels: SCTL's corrections (`gl = :sctl`: SCTL's Duffy self
   row at a target on a node, each panel's element given its own copy of the node, an `ArgumentError` on a node of a
   panel whose `n_quad` is not an SCTL order) or the traversal (`gl = :product`).
 - `CurvedPanel`s under `admission = :tensor` (GCQ rule in u, the edge at u = 0; its own snapping, onto every panel's
@@ -994,11 +1057,22 @@ function GCQPotential(; quad_tol::Real = 1e-12, η_gcq::Real = 2.0, gcq_far::Sym
 end
 
 # node-rule single-layer potential from the interface nodes to the targets (Nt × N LinearMap), unmatched (the curved
-# engine's GCQPotential): FMM3D's lfmm3d, SCTL's PVFMM (DielectricBIESCTLExt), or the direct sum
+# engine's GCQPotential): FMM3D's lfmm3d, SCTL's PVFMM (ParticleFMM, its tree built once), or the direct sum
 _pottrg_far(far::FMM3DFarField, interface::DielectricInterface, targets::AbstractMatrix) =
     laplace3d_pottrg_fmm3d(interface, Matrix{Float64}(targets), far.tol)
-_pottrg_far(far::SCTLFarField, interface, targets) =
-    error("SCTLFarField needs the SCTL.jl package: run `using SCTL` (it loads DielectricBIESCTLExt)")
+function _pottrg_far(far::SCTLFarField, interface::DielectricInterface, targets::AbstractMatrix)
+    X, _ = _interface_targets_normals(interface)
+    w = Vector{Float64}(all_weights(interface))
+    nt = size(targets, 2); n = length(w)
+    fmm = ParticleFMM(Laplace3D_FxU(); digits = _digits(far.tol))
+    set_sources!(fmm, X); set_targets!(fmm, Matrix{Float64}(targets))
+    F = Matrix{Float64}(undef, 1, n); U = Matrix{Float64}(undef, 1, nt)
+    return LinearMap{Float64}(nt, n) do σ
+        F[1, :] .= w .* σ
+        set_density!(fmm, F)
+        vec(copy(fmm_evaluate!(U, fmm)))
+    end
+end
 _pottrg_far(far::Symbol, interface::DielectricInterface, targets::AbstractMatrix) =
     first(_matched_pottrg_far(far, interface, targets))
 

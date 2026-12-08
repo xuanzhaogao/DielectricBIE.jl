@@ -13,7 +13,7 @@ end
 
 FMM-accelerated operator for a `TensorPanel` interface: `dielectric_operator(interface; far = FMM3DFarField(fmm_tol),
 near = GCQNearQuad(; reuse, quad_tol, η_gcq, gcq_far))`, FMM3D's D^T plus the near correction (SCTL's for the
-Gauss-Legendre × Gauss-Legendre panels, which needs `using SCTL`) plus the diagonal τ, built together: the far operator
+Gauss-Legendre × Gauss-Legendre panels) plus the diagonal τ, built together: the far operator
 sums directly the nodes that have another within 2^-48 × box (box the nodes' largest coordinate extent), and both it and
 the correction leave out the node-rule term of a pair closer than 2^-54 × box. Returns (A::LinearMap, stats), where
 `stats = (pairs, unique)` reports the near pairs and the rows computed for the GCQ panels. `η_gcq` and `gcq_far` set

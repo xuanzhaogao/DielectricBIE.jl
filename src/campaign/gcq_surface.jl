@@ -39,9 +39,28 @@ end
 SCTL Gauss-Legendre elements of `order`² nodes on the rectangles `rects` (`(k, c, lo, hi, coef)`: the plane
 x[k] = c, `lo`..`hi` in the two other axes in increasing order, normal +e_k, coefficient `coef`), and the near
 corrections of the Laplace double layer (source normal) and single layer from them to `targets` (3 × Nt) at
-accuracy `tol`. Needs `using SCTL`.
+accuracy `tol`.
 """
-function gcq_surface_corrections end
+function gcq_surface_corrections(rects, targets::AbstractMatrix; order::Int = 8, tol::Real = 1e-10)
+    # tangent pairs with t1 x t2 = +e_k (the parametrization's d/du x d/dv is the rectangle's normal +e_k)
+    tg(k) = k == 1 ? (2, 3) : k == 2 ? (3, 1) : (1, 2)
+    el = QuadElemList(order, length(rects)) do e, u, v
+        k, c, lo, hi, _ = rects[e]
+        t1, t2 = _surf_tang(k)                  # lo, hi are given in increasing axis order
+        a1, a2 = tg(k)
+        x = zeros(3); x[k] = c
+        val = Dict(t1 => (lo[1], hi[1]), t2 => (lo[2], hi[2]))
+        x[a1] = val[a1][1] + u * (val[a1][2] - val[a1][1]); x[a2] = val[a2][1] + v * (val[a2][2] - val[a2][1])
+        x
+    end
+    ff = far_field_nodes(el; tol = tol)
+    Y = Matrix{Float64}(targets)
+    CD, _ = near_correction(Laplace3D_DxU(), el; targets = Y, tol = tol)
+    CS, _ = near_correction(Laplace3D_FxU(), el; targets = Y, tol = tol)
+    coef = repeat([r[5] for r in rects], inner = order^2)
+    return GCQSurface(Matrix{Float64}(ff.X), Matrix{Float64}(ff.normal), Vector{Float64}(ff.weights), coef,
+                      sparse(CD), sparse(CS))
+end
 
 _surf_tang(k) = k == 1 ? (2, 3) : k == 2 ? (1, 3) : (1, 2)
 _box_lohi(b) = (ntuple(d -> b.center[d] - (b.Lx, b.Ly, b.Lz)[d] / 2, 3), ntuple(d -> b.center[d] + (b.Lx, b.Ly, b.Lz)[d] / 2, 3))

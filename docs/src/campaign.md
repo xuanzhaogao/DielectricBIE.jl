@@ -72,7 +72,7 @@ far_pad_steps = 2.0
 ## Running serially
 
 ```julia
-using DielectricBIE, SCTL    # both phases need SCTL: the solve's near corrections, the eval phase's SCTLPotential
+using DielectricBIE
 
 c = load_campaign("campaign.toml")
 prepare(c)
@@ -137,7 +137,7 @@ Notes for cluster runs:
 on **one** GCQ interface (`TensorPanel`s with GCQ edge rules), instead of one interface per batch:
 
 ```julia
-using DielectricBIE, SCTL
+using DielectricBIE
 
 c = load_campaign("campaign.toml")
 run_gcq_campaign(c)                    # -> <root>/gcq/V_full_eV.jls, V_full.tsv, V_full_eV.tsv, report.txt
@@ -174,7 +174,7 @@ Requirements and tolerances:
       g = (a_A + a_B)/2 ψ + Σ_m (a_A − a_B)_m (D_m[ψ] − S_m[Hn − tr(H) n]).
       The layers live on their own SCTL Gauss-Legendre elements (`cut_order`² nodes), graded toward the cut densities
       (size at most `cut_κ (d + cut_L0)` at distance d). SCTL's singular and near-singular quadrature (`cut_tol`)
-      and one FMM evaluate them. Needs `using SCTL`.
+      and one FMM evaluate them.
     - `:halfspace`: for one horizontal face with the nodes near the density on horizontal faces, ∂z N[χρ] by the
       in-plane Fourier transform of the half-space Green's function, exact in z, and point charges with the cut-cell
       weights elsewhere.
@@ -191,7 +191,7 @@ Requirements and tolerances:
     6e-2 at every h.
 - The tolerances default to the campaign's `[solve]` values. Further keywords: `nlev`, `quad_tol`, `edge_tol`, `tau`,
   `fg_tol`, `refine_targets`, `target_skin`, `cut_rhs`, `cut_order`, `cut_κ`, `cut_L0`, `cut_tol`, and `far = :sctl`
-  (`using SCTL`) or `:fmm3d`.
+  or `:fmm3d`.
 
 For the Sec. 5.3 campaign (198 graphene orbitals, 2623 pairs, Si|SiO₂ substrate), the comparison is:
 
@@ -244,7 +244,7 @@ processes on a two-socket node:
 SYNC=/dev/shm/gcq_$SLURM_JOB_ID; mkdir -p $SYNC
 for k in 1 2 3 4; do
   JULIA_NUM_THREADS=24 OMP_NUM_THREADS=24 numactl --cpunodebind=$(( (k - 1) / 2 )) --membind=$(( (k - 1) / 2 )) \
-    julia --project -e "using DielectricBIE, SCTL;
+    julia --project -e "using DielectricBIE;
                         run_gcq_campaign(load_campaign(\"campaign.toml\"); part = $k, nparts = 4, sync = \"$SYNC\")" &
 done
 wait

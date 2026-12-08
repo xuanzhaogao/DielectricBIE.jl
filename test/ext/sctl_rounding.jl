@@ -14,7 +14,6 @@ using Test
     # off them (|u| ≤ 0.85), and 0.29 on the nodes at n_quad = 4. At n_quad = 6 the elements are order-8 proxies,
     # whose nodes are not the panel's: no move, and SCTL's off-node rule is accurate there (the single layer is
     # continuous). The reference: the potential 1e-7 inside along the normal.
-    ext = Base.get_extension(DielectricBIE, :DielectricBIESCTLExt)
     for (nq, bound) in ((8, 3e-7),     # on the nodes 6.0e-8, 2e-15 off 6.0e-8 measured
                         (4, 3e-7),     # 4.5e-8, 4.5e-8
                         (6, 3e-7))     # 5.1e-8, 5.1e-8 (as before)
@@ -33,7 +32,7 @@ using Test
         if nq == 8
             # 88 of these targets are SCTL's element nodes only to rounding
             el = QuadElemList(8, length(box.panels)) do e, u, v
-                ext._panel_param(box.panels[e])[1](u, v)
+                BI._panel_param(box.panels[e])[1](u, v)
             end
             Xs = first(node_coord(el)); close(el)
             @test count(t -> Xs[:, t] != X[:, t], ids) > 0

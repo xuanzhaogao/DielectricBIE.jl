@@ -51,21 +51,21 @@ The public API is exported, so `using DielectricBIE` brings it into scope direct
 
 DielectricBIE.jl requires Julia 1.10 or later.
 
+DielectricBIE depends on SCTL.jl (its far field and the near quadrature of Gauss–Legendre panels), which is not
+registered: add it first, then the package.
+
 ```julia
 using Pkg
+Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")   # Pkg.add(url) fails on its git submodules
+Pkg.build("SCTL")                                             # compiles the C++ shim (a few minutes)
 Pkg.add("DielectricBIE")
 ```
 
-The near-corrected 3D operators, solvers and potentials need the unregistered SCTL.jl: run
-`Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl"); Pkg.build("SCTL")` once, then `using DielectricBIE, SCTL`.
-Its C++ shim is built with `-march=native`, so a build on an AVX-512 machine fails with "Illegal instruction" on CPUs
-without AVX-512: set `ENV["SCTL_JL_MARCH"] = "-march=x86-64-v3"` before `Pkg.build` for a portable build.
+SCTL's C++ shim is built with `-march=native`: the package runs on AVX-512 CPUs (a build there fails with "Illegal
+instruction" elsewhere). For a portable build set `ENV["SCTL_JL_MARCH"] = "-march=x86-64-v3"` before `Pkg.build`.
 
-For local development, clone the repository and run:
-
-```sh
-julia --project -e 'using Pkg; Pkg.instantiate()'
-```
+For local development, clone the repository, then add SCTL.jl and the package to an environment as in
+[Development](development.md).
 
 ## Quickstart (2D)
 

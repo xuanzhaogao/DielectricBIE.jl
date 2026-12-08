@@ -582,18 +582,6 @@ end
 # ---- the builder ----
 
 """
-    _sctl_gl_blocks(itf, gl, kernel, X, Nrm, owners; tol, policy) -> (tsl, blocks)
-
-SCTL's near and Duffy self rows of the GL×GL panels `gl` for the targets X (their normals Nrm for Dᵀ, their owners),
-minus the node rule under `policy`, as per-panel blocks (needs `using SCTL`: DielectricBIESCTLExt).
-"""
-function _sctl_gl_blocks end
-_sctl_gl_blocks(itf, gl, kernel, X, Nrm, owners; kw...) = isempty(gl) ?
-    ([Int[] for _ in itf.panels], [zeros(0, num_points(P)) for P in itf.panels]) :
-    error("the GL×GL panels' near rows are SCTL's (gl = :sctl): run `using SCTL` (it loads DielectricBIESCTLExt), " *
-          "or pass gl = :product")
-
-"""
     _near_panel_blocks(itf, kernel, X, Nrm, owners; sources = eachindex(itf.panels), q, policy, hbox = 0,
                        node_rule = true, batch = NEAR_BATCH, contract = nothing) -> (tsl, blocks, stats)
 
@@ -653,7 +641,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     end
     σ = contract === nothing ? Float64[] : Vector{Float64}(contract)
     tstart = time()
-    # the GL×GL source panels by SCTL first, so that a missing SCTL fails before any product row
+    # the GL×GL source panels by SCTL first (gl = :sctl)
     cf.gl in (:sctl, :product) || throw(ArgumentError("near builder: gl must be :sctl or :product, got :$(cf.gl)"))
     glp = cf.gl === :sctl ? filter(k -> is_gl_panel(ps[k]), srcs) : Int[]
     tsl, blocks = _sctl_gl_blocks(itf, glp, kernel, X, Nrm, owners; tol = cf.quad_tol, policy)

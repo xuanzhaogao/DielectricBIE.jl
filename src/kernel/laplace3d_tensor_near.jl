@@ -123,7 +123,7 @@ _tensor_dnG(nx, d) = -(nx[1] * d[1] + nx[2] * d[2] + nx[3] * d[3]) / (4π * sqrt
 Sparse correction C such that `laplace3d_DT_fmm3d(interface, tol) + C` is the near-corrected D^T operator in
 DielectricBIE's sign convention (entries laplace3d_grad(y_j, x_i, n_i) w_j): the one near builder's correction,
 `near_corrections(GCQNearQuad(; quad_tol, η_gcq, gcq_far, reuse), interface, sources)` (every block entry stored;
-SCTL's for the Gauss-Legendre × Gauss-Legendre source panels, so an interface with such panels needs `using SCTL`),
+SCTL's for the Gauss-Legendre × Gauss-Legendre source panels),
 under the raw FMM3D pairing's legacy cutoff whatever `default_far_field()` is: the node-rule term of a pair closer than
 2^-54 × box (box the largest coordinate extent of the nodes) is left out, as `laplace3d_DT_fmm3d` (FMM3D, which skips
 below ~2^-51 × its box) leaves it out; the pairs in the band [2^-54, 2^-48] × box, which FMM3D may or may not skip, keep
@@ -204,8 +204,8 @@ summed directly over all panels: [`GCQPotential`](@ref)`(; quad_tol, η_gcq, gcq
 near rows (the one near builder) replacing the node rule of every GCQ edge or corner panel that
 `DielectricBIE.gcq_near` calls near a target (so no near node term enters the sum and cancels: the replacement, not
 far + correction), its own rule elsewhere. The Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref)): their
-node rule plus SCTL's correction (near-singular rows, and SCTL's Duffy self row for a target on a node), so an interface
-with such panels needs `using SCTL`. A target within max(1e-13 × the GL panel's size, 2^-48 × the extent or magnitude
+node rule plus SCTL's correction (near-singular rows, and SCTL's Duffy self row for a target on a node). A target
+within max(1e-13 × the GL panel's size, 2^-48 × the extent or magnitude
 of the nodes' coordinates) of one of its nodes is moved onto the node first (only GL panels' nodes: `scope = :gl`); a
 target on a node of any panel owns it (its self row). On a node of a GL panel whose `n_quad` is not one of SCTL's
 orders (4, 8, 12, 16, 20) there is no self row: an `ArgumentError`. A target on a GCQ panel at one of its nodes gets

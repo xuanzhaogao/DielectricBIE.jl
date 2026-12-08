@@ -1,66 +1,11 @@
-# SCTL.jl backends of the dielectric operator (`using SCTL`):
-#   SCTLFarField            node-rule D^T by SCTL's ParticleFMM (PVFMM, OpenMP, no MPI), tree kept across applications;
+# SCTL.jl's near quadrature of Gauss-Legendre × Gauss-Legendre panels (SCTL's far field, SCTLFarField's ParticleFMM, is
+# in backends.jl):
 #   SCTLFarField + SCTLNearQuad   the whole D^T by SCTL's BoundaryIntegralOp on a QuadElemList (FlatPanel interfaces);
 #   sctl_gl_corrections     SCTL's near and Duffy self rows of GL×GL panels as a sparse correction (any far field): all
 #                           of SCTLNearCorrection, the GL panels of GCQNearQuad (TensorPanel and CurvedPanel
 #                           interfaces; their GCQ panels' rows are DielectricBIE's, in Julia);
 #   sctl_near_list          SCTL's classification as Julia data;
 #   SCTLPotential           the off-surface single-layer potential by SCTL's BoundaryIntegralOp.
-module DielectricBIESCTLExt
-
-using DielectricBIE
-using SCTL
-using LinearAlgebra
-using SparseArrays
-
-import DielectricBIE: far_field_operator, apply_far!, _dt_parts
-using DielectricBIE: DielectricInterface, FlatPanel, SCTLFarField, SCTLNearQuad, num_points, all_weights,
-                     _interface_targets_normals, _close_nodes, _close_direct!, _gl_diam
-
-# PVFMM's gradients (Laplace3D_FxdU) lose about 1.5 digits relative to the requested accuracy: ask for 2 more
-const _EXTRA_DIGITS = 2
-_digits(tol::Real) = clamp(ceil(Int, -log10(tol)) + _EXTRA_DIGITS, 1, 15)
-
-# ---- far field: ParticleFMM with Laplace3D_FxdU, sources = targets = the nodes ----
-
-struct SCTLDTFar
-    fmm::ParticleFMM{Laplace3D_FxdU}
-    sources::Matrix{Float64}
-    weights::Vector{Float64}
-    norms::Matrix{Float64}
-    close::Vector{Int}   # nodes summed directly instead of by PVFMM (SCTLFarField's `close`)
-    F::Matrix{Float64}   # 1 × N density buffer
-    G::Matrix{Float64}   # 3 × N gradient buffer
-end
-
-function far_field_operator(far::SCTLFarField, interface::DielectricInterface)
-    X, Nrm = _interface_targets_normals(interface)
-    X = Matrix{Float64}(X); n = size(X, 2)
-    fmm = ParticleFMM(Laplace3D_FxdU(); digits = _digits(far.tol))
-    set_sources!(fmm, X)
-    set_targets!(fmm, X)
-    # close pairs: through ParticleFMM when it sums them at full precision (SCTL.has_feature(:EXACT_NEAR)), else directly
-    close = (far.close === nothing && SCTL.has_feature(:EXACT_NEAR)) ? 0.0 : far.close
-    return SCTLDTFar(fmm, X, Vector{Float64}(all_weights(interface)), Matrix{Float64}(Nrm), _close_nodes(X, close),
-                     Matrix{Float64}(undef, 1, n), Matrix{Float64}(undef, 3, n))
-end
-
-# SCTL's Laplace3D_FxdU is ∇_x 1/(4π|x-y|) = -(x-y)/(4π r³) (zero at r = 0), so D^T = -n·U.
-function apply_far!(Y::AbstractMatrix, f::SCTLDTFar, X::AbstractMatrix)
-    n = length(f.weights)
-    for k in axes(X, 2)
-        @inbounds for i in 1:n
-            f.F[1, i] = f.weights[i] * X[i, k]
-        end
-        f.F[1, f.close] .= 0
-        set_density!(f.fmm, f.F)
-        fmm_evaluate!(f.G, f.fmm)
-        Threads.@threads for i in 1:n
-            @inbounds Y[i, k] = -(f.norms[1, i] * f.G[1, i] + f.norms[2, i] * f.G[2, i] + f.norms[3, i] * f.G[3, i])
-        end
-    end
-    return _close_direct!(Y, X, f.sources, f.norms, f.weights, f.close)
-end
 
 # ---- whole operator: BoundaryIntegralOp on QuadElemLists ----
 
@@ -125,24 +70,35 @@ function _dt_parts(far::SCTLFarField, near::SCTLNearQuad, interface::DielectricI
     return SCTLDTOp(op, perm, Vector{Float64}(undef, n), Vector{Float64}(undef, n)), nothing
 end
 
+function apply_far!(Y::AbstractMatrix, f::SCTLDTOp, X::AbstractMatrix)
+    for k in axes(X, 2)
+        @inbounds for (s, d) in enumerate(f.perm)
+            f.x[s] = X[d, k]
+        end
+        compute_potential!(f.y, f.op, f.x)
+        @inbounds for (s, d) in enumerate(f.perm)
+            Y[d, k] = -f.y[s]
+        end
+    end
+    return Y
+end
+
 # ---- SCTLNearCorrection: every panel (or the panels `sources`) by the GL routine below ----
 
-DielectricBIE.near_corrections(q::DielectricBIE.SCTLNearCorrection, interface::DielectricInterface) =
-    DielectricBIE.sctl_gl_corrections(interface, eachindex(interface.panels); tol = q.tol)
-DielectricBIE.near_corrections(q::DielectricBIE.SCTLNearCorrection, interface::DielectricInterface,
-                               sources::AbstractVector{<:Integer}) =
-    DielectricBIE.sctl_gl_corrections(interface, sources; tol = q.tol)
+near_corrections(q::SCTLNearCorrection, interface::DielectricInterface) =
+    sctl_gl_corrections(interface, eachindex(interface.panels); tol = q.tol)
+near_corrections(q::SCTLNearCorrection, interface::DielectricInterface, sources::AbstractVector{<:Integer}) =
+    sctl_gl_corrections(interface, sources; tol = q.tol)
 
 # dielectric_operator with SCTLNearCorrection and any far field: the far operator a matched build makes (FMM3D's:
 # _matched_fmm3d_far), then SCTL's blocks with the node rule subtracted under its policy, as one BlockCorrection
-function _dt_parts(far::DielectricBIE.FarField, q::DielectricBIE.SCTLNearCorrection, interface::DielectricInterface)
-    F = DielectricBIE._matched_far(far, interface)
-    X, Nrm = DielectricBIE._node_coords(interface)
+function _dt_parts(far::FarField, q::SCTLNearCorrection, interface::DielectricInterface)
+    F = _matched_far(far, interface)
+    X, Nrm = _node_coords(interface)
     n = size(X, 2)
-    tsl, blocks = DielectricBIE._sctl_gl_blocks(interface, eachindex(interface.panels), :dt, X, Nrm,
-                                                DielectricBIE._node_owners(interface); tol = q.tol,
-                                                policy = DielectricBIE.node_rule_policy(F))
-    return F, DielectricBIE._block_correction(n, n, tsl, DielectricBIE.panel_column_ranges(interface), blocks)
+    tsl, blocks = _sctl_gl_blocks(interface, eachindex(interface.panels), :dt, X, Nrm, _node_owners(interface);
+                                  tol = q.tol, policy = node_rule_policy(F))
+    return F, _block_correction(n, n, tsl, panel_column_ranges(interface), blocks)
 end
 
 # ---- SCTL elements of panels ----
@@ -155,8 +111,8 @@ function _panel_param(P::FlatPanel)
     x = (P.gl_xs .+ 1) ./ 2
     return (u, v) -> collect(cc .+ (b .- a) .* (u - 0.5) .+ (d .- a) .* (v - 0.5)), x, x
 end
-_panel_param(P::DielectricBIE.TensorPanel) = (u, v) -> collect(P.anchor .+ DielectricBIE.tensor_lpoint(P, u, v)), P.ru.x, P.rv.x
-_panel_param(P::DielectricBIE.CurvedPanel) = (u, v) -> collect(P.anchor .+ DielectricBIE.curved_lpoint(P, u, v)), P.ru.x, P.rv.x
+_panel_param(P::TensorPanel) = (u, v) -> collect(P.anchor .+ tensor_lpoint(P, u, v)), P.ru.x, P.rv.x
+_panel_param(P::CurvedPanel) = (u, v) -> collect(P.anchor .+ curved_lpoint(P, u, v)), P.ru.x, P.rv.x
 
 # ---- the GL routine: SCTL's near and Duffy self rows for GL×GL panels ----
 #
@@ -168,8 +124,8 @@ _panel_param(P::DielectricBIE.CurvedPanel) = (u, v) -> collect(P.anchor .+ Diele
 # nodes' coordinates (equal to rounding) and get the Duffy self rows. The correction is that block minus the node rule.
 
 # the unit normal of node j of a panel
-_gl_normal(P::Union{FlatPanel, DielectricBIE.TensorPanel}, j) = P.normal
-_gl_normal(P::DielectricBIE.CurvedPanel, j) = P.normals[j]
+_gl_normal(P::Union{FlatPanel, TensorPanel}, j) = P.normal
+_gl_normal(P::CurvedPanel, j) = P.normals[j]
 
 # SCTL's near radius (QuadElemList::GetFarFieldNodes) of an element with nodes `xn` (in [0, 1]) in each direction
 # and constant tangent lengths Lu, Lv, for the accuracy ellipse of the nu- and nv-point Gauss-Legendre rules at tol:
@@ -193,7 +149,7 @@ end
 
 # the tangent lengths |∂X/∂u|, |∂X/∂v| of an affine panel's map (_panel_param)
 _gl_tangents(P::FlatPanel) = (norm(collect(P.corners[2] .- P.corners[1])), norm(collect(P.corners[4] .- P.corners[1])))
-_gl_tangents(P::DielectricBIE.TensorPanel) = (P.Lu * norm(collect(P.eu)), P.Lv * norm(collect(P.ev)))
+_gl_tangents(P::TensorPanel) = (P.Lu * norm(collect(P.eu)), P.Lv * norm(collect(P.ev)))
 
 # the SCTL elements of the panels `sources`, one QuadElemList per order (ascending): per element its panel `ids[e]`,
 # whether it is the panel (`direct`) or a proxy (`interp`: panel nodes -> element nodes), the sign `sgn` of SCTL's
@@ -211,7 +167,7 @@ function _gl_elements(interface::DielectricInterface, sources, tol::Real, what::
             throw(ArgumentError("$what: panel $k has $(max(nu, nv)) nodes per direction, above SCTL's largest order " *
                                 "$(last(_SCTL_ORDERS))"))
         direct = nu == nv && nu in _SCTL_ORDERS
-        P isa DielectricBIE.CurvedPanel && !direct &&
+        P isa CurvedPanel && !direct &&
             throw(ArgumentError("$what: panel $k is a CurvedPanel with $nu × $nv nodes; it needs the same number in " *
                                 "u and v, one of SCTL's orders $(_SCTL_ORDERS)"))
         p = direct ? nu : _SCTL_ORDERS[findfirst(>=(max(nu, nv)), _SCTL_ORDERS)]
@@ -274,7 +230,7 @@ end
 # and correction
 function _gl_blocks(g, nl, blocks, sign_row, sub!)
     out = Vector{Tuple{Vector{Int}, Matrix{Float64}}}(undef, length(g.ids))
-    DielectricBIE._blas_single() do
+    _blas_single() do
         Threads.@threads :dynamic for e in eachindex(g.ids)
             ts = collect(near_targets(nl, e))
             A = blocks[e] .* [sign_row(e, t) for t in ts]
@@ -292,7 +248,7 @@ SCTL's near and Duffy self rows of the GL×GL panels `gl` (panel indices) at the
 for Dᵀ, `nothing` otherwise), minus DielectricBIE's node rule under `policy` (_sub_node_rule!), as per-panel blocks:
 tsl[k] the targets near panel k (sorted, SCTL's near list), blocks[k] = tsl[k] × its nodes; the other panels empty.
 `kernel = :dt` (Dᵀ at the nodes), `:d` (the double layer at the nodes, `laplace3d_D_fmm3d`'s sign) or `:sl` (the single
-layer at any targets). `owners[t]`: the panel nodes target t lies on (DielectricBIE._Owner). SCTL matches a target to
+layer at any targets). `owners[t]`: the panel nodes target t lies on (_Owner). SCTL matches a target to
 an element node by exact equality, so a target on a node of a panel that is its own SCTL element is passed to that
 element with the element's node coordinates (equal to rounding; its Duffy self row), each element its own copy: the
 owners of one target (a coordinate shared by panels) may have different copies, and their order does not matter
@@ -306,9 +262,8 @@ _snap_floor), with, for Dᵀ, a parallel normal. Such a target's accurate row is
 term is zero too (an axis-aligned panel's), else its row is -(node rule), which cancels the far sum's term of the
 pair; any target above hb (a resolved gap) gets SCTL's row.
 """
-function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::AbstractVector{<:Integer}, kernel::Symbol,
-                                       X::AbstractMatrix, Nrm, owners::AbstractVector; tol::Real,
-                                       policy::DielectricBIE._NodeRulePolicy)
+function _sctl_gl_blocks(interface::DielectricInterface, gl::AbstractVector{<:Integer}, kernel::Symbol,
+                         X::AbstractMatrix, Nrm, owners::AbstractVector; tol::Real, policy::_NodeRulePolicy)
     kernel in (:dt, :d, :sl) || throw(ArgumentError("_sctl_gl_blocks: kernel must be :dt, :d or :sl, got :$kernel"))
     what = kernel === :sl ? "sctl_gl_potential_corrections" : "sctl_gl_corrections"
     ps = interface.panels
@@ -320,8 +275,8 @@ function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::Abstr
         throw(DimensionMismatch("_sctl_gl_blocks: Dᵀ needs a normal per target"))
     groups = _gl_elements(interface, gl, tol, what)
     elem = Dict(k => (gi, e) for (gi, g) in enumerate(groups) for (e, k) in enumerate(g.ids))
-    owns(t, k) = DielectricBIE._owns(owners[t], k)
-    hb = DielectricBIE._snap_floor(ps)          # the mesh's rounding floor: a height within it is in the plane (R-nn)
+    owns(t, k) = _owns(owners[t], k)
+    hb = _snap_floor(ps)          # the mesh's rounding floor: a height within it is in the plane (R-nn)
     quad = ElemQuadrature(kernel === :dt ? Laplace3D_FxdU() : kernel === :d ? Laplace3D_DxU() : Laplace3D_FxU())
     try
         # the single layer at a node of a proxy element: no self row (checked before any row)
@@ -347,8 +302,8 @@ function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::Abstr
                 # a row of zeros minus the node rule, added after SCTL's blocks
                 plane = map(g.ids) do k
                     P = ps[k]
-                    P isa Union{FlatPanel, DielectricBIE.TensorPanel} && return (P.normal, P.points[1], k)
-                    P isa DielectricBIE.CurvedPanel{<:DielectricBIE._BilinearMap} &&           # (flat: a polyhedron's)
+                    P isa Union{FlatPanel, TensorPanel} && return (P.normal, P.points[1], k)
+                    P isa CurvedPanel{<:_BilinearMap} &&           # (flat: a polyhedron's)
                         return (P.normals[1], P.points[1], k)
                     return nothing
                 end
@@ -373,8 +328,9 @@ function DielectricBIE._sctl_gl_blocks(interface::DielectricInterface, gl::Abstr
                            (e, t) -> g.direct[e] && owns(t, g.ids[e]) ? -g.sgn[e] : -1.0
             end
             sub! = (e, ts, A) -> (P = ps[g.ids[e]];
-                                  DielectricBIE._sub_node_rule!(A, P.points, P.weights, ts, X, Nrm, kernel, policy;
-                                                                normals = kernel === :d ? [_gl_normal(P, j) for j in 1:num_points(P)] : nothing))
+                                  _sub_node_rule!(A, P.points, P.weights, ts, X, Nrm, kernel, policy;
+                                                  normals = kernel === :d ? [_gl_normal(P, j) for j in 1:num_points(P)] :
+                                                                            nothing))
             for (e, (ts, A)) in enumerate(_gl_blocks(g, nl, blocks, sign_row, sub!))
                 if !isempty(zrows[e])
                     zt = zrows[e]
@@ -394,8 +350,8 @@ end
 # whether target t's node-rule terms over the nodes of panel P (_sub_node_rule!'s, under the policy) are all zero
 function _node_rule_zero(P, t::Int, X::Matrix{Float64}, Nrm, kernel::Symbol, policy)
     B = zeros(1, num_points(P))
-    DielectricBIE._sub_node_rule!(B, P.points, P.weights, [t], X, Nrm, kernel, policy;
-                                  normals = kernel === :d ? [_gl_normal(P, j) for j in 1:num_points(P)] : nothing)
+    _sub_node_rule!(B, P.points, P.weights, [t], X, Nrm, kernel, policy;
+                    normals = kernel === :d ? [_gl_normal(P, j) for j in 1:num_points(P)] : nothing)
     return all(iszero, B)
 end
 
@@ -425,19 +381,18 @@ end
 
 # the near-correction APIs over _sctl_gl_blocks: every entry of the blocks in one CSC matrix (the one writer), the node
 # rule's coincident pairs skipped (rcut = 0), as always
-function DielectricBIE.sctl_gl_corrections(interface::DielectricInterface, sources::AbstractVector{<:Integer};
-                                           tol::Real, kernel::Symbol = :DT)
+function sctl_gl_corrections(interface::DielectricInterface, sources::AbstractVector{<:Integer}; tol::Real,
+                             kernel::Symbol = :DT)
     kernel in (:DT, :D) || throw(ArgumentError("sctl_gl_corrections: kernel must be :DT or :D, got :$kernel"))
-    X, Nrm = DielectricBIE._node_coords(interface)
+    X, Nrm = _node_coords(interface)
     n = size(X, 2)
-    tsl, blocks = DielectricBIE._sctl_gl_blocks(interface, sources, kernel === :DT ? :dt : :d, X, Nrm,
-                                                DielectricBIE._node_owners(interface); tol,
-                                                policy = DielectricBIE._NodeRulePolicy(0.0))
-    return DielectricBIE._blocks_to_csc(n, n, tsl, DielectricBIE.panel_column_ranges(interface), blocks; keep_zeros = true)
+    tsl, blocks = _sctl_gl_blocks(interface, sources, kernel === :DT ? :dt : :d, X, Nrm, _node_owners(interface); tol,
+                                  policy = _NodeRulePolicy(0.0))
+    return _blocks_to_csc(n, n, tsl, panel_column_ranges(interface), blocks; keep_zeros = true)
 end
 
-function DielectricBIE.sctl_gl_potential_corrections(interface::DielectricInterface, sources::AbstractVector{<:Integer},
-                                                     targets::AbstractMatrix; tol::Real)
+function sctl_gl_potential_corrections(interface::DielectricInterface, sources::AbstractVector{<:Integer},
+                                       targets::AbstractMatrix; tol::Real)
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
     ps = interface.panels
     n = num_points(interface)
@@ -447,55 +402,25 @@ function DielectricBIE.sctl_gl_potential_corrections(interface::DielectricInterf
     # nodes): _snap_targets, the potentials' snapping) lies on it, its owners every source node at that node's
     # coordinate: SCTL's self rows of their elements, or an error on a proxy element. The target is not moved: the node
     # rule is formed at the caller's coordinate, where the caller's far sum is
-    _, owners = DielectricBIE._snap_targets(ps, :all, X; eligible = sources)
-    tsl, blocks = DielectricBIE._sctl_gl_blocks(interface, sources, :sl, X, nothing, owners; tol,
-                                                policy = DielectricBIE._NodeRulePolicy(0.0))
-    return DielectricBIE._blocks_to_csc(nt, n, tsl, DielectricBIE.panel_column_ranges(interface), blocks; keep_zeros = true)
-end
-
-DielectricBIE.node_rule_policy(::SCTLDTFar) = DielectricBIE._NodeRulePolicy(0.0)
-
-# ---- the surface corrections of cut densities: double and single layers of smooth densities, SCTL elements ----
-
-# Gauss-Legendre elements on the rectangles (normal +e_k: the parametrization's d/du x d/dv), the nodes, normals and
-# weights of their node rule, and SCTL's near corrections (accurate minus node rule) of the double layer (source
-# normal) and the single layer at the targets
-function DielectricBIE.gcq_surface_corrections(rects, targets::AbstractMatrix; order::Int = 8, tol::Real = 1e-10)
-    # tangent pairs with t1 x t2 = +e_k
-    tg(k) = k == 1 ? (2, 3) : k == 2 ? (3, 1) : (1, 2)
-    el = QuadElemList(order, length(rects)) do e, u, v
-        k, c, lo, hi, _ = rects[e]
-        t1, t2 = DielectricBIE._surf_tang(k)                 # lo, hi are given in increasing axis order
-        a1, a2 = tg(k)
-        x = zeros(3); x[k] = c
-        val = Dict(t1 => (lo[1], hi[1]), t2 => (lo[2], hi[2]))
-        x[a1] = val[a1][1] + u * (val[a1][2] - val[a1][1]); x[a2] = val[a2][1] + v * (val[a2][2] - val[a2][1])
-        x
-    end
-    ff = far_field_nodes(el; tol = tol)
-    Y = Matrix{Float64}(targets)
-    CD, _ = near_correction(Laplace3D_DxU(), el; targets = Y, tol = tol)
-    CS, _ = near_correction(Laplace3D_FxU(), el; targets = Y, tol = tol)
-    coef = repeat([r[5] for r in rects], inner = order^2)
-    return DielectricBIE.GCQSurface(Matrix{Float64}(ff.X), Matrix{Float64}(ff.normal), Vector{Float64}(ff.weights), coef,
-                                    sparse(CD), sparse(CS))
+    _, owners = _snap_targets(ps, :all, X; eligible = sources)
+    tsl, blocks = _sctl_gl_blocks(interface, sources, :sl, X, nothing, owners; tol, policy = _NodeRulePolicy(0.0))
+    return _blocks_to_csc(nt, n, tsl, panel_column_ranges(interface), blocks; keep_zeros = true)
 end
 
 # ---- off-surface potential: SCTL's BoundaryIntegralOp for the single layer, targets set ----
 
-function DielectricBIE.potential_operator(ev::DielectricBIE.SCTLPotential, interface::DielectricInterface,
-                                          targets::AbstractMatrix)
+function potential_operator(ev::SCTLPotential, interface::DielectricInterface, targets::AbstractMatrix)
     op, Pm, Xt = _sctl_potential_op(ev, interface, targets)
     nt = size(Xt, 2)
     apply = σ -> nt == 0 ? Float64[] : compute_potential(op, Pm * σ)
-    # one application at a time: SCTL's operator keeps its state across applications (DielectricBIE._serial_map)
-    return DielectricBIE._serial_map(apply, nt, size(Pm, 2))
+    # one application at a time: SCTL's operator keeps its state across applications (_serial_map)
+    return _serial_map(apply, nt, size(Pm, 2))
 end
 
 # SCTLPotential's operator (its element lists added, its targets set and set up), the map Pm of the density from the
 # interface's nodes to SCTL's element nodes, and the target coordinates Xt: the very array passed to set_target_coord!
 # (a test observes it)
-function _sctl_potential_op(ev::DielectricBIE.SCTLPotential, interface::DielectricInterface, targets::AbstractMatrix)
+function _sctl_potential_op(ev::SCTLPotential, interface::DielectricInterface, targets::AbstractMatrix)
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
     ps = interface.panels
     all(is_gl_panel, ps) ||
@@ -552,68 +477,17 @@ end
 # SCTLPotential's targets (3 × Nt) for its monolithic evaluator. SCTL matches a target to an element node by exact
 # equality (then the Duffy self row): a target on a node of a panel that is its own element (`own`: panel => the
 # element's node coordinates), or within max(1e-13 × its size, 2^-48 × the nodes' extent) of one, is snapped onto it
-# (DielectricBIE._snap_targets, the own elements eligible) and given the element's node (its first owner's
+# (_snap_targets, the own elements eligible) and given the element's node (its first owner's
 # element-local copy), which the panel's stored node equals only to rounding; off it SCTL's near rule leaves the node
 # rule's 1/r uncancelled (0.5 off). A proxy's nodes are not the panel's: its targets stay, and SCTL's off-node rule is
 # accurate there (the single layer is continuous).
 function _sctl_potential_targets(ps, own::Dict{Int, Matrix{Float64}}, targets::AbstractMatrix)
-    Xs, owners = DielectricBIE._snap_targets(ps, :all, targets; eligible = sort!(collect(keys(own))),
-                                             node = (k, j) -> view(own[k], :, j))
-    return DielectricBIE._owner_elem_coords(Xs, owners)
+    Xs, owners = _snap_targets(ps, :all, targets; eligible = sort!(collect(keys(own))),
+                               node = (k, j) -> view(own[k], :, j))
+    return _owner_elem_coords(Xs, owners)
 end
 
-# point charges -> targets (volume sources: right-hand sides, the far part of PrecomputedVolumeField)
-function DielectricBIE.point_charge_field(far::SCTLFarField, sources::AbstractMatrix, charges::AbstractVector,
-                                          targets::AbstractMatrix; grad::Bool = false, hess::Bool = false)
-    (grad && hess) && throw(ArgumentError("ask for the gradient or the Hessian"))
-    size(targets, 2) == 0 && return hess ? zeros(6, 0) : grad ? zeros(3, 0) : zeros(0)
-    if hess                                    # Laplace3D_Fxd2U: row-major 3x3 per target -> xx, yy, zz, xy, xz, yz
-        d = clamp(ceil(Int, -log10(far.tol)) + 5, 1, 15)
-        U = fmm_eval(Laplace3D_Fxd2U(), Matrix{Float64}(sources), Vector{Float64}(charges), Matrix{Float64}(targets); digits = d)
-        return U[[1, 5, 9, 2, 3, 6], :]
-    end
-    # PVFMM needs about 5 digits more than requested for a max error (relative to the largest value) below tol on
-    # point charges, measured with 1e5 random points: gradients at digits 10 -> 2.5e-6, 12 -> 1.5e-8, 15 -> 7.8e-11;
-    # potentials at 12 -> 4e-10 to 3.5e-9, 15 -> 8e-13
-    d = clamp(ceil(Int, -log10(far.tol)) + 5, 1, 15)
-    U = fmm_eval(grad ? Laplace3D_FxdU() : Laplace3D_FxU(), Matrix{Float64}(sources), Vector{Float64}(charges),
-                 Matrix{Float64}(targets); digits = d)
-    return grad ? U : vec(U)
-end
-
-# single- and double-layer potentials of nd densities on the same sources (layer_field): Laplace3D_FxU for the charges,
-# Laplace3D_DxU (source normals) for the dipoles, one tree per kernel, nd evaluations on it
-function DielectricBIE.layer_field(far::SCTLFarField, sources::AbstractMatrix, normals::AbstractMatrix,
-                                   charges::AbstractMatrix, dipoles::AbstractMatrix, targets::AbstractMatrix)
-    nd = size(charges, 1)
-    size(targets, 2) == 0 && return zeros(nd, 0)
-    d = clamp(ceil(Int, -log10(far.tol)) + 5, 1, 15)
-    Xs = Matrix{Float64}(sources); Xn = Matrix{Float64}(normals); Xt = Matrix{Float64}(targets)
-    U = zeros(nd, size(Xt, 2))
-    for f in 1:nd
-        U[f, :] .= vec(fmm_eval(Laplace3D_FxU(), Xs, Vector{Float64}(charges[f, :]), Xt; digits = d)) .+
-                   vec(fmm_eval(Laplace3D_DxU(), Xs, Xn, Matrix{Float64}(reshape(dipoles[f, :], 1, :)), Xt; digits = d))
-    end
-    return U
-end
-
-# node-rule single-layer potential, nodes -> targets, by ParticleFMM (for GCQPotential(far = SCTLFarField()))
-function DielectricBIE._pottrg_far(far::SCTLFarField, interface::DielectricInterface, targets::AbstractMatrix)
-    X, _ = _interface_targets_normals(interface)
-    w = Vector{Float64}(all_weights(interface))
-    nt = size(targets, 2); n = length(w)
-    fmm = ParticleFMM(Laplace3D_FxU(); digits = _digits(far.tol))
-    set_sources!(fmm, X); set_targets!(fmm, Matrix{Float64}(targets))
-    F = Matrix{Float64}(undef, 1, n); U = Matrix{Float64}(undef, 1, nt)
-    return DielectricBIE.LinearMap{Float64}(nt, n) do σ
-        F[1, :] .= w .* σ
-        set_density!(fmm, F)
-        vec(copy(fmm_evaluate!(U, fmm)))
-    end
-end
-
-function DielectricBIE.sctl_near_list(interface::DielectricInterface; tol::Real = 1e-10, radius = nothing,
-                                      targets = nothing)
+function sctl_near_list(interface::DielectricInterface; tol::Real = 1e-10, radius = nothing, targets = nothing)
     X, _ = _interface_targets_normals(interface)
     n = size(X, 2)
     r = if radius === nothing
@@ -630,58 +504,3 @@ function DielectricBIE.sctl_near_list(interface::DielectricInterface; tol::Real 
     end
     return near_list(X, r, [num_points(p) for p in interface.panels], targets === nothing ? X : targets)
 end
-
-function apply_far!(Y::AbstractMatrix, f::SCTLDTOp, X::AbstractMatrix)
-    for k in axes(X, 2)
-        @inbounds for (s, d) in enumerate(f.perm)
-            f.x[s] = X[d, k]
-        end
-        compute_potential!(f.y, f.op, f.x)
-        @inbounds for (s, d) in enumerate(f.perm)
-            Y[d, k] = -f.y[s]
-        end
-    end
-    return Y
-end
-
-# ---- precompile workload (see src/precompile.jl): the SCTL backends on small problems ----
-# libsctljl needs AVX-512 (Illegal instruction otherwise): on other CPUs nothing is run at precompile time
-using PrecompileTools: @setup_workload, @compile_workload
-_avx512() = Sys.islinux() && occursin("avx512f", read("/proc/cpuinfo", String))
-@setup_workload begin
-    if _avx512()
-        @compile_workload begin
-            src = PointSource((0.1, 0.15, 0.2), 1.0)
-            T = [0.0 0.3 2.0; 0.0 0.2 0.0; 0.55 0.0 0.0]
-            # FlatPanel box: the default near correction (sctl_gl_corrections) with FMM3D, the whole D^T by SCTL,
-            # the off-surface potential
-            itf = DielectricBIE.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64)
-            b = rhs_dielectric_box3d(itf, src, 4.0)
-            σ = dielectric_operator(itf; far = FMM3DFarField(1e-6)) * b
-            dielectric_operator(itf; far = SCTLFarField(tol = 1e-6), near = SCTLNearQuad()) * b
-            potential_operator(SCTLPotential(tol = 1e-6), itf, T) * σ
-            # GCQ box: FMM3D's and SCTL's far field (the default with SCTL loaded), the GCQ potential, the
-            # point-charge field
-            gi = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 0, n_quad = 3,
-                                             rule = edge_gcq_rule(10.0, 1.0; tol = 1e-3))
-            bi = rhs_dielectric_box3d(gi, src, 10.0)
-            σi, _ = solve_dielectric_box3d_gcq(dielectric_operator(gi; far = FMM3DFarField(1e-6)), bi, gi; rtol = 1e-6)
-            potential_operator(GCQPotential(far = FMM3DFarField(1e-6)), gi, T) * σi
-            solve_dielectric_box3d_gcq(dielectric_operator(gi), bi, gi; rtol = 1e-6)
-            point_charge_field(SCTLFarField(), rand(3, 20), rand(20), rand(3, 5))
-            # curved sphere with GCQ edge panels: GCQNearQuad (the GCQ rows in Julia, SCTL's for the GL panels)
-            m = DielectricBIE._precompile_sphere_mesh()
-            solve_dielectric_box3d_gcq(dielectric_operator(m.interface; near = GCQNearQuad(quad_tol = 1e-6)),
-                                       rhs_dielectric_box3d(m.interface, PointSource((0.0, 0.0, 2.0), 1.0), 1.0),
-                                       m.interface; rtol = 1e-6)
-            # the campaign with either far field
-            for far in (:fmm3d, :sctl)
-                mktempdir() do dir
-                    DielectricBIE._precompile_four_index(DielectricBIE._precompile_campaign(dir), far)
-                end
-            end
-        end
-    end
-end
-
-end # module

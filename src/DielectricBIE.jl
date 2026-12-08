@@ -12,6 +12,14 @@ using TOML
 
 using FMM2D, FMM3D
 import FFTW, FINUFFT
+# SCTL.jl: the far field (ParticleFMM, PVFMM) and the near quadrature of Gauss-Legendre panels; the names used, not its
+# exports (they include gmres, order and dim)
+import SCTL
+using SCTL: ParticleFMM, set_sources!, set_targets!, set_density!, fmm_evaluate!, fmm_eval, Laplace3D_FxU,
+            Laplace3D_DxU, Laplace3D_FxdU, Laplace3D_Fxd2U, BoundaryIntegralOp, add_elem_list!, elem_list_names,
+            set_target_normal!, set_target_coord!, setup!, compute_potential, compute_potential!, QuadElemList,
+            node_coord, param_nodes, far_field_nodes, lagrange_interp_matrix, NearList, near_list, near_targets,
+            ElemQuadrature, near_blocks, near_correction
 
 # truncated-kernel method for volume-source potentials (internal submodule)
 include("tkm3d/TKM3D.jl")
@@ -174,6 +182,7 @@ include("solver/backends.jl") # operator backends: far field x near quadrature
 include("solver/product_near.jl") # the near builder's pairs: guarded reuse of rows (above kernel/product_near.jl)
 include("solver/planar_near.jl") # product-integration near quadrature for flat CurvedPanels
 include("solver/near_blocks.jl") # the one near builder: per-panel blocks of every near build, its entry points
+include("solver/sctl_near.jl")   # SCTL's near quadrature of GL×GL panels (SCTLNearCorrection, SCTLPotential, ...)
 include("solver/dielectric_box2d.jl")
 include("solver/dielectric_box3d.jl")
 include("solver/dielectric_box3d_gcq.jl")

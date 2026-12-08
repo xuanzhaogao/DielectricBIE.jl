@@ -106,7 +106,7 @@ Two estimates of C are returned:
 - `C_point`: Q / (4π U(x)) at the interior `targets` (first order in the error of σ; ~2.2e-12 here).
 
 Sσ at the nodes of the Gauss-Legendre panels is SCTL's Duffy self row ([`potential_tensor`](@ref)): `n_quad` must be
-one of SCTL's orders (4, 8, 12, 16, 20; otherwise an `ArgumentError`), and `using SCTL` is needed.
+one of SCTL's orders (4, 8, 12, 16, 20; otherwise an `ArgumentError`).
 
 Returns `(; C, C_point, Q, σ, interface, orbit, reps)`, with `Q = wᵀσ` the discrete total charge.
 """

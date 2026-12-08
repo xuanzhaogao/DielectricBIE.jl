@@ -38,10 +38,9 @@ jobs:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
       - uses: julia-actions/cache@v3
-      # The whole suite (test/runtests.jl) needs SCTL.jl: every Gauss-Legendre panel's near quadrature is SCTL's, and
-      # the SCTL operator backends (DielectricBIESCTLExt) are tested. SCTL.jl is not registered, so it cannot be a test
-      # dependency (Pkg.test cannot see it): the tests run from a shared environment holding the package, SCTL.jl
-      # (cloned from GitHub, its C++ shim compiled here) and every package the tests load directly.
+      # The package depends on SCTL.jl (its far field and the near quadrature of Gauss-Legendre panels), which is not
+      # registered, so Pkg.test cannot install it: the tests run from a shared environment holding SCTL.jl (cloned from
+      # GitHub first, its C++ shim compiled here), the package and every package the tests load directly.
       - name: Install DielectricBIE, SCTL.jl and the test dependencies
         shell: julia --project=@sctl --color=yes {0}
         env:
@@ -49,9 +48,10 @@ jobs:
           SCTL_JL_MARCH: -march=x86-64-v3
         run: |
           using Pkg
-          Pkg.develop(PackageSpec(path = pwd()))
-          # Pkg.add(url) fails on SCTL.jl's git submodules; a develop clone builds from the pinned sources
+          # SCTL.jl first (the package's dependency, unregistered). Pkg.add(url) fails on its git submodules; a develop
+          # clone builds from the pinned sources
           Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")
+          Pkg.develop(PackageSpec(path = pwd()))
           # SCTL.jl is not pinned (its owner is this package's): the log names the commit tested
           sctl = only(d.source for d in values(Pkg.dependencies()) if d.name == "SCTL")
           run(`git -C $sctl log -1 "--format=SCTL.jl commit %H (%cd)"`)
@@ -97,10 +97,14 @@ jobs:
       - uses: julia-actions/cache@v3
       - name: Configure doc environment
         shell: julia --project=docs --color=yes {0}
+        env:
+          SCTL_JL_MARCH: -march=x86-64-v3
         run: |
           using Pkg
+          Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")   # the package's dependency, unregistered
           Pkg.develop(PackageSpec(path=pwd()))
           Pkg.instantiate()
+          Pkg.build("SCTL")
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-docdeploy@v1
         env:

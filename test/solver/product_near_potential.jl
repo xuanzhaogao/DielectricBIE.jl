@@ -42,9 +42,8 @@ pp_resplit(P, d, points) = (Q = TensorPanel(P.normal, P.anchor .+ d, P.o .- d, P
                                                  Q.Lv, Q.ru, Q.rv, Q.plane, points, Q.weights))
 # SCTL's element nodes of a panel that is its own element (order p)
 function pp_elem_nodes(P, p)
-    ext = Base.get_extension(DielectricBIE, :DielectricBIESCTLExt)
     el = QuadElemList(p, 1) do e, u, v
-        ext._panel_param(P)[1](u, v)
+        DB._panel_param(P)[1](u, v)
     end
     X = Matrix{Float64}(first(node_coord(el))); close(el)
     return X
@@ -195,7 +194,7 @@ end
     q = ElemQuadrature(Laplace3D_FxU())
     for (k, P) in enumerate((A, B))
         el = QuadElemList(4, 1) do e, u, v
-            Base.get_extension(DielectricBIE, :DielectricBIESCTLExt)._panel_param(P)[1](u, v)
+            DB._panel_param(P)[1](u, v)
         end
         S = self_matrices(q, el; tol)[:, :, 1]; close(el)
         nr = [i == j ? 0.0 : P.weights[j] / (4π * norm(collect(P.points[i] .- P.points[j]))) for i in 1:16, j in 1:16]
@@ -222,7 +221,7 @@ end
     far = [1000.0, 0.1, 0.2]
     @test 2e-14 < 1e-13 * DB._gl_diam(P1) < 2.0^-49 * 1000 < 2.0^-48 * 1000
     el = QuadElemList(8, 1) do e, u, v
-        Base.get_extension(DielectricBIE, :DielectricBIESCTLExt)._panel_param(P1)[1](u, v)
+        DB._panel_param(P1)[1](u, v)
     end
     q = ElemQuadrature(Laplace3D_FxU()); S = self_matrices(q, el; tol)[:, :, 1]; close(el); close(q)
     cols = panel_column_ranges(box)[1]
@@ -269,7 +268,7 @@ end
     q = ElemQuadrature(Laplace3D_FxU())
     for (k, R) in enumerate((P, Q))
         el = QuadElemList(4, 1) do e, u, v
-            Base.get_extension(DielectricBIE, :DielectricBIESCTLExt)._panel_param(R)[1](u, v)
+            DB._panel_param(R)[1](u, v)
         end
         S = self_matrices(q, el; tol)[:, :, 1]; close(el)
         nr = [i == j ? 0.0 : R.weights[j] / (4π * norm(collect(R.points[i] .- R.points[j]))) for i in 1:16, j in 1:16]
@@ -651,8 +650,7 @@ end
     Ca = sctl_gl_potential_corrections(one, [1], reshape(y, 3, 1); tol = 1e-12)
     Cb = sctl_gl_potential_corrections(one, [1], hcat(y, far); tol = 1e-12)
     @test Ca[1, :] == Cb[1, :]
-    ext = Base.get_extension(DielectricBIE, :DielectricBIESCTLExt)
-    @test ext._sctl_potential_targets(one.panels, Dict(1 => pp_elem_nodes(P, 4)), hcat(y, far))[:, 1] == y
+    @test DB._sctl_potential_targets(one.panels, Dict(1 => pp_elem_nodes(P, 4)), hcat(y, far))[:, 1] == y
 
     # A random batch on the GCQ box (GCQ edges and corners, GL(4) panels: their own SCTL elements, gl = :sctl), the far
     # sum direct (itself independent of the batch): targets 0.05 … 5e-7 off nodes, 2e-12 off nodes, 2e-12 above points

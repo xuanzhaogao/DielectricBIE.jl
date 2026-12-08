@@ -185,12 +185,11 @@ end
     # the n-point rule's ρ would need tol' far below it): the accuracy ellipse of the n-point rule at tol, its
     # distance at the element's nodes times the tangent lengths. For an element of the rule's own order it is
     # far_field_nodes' radius, the clamp included
-    ext = Base.get_extension(DielectricBIE, :DielectricBIESCTLExt)
     for p in (4, 8, 12), tol in (1e-6, 1e-12, 1e-17)
         el = QuadElemList(p, 1) do e, u, v
             [0.4u + 0.1v, 0.3v, 0.05u]
         end
-        @test ext._sctl_radius(param_nodes(p), p, p, norm([0.4, 0.0, 0.05]), norm([0.1, 0.3, 0.0]), tol) ≈
+        @test BI._sctl_radius(param_nodes(p), p, p, norm([0.4, 0.0, 0.05]), norm([0.1, 0.3, 0.0]), tol) ≈
               far_field_nodes(el; tol).radius rtol = 1e-13
         close(el)
     end

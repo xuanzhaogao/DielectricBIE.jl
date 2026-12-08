@@ -155,8 +155,8 @@ end
 # The structure of nearbase's box Dᵀ correction (laplace3d_DT_tensor_corrections at 2e740d4): the near targets of
 # every source panel (the rows of each of its columns). The GCQ source panels: the brute-force pair search of
 # src/kernel/laplace3d_tensor_near.jl:441-451, verbatim but for the names (the pairs kept as (target, panel)); the
-# GL×GL ones: SCTL's near list with the plane filter of ext/DielectricBIESCTLExt.jl:327-356 (sctl_gl_corrections),
-# verbatim but for the names, through the extension's unchanged element and near-list helpers.
+# GL×GL ones: SCTL's near list with the plane filter of ext/DielectricBIESCTLExt.jl:327-356 at 2e740d4
+# (sctl_gl_corrections), verbatim but for the names, through the package's unchanged SCTL element and near-list helpers.
 function ref_box_dt_structure(interface; quad_tol = 1e-12, η_gcq = 2.0, gcq_far::Symbol = :max)
     panels = interface.panels
     srcs = collect(eachindex(panels))
@@ -184,9 +184,8 @@ function ref_box_dt_structure(interface; quad_tol = 1e-12, η_gcq = 2.0, gcq_far
     end
     foreach(sort!, rows)
     # the GL×GL panels: SCTL's near list and the plane filter
-    ext = Base.get_extension(DielectricBIE, :DielectricBIESCTLExt)
     cols = DB.panel_column_ranges(interface)
-    groups = ext._gl_elements(interface, gl, quad_tol, "ref")
+    groups = DB._gl_elements(interface, gl, quad_tol, "ref")
     X0, N0 = DB._interface_targets_normals(interface)
     X = Matrix{Float64}(X0); Nrm = Matrix{Float64}(N0)
     Xs = copy(X)
@@ -201,7 +200,7 @@ function ref_box_dt_structure(interface; quad_tol = 1e-12, η_gcq = 2.0, gcq_far
                 y1 = collect(P.points[1])
                 (collect(P.normal), y1, 1e-12 * DB._gl_diam(P) + 8eps() * norm(y1), cols[k])
             end
-            nl = ext._gl_near_list(g, Xs, (e, t) -> begin
+            nl = DB._gl_near_list(g, Xs, (e, t) -> begin
                 plane[e] === nothing && return true
                 pn, y1, h, own = plane[e]
                 t in own && return false
@@ -211,7 +210,7 @@ function ref_box_dt_structure(interface; quad_tol = 1e-12, η_gcq = 2.0, gcq_far
                 abs(pn[1] * Nrm[1, t] + pn[2] * Nrm[2, t] + pn[3] * Nrm[3, t]) < 1 - 1e-12
             end)
             for (e, k) in enumerate(g.ids)
-                rows[k] = collect(ext.near_targets(nl, e))
+                rows[k] = collect(SCTL.near_targets(nl, e))
             end
         end
     finally

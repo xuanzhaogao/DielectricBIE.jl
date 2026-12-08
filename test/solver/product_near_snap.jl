@@ -8,7 +8,7 @@ using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra, Random
 using Test
-using SCTL                                   # SCTLPotential (DielectricBIESCTLExt)
+using SCTL                                   # SCTLPotential's elements (QuadElemList, node_coord)
 include("near_baseline_refs.jl")             # ref_snap_to_gl_nodes, ref_snap_hbox
 include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
 
@@ -306,7 +306,6 @@ end
     # 2e-15 off them; references 1e-7 inside. The migrated caller snaps onto the own elements only (eligible), passes
     # the selected element node to set_target_coord! (SCTL matches it by equality: its Duffy self row), leaves the
     # proxies' targets alone (SCTL's off-node rule is accurate there), and so gives the unmigrated caller's targets
-    ext = Base.get_extension(DielectricBIE, :DielectricBIESCTLExt)
     b8 = DB.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64)
     b6 = DB.single_dielectric_box3d(1.2, 0.8, 0.6, 6, 0.4, 4.0, 1.0, Float64)
     sh(x) = x .+ (2.0, 0.0, 0.0)
@@ -317,9 +316,9 @@ end
     n8 = length(b8.panels); N8 = DB.num_points(b8)
     X, Nn = DB._interface_targets_normals(itf)
     X = Matrix{Float64}(X); Nn = Matrix{Float64}(Nn)
-    # the own elements' node coordinates, as the extension forms them (an order-8 element list of the n_quad-8 panels)
+    # the own elements' node coordinates, as SCTLPotential forms them (an order-8 element list of the n_quad-8 panels)
     el = QuadElemList(8, n8) do e, u, v
-        ext._panel_param(ps[e])[1](u, v)
+        DB._panel_param(ps[e])[1](u, v)
     end
     Xe = Matrix{Float64}(first(node_coord(el))); close(el)
     own = Dict(k => Xe[:, (k - 1) * 64 + 1:k * 64] for k in 1:n8)
@@ -328,7 +327,7 @@ end
     m = length(ids); mp = length(pids)
     @test count(t -> Xe[:, t] != X[:, t], ids) > 0           # element nodes that differ from the stored ones
     T = hcat(X[:, ids], X[:, ids] .+ 2e-15 .* Nn[:, ids], Xe[:, ids], X[:, pids], X[:, pids] .+ 2e-15 .* Nn[:, pids])
-    Xt = ext._sctl_potential_targets(ps, own, T)
+    Xt = DB._sctl_potential_targets(ps, own, T)
     # the unmigrated caller's targets, bit for bit (so the same SCTL evaluator gives the same values)
     @test Xt == ref_snap_to_gl_nodes(ps, sort!(collect(keys(own))), T; node = (k, j) -> view(own[k], :, j))
     @test Xt[:, 1:m] == Xe[:, ids] && Xt[:, m+1:2m] == Xe[:, ids] && Xt[:, 2m+1:3m] == Xe[:, ids]
@@ -337,7 +336,7 @@ end
     @test all(ow -> all(o -> o.panel <= n8, ow), owners) && all(isempty, owners[3m+1:end])
     # what set_target_coord! receives: _sctl_potential_op returns the very array it passed to it (and the operator's
     # target count), the public operator is that operator applied
-    op, Pm, Xop = ext._sctl_potential_op(SCTLPotential(tol = 1e-10), itf, T)
+    op, Pm, Xop = DB._sctl_potential_op(SCTLPotential(tol = 1e-10), itf, T)
     @test Xop == Xt && op.ntrg == size(T, 2)
     # the public operator: on own nodes, off them by 2e-15 and on the element nodes the same values (the same targets,
     # to SCTL's rounding: 1 ulp measured, its sums depend on a target's place in its tree), all of them the limit from

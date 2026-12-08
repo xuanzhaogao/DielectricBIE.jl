@@ -111,7 +111,7 @@ potential = "sctl"  # eval phase: "sctl" (default): SCTLPotential(tol = solve.lh
 ```
 
 Both phases use SCTL's quadrature (the near corrections of the solve, `SCTLPotential` in eval; see
-[`campaign_potential`](@ref)), so a campaign needs SCTL.jl in the environment; `run_phase` loads it on every process.
+[`campaign_potential`](@ref)).
 """
 function campaign_backend(c::CampaignInput)
     b = isfile(c.toml_path) ? get(TOML.parsefile(c.toml_path), "backend", Dict()) : Dict()

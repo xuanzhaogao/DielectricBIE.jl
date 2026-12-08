@@ -26,7 +26,7 @@ const _GL_ASPECT_LIMIT = GL_MAX_ASPECT * (1 + 1e-8)
 
 Whether `p` is a Gauss-Legendre × Gauss-Legendre panel: every `FlatPanel`; a `TensorPanel` or `CurvedPanel`
 when neither of its rules `ru`, `rv` is a GCQ rule (whatever its `kind`, e.g. a GL corner panel). Any other type
-is an `ArgumentError`: a new panel type defines its own method (and the SCTL extension's `_panel_param`, its map).
+is an `ArgumentError`: a new panel type defines its own method (and `_panel_param`, its map, for SCTL's elements).
 """
 is_gl_panel(::FlatPanel) = true
 is_gl_panel(p::Union{TensorPanel, CurvedPanel}) = !is_gcq(p.ru) && !is_gcq(p.rv)
