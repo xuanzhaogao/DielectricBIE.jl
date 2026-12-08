@@ -541,15 +541,22 @@ function _near_split!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, grp::Vector{Int},
 end
 
 # Boxes overlapping the exclusion rectangles of the held targets (boxes of absolute bounds, the batch's or one curved
-# target's: their children keep `ref`): clusters peeled for all of them
-# alike, and the rest per target, in the physically longer direction that extends past its rectangle e: halved while
+# target's: their children keep `ref`): clusters peeled for all of them alike, a part (or interval) beside a peeled
+# cluster halved with it when physically longer than half the cluster (the curved rows' rule for a box around R:
+# peeling alone left every peeled segment a strip of the whole other direction, walked toward the target on its own,
+# 2.7× the old curved rows' leaves of whole segments; with the halves, the parts of a cluster away from e stay whole),
+# and the rest per target, in the physically longer direction that extends past its rectangle e: halved while
 # longer than twice e's extent there, then cut at e's sides (a quadtree ring around e, its pieces apart from e or inside)
 function _near_held!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, held::Vector{Int}, fac::Float64, max_depth::Int) where F
     if b.ku < 0 || b.kv < 0
-        us = b.ku < 0 ? _near_peel(ru, b.ku) : ((b.ku, b.ua, b.ub),)
-        vs = b.kv < 0 ? _near_peel(rv, b.kv) : ((b.kv, b.va, b.vb),)
+        sh = _box_shape(g, b, T)
+        hu = b.ku >= 0 && _can_split(b.ku, b.ua, b.ub) && sh.lu > sh.lv / 2
+        hv = b.kv >= 0 && _can_split(b.kv, b.va, b.vb) && sh.lv > sh.lu / 2
+        us = b.ku < 0 ? _near_peel(ru, b.ku) : hu ? _near_dir_split(ru, b.ku, b.ua, b.ub)[1:2] : ((b.ku, b.ua, b.ub),)
+        vs = b.kv < 0 ? _near_peel(rv, b.kv) : hv ? _near_dir_split(rv, b.kv, b.va, b.vb)[1:2] : ((b.kv, b.va, b.vb),)
+        depth = b.depth + (hu || hv)
         for (k1, a1, b1) in us, (k2, a2, b2) in vs
-            _near_box!(leaf!, g, ru, rv, T, ws, _NearBox(k1, a1, b1, k2, a2, b2, b.ou, b.ov, b.depth, b.ref), held, fac,
+            _near_box!(leaf!, g, ru, rv, T, ws, _NearBox(k1, a1, b1, k2, a2, b2, b.ou, b.ov, depth, b.ref), held, fac,
                        max_depth)
         end
         return nothing

@@ -26,8 +26,9 @@
 # same physical length centred on it, clipped to its v-cell (the Duffy region; wider was worse: 2h left 4.4e-11, 3h
 # 9.8e-11 of max|row| in spike curved3d/53), and its self rows of both kernels: x - y from the tangents' path integral
 # (_curved_step), the Jacobian at every point, and Dᵀ's n·(x - y) from the map's second derivatives in the rectangle
-# (_curved_nd_hess: the target's normal must be the panel's, which _near_rows! checks) and at the leaf points within
-# GCQ_CURVED_HESS × the diameter (near_leaf.jl). An affine panel's own Dᵀ rows are zero: no Dᵀ self row there.
+# (_curved_nd_hess: the target's normal must be the panel's, which _self_rows! checks for all its targets first) and
+# at the leaf points within GCQ_CURVED_HESS × the diameter (near_leaf.jl). An affine panel's own Dᵀ rows are zero: no
+# Dᵀ self row there.
 
 const SELF_BATCH = 64       # targets per walk of a panel's self rows (their kernel buffers, the walk's lists)
 
@@ -141,21 +142,21 @@ _self_nrho(ru::TensorRule1D, rv::TensorRule1D) =
 
 R[:, t, :] += ∫_rect φ_i(u) φ_j(v) J / (4π r) du dv for the target at (u0, v0) on the panel (geometry `geom`, rules ru,
 rv; w = 0), or with kern = Val(:dt) and the target normal n (a curved panel's: n·(x - y) from the second derivatives)
-∫_rect φ_i φ_j J n·(x - y) / (4π r³), rect ⊂ its cell (k, l) and G from _self_region, by duffy_rule's points and weights (_self_nrho radial,
-DUFFY_NSIDE along a side, twice that along a near one; the same, bit for bit) contracted triangle by triangle. The
-rectangle's sides are axis-aligned in the parameters, so on the triangle of a side along u every ray has
-v = v0 + ρ p0_v, and on one along v, u = u0 + ρ p0_u: that direction's basis (times its s^pw) is formed at the nρ radial
-points of the triangle only, and the other's, at every point, is summed over the side's points per radial point,
-C[:, m] = Σ_j f_mj ℓ(point mj). The four triangles' blocks, u's in U (nz_u × 4 nρ) and v's in V (nz_v × 4 nρ), give
-M = U Vᵀ, then P_kᵀ M P_l into the node basis (one segment pair: no other cell's polynomial). Against forming both
-bases at every point and adding their outer product (as the planar self rows did), half the basis evaluations and no
-per-point outer product: the Duffy part of the cube nlev 4's self rows ~2× faster on genoa, the rows moved by rounding
-(~1e-16 of Σ|row|). On a parallelogram (c = 0) the map's step is linear, |step(ρ q)| = ρ |step(q)|,
-and the ρ of the polar Jacobian cancels the ρ of r: the kernel is formed once per side point, not at every point. The
-products are _fma_mul!'s (entries that depend on their own row and column alone), into the task's buffers, and the
-last is added to R: nothing here depends on the batch, and nothing is allocated (given the rules' near tables tu, tv,
-whose lookup allocates; _self_rows! looks them up once). On a curved panel x - y and J come from the tangents at every
-point (_step, _jac of _CurvedGeom).
+∫_rect φ_i φ_j J n·(x - y) / (4π r³), rect ⊂ its cell (k, l) and G from _self_region, by duffy_rule's points and
+weights (_self_nrho radial, DUFFY_NSIDE along a side, twice that along a near one; the same, bit for bit) contracted
+triangle by triangle. The rectangle's sides are axis-aligned in the parameters, so on the triangle of a side along u
+every ray has v = v0 + ρ p0_v, and on one along v, u = u0 + ρ p0_u: that direction's basis (times its s^pw) is formed
+at the nρ radial points of the triangle only, and the other's, at every point, is summed over the side's points per
+radial point, C[:, m] = Σ_j f_mj ℓ(point mj). The four triangles' blocks, u's in U (nz_u × 4 nρ) and v's in V (nz_v ×
+4 nρ), give M = U Vᵀ, then P_kᵀ M P_l into the node basis (one segment pair: no other cell's polynomial). Against
+forming both bases at every point and adding their outer product (as the planar self rows did), half the basis
+evaluations and no per-point outer product: the Duffy part of the cube nlev 4's self rows ~2× faster on genoa, the
+rows moved by rounding (~1e-16 of Σ|row|). On a parallelogram (c = 0) the map's step is linear, |step(ρ q)| = ρ
+|step(q)|, and the ρ of the polar Jacobian cancels the ρ of r: the kernel is formed once per side point, not at every
+point. The products are _fma_mul!'s (entries that depend on their own row and column alone), into the task's buffers,
+and the last is added to R: nothing here depends on the batch, and nothing is allocated (given the rules' near tables
+tu, tv, whose lookup allocates; _self_rows! looks them up once). On a curved panel x - y and J come from the tangents
+at every point (_step, _jac of _CurvedGeom).
 """
 function _self_duffy!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _CurvedGeom}, ru::TensorRule1D,
                       rv::TensorRule1D, t::Int, u0::Float64, v0::Float64, k::Int, l::Int, rect::NTuple{4, Float64},
@@ -209,8 +210,8 @@ _self_j0(g::_CurvedGeom) = NaN
 @inline _self_kval(::Val{:sl}, g, u0::Float64, v0::Float64, du::Float64, dv::Float64, w::Float64, n) =
     w * _jac(g, u0 + du, v0 + dv) / (4π * _norm3(_step(g, u0, v0, du, dv)))
 @inline function _self_kval(::Val{:dt}, g::_CurvedGeom, u0::Float64, v0::Float64, du::Float64, dv::Float64, w::Float64, n)
-    s = _step(g, u0, v0, du, dv); r2 = _dot3(s, s)
-    return w * _jac(g, u0 + du, v0 + dv) * -_curved_nd_hess(g.P, (u0, v0), (du, dv), n) / (4π * r2 * sqrt(r2))
+    s, nd = _curved_step_nd(g.P, (u0, v0), (du, dv), n); r2 = _dot3(s, s)
+    return w * _jac(g, u0 + du, v0 + dv) * -nd / (4π * r2 * sqrt(r2))
 end
 
 # One triangle (the target, a side) of _self_duffy!, duffy_rule's (p0, e, det, the side's map and rule (τ, wτ), from
@@ -257,17 +258,17 @@ end
 """
     _self_rows!(R, geom, ru, rv, T, ws; tix, kern = Val(:sl), η_leaf = 1, max_depth = 120, panel = 0) -> R
 
-R[:, t, :] += the single-layer rows (on a curved panel also the Dᵀ rows, `kern = Val(:dt)`, with T's normals) of the panel (geometry `geom`, rules ru, rv) at the targets `tix` of T (default
-all), R as _near_rows!'s (nb_u × all targets × nb_v). An owned target (T.cell[t] ≠ (0, 0): on the panel at
-(T.ur[t], T.vr[t]) with w = 0, in that fine cell) gets its self row: its Duffy rectangle and metric are formed once
-(_self_region), the rectangle is its exclusion T.excl[t] while the rest of the panel is walked with the batch, and
-_self_duffy! adds the rectangle. Any other target gets its near row (_near_rows!, with its own T.excl[t]). The owned
-targets' entries of T.excl belong to the call: all owned targets are checked and their rectangles formed before any
-is written, and the caller's entries are restored on every exit, an exception in the walk included, so that T serves
-later rows as it came (T's other fields are only read). The cells are taken as given: the weighted-segment guard (no
-self row in the weighted edge segment of a polyhedron or curved panel, none at a TensorPanel's edge) is _self_cell's,
-so T.cell must come from it (_self_targets does). The walk takes the targets in batches of SELF_BATCH, in the order of
-`tix`; `ws` one task's workspace.
+R[:, t, :] += the single-layer rows (on a curved panel also the Dᵀ rows, `kern = Val(:dt)`, with T's normals) of the
+panel (geometry `geom`, rules ru, rv) at the targets `tix` of T (default all), R as _near_rows!'s (nb_u × all targets
+× nb_v). An owned target (T.cell[t] ≠ (0, 0): on the panel at (T.ur[t], T.vr[t]) with w = 0, in that fine cell) gets
+its self row: its Duffy rectangle and metric are formed once (_self_region), the rectangle is its exclusion T.excl[t]
+while the rest of the panel is walked with the batch, and _self_duffy! adds the rectangle. Any other target gets its
+near row (_near_rows!, with its own T.excl[t]). The owned targets' entries of T.excl belong to the call: all owned
+targets are checked and their rectangles formed before any is written, and the caller's entries are restored on every
+exit, an exception in the walk included, so that T serves later rows as it came (T's other fields are only read). The
+cells are taken as given: the weighted-segment guard (no self row in the weighted edge segment of a polyhedron or
+curved panel, none at a TensorPanel's edge) is _self_cell's, so T.cell must come from it (_self_targets does). The
+walk takes the targets in batches of SELF_BATCH, in the order of `tix`; `ws` one task's workspace.
 """
 function _self_rows!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _CurvedGeom}, ru::TensorRule1D,
                      rv::TensorRule1D, T::_NearTargets, ws::_NearWS; tix::Vector{Int} = collect(eachindex(T.ur)),
@@ -276,6 +277,9 @@ function _self_rows!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _Curved
     kern isa Val{:dt} && g isa _AffineGeom &&
         throw(ArgumentError("_self_rows!: an affine panel's own Dᵀ rows are zero (its nodes lie in its plane): no Dᵀ " *
                             "self row"))
+    # a curved panel's Dᵀ targets on it: their normals checked, all of them before any row is written (_near_rows!
+    # checks each batch's again)
+    kern isa Val{:dt} && g isa _CurvedGeom && _curved_check_normals(g, T, tix)
     # the owned targets' rectangles and metrics (reg[i] for tix[i]), all of them before T is touched
     reg = Vector{Tuple{NTuple{4, Float64}, NTuple{3, Float64}}}(undef, length(tix))
     for (i, t) in enumerate(tix)

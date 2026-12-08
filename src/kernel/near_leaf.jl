@@ -350,7 +350,8 @@ function _near_kernel!(K, kern::F, g::_AffineGeom, J::Union{Float64, AbstractMat
     return K
 end
 
-# K (u point × target × v point) of a leaf on an affine panel: a parallelogram's J once, a bilinear panel's at every point
+# K (u point × target × v point) of a leaf on an affine panel: a parallelogram's J once, a bilinear panel's at every
+# point
 function _near_leaf_kernel!(K, kern::F, g::_AffineGeom, b::_NearBox, T::_NearTargets, far::Vector{Int}, pu, pv,
                             ws::_NearWS, panel::Int) where F
     if g.c == (0.0, 0.0, 0.0)                                # a parallelogram: J is the same at every point
@@ -372,27 +373,37 @@ end
 # y(ur, vr)) from the tangents' path integral (_curved_step), or, for a box whose point p̂ nearest the foot is at least
 # GCQ_CURVED_PLAIN × the diameter from the target, the plain difference x - y(u, v) with x = y(ur, vr) + w. A target on
 # the panel (w = 0, its normal checked by _near_rows!) takes Dᵀ's n·(x - y) from the map's second derivatives
-# (_curved_nd_hess) at the points within GCQ_CURVED_HESS × the diameter of it (curved_geometry_ops.jl). An error at
-# r² = 0 (_near_r2's)
+# (_curved_nd_hess) at the points within GCQ_CURVED_HESS × the diameter of it (curved_geometry_ops.jl): in a box whose
+# every point is (its p̂'s distance plus its sides below that radius) x - y and n·(x - y) from one path integral
+# (_curved_step_nd), elsewhere point by point. An error at r² = 0 (_near_r2's)
 function _near_leaf_kernel!(K, kern::F, g::_CurvedGeom, b::_NearBox, T::_NearTargets, far::Vector{Int}, pu, pv,
                             ws::_NearWS, panel::Int) where F
     P = g.P
-    plain = GCQ_CURVED_PLAIN * g.diam; hc2 = (GCQ_CURVED_HESS * g.diam)^2
+    plain = GCQ_CURVED_PLAIN * g.diam; hc = GCQ_CURVED_HESS * g.diam; hc2 = hc^2
     @inbounds for (f, t) in enumerate(far)
         ur = T.ur[t]; vr = T.vr[t]
         w = (T.w[1, t], T.w[2, t], T.w[3, t]); n = _near_nrm(T.nrm, t)
         on = w == (0.0, 0.0, 0.0)
-        pl = _curved_shape(g, b, T, t).d >= plain
+        sh = _curved_shape(g, b, T, t)
+        pl = sh.d >= plain
+        band = kern isa Val{:dt} && on && sh.d + sh.lu + sh.lv < hc       # (every point of the box within hc)
         x = pl ? curved_lpoint(P, ur, vr) .+ w : w
         du0 = _foot_diff(b.ou, b.ua, ur); dv0 = _foot_diff(b.ov, b.va, vr)
         bad = 0.0
         for j in eachindex(pv), i in eachindex(pu)
             du = du0 + pu[i]; dv = dv0 + pv[j]
             yu, yv = _tangents(P, ur + du, vr + dv)
-            d = pl ? x .- curved_lpoint(P, ur + du, vr + dv) : w .- _curved_step(P, (ur, vr), (du, dv))
-            r2 = _dot3(d, d)
+            J = _norm3(_cross3(yu, yv))
+            if band
+                s, nd = _curved_step_nd(P, (ur, vr), (du, dv), n)
+                r2 = _dot3(s, s)
+                K[i, f, j] = J * -nd / (4π * r2 * sqrt(r2))
+            else
+                d = pl ? x .- curved_lpoint(P, ur + du, vr + dv) : w .- _curved_step(P, (ur, vr), (du, dv))
+                r2 = _dot3(d, d)
+                K[i, f, j] = _curved_kval(kern, P, (ur, vr), (du, dv), n, d, r2, J, on && r2 < hc2)
+            end
             bad += ifelse(r2 > 0, 0.0, 1.0)
-            K[i, f, j] = _curved_kval(kern, P, (ur, vr), (du, dv), n, d, r2, _norm3(_cross3(yu, yv)), on && r2 < hc2)
         end
         bad == 0 || _near_on_point(t, panel)
     end

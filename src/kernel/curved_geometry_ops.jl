@@ -8,12 +8,12 @@
 #   which is cheaper and rounds below 1e-13 of |x - y| there; nearer ones x - y = w - (y(u, v) - y(foot)), the tangents
 #   integrated over the parameter step (_curved_step). Dᵀ rows of targets on neighbouring panels of the same smooth
 #   surface, where n·(x - y) ~ |x - y|², have a floor whatever this cutoff: the mesh data's rounding (~1e-16 × the
-#   diameter, in anchors and node positions) amplified by the near-tangent n·(x - y), measured against a 128-bit-geometry
-#   reference at 1.7e-11 of max|row| on the lens at nlev 4 with n_quad 8 (7.1e-11 at nlev 5) and 1.7e-10 at nlev 4 with
-#   n_quad 12 (a cutoff of 1e-2 is no better). Rows of targets across the rim, on the other cap ~5e-7 × the diameter
-#   from P's edge, have a floor of about 1.9e-9 from the Float64 node positions their separations are formed from: the
-#   quadrature itself, with exact separations, is at the 1e-12 level there (1.3e-12 against an exact reference no more
-#   accurate than that; study results/curved3d/54_gcq_julia_near).
+#   diameter, in anchors and node positions) amplified by the near-tangent n·(x - y), measured against a
+#   128-bit-geometry reference at 1.7e-11 of max|row| on the lens at nlev 4 with n_quad 8 (7.1e-11 at nlev 5) and
+#   1.7e-10 at nlev 4 with n_quad 12 (a cutoff of 1e-2 is no better). Rows of targets across the rim, on the other cap
+#   ~5e-7 × the diameter from P's edge, have a floor of about 1.9e-9 from the Float64 node positions their separations
+#   are formed from: the quadrature itself, with exact separations, is at the 1e-12 level there (1.3e-12 against an
+#   exact reference no more accurate than that; study results/curved3d/54_gcq_julia_near).
 # - GCQ_CURVED_ON: a target this close to the panel's interior lies on it (gcq_curved_row's test of an `x` without `on`,
 #   and of `x` against the point at `on`).
 # - GCQ_CURVED_HESS: a target on the panel (w = 0) takes Dᵀ's n·(x - y) from the map's second derivatives
@@ -108,6 +108,30 @@ function _curved_nd_hess(P, c::NTuple{2, Float64}, Δ::NTuple{2, Float64}, n)
     end
     return s
 end
+# y(c + Δ) - y(c) and n·(y(c + Δ) - y(c)) (n normal to P at c) from one path integral: at each of _curved_step's Gauss
+# points σ the tangents in dual numbers, their values the step's integrand (yu Δu + yv Δv: _curved_step's sum, the
+# same terms in the same order) and their σ-derivatives n·y''(σ) (_curved_nd_hess's), so that a point of an on-surface
+# Dᵀ row within the second-derivative band costs one integral of the map's tangents, not two and a position (without
+# P.dmap: the two integrals apart)
+function _curved_step_nd(P, c::NTuple{2, Float64}, Δ::NTuple{2, Float64}, n)
+    P.dmap === nothing && return _curved_step(P, c, Δ), _curved_nd_hess(P, c, Δ, n)
+    du, dv = Δ
+    s1 = s2 = s3 = s = 0.0
+    (du == 0 && dv == 0) && return (s1, s2, s3), s
+    λ = hypot(du, dv)
+    t, w = _DIFF_GL[λ < 1e-4 ? 2 : λ < 1e-2 ? 4 : λ < 0.1 ? 8 : 16]
+    for q in eachindex(t)
+        σ = (1 + t[q]) / 2
+        τ = ForwardDiff.Dual{typeof(ForwardDiff.Tag(_curved_step_nd, Float64))}(σ, 1.0)   # (ordered among nested tags)
+        yu, yv = P.dmap(c[1] + τ * du, c[2] + τ * dv)
+        g1 = yu[1] * du + yv[1] * dv; g2 = yu[2] * du + yv[2] * dv; g3 = yu[3] * du + yv[3] * dv
+        wq = w[q] / 2
+        s1 += wq * ForwardDiff.value(g1); s2 += wq * ForwardDiff.value(g2); s3 += wq * ForwardDiff.value(g3)
+        s += wq * (1 - σ) * ForwardDiff.partials(_dot3(n, yu) * du + _dot3(n, yv) * dv, 1)
+    end
+    return (s1, s2, s3), s
+end
+
 # n·y''(σ) for y(σ) = y(c + σΔ)
 function _curved_nd2(P, c, Δ, n, σ)
     if P.dmap === nothing

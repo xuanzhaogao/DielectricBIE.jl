@@ -55,11 +55,11 @@ A target on the panel: `on = (u0, v0)`, its parameters, with `x = curved_lpoint(
 `(P.ru.x[a], P.rv.x[b])` and `P.lpoints[(a - 1) n_v + b]`) and, for `:dt`, `n` P's normal there, exact to rounding
 (n·(x - y) comes from the map's second derivatives, which assume n·y_u = n·y_v = 0). The sinh-mapped polar rule on
 the Duffy region around the target (its fine u-segment × a v-interval as long physically, clipped to [0, 1]) and the
-traversal on the rest of the panel (`_self_rows!`). A target in the weighted edge segment [0, 2^-K] (`ru.pw ≠ 0`) throws an
-`ArgumentError`, and so do `x` farther than 1e-13 × P's diameter from `curved_lpoint(P, u0, v0)` (which is then used
-in its place), an `n` with |n·y_u| or |n·y_v| above 1e-14 × |n| |y_u| or |n| |y_v| at `on`, and a v-rule other than
-one unweighted segment. `ws` (`_GCQCurvedWS(P)`) a workspace reused by rows of the panel it was built for (an
-`ArgumentError` for another); without it each call has its own.
+traversal on the rest of the panel (`_self_rows!`). A target in the weighted edge segment [0, 2^-K] (`ru.pw ≠ 0`)
+throws an `ArgumentError`, and so do `x` farther than 1e-13 × P's diameter from `curved_lpoint(P, u0, v0)` (which is
+then used in its place), an `n` with |n·y_u| or |n·y_v| above 1e-14 × |n| |y_u| or |n| |y_v| at `on`, and a v-rule
+other than one unweighted segment. `ws` (`_GCQCurvedWS(P)`) a workspace reused by rows of the panel it was built for
+(an `ArgumentError` for another); without it each call has its own.
 """
 function gcq_curved_row(kind::Symbol, P::CurvedPanel, x::NTuple{3, Float64}; n = nothing, on = nothing,
                         η::Real = GCQ_CURVED_ETA, maxdepth::Int = 120, ws::Union{Nothing, _GCQCurvedWS} = nothing)
