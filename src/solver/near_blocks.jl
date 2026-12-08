@@ -15,11 +15,11 @@
 #   CurvedPanel, formed once) and its enclosure, a KD search of the targets in it, each candidate decided by the rule;
 # - the analytic zero Dᵀ rows [R3-3]: a TensorPanel's targets on its plane (by the `plane` id of the target's panel)
 #   are no rows at all, as the box builder never had them (their node-rule terms are exactly zero: the coordinate
-#   across the plane is the same for every node of it); a flat CurvedPanel's targets in its plane with a parallel
-#   normal (to the rounding of absolute positions as well as of the panel's size: a node of a panel 3e-4 across at an
-#   O(1) position with non-dyadic coordinates lies ~3e-17 off its own plane) are rows whose exact value is 0, so that
-#   their correction cancels the far sum's node-rule term (~1e-17 / r³ for a pair r apart; study 80). Any other near
-#   target gets a product row;
+#   across the plane is the same for every node of it); a flat CurvedPanel's targets certified in its plane (Codex P3
+#   item 2, rulings R-jj, R-nn: the height above it in its own frame, from the target's owner, within the mesh's
+#   rounding floor hb, with a parallel normal) are rows whose exact value is 0, so that their correction cancels the far
+#   sum's node-rule term (~1e-17 / r³ for a pair r apart; study 80). Any other near target, a resolved gap above hb
+#   included, gets a product row;
 # - placement: a target on a panel node (its owner) as a node, its own panel's at its parameters (a self row for the
 #   single layer, and on a curved panel for Dᵀ too), another panel's through the side they share (_near_target; by its
 #   closest point on a curved panel), any other point by its foot (_near_point);
@@ -354,7 +354,7 @@ _owns(ow::Vector{_Owner}, k::Int) = any(o -> o.panel == k, ow)
 # the KD tree in the enclosure (c, R): see the file's header. Behind this function barrier P is concrete. (A TensorPanel
 # needs neither k, its selector (gcq_near decides), the normals (its zero rows are no rows) nor its geometry.)
 function _panel_list(ps, P::TensorPanel, _, _, (c, R), tree, X::Matrix{Float64}, _, owners, kernel::Symbol,
-                     cf::_NearConfig, _)
+                     cf::_NearConfig, _, _)
     cand = sort!(inrange(tree, collect(c), R))
     ts = Int[]
     for t in cand
@@ -372,26 +372,29 @@ end
 # a curved panel: the candidates near it by the admission's rule, its own nodes among them (within its radius of a
 # node); no analytic zero row (a curved panel's own and coplanar Dᵀ rows are not zero)
 function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,
-                     kernel::Symbol, cf::_NearConfig, g::_CurvedGeom)
+                     kernel::Symbol, cf::_NearConfig, g::_CurvedGeom, _)
     cand = sort!(inrange(tree, collect(c), R))
     ts = filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
     return ts, falses(length(ts))
 end
+# A flat CurvedPanel's targets in its plane, certified (Codex P3 item 2, rulings R-jj, R-nn): the height above the plane
+# through y(0, 0) = anchor + o in the panel's own frame, from the target's owner ((anchor_t - anchor_P) + its local
+# coordinates, _target_local: never absolute positions, whose rounding grows with the distance from the origin; a Dᵀ
+# target always has an owner), within the mesh's rounding floor hb (_snap_floor: in the plane by design, R-nn), with a
+# parallel normal. A target a resolved gap above hb keeps its product row wherever the mesh lies (the old test, at
+# 1e-13 × (diam + |anchor|), took a pair 1e-6 apart at x = 1e8 for coplanar)
 function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,
-                     kernel::Symbol, cf::_NearConfig, g::_AffineGeom)
+                     kernel::Symbol, cf::_NearConfig, g::_AffineGeom, hb::Float64)
     cand = sort!(inrange(tree, collect(c), R))
     ts = filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
     zero = falses(length(ts))
     kernel === :dt || return ts, zero
-    # the offset from the panel's own origin y(0, 0) = anchor + o (o = 0 for a polyhedron panel, whose anchor is its
-    # corner: the planar lists' test bit for bit; a callable map need not pass through its anchor)
-    nP = P.normals[1]; a0 = P.anchor .+ g.o; tol = 1e-13 * (g.diam + _norm3(a0))
+    nP = P.normals[1]
     @inbounds for (r, t) in enumerate(ts)
-        x1, x2, x3 = X[1, t], X[2, t], X[3, t]
+        xl = _target_local(ps, P, X, owners[t], t) .- g.o
         m1, m2, m3 = Nrm[1, t], Nrm[2, t], Nrm[3, t]
-        off = nP[1] * (x1 - a0[1]) + nP[2] * (x2 - a0[2]) + nP[3] * (x3 - a0[3])
         c2 = (nP[2] * m3 - nP[3] * m2)^2 + (nP[3] * m1 - nP[1] * m3)^2 + (nP[1] * m2 - nP[2] * m1)^2
-        zero[r] = abs(off) <= tol && c2 <= 1e-24
+        zero[r] = abs(_dot3(nP, xl)) <= hb && c2 <= 1e-24
     end
     return ts, zero
 end
@@ -637,8 +640,10 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     _tforeach_checked(prod) do k
         sels[k], encl[k] = _builder_sel(ps[k], cf)
     end
-    # the lists and the placed targets of each product panel, the largest enclosure first
+    # the lists and the placed targets of each product panel, the largest enclosure first; hb the mesh's rounding floor
+    # (the analytic zero rows' certificate)
     zero = Vector{BitVector}(undef, np)
+    hb = kernel === :dt ? _snap_floor(ps) : 0.0
     TT = kernel === :dt ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
     Ts = Vector{TT}(undef, length(prod))
     if m == 0                                                   # (no targets: empty lists, no KD tree)
@@ -650,7 +655,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         tree = KDTree(X)
         _tforeach_checked(sortperm([encl[k][2] for k in prod]; rev = true)) do i
             k = prod[i]
-            ts, z = _panel_list(ps, ps[k], k, sels[k], encl[k], tree, X, Nrm, owners, kernel, cf, gs[k])
+            ts, z = _panel_list(ps, ps[k], k, sels[k], encl[k], tree, X, Nrm, owners, kernel, cf, gs[k], hb)
             tsl[k] = ts; zero[k] = z
             Ts[i] = _panel_targets(ps, gs, k, ts[.!z], X, Nrm, owners, kernel; hon = Float64(hbox))
         end

@@ -42,12 +42,16 @@ using Test
 end
 
 @testset "sctl_gl_corrections: rotated flat box far from the origin" begin
-    # A flat panel's D, and its Dᵀ at targets with its normal, vanish in its plane: those targets get no rows, its
-    # own nodes by index and the others when |n·(x - y₁)| ≤ 1e-12 × its size + 8 eps (|x| + |y₁|), the rounding of
-    # n·(x - y₁). With 1e-12 × its size alone, a panel's own nodes failed the test once the box was turned off the
-    # axes and moved to (1e4, 3e3, 0): at n_quad = 6 (proxy elements, nodes not moved onto them) SCTL's off-node rule
-    # then gave the own rows the one-sided limit, own blocks of 0.5 and max|Cx - C₀x| = 1.3 max|C₀x|. What is left is
-    # the rounding of the absolute coordinates, ~eps |x| / (distance to the nearest node) (2e-9 at 1e5).
+    # A flat panel's D, and its Dᵀ at targets with its normal, vanish in its plane, where SCTL's off-node rule gives the
+    # one-sided limit: its own nodes (by ownership) and the targets within the mesh's rounding floor of its plane
+    # (|n·(x - y₁)| ≤ 2^-48 × the nodes' extent, R-nn) get no SCTL row; their row is -(node rule) where that is not zero
+    # (Codex P3 item 2: it cancels the far sum's term of the pair), none where it is (the axis-aligned box: C₀). Turned
+    # off the axes and moved to (1e4, 3e3, 0), the box's own nodes keep rows of -(node rule) alone (~1e-9 of max|C|,
+    # the rounding of the turned coordinates; SCTL's one-sided limit, which an own node of a proxy element got under
+    # an older tolerance, gave own blocks of 0.5 and max|Cx - C₀x| = 1.3 max|C₀x|), and the coplanar nodes of the
+    # other panels, whose stored heights (~eps × 1e4) exceed that floor, get SCTL's rows (more entries than C₀'s, the
+    # same action). What is left is the rounding of the absolute coordinates, ~eps |x| / (distance to the nearest
+    # node) (2e-9 at 1e5).
     θ, φ = 0.37, 0.81
     R = [cos(θ) -sin(θ) 0; sin(θ) cos(θ) 0; 0 0 1] * [1 0 0; 0 cos(φ) -sin(φ); 0 sin(φ) cos(φ)]
     S = [1e4, 3e3, 0.0]
@@ -61,11 +65,16 @@ end
         np = length(itf.panels); N = BI.num_points(itf)
         cols = panel_column_ranges(itf)
         x = [sin(3i) for i in 1:N]
+        X, Nn = BI._interface_targets_normals(itf)
         for kernel in (:DT, :D)
             C0 = sctl_gl_corrections(itf0, 1:np; tol = 1e-10, kernel)
             C = sctl_gl_corrections(itf, 1:np; tol = 1e-10, kernel)
-            @test sum(k -> nnz(C[cols[k], cols[k]]), 1:np) == 0
-            @test nnz(C) == nnz(C0)                     # the same targets are in a plane (7% more before at n_quad 6)
+            @test sum(k -> nnz(C0[cols[k], cols[k]]), 1:np) == 0          # axis-aligned: zero node-rule terms
+            @test maximum(k -> maximum(abs, C[cols[k], cols[k]]), 1:np) < 1e-6 * maximum(abs, C)   # no SCTL part
+            kernel === :DT && @test all(k -> isapprox(Matrix(C[cols[k], cols[k]]),
+                                                      -BI.dt_node_rule_block(itf, k, X[:, cols[k]], Nn[:, cols[k]]);
+                                                      rtol = 1e-13), 1:np)
+            @test nnz(C) >= nnz(C0)
             @test maximum(abs, C * x - C0 * x) < bound * maximum(abs, C0 * x)
         end
     end
