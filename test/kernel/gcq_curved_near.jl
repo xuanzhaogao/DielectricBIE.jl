@@ -459,6 +459,24 @@ end
 # the boxed result (16-64 B)
 _allocs(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocated f(args...))
 
+@testset "curved_hess_fresh_session: on-surface Dᵀ rows of a lens panel in a new process" begin
+    # The second-derivative band's dual numbers (_curved_step_nd) nest the lens dmap's own ForwardDiff tags; with a
+    # tag compiled into the package image their order depended on the session's history, and a new process's first own
+    # Dᵀ row threw "Cannot determine ordering of Dual tags" (here the suite's earlier tags hid it)
+    code = """
+        using DielectricBIE
+        import DielectricBIE as BI
+        include($(repr(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))))
+        ps = curved_gcq_mesh(CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0)); nlev = 0, n_quad = 8,
+                             tol = 1e-6).interface.panels
+        P = ps[findfirst(p -> p.kind == :edge, ps)]
+        r = BI.gcq_curved_row(:dt, P, P.lpoints[4]; n = P.normals[4], on = (P.ru.x[1], P.rv.x[4]))
+        all(isfinite, r) && maximum(abs, r) > 0 || exit(2)
+        """
+    cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -t 1 -e $code`
+    @test success(pipeline(cmd; stdout = devnull, stderr = devnull))
+end
+
 @testset "gcq_curved_row: allocation" begin
     # the lens edge panel of (b) and (d): the mesher's map closures and the engine's geometry allocate nothing (before
     # the mesher's map closures were made type-stable they collected the patch map into arrays: lmap 3.1 kB, dmap
