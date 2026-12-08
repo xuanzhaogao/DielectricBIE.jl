@@ -244,17 +244,24 @@ potential and gradient at the nodes, and for ψ and H of the surface corrections
 
 ## Many right-hand sides and four-index integrals
 
-For several sources sharing one interface, assemble and block-solve all right-hand sides
-at once, then contract into the four-index Coulomb matrix `V[a, b]`:
+For several sources sharing one interface, assemble and block-solve all right-hand sides at once, then contract
+into the four-index Coulomb matrix `V[a, b]`. Both operations take the boxes and permittivities used to build
+the interface.
 
 ```julia
 using DielectricBIE
 
 # vss::Vector{VolumeSource} on a shared interface that resolves all of them
-# (e.g. built with multi_dielectric_box3d_rhs_adaptive)
-sigma, stats = solve_dielectric_box3d_block(interface, vss; rtol = 1e-6)
-V = four_index_matrix(interface, vss, sigma; lhs_tol = 1e-6, volume_tol = 1e-6)
+# (e.g. built with multi_dielectric_box3d_rhs_adaptive using boxes, epses and eps_out)
+screening = (; screen_boxes = boxes, screen_epses = epses, screen_eps_out = eps_out)
+sigma, stats = solve_dielectric_box3d_block(interface, vss; screening..., rtol = 1e-6)
+V = four_index_matrix(interface, vss, sigma; screening..., lhs_tol = 1e-6, volume_tol = 1e-6)
 ```
+
+Implicit interface screening has been removed. Pass explicit geometry even for a single box. If you screen
+a source directly, use [`screened_volume_source`](@ref)`(boxes, epses, eps_out, vs, mode)` with the boxes' centers
+and side lengths, or `screened_volume_source(Lx, Ly, Lz, vs, eps_in, eps_out, mode)` for one box centered at
+the origin.
 
 ## Operator backends: SCTL.jl and self-defined quadratures
 
@@ -342,7 +349,8 @@ Things to know about the SCTL backends:
 
 ```julia
 sigma, stats = solve_dielectric_box3d_block(interface, vss; rtol = 1e-8,
-                                            far = SCTLFarField(tol = 1e-10), near = SCTLNearQuad())
+    screen_boxes = boxes, screen_epses = epses, screen_eps_out = eps_out,
+    far = SCTLFarField(tol = 1e-10), near = SCTLNearQuad())
 ```
 
 Without `far` and `near` the operator is SCTL's far field at `fmm_tol` plus `SCTLNearCorrection(tol = up_tol)`.
@@ -683,8 +691,10 @@ campaign's eval phase. They are computed by a [`PotentialEvaluator`](@ref) throu
 ```julia
 using DielectricBIE
 
-Φ = evaluate_batch_potential(interface, Σ, sources, targets; lhs_tol = 1e-8, volume_tol = 1e-8)   # SCTLPotential(tol = 1e-8)
-V = four_index_matrix(interface, sources, Σ; lhs_tol = 1e-8, volume_tol = 1e-8, potential = SCTLPotential(tol = 1e-10))
+screening = (; screen_boxes = boxes, screen_epses = epses, screen_eps_out = eps_out)
+Φ = evaluate_batch_potential(interface, Σ, sources, targets; screening..., lhs_tol = 1e-8, volume_tol = 1e-8)
+V = four_index_matrix(interface, sources, Σ; screening..., lhs_tol = 1e-8, volume_tol = 1e-8,
+                      potential = SCTLPotential(tol = 1e-10)) # FlatPanel example
 ```
 
 A campaign's eval phase uses `SCTLPotential(tol = lhs_tol)` (see [`campaign_potential`](@ref)).

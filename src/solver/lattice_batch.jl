@@ -177,7 +177,8 @@ end
 
 """
     evaluate_batch_potential(interface, Σ, sources, targets;
-        lhs_tol, volume_tol, c_pad=5.0, potential=nothing) -> Φ (n_targets × K)
+        lhs_tol, volume_tol, screen_boxes, screen_epses, screen_eps_out = 1.0,
+        c_pad = 5.0, potential = nothing) -> Φ (n_targets × K)
 
 Total potential `Φ_a = u_inc[ρ_a] + u[σ_a]` of a solved batch at arbitrary targets.
 
@@ -194,7 +195,8 @@ Total potential `Φ_a = u_inc[ρ_a] + u[σ_a]` of a solved batch at arbitrary ta
 
 `c_pad` is DIMENSIONLESS, a multiple of the lattice spacing; default 5.0.
 
-All `sources` must share identical grid points (the batch convention); this is checked.
+Pass `screen_boxes` and `screen_epses` to screen the volume sources, including for a single box.
+`screen_eps_out` is the exterior permittivity and defaults to 1. All sources must share identical grid points.
 
 Conventions match `four_index_matrix`: TKM returns the `1/(4π|r|)`-normalised potential
 and is used without further scaling; the scattered layer potential is the map of `potential`
@@ -218,11 +220,9 @@ function evaluate_batch_potential(interface, Σ::AbstractMatrix,
             throw(ArgumentError("evaluate_batch_potential requires all sources on identical grid points"))
     end
 
-    # hoist screening: one pass over all sources. Default interface-based (single eps region);
-    # with `screen_boxes` given, screen box-based (multi-region heterojunction interface).
-    screened = screen_boxes === nothing ?
-        [screened_volume_source(interface, vs, SharpScreening()) for vs in sources] :
-        [screened_volume_source(screen_boxes, screen_epses, screen_eps_out, vs, SharpScreening()) for vs in sources]
+    _require_screen_boxes(screen_boxes, screen_epses)
+    screened = [screened_volume_source(screen_boxes, screen_epses, screen_eps_out, vs, SharpScreening())
+                for vs in sources]
 
     Φ = Matrix{Float64}(undef, nt, K)
 

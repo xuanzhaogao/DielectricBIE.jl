@@ -40,11 +40,12 @@ using Krylov
     # the operator solve_dielectric_box3d_block builds (SCTL's far field at fmm_tol, its K columns one after another on
     # one tree) and its multi-source RHS
     op = dielectric_operator(interface; far = SCTLFarField(tol = FT), near = SCTLNearCorrection(tol = UT))
-    F  = DielectricBIE._rhs_volume_sources(interface, vss, SCTLFarField(tol = FT))
+    screening = (; screen_boxes = c.boxes, screen_epses = c.epses, screen_eps_out = c.eps_out)
+    F = DielectricBIE._rhs_volume_sources(interface, vss, SCTLFarField(tol = FT); screening...)
 
     @testset "batched RHS == single-RHS (K=1 regression)" begin
         @test size(F) == (Np, 1)
-        sv = DielectricBIE.screened_volume_source(interface, vss[1], DielectricBIE.SharpScreening())
+        sv = DielectricBIE.screened_volume_source(c.boxes, c.epses, c.eps_out, vss[1], DielectricBIE.SharpScreening())
         f_ref = rhs_dielectric_box3d(interface, sv, 1.0, SCTLFarField(tol = FT))
         @test maximum(abs.(F[:, 1] .- f_ref)) < 1e-6
     end

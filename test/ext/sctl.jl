@@ -217,9 +217,10 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     pos = reduce(hcat, collect.(P))
     vss = [VolumeSource(pos, fill(0.027, length(P)), [exp(-((p[1] - c)^2 + p[2]^2 + p[3]^2) / 0.1) for p in P])
            for c in (0.0, 0.2)]
-    bitf = multi_dielectric_box3d_rhs_adaptive(4, 2.0, [(center = (0.0, 0.0, 0.0), Lx = 4.0, Ly = 4.0, Lz = 4.0)],
-                                               [11.7], vss, 1e-2; eps_out = 1.0)
-    kw = (fmm_tol = 1e-10, up_tol = 1e-10, rtol = 1e-11, itmax = 300)
+    boxes = [(center = (0.0, 0.0, 0.0), Lx = 4.0, Ly = 4.0, Lz = 4.0)]
+    screening = (; screen_boxes = boxes, screen_epses = [11.7], screen_eps_out = 1.0)
+    bitf = multi_dielectric_box3d_rhs_adaptive(4, 2.0, boxes, screening.screen_epses, vss, 1e-2; eps_out = 1.0)
+    kw = (; screening..., fmm_tol = 1e-10, up_tol = 1e-10, rtol = 1e-11, itmax = 300)
     Σ0, _ = solve_dielectric_box3d_block(bitf, vss; kw...)                     # SCTLFarField(tol = fmm_tol)
     Σ1, _ = solve_dielectric_box3d_block(bitf, vss; kw..., far = SCTLFarField(tol = 1e-12))
     Σ2, _ = solve_dielectric_box3d_block(bitf, vss; kw..., far = SCTLFarField(tol = 1e-10), near = SCTLNearQuad())
@@ -229,12 +230,12 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     # ... and the potential at the sources' grid points: the default evaluator is SCTLPotential(tol = lhs_tol)
     # (range_factor is accepted and ignored), and V contracts that potential
     Ps_b = potential_operator(SCTLPotential(tol = 1e-10), bitf, pos)
-    Φd = BI.evaluate_batch_potential(bitf, Σ0, vss, pos; lhs_tol = 1e-10, volume_tol = 1e-8, range_factor = 3.0)
-    Φs = BI.evaluate_batch_potential(bitf, Σ0, vss, pos; lhs_tol = 1e-10, volume_tol = 1e-8,
+    Φd = BI.evaluate_batch_potential(bitf, Σ0, vss, pos; screening..., lhs_tol = 1e-10, volume_tol = 1e-8, range_factor = 3.0)
+    Φs = BI.evaluate_batch_potential(bitf, Σ0, vss, pos; screening..., lhs_tol = 1e-10, volume_tol = 1e-8,
                                      potential = SCTLPotential(tol = 1e-10))
     @test maximum(abs, Φd - Φs) < 1e-13 * maximum(abs, Φs)
-    Vd = BI.four_index_matrix(bitf, vss, Σ0; lhs_tol = 1e-10, volume_tol = 1e-8, range_factor = 3.0)
-    Vs = BI.four_index_matrix(bitf, vss, Σ0; lhs_tol = 1e-10, volume_tol = 1e-8, potential = SCTLPotential(tol = 1e-10))
+    Vd = BI.four_index_matrix(bitf, vss, Σ0; screening..., lhs_tol = 1e-10, volume_tol = 1e-8, range_factor = 3.0)
+    Vs = BI.four_index_matrix(bitf, vss, Σ0; screening..., lhs_tol = 1e-10, volume_tol = 1e-8, potential = SCTLPotential(tol = 1e-10))
     tw = [v.weights .* v.density for v in vss]
     @test maximum(abs, Vd - Vs) < 1e-13 * maximum(abs, Vs)
     @test maximum(abs, Vs - [dot(tw[a], Φs[:, b]) for a in 1:2, b in 1:2]) < 1e-12 * maximum(abs, Vs)

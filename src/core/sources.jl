@@ -280,36 +280,10 @@ struct SoftMixInversePermittivity{T} <: AbstractScreeningMode
     end
 end
 
-function _interface_box_bounds(interface::DielectricInterface{P, T}) where {T, P <: Union{FlatPanel{T, 3}, TensorPanel{T}}}
-    isempty(interface.panels) && throw(ArgumentError("interface must contain at least one panel"))
-
-    min_corner = (typemax(T), typemax(T), typemax(T))
-    max_corner = (typemin(T), typemin(T), typemin(T))
-    for panel in interface.panels
-        for corner in panel.corners
-            min_corner = (
-                min(min_corner[1], corner[1]),
-                min(min_corner[2], corner[2]),
-                min(min_corner[3], corner[3]),
-            )
-            max_corner = (
-                max(max_corner[1], corner[1]),
-                max(max_corner[2], corner[2]),
-                max(max_corner[3], corner[3]),
-            )
-        end
-    end
-
-    return min_corner, max_corner
-end
-
-function _uniform_interface_eps(interface::DielectricInterface{P, T}) where {T, P <: Union{FlatPanel{T, 3}, TensorPanel{T}}}
-    isempty(interface.panels) && throw(ArgumentError("interface must contain at least one panel"))
-    eps_in = interface.eps_in[1]
-    eps_out = interface.eps_out[1]
-    all(isequal(eps_in), interface.eps_in) || throw(ArgumentError("screened_volume_source requires a uniform eps_in across the interface"))
-    all(isequal(eps_out), interface.eps_out) || throw(ArgumentError("screened_volume_source requires a uniform eps_out across the interface"))
-    return eps_in, eps_out
+function _require_screen_boxes(screen_boxes, screen_epses)
+    screen_boxes === nothing && throw(ArgumentError("Pass screen_boxes and screen_epses to screen volume sources."))
+    screen_epses === nothing && throw(ArgumentError("Pass screen_epses for the supplied screen_boxes."))
+    return nothing
 end
 
 @inline function _point_in_box(point::NTuple{3, T}, min_corner::NTuple{3, T}, max_corner::NTuple{3, T}, tol::T) where {T}
@@ -367,9 +341,11 @@ end
 
 """
     screened_volume_source(Lx, Ly, Lz, vs, eps_in, eps_out, mode; tol = ...)
-    screened_volume_source(interface, vs, mode; tol = ...)
+    screened_volume_source(boxes, epses, eps_out, vs, mode; tol = ...)
 
-Apply the screened density selected by `mode` to each volume sample.
+Apply the screened density selected by `mode` to each volume sample using explicit dielectric boxes.
+The dimension form describes one box centered at the origin. The multi-box form takes each box's center
+and side lengths with its permittivity in `epses`.
 """
 function screened_volume_source(
     Lx::T,
@@ -383,24 +359,6 @@ function screened_volume_source(
 ) where {T}
     min_corner = (-Lx / 2, -Ly / 2, -Lz / 2)
     max_corner = (Lx / 2, Ly / 2, Lz / 2)
-    rho = _screened_volume_density(vs, min_corner, max_corner, eps_in, eps_out, mode, tol)
-    return with_density(vs, rho)
-end
-
-function screened_volume_source(
-    interface::DielectricInterface{P, T},
-    vs::VolumeSource{T, 3},
-    mode::AbstractScreeningMode;
-    tol::T = begin
-        min_corner, max_corner = _interface_box_bounds(interface)
-        sqrt(eps(T)) * max(
-            max(abs(max_corner[1] - min_corner[1]), abs(max_corner[2] - min_corner[2])),
-            abs(max_corner[3] - min_corner[3]),
-        )
-    end,
-) where {T, P <: Union{FlatPanel{T, 3}, TensorPanel{T}}}
-    min_corner, max_corner = _interface_box_bounds(interface)
-    eps_in, eps_out = _uniform_interface_eps(interface)
     rho = _screened_volume_density(vs, min_corner, max_corner, eps_in, eps_out, mode, tol)
     return with_density(vs, rho)
 end

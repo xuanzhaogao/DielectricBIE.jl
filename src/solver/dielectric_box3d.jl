@@ -44,8 +44,19 @@ function rhs_dielectric_box3d(interface::DielectricInterface{P, T}, vs::VolumeSo
     return Rhs
 end
 
-function rhs_dielectric_box3d(interface::DielectricInterface{P, T}, vs::VolumeSource{T, 3}) where {T, P <: FlatPanel{T, 3}}
-    return rhs_dielectric_box3d(interface, screened_volume_source(interface, vs, SharpScreening()), one(T))
+"""
+    rhs_dielectric_box3d(interface, vs::VolumeSource; screen_boxes, screen_epses, screen_eps_out = 1)
+
+Screen the volume source using the supplied dielectric boxes and assemble its right-hand side.
+The same screening geometry can be supplied as positional arguments
+`rhs_dielectric_box3d(interface, screen_boxes, screen_epses, screen_eps_out, vs)`.
+"""
+function rhs_dielectric_box3d(interface::DielectricInterface{P, T}, vs::VolumeSource{T, 3};
+                              screen_boxes::Union{Nothing, Vector{<:NamedTuple}} = nothing,
+                              screen_epses::Union{Nothing, Vector{T}} = nothing,
+                              screen_eps_out::T = one(T)) where {T, P <: FlatPanel{T, 3}}
+    _require_screen_boxes(screen_boxes, screen_epses)
+    return rhs_dielectric_box3d(interface, screen_boxes, screen_epses, screen_eps_out, vs)
 end
 const Rhs_dielectric_box3d = rhs_dielectric_box3d # backward compat
 

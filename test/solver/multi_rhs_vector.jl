@@ -29,8 +29,9 @@ using Test
     Np = DielectricBIE.num_points(interface)
 
     far = SCTLFarField(tol = 1e-6)
-    F = DielectricBIE._rhs_volume_sources(interface, [vs1, vs2], far)   # shared by both testsets
-    scr(vs) = DielectricBIE.screened_volume_source(interface, vs, DielectricBIE.SharpScreening())
+    screening = (; screen_boxes = boxes, screen_epses = epses, screen_eps_out = eps_out)
+    F = DielectricBIE._rhs_volume_sources(interface, [vs1, vs2], far; screening...)
+    scr(vs) = DielectricBIE.screened_volume_source(boxes, epses, eps_out, vs, DielectricBIE.SharpScreening())
     single(vs) = rhs_dielectric_box3d(interface, scr(vs), 1.0, far)
 
     @testset "vector RHS == per-column single-source" begin
@@ -41,7 +42,8 @@ using Test
 
     @testset "block solve == per-column gmres" begin
         op = dielectric_operator(interface; far = SCTLFarField(tol = 1e-6), near = SCTLNearCorrection(tol = 1e-6))
-        Σ, _ = solve_dielectric_box3d_block(interface, [vs1, vs2];
+        @test_throws "screen_boxes" solve_dielectric_box3d_block(interface, [vs1, vs2])
+        Σ, _ = solve_dielectric_box3d_block(interface, [vs1, vs2]; screening...,
             fmm_tol = 1e-6, up_tol = 1e-6, max_order = 8, rtol = 1e-8, itmax = 300)
         @test size(Σ) == (Np, 2)
         for c in 1:2

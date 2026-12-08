@@ -49,9 +49,8 @@ end
     _rhs_volume_sources(interface, vss::Vector{VolumeSource}, far::SCTLFarField; screen_boxes, screen_epses,
                         screen_eps_out) -> N×K matrix
 
-Multi-source right-hand side: column k is the BIE RHS of source `vss[k]`, screened via the interface (or box by box
-with `screen_boxes`: an interface spanning several permittivity regions), `eps_src = 1`: what
-`rhs_dielectric_box3d(interface, screened, 1.0, far)` gives per source. When all screened sources share their grid
+Column k is the BIE right-hand side of source `vss[k]`, screened using `screen_boxes`, `screen_epses`
+and `screen_eps_out`. The resulting source is passed to `rhs_dielectric_box3d` with `eps_src = 1`. When all screened sources share their grid
 points, one ParticleFMM tree serves all K densities (`_point_charge_fields`); otherwise each source is its own call.
 """
 function _rhs_volume_sources(
@@ -65,12 +64,9 @@ function _rhs_volume_sources(
     n_points = num_points(interface)
     K = length(vss)
     K == 0 && return zeros(Float64, n_points, 0)
-    # Default: interface-based screening (single eps region). With `screen_boxes` given,
-    # screen each source box-based (multi-region) — the interface may span several eps
-    # regions (e.g. a heterojunction substrate) where interface-based screening is undefined.
-    screened = screen_boxes === nothing ?
-        [screened_volume_source(interface, vs, SharpScreening()) for vs in vss] :
-        [screened_volume_source(screen_boxes, screen_epses, screen_eps_out, vs, SharpScreening()) for vs in vss]
+    _require_screen_boxes(screen_boxes, screen_epses)
+    screened = [screened_volume_source(screen_boxes, screen_epses, screen_eps_out, vs, SharpScreening())
+                for vs in vss]
     _sources_share_positions(screened) ||
         return reduce(hcat, [rhs_dielectric_box3d(interface, sv, 1.0, far) for sv in screened])
     # shared grid: one tree for all K densities (the per-source formula, the same points and charges)
@@ -122,10 +118,12 @@ function dielectric_diagonal_scaling(interface::DielectricInterface{P, Float64})
 end
 
 """
-    solve_dielectric_box3d_block(interface, vss::Vector{VolumeSource}; kw...) -> (Σ, stats)
+    solve_dielectric_box3d_block(interface, vss::Vector{VolumeSource};
+                                 screen_boxes, screen_epses, screen_eps_out = 1.0, kw...) -> (Σ, stats)
 
 Low-level multi-RHS solve on a prebuilt shared interface: builds the operator and the N×K RHS (SCTL's FMM at
 `fmm_tol`, one tree for sources on one grid), then block-GMRES solves A Σ = F for the layer densities Σ (N×K).
+Pass the dielectric boxes and permittivities with `screen_boxes`, `screen_epses` and `screen_eps_out`.
 
 The near and self corrections are SCTL's ([`SCTLNearCorrection`](@ref)`(tol = up_tol)`, every panel, edges
 included). `max_order` and `correct_edges`, of the former upsampling quadrature,
@@ -154,6 +152,7 @@ function solve_dielectric_box3d_block(
     screen_eps_out::Float64 = 1.0,
     far::Union{Nothing, FarField} = nothing, near = nothing,
 ) where {P <: FlatPanel{Float64, 3}}
+    isempty(vss) || _require_screen_boxes(screen_boxes, screen_epses)
     op = dielectric_operator(interface; far = something(far, SCTLFarField(tol = fmm_tol)),
                              near = something(near, SCTLNearCorrection(tol = up_tol)))
     F = _rhs_volume_sources(interface, vss, SCTLFarField(tol = fmm_tol);
@@ -163,13 +162,15 @@ function solve_dielectric_box3d_block(
 end
 
 """
-    four_index_matrix(interface, sources, Σ; lhs_tol, volume_tol, c_pad=5.0, potential=nothing) -> K×K
+    four_index_matrix(interface, sources, Σ; lhs_tol, volume_tol, screen_boxes, screen_epses,
+                      screen_eps_out = 1.0, c_pad = 5.0, potential = nothing) -> K×K
 
 Four-index contraction `V[a,b] = ∫ ρ_a (u_inc[ρ_b] + u[σ_b])` for `K` sources sharing one
 interface. `Σ` is the `N × K` density matrix from [`solve_dielectric_box3d_block`](@ref).
-The incident term `u_inc` is evaluated with a [`PrecomputedVolumeField`](@ref) of each
-screened source (tolerance `volume_tol`, padding `c_pad`); the induced term `u[σ]` by
-`potential`, a [`PotentialEvaluator`](@ref). The default is [`SCTLPotential`](@ref)`(tol = lhs_tol)` for
+The incident term `u_inc` uses a [`PrecomputedVolumeField`](@ref) of each screened source (tolerance
+`volume_tol`, padding `c_pad`). Pass `screen_boxes` and `screen_epses` for volume screening. The exterior
+permittivity `screen_eps_out` defaults to 1. The induced term `u[σ]` uses the [`PotentialEvaluator`](@ref)
+given by `potential`. The default is [`SCTLPotential`](@ref)`(tol = lhs_tol)` for
 `FlatPanel` interfaces and [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))` for
 `TensorPanel` interfaces.
 `range_factor` (of the former HCubature evaluator) is accepted and ignored. Targets are the quadrature points of
@@ -177,15 +178,19 @@ screened source (tolerance `volume_tol`, padding `c_pad`); the induced term `u[�
 """
 function four_index_matrix(interface, sources::Vector{<:VolumeSource{Float64, 3}},
         Σ::AbstractMatrix; lhs_tol::Float64, volume_tol::Float64, c_pad::Float64 = 5.0,
-        range_factor::Float64 = 5.0, potential::Union{Nothing, PotentialEvaluator} = nothing)
+        range_factor::Float64 = 5.0, potential::Union{Nothing, PotentialEvaluator} = nothing,
+        screen_boxes::Union{Nothing, Vector{<:NamedTuple}} = nothing,
+        screen_epses::Union{Nothing, Vector{Float64}} = nothing,
+        screen_eps_out::Float64 = 1.0)
     K = length(sources)
     K == 0 && return zeros(Float64, 0, 0)
+    _require_screen_boxes(screen_boxes, screen_epses)
     targets = sources[1].positions
     ev = potential === nothing ? _default_potential(interface, lhs_tol) : potential
     pottrg = potential_operator(ev, interface, targets)
     u_inc = Vector{Vector{Float64}}(undef, K)
     for b in 1:K
-        sb = screened_volume_source(interface, sources[b], SharpScreening())
+        sb = screened_volume_source(screen_boxes, screen_epses, screen_eps_out, sources[b], SharpScreening())
         fld = PrecomputedVolumeField(sb; tol = volume_tol, c_pad = c_pad, compute_grad = false)
         u_inc[b] = volume_field_potential(fld, targets)
     end

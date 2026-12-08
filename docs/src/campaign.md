@@ -69,6 +69,11 @@ n_centers_per_batch = 1
 far_pad_steps = 2.0
 ```
 
+The pipeline uses the boxes, their permittivities and the exterior permittivity in `[dielectrics]` to screen
+volume sources during solve and evaluation. Calls to the lower-level `evaluate_batch_potential`,
+`four_index_matrix` or `solve_dielectric_box3d_block` require `screen_boxes` and `screen_epses`.
+The exterior permittivity `screen_eps_out` defaults to 1. Implicit screening from interface bounds has been removed.
+
 ## Running serially
 
 ```julia

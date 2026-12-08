@@ -151,11 +151,11 @@ end
 @testset "screened_volume_source" begin
     eps_in = 4.0
     eps_out = 1.0
+    boxes = [(center = (0.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0)]
     interface = BI.single_dielectric_box3d(1.0, 1.0, 1.0, 2, 0.2, eps_in, eps_out, Float64; alpha = sqrt(2))
 
     # mode is required (no default)
     vs_small = BI.VolumeSource([(0.0, 0.0, 0.0), (0.8, 0.0, 0.0)], [0.5, 0.25], [2.0, -3.0])
-    @test_throws MethodError BI.screened_volume_source(interface, vs_small)
     @test_throws MethodError BI.screened_volume_source(1.0, 1.0, 1.0, vs_small, eps_in, eps_out)
 
     # bandwidth validation
@@ -173,7 +173,7 @@ end
     ]
     vs = BI.VolumeSource(points, ones(length(points)), fill(rho0, length(points)))
 
-    sharp = BI.screened_volume_source(interface, vs, BI.SharpScreening())
+    sharp = BI.screened_volume_source(boxes, [eps_in], eps_out, vs, BI.SharpScreening())
     sharp_box = BI.screened_volume_source(1.0, 1.0, 1.0, vs, eps_in, eps_out, BI.SharpScreening())
     @test sharp.density ≈ sharp_box.density
     @test sharp.density ≈ [rho0/eps_in, rho0/eps_in, rho0/eps_in, rho0/eps_in, rho0/eps_out]
@@ -189,7 +189,7 @@ end
         H(p[3] - min_corner[3]) * H(max_corner[3] - p[3])
 
     # SoftMixPermittivity
-    soft_eps = BI.screened_volume_source(interface, vs, BI.SoftMixPermittivity(bandwidth))
+    soft_eps = BI.screened_volume_source(boxes, [eps_in], eps_out, vs, BI.SoftMixPermittivity(bandwidth))
     soft_eps_box = BI.screened_volume_source(1.0, 1.0, 1.0, vs, eps_in, eps_out, BI.SoftMixPermittivity(bandwidth))
     @test soft_eps.density ≈ soft_eps_box.density
     ref_eps = [rho0 / (eps_in * screen(p) + eps_out * (1 - screen(p))) for p in points]
@@ -198,7 +198,7 @@ end
     @test soft_eps.density[end] ≈ rho0 / eps_out atol = 1e-12
 
     # SoftMixInversePermittivity
-    soft_inv = BI.screened_volume_source(interface, vs, BI.SoftMixInversePermittivity(bandwidth))
+    soft_inv = BI.screened_volume_source(boxes, [eps_in], eps_out, vs, BI.SoftMixInversePermittivity(bandwidth))
     soft_inv_box = BI.screened_volume_source(1.0, 1.0, 1.0, vs, eps_in, eps_out, BI.SoftMixInversePermittivity(bandwidth))
     @test soft_inv.density ≈ soft_inv_box.density
     ref_inv = [rho0 * (screen(p) / eps_in + (1 - screen(p)) / eps_out) for p in points]
@@ -207,8 +207,10 @@ end
     @test soft_inv.density[end] ≈ rho0 / eps_out atol = 1e-12
 
     # RHS convenience overloads use sharp screening internally
-    vs_sharp = BI.screened_volume_source(interface, vs_small, BI.SharpScreening())
-    @test BI.rhs_dielectric_box3d(interface, vs_small) ≈ BI.rhs_dielectric_box3d(interface, vs_sharp, 1.0)
+    vs_sharp = BI.screened_volume_source(boxes, [eps_in], eps_out, vs_small, BI.SharpScreening())
+    @test_throws "screen_boxes" BI.Rhs_dielectric_box3d(interface, vs_small)
+    rhs = BI.rhs_dielectric_box3d(interface, vs_small; screen_boxes = boxes, screen_epses = [eps_in], screen_eps_out = eps_out)
+    @test rhs ≈ BI.rhs_dielectric_box3d(interface, vs_sharp, 1.0)
 end
 
 @testset "dielectric_box3d volume backend wiring" begin

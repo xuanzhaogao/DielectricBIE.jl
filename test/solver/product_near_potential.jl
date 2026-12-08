@@ -583,8 +583,11 @@ end
     @test policy.rcut == p.policy.rcut == 0.0
     u = F * σ + corr
     err = abs(u[1] - direct[1])
-    @info "PVFMM close single layer" exact_near probe_error = err
-    @test err <= 1e-10
+    X, _ = DB._node_coords(itf)
+    node_sum = only(DB._pn_direct_slp(X, abs.(DB.all_weights(itf) .* σ), p.Xs[:, 1:1]))
+    bound = 1e-11 * maximum(abs, direct) + 16eps() * node_sum
+    @info "PVFMM close single layer" exact_near probe_error = err node_term_sum = node_sum probe_bound = bound
+    @test err <= bound
     @test maximum(abs, u[2:end] .- direct[2:end]) <= 1e-12
 
     # An explicit positive radius must take precedence even when EXACT_NEAR is available. Only the close source
