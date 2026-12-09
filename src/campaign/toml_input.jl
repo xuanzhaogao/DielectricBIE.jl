@@ -57,6 +57,7 @@ function load_campaign(toml_path::AbstractString)
     toml_path = abspath(toml_path)
     d = TOML.parsefile(toml_path)
     base = dirname(toml_path)
+    _check_campaign_backend(get(d, "backend", Dict()), toml_path)
     haskey(d, "batching") || error("$toml_path: missing [batching] section")
     haskey(d, "orbital") || error("$toml_path: needs at least one [[orbital]] entry")
 
@@ -96,53 +97,38 @@ function load_campaign(toml_path::AbstractString)
         Float64(get(ev, "c_pad", 5.0)), toml_path)
 end
 
-"""
-    campaign_backend(c) -> (far, near)
-
-Operator backends of the solve phase, from the optional `[backend]` table of the campaign
-`.toml` (`nothing` = the default of [`solve_dielectric_box3d_block`](@ref): SCTL's far field at `fmm_tol`, SCTL's near
-correction `SCTLNearCorrection(tol = solve.lhs_tol)`):
-
-```toml
-[backend]
-far = "sctl"        # "sctl" (the only one): SCTLFarField(tol = solve.lhs_tol); "fmm3d" (FMM3D, removed) is an error
-near = "upsampled"  # "upsampled" (default, a former name kept) or "sctl": SCTLNearQuad() (SCTL's whole operator)
-potential = "sctl"  # eval phase: "sctl" (default): SCTLPotential(tol = solve.lhs_tol)
-```
-
-Both phases use SCTL's quadrature (the near corrections of the solve, `SCTLPotential` in eval; see
-[`campaign_potential`](@ref)).
-"""
-function campaign_backend(c::CampaignInput)
-    b = isfile(c.toml_path) ? get(TOML.parsefile(c.toml_path), "backend", Dict()) : Dict()
-    far_s = get(b, "far", nothing)
-    near_s = get(b, "near", "upsampled")
-    far_s == "fmm3d" &&
-        throw(ArgumentError("$(c.toml_path): [backend] far = \"fmm3d\": FMM3D was removed; the far field is SCTL's " *
-                            "(far = \"sctl\", the default)"))
-    far = far_s === nothing ? nothing :
-          far_s == "sctl"  ? SCTLFarField(c.solve["lhs_tol"]) :
-          error("$(c.toml_path): [backend] far must be \"sctl\", got \"$far_s\"")
-    near = near_s == "upsampled" ? nothing :
-           near_s == "sctl"      ? SCTLNearQuad() :
-           error("$(c.toml_path): [backend] near must be \"upsampled\" or \"sctl\", got \"$near_s\"")
-    return far, near
+function _check_campaign_backend(b, path)
+    for key in ("near", "potential")
+        haskey(b, key) || continue
+        throw(ArgumentError("$path: [backend] $key = $(repr(b[key])): the campaign's near/potential selection was " *
+                            "removed. Delete $key to use product quadrature."))
+    end
+    far = get(b, "far", "sctl")
+    far == "fmm3d" &&
+        throw(ArgumentError("$path: [backend] far = \"fmm3d\": FMM3D was removed; use far = \"sctl\" or omit far"))
+    far == "sctl" || throw(ArgumentError("$path: [backend] far must be \"sctl\", got $(repr(far))"))
+    return nothing
 end
 
 """
-    campaign_potential(c) -> SCTLPotential
+    campaign_backend(c) -> (far, near)
 
-The off-surface potential evaluator of the eval phase, `SCTLPotential(tol = solve.lhs_tol)`, from `potential` in the
-`[backend]` table: `"sctl"` (the default). `"hcubature"`, the former default (an HCubature-corrected FMM, removed), is
-read as `"sctl"` with a warning (once per process); see [`campaign_backend`](@ref).
+The solve uses `SCTLFarField(tol = solve.lhs_tol)` and `GCQNearQuad(quad_tol = solve.lhs_tol)`.
+The optional `[backend]` table can specify `far = "sctl"`. The `near` and `potential` keys were removed.
+"""
+function campaign_backend(c::CampaignInput)
+    tol = c.solve["lhs_tol"]
+    return SCTLFarField(tol = tol), GCQNearQuad(quad_tol = tol)
+end
+
+"""
+    campaign_potential(c) -> GCQPotential
+
+The eval phase uses `GCQPotential` with SCTL's far field and `solve.lhs_tol` for both tolerances.
 """
 function campaign_potential(c::CampaignInput)
-    b = isfile(c.toml_path) ? get(TOML.parsefile(c.toml_path), "backend", Dict()) : Dict()
-    s = get(b, "potential", "sctl")
-    s == "hcubature" && @warn("$(c.toml_path): [backend] potential = \"hcubature\" now means SCTL's evaluator " *
-                              "(SCTLPotential); the HCubature evaluator was removed", maxlog = 1)
-    s in ("sctl", "hcubature") && return SCTLPotential(c.solve["lhs_tol"])
-    error("$(c.toml_path): [backend] potential must be \"sctl\" (or \"hcubature\", read as \"sctl\"), got \"$s\"")
+    tol = c.solve["lhs_tol"]
+    return GCQPotential(quad_tol = tol, far = SCTLFarField(tol = tol))
 end
 
 manifest_path(c::CampaignInput)  = joinpath(c.root, "manifest.tsv")

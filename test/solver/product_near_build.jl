@@ -469,7 +469,7 @@ end
     bx = pnb_boxes()
     @test_throws ArgumentError DB._sctl_gl_blocks(bx, [1], :dt, DB._node_coords(bx)..., DB._node_owners(bx);
                                                   tol = 1e-12, policy = DB._NodeRulePolicy(0.0))
-    itf = DB.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64)
+    itf = flat_box_fixture(DB.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64))
     X, Nrm = DB._node_coords(itf); owners = DB._node_owners(itf)
     gl = findall(is_gl_panel, itf.panels)
     t0, B0 = DB._sctl_gl_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = DB._NodeRulePolicy(0.0))

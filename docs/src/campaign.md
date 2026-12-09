@@ -9,6 +9,10 @@ file-backed pipeline driven from a TOML campaign description. It groups pair den
 into batches that share one boundary operator, solves each batch, then evaluates and
 contracts every pair against a shared target set.
 
+The box mesh uses Gauss–Legendre tensor panels. The solve uses `GCQNearQuad` and eval uses `GCQPotential`.
+Both use SCTL's far field and take their operator tolerance from `[solve] lhs_tol`. An optional `[backend]` table
+can specify `far = "sctl"`. Remove the former `near` and `potential` keys when migrating an existing TOML file.
+
 ## Pipeline
 
 ```
@@ -177,8 +181,8 @@ Requirements and tolerances:
     - `:surface`: g = ∇N[aρ] (a = 1/ε) at every node, from ψ = ∇N[ρ] and its Hessian H, plus double- and single-layer
       corrections on the interface rectangles:
       g = (a_A + a_B)/2 ψ + Σ_m (a_A − a_B)_m (D_m[ψ] − S_m[Hn − tr(H) n]).
-      The layers live on their own SCTL Gauss-Legendre elements (`cut_order`² nodes), graded toward the cut densities
-      (size at most `cut_κ (d + cut_L0)` at distance d). SCTL's singular and near-singular quadrature (`cut_tol`)
+      The layers live on their own Gauss-Legendre tensor panels (`cut_order`² nodes), graded toward the cut densities
+      (size at most `cut_κ (d + cut_L0)` at distance d). Product quadrature (`cut_tol`)
       and one FMM evaluate them.
     - `:halfspace`: for one horizontal face with the nodes near the density on horizontal faces, ∂z N[χρ] by the
       in-plane Fourier transform of the half-space Green's function, exact in z, and point charges with the cut-cell

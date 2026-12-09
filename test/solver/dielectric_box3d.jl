@@ -36,10 +36,10 @@ end
     eps_box = 4.0
     interface = BI.single_dielectric_box3d(1.2, 0.8, 0.6, 4, 0.2, eps_box, 1.0, Float64; alpha = sqrt(2))
 
-    # SCTL's far field plus SCTL's near correction. (The uncorrected operator's GMRES solve and
+    # SCTL's far field plus product near correction. (The uncorrected operator's GMRES solve and
     # flux are already checked, more tightly, in the "dielectric_box3d" testset above.)
     lhs_corrected = dielectric_operator(interface; far = SCTLFarField(tol = 1e-6),
-                                        near = SCTLNearCorrection(tol = 1e-6))
+                                        near = GCQNearQuad(quad_tol = 1e-6))
     rhs = BI.rhs_dielectric_box3d(interface, BI.PointSource((0.1, 0.1, 0.1), 1.0), eps_box)
     ws = BI.all_weights(interface)
 

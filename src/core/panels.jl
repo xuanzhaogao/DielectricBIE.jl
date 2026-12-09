@@ -163,7 +163,12 @@ function _panel_uv(interp::PanelRhsInterp{T}, p::NTuple{3, T}, tol::T) where T
     return u, v, on_plane && in_panel
 end
 
-function interface_approx(interface::DielectricInterface{FlatPanel{T, 3}, T}, values::AbstractVector{T}; tol::T = sqrt(eps(T))) where T
+_panel_rhs_rule(p::FlatPanel) = p.gl_xs, p.bary_weights
+
+interface_approx(itf::DielectricInterface{FlatPanel{T,3},T}, values::AbstractVector{T}; tol::T = sqrt(eps(T))) where T =
+    _interface_approx(itf, values, tol)
+
+function _interface_approx(interface::DielectricInterface{P,T}, values::AbstractVector{T}, tol::T) where {P,T}
     @assert length(values) == num_points(interface)
     n_panels = length(interface.panels)
     interps = Vector{PanelRhsInterp{T}}(undef, n_panels)
@@ -183,7 +188,8 @@ function interface_approx(interface::DielectricInterface{FlatPanel{T, 3}, T}, va
         inv22 = bb / det
         scale = max(norm(bma), norm(dma))
 
-        n_quad = panel.n_quad
+        ns, bw = _panel_rhs_rule(panel)
+        n_quad = length(ns)
         vals = Matrix{T}(undef, n_quad, n_quad)
         idx = offset + 1
         for ii in 1:n_quad
@@ -194,7 +200,7 @@ function interface_approx(interface::DielectricInterface{FlatPanel{T, 3}, T}, va
         end
         offset += n_quad * n_quad
 
-        interps[i] = PanelRhsInterp(cc, bma, dma, inv11, inv12, inv22, scale, n_quad, panel.gl_xs, panel.bary_weights, vals)
+        interps[i] = PanelRhsInterp(cc, bma, dma, inv11, inv12, inv22, scale, n_quad, ns, bw, vals)
         centers[1, i] = cc[1]
         centers[2, i] = cc[2]
         centers[3, i] = cc[3]
@@ -246,25 +252,32 @@ function interface_approx(interface::DielectricInterface{FlatPanel{T, 3}, T}, va
     return approx
 end
 
-function rhs_approx(interface::DielectricInterface{FlatPanel{T, 3}, T}, rhs::Function; tol::T = sqrt(eps(T))) where T
+rhs_approx(itf::DielectricInterface{FlatPanel{T,3},T}, rhs::Function; tol::T = sqrt(eps(T))) where T =
+    _rhs_approx(itf, rhs, tol)
+
+function _rhs_approx(interface::DielectricInterface{P,T}, rhs::Function, tol::T) where {P,T}
     values = Vector{T}(undef, num_points(interface))
     for (i, point) in enumerate(eachpoint(interface))
         values[i] = T(rhs(point.panel_point.point, point.panel_point.normal))
     end
-    return interface_approx(interface, values; tol = tol)
+    return _interface_approx(interface, values, tol)
 end
 
-function interface_uniform_samples(
-    interface::DielectricInterface{FlatPanel{T, 3}, T},
+interface_uniform_samples(itf::DielectricInterface{FlatPanel{T,3},T}, values::AbstractVector{<:Real};
+                          n_sample::Int = 20, tol::T = sqrt(eps(T))) where T =
+    _interface_uniform_samples(itf, values; n_sample, tol)
+
+function _interface_uniform_samples(
+    interface::DielectricInterface{P,T},
     values::AbstractVector{<:Real};
     n_sample::Int = 20,
     tol::T = sqrt(eps(T)),
-) where T
+) where {P,T}
     n_sample >= 2 || throw(ArgumentError("n_sample must be >= 2"))
     length(values) == num_points(interface) || throw(ArgumentError("values length must match num_points(interface)"))
 
     vals = T.(values)
-    approx = interface_approx(interface, vals; tol = tol)
+    approx = _interface_approx(interface, vals, tol)
     # Group panels by coplanar surface (normal + plane offset).
     function canonical_normal(n::NTuple{3, T})
         nn = norm(n)

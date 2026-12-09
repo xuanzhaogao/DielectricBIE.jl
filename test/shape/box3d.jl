@@ -128,8 +128,8 @@ end
     )
 
     for panel in interface.panels
-        @test panel.n_quad <= n_quad_max
-        @test panel.n_quad >= n_quad_min
+        @test length(panel.ru.x) <= n_quad_max
+        @test length(panel.ru.x) >= n_quad_min
     end
 
     n_panels_sample = min(8, length(interface.panels))

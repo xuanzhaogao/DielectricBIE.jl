@@ -36,19 +36,25 @@ end
     @test c.pair_overrides == [(1, 1), (1, 2)]
 end
 
-@testset "[backend] potential: SCTL by default, \"hcubature\" means SCTL" begin
+@testset "campaign product quadrature and removed backend choices" begin
     fixdir = joinpath(@__DIR__, "..", "fixtures")
     base = read(joinpath(fixdir, "system_small.toml"), String)
     mktempdir() do dir
         cfg(extra) = (f = joinpath(dir, "c.toml"); write(f, base * extra); load_campaign(f))
-        c0 = cfg("")
-        ev = @test_logs DielectricBIE.campaign_potential(c0)                  # no warning
-        @test ev isa SCTLPotential && ev.tol == c0.solve["lhs_tol"]
-        @test DielectricBIE.campaign_potential(cfg("\n[backend]\npotential = \"sctl\"\n")) isa SCTLPotential
-        ch = cfg("\n[backend]\npotential = \"hcubature\"\n")
-        evh = @test_logs (:warn, r"SCTL") DielectricBIE.campaign_potential(ch)
-        @test evh isa SCTLPotential && evh.tol == ch.solve["lhs_tol"]
-        @test_throws ErrorException DielectricBIE.campaign_potential(cfg("\n[backend]\npotential = \"fmm\"\n"))
+        c = cfg("")
+        far, near = DielectricBIE.campaign_backend(c)
+        @test far isa SCTLFarField && far.tol == c.solve["lhs_tol"]
+        @test near isa GCQNearQuad && near.quad_tol == c.solve["lhs_tol"]
+        ev = DielectricBIE.campaign_potential(c)
+        @test ev isa GCQPotential && ev.quad_tol == c.solve["lhs_tol"] && ev.far.tol == c.solve["lhs_tol"]
+        for (key, vals) in [("near", ("sctl", "upsampled")), ("potential", ("sctl", "hcubature"))]
+            for val in vals
+                toml = "\n[backend]\n$key = \"$val\"\n"
+                @test_throws ArgumentError cfg(toml)
+                @test_throws "removed" cfg(toml)
+            end
+        end
+        @test_throws ArgumentError cfg("\n[backend]\nfar = \"fmm3d\"\n")
     end
 end
 

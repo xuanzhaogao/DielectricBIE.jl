@@ -306,8 +306,8 @@ end
     # 2e-15 off them; references 1e-7 inside. The migrated caller snaps onto the own elements only (eligible), passes
     # the selected element node to set_target_coord! (SCTL matches it by equality: its Duffy self row), leaves the
     # proxies' targets alone (SCTL's off-node rule is accurate there), and so gives the unmigrated caller's targets
-    b8 = DB.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64)
-    b6 = DB.single_dielectric_box3d(1.2, 0.8, 0.6, 6, 0.4, 4.0, 1.0, Float64)
+    b8 = flat_box_fixture(DB.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64))
+    b6 = flat_box_fixture(DB.single_dielectric_box3d(1.2, 0.8, 0.6, 6, 0.4, 4.0, 1.0, Float64))
     sh(x) = x .+ (2.0, 0.0, 0.0)
     p6 = [DB.rect_panel3d_discretize(sh.(p.corners)..., p.gl_xs, p.gl_ws, p.normal; is_edge = p.is_edge)
           for p in b6.panels]

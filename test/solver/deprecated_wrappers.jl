@@ -8,7 +8,7 @@ using Test
 
 @testset "wrappers kept for old scripts" begin
     rng = MersenneTwister(5)
-    itf = single_dielectric_box3d(1.0, 1.0, 1.0, 8, 0.5, 4.0, 1.0, Float64)
+    itf = flat_box_fixture(single_dielectric_box3d(1.0, 1.0, 1.0, 8, 0.5, 4.0, 1.0, Float64))
     N = BI.num_points(itf)
     x = randn(rng, N)
 

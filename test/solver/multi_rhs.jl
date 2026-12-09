@@ -11,7 +11,7 @@ using Krylov
 
     # coarse agreement-test parameters
     NQ, RTOL_REFINE, LEC = 4, 1e-2, 2.0      # n_quad, rhs_atol, l_ec
-    FT, UT, MO = 1e-6, 1e-6, 8               # fmm_tol, up_tol (SCTL's), max_order (ignored)
+    FT, UT, MO = 1e-6, 1e-6, 8               # fmm_tol, up_tol (product quadrature), max_order (ignored)
     GTOL = 1e-6                              # gmres rtol (block vs looped agree to roundoff)
 
     # ---- fast tests that need no interface ----
@@ -39,7 +39,7 @@ using Krylov
     Np = DielectricBIE.num_points(interface)
     # the operator solve_dielectric_box3d_block builds (SCTL's far field at fmm_tol, its K columns one after another on
     # one tree) and its multi-source RHS
-    op = dielectric_operator(interface; far = SCTLFarField(tol = FT), near = SCTLNearCorrection(tol = UT))
+    op = dielectric_operator(interface; far = SCTLFarField(tol = FT), near = GCQNearQuad(quad_tol = UT))
     screening = (; screen_boxes = c.boxes, screen_epses = c.epses, screen_eps_out = c.eps_out)
     F = DielectricBIE._rhs_volume_sources(interface, vss, SCTLFarField(tol = FT); screening...)
 

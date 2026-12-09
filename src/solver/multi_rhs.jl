@@ -60,7 +60,7 @@ function _rhs_volume_sources(
     screen_boxes::Union{Nothing, Vector{<:NamedTuple}} = nothing,
     screen_epses::Union{Nothing, Vector{Float64}} = nothing,
     screen_eps_out::Float64 = 1.0,
-) where {P <: FlatPanel{Float64, 3}}
+) where {P <: Union{FlatPanel{Float64,3},TensorPanel{Float64}}}
     n_points = num_points(interface)
     K = length(vss)
     K == 0 && return zeros(Float64, n_points, 0)
@@ -125,8 +125,8 @@ Low-level multi-RHS solve on a prebuilt shared interface: builds the operator an
 `fmm_tol`, one tree for sources on one grid), then block-GMRES solves A Σ = F for the layer densities Σ (N×K).
 Pass the dielectric boxes and permittivities with `screen_boxes`, `screen_epses` and `screen_eps_out`.
 
-The near and self corrections are SCTL's ([`SCTLNearCorrection`](@ref)`(tol = up_tol)`, every panel, edges
-included). `max_order` and `correct_edges`, of the former upsampling quadrature,
+The near and self interactions of the box mesh use [`GCQNearQuad`](@ref)`(quad_tol = up_tol)`.
+`max_order` and `correct_edges`, of the former upsampling quadrature,
 are accepted for compatibility and ignored.
 
 `precondition` (default `true`) applies the diagonal contrast scaling of
@@ -136,10 +136,9 @@ meaning; `Krylov.block_gmres` applies `N` to the returned solution, so `Σ` need
 post-scaling. Same solution, fewer iterations: 1.6–2.1× on the multi-material benchmark of
 `examples/diag_precond_experiment.jl`, and exactly a no-op for a single-contrast geometry.
 
-`far` and `near` select other operator backends (see [`dielectric_operator`](@ref)): e.g.
-`far = SCTLFarField(tol = 1e-9)` or additionally `near = SCTLNearQuad()` (SCTL's whole operator). Unset, `far` is
-`SCTLFarField(tol = fmm_tol)` and `near` is `SCTLNearCorrection(tol = up_tol)`; SCTL's FMM applies the far field to
-the K columns one after another on one tree.
+`far` and `near` select operator backends (see [`dielectric_operator`](@ref)). The default far field is
+`SCTLFarField(tol = fmm_tol)`, which applies the K columns one after another on one tree. An explicitly supplied
+legacy `FlatPanel` interface defaults to `SCTLNearCorrection(tol = up_tol)`.
 """
 function solve_dielectric_box3d_block(
     interface::DielectricInterface{P, Float64},
@@ -151,10 +150,12 @@ function solve_dielectric_box3d_block(
     screen_epses::Union{Nothing, Vector{Float64}} = nothing,
     screen_eps_out::Float64 = 1.0,
     far::Union{Nothing, FarField} = nothing, near = nothing,
-) where {P <: FlatPanel{Float64, 3}}
+) where {P <: Union{FlatPanel{Float64,3},TensorPanel{Float64}}}
     isempty(vss) || _require_screen_boxes(screen_boxes, screen_epses)
-    op = dielectric_operator(interface; far = something(far, SCTLFarField(tol = fmm_tol)),
-                             near = something(near, SCTLNearCorrection(tol = up_tol)))
+    if near === nothing
+        near = P <: TensorPanel ? GCQNearQuad(quad_tol = up_tol) : SCTLNearCorrection(tol = up_tol)
+    end
+    op = dielectric_operator(interface; far = something(far, SCTLFarField(tol = fmm_tol)), near)
     F = _rhs_volume_sources(interface, vss, SCTLFarField(tol = fmm_tol);
         screen_boxes = screen_boxes, screen_epses = screen_epses, screen_eps_out = screen_eps_out)
     N = precondition ? Diagonal(dielectric_diagonal_scaling(interface)) : I

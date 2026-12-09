@@ -55,7 +55,7 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
 
 @testset "operator backends" begin
     rng = MersenneTwister(7)
-    itf = BI.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64)          # 40 panels, 2560 nodes
+    itf = flat_box_fixture(BI.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64))          # 40 panels, 2560 nodes
     n = BI.num_points(itf)
     X = randn(rng, n, 3)
 
@@ -125,7 +125,7 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     Aq = dielectric_operator(itf; far = SCTLFarField(tol = 1e-10), near = SCTLNearQuad())
     @test relerr(Aq * X, A * X) < 1e-8          # quadratures at 1e-10 vs 1e-12
     # mixed orders (one element list per order, nodes permuted back)
-    two = BI.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 2.0, 1.0, Float64)
+    two = flat_box_fixture(BI.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 2.0, 1.0, Float64))
     far_box = BI.DielectricInterface([BI.rect_panel3d_discretize(p.corners[1] .+ (3.0, 0.0, 0.0), p.corners[2] .+ (3.0, 0.0, 0.0),
                                           p.corners[3] .+ (3.0, 0.0, 0.0), p.corners[4] .+ (3.0, 0.0, 0.0),
                                           p.gl_xs, p.gl_ws, p.normal; is_edge = p.is_edge) for p in itf.panels],
@@ -136,7 +136,7 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     Am_ref = dielectric_operator(mixed; far = SCTLFarField(tol = 1e-12), near = SCTLNearCorrection(tol = 1e-11))
     Am = dielectric_operator(mixed; far = SCTLFarField(tol = 1e-11), near = SCTLNearQuad())
     @test relerr(Am * xm, Am_ref * xm) < 1e-7
-    @test_throws ArgumentError dielectric_operator(BI.single_dielectric_box3d(1.0, 1.0, 1.0, 6, 0.5, 2.0, 1.0, Float64);
+    @test_throws ArgumentError dielectric_operator(flat_box_fixture(BI.single_dielectric_box3d(1.0, 1.0, 1.0, 6, 0.5, 2.0, 1.0, Float64));
                                                    far = SCTLFarField(), near = SCTLNearQuad())
 
     # SCTL's GL routine refuses a TensorPanel interface, its GL×GL panels included: they are GCQNearQuad's (the product
@@ -153,7 +153,7 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
 
     # a near quadrature written in Julia on SCTL's classification: a dense composite Gauss rule for the accurate rows
     # (_dense_dt_rows, on nodal values), the node rule where D^T vanishes (targets in the panel's plane)
-    small = BI.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64)
+    small = flat_box_fixture(BI.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64))
     nl = sctl_near_list(small; tol = 1e-10)
     @test nl isa SCTL.NearList && SCTL.nelem(nl) == length(small.panels)
     Xs, Ns = BI._interface_targets_normals(small)
@@ -198,7 +198,7 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     @test Pp * (Σp[:, 1] + 2Σp[:, 2]) ≈ Pp * Σp[:, 1] + 2 * (Pp * Σp[:, 2]) rtol = 1e-8
     @test isempty(potential_operator(SCTLPotential(), small, zeros(3, 0)) * σp)
     # n_quad without an SCTL element order: proxies of order 8, the density interpolated (exact)
-    six = BI.single_dielectric_box3d(1.0, 1.0, 1.0, 6, 0.5, 4.0, 1.0, Float64)
+    six = flat_box_fixture(BI.single_dielectric_box3d(1.0, 1.0, 1.0, 6, 0.5, 4.0, 1.0, Float64))
     X6, N6 = BI._interface_targets_normals(six)
     σ6 = [cos(2X6[1, i]) + X6[2, i] * X6[3, i] + 0.5 for i in 1:BI.num_points(six)]
     T6 = X6[:, [3, 50, 101]] .+ [1e-2, 1e-4, 1e-6]' .* N6[:, [3, 50, 101]]
@@ -219,7 +219,7 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
            for c in (0.0, 0.2)]
     boxes = [(center = (0.0, 0.0, 0.0), Lx = 4.0, Ly = 4.0, Lz = 4.0)]
     screening = (; screen_boxes = boxes, screen_epses = [11.7], screen_eps_out = 1.0)
-    bitf = multi_dielectric_box3d_rhs_adaptive(4, 2.0, boxes, screening.screen_epses, vss, 1e-2; eps_out = 1.0)
+    bitf = flat_box_fixture(multi_dielectric_box3d_rhs_adaptive(4, 2.0, boxes, screening.screen_epses, vss, 1e-2; eps_out = 1.0))
     kw = (; screening..., fmm_tol = 1e-10, up_tol = 1e-10, rtol = 1e-11, itmax = 300)
     Σ0, _ = solve_dielectric_box3d_block(bitf, vss; kw...)                     # SCTLFarField(tol = fmm_tol)
     Σ1, _ = solve_dielectric_box3d_block(bitf, vss; kw..., far = SCTLFarField(tol = 1e-12))
@@ -279,6 +279,3 @@ end
         @test_throws "FMM3D was removed" BI.campaign_backend(load_campaign(f))
     end
 end
-
-# the surface corrections of cut densities in the GCQ campaign mode (SCTL's quadrature)
-include(joinpath(@__DIR__, "sctl_surface.jl"))

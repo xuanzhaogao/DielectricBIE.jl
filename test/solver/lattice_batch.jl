@@ -110,7 +110,7 @@ using LinearAlgebra
         # comparing them here would be checking two discretizations against each
         # other rather than checking the code under test. Reference against the
         # same near_field_geometry the code under test uses instead.
-        pottrg = potential_operator(SCTLPotential(tol = 1e-6), res_e.interface, targets)
+        pottrg = potential_operator(GCQPotential(quad_tol = 1e-6, far = SCTLFarField(tol = 1e-6)), res_e.interface, targets)
         for a in 1:2
             sa = screen_source(res_e.sources[a])
             fld = DielectricBIE.PrecomputedVolumeField(sa;
@@ -165,11 +165,11 @@ using LinearAlgebra
         # `four_index_matrix` docstring, which points here). Since Task 5's
         # migration, both sides build the incident term the same way --
         # `PrecomputedVolumeField` on the same screened source at the same
-        # `c_pad` -- and both use the default `SCTLPotential(tol = lhs_tol)`
+        # `c_pad` -- and both use the default `GCQPotential` at `lhs_tol`
         # with identical arguments for the layer term. The incident and layer
         # code paths are therefore identical, and the measured difference
         # between `V` and `V_ref` below is zero by construction up to rounding
-        # (2e-21 relative with SCTLPotential), not an
+        # at solver precision, not an
         # agreement demonstrated by this test. What this test still genuinely
         # verifies is contraction index ordering and column mapping: `V` is
         # hand-rolled here as `dot(weights .* densities[:, a], Φ[:, bb])`

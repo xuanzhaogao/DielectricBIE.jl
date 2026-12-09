@@ -280,7 +280,7 @@ end
 Solve an explicit-pair batch: ONE shared interface refined on the batch envelope,
 then block GMRES over all pair densities. `far` / `near` select the operator backends as in
 [`solve_dielectric_box3d_block`](@ref). `max_order` and `correct_edges`, of the former upsampling quadrature, are
-accepted for compatibility and ignored (SCTL corrects every panel, edges included).
+accepted for compatibility and ignored. The box panels use the product corrections of `GCQNearQuad`.
 """
 function solve_dielectric_lattice_batch(boxes::Vector{BoxGeom}, epses::Vector{Float64},
         eps_out::Float64, b::LatticeBatch;
@@ -301,6 +301,6 @@ function solve_dielectric_lattice_batch(boxes::Vector{BoxGeom}, epses::Vector{Fl
         rtol = gmres_rtol, itmax = itmax, precondition = precondition,
         correct_edges = correct_edges,
         screen_boxes = boxes, screen_epses = epses, screen_eps_out = eps_out,
-        far = far, near = near)
+        far = far, near = near === nothing ? GCQNearQuad(quad_tol = up_tol) : near)
     return (; sigma = Σ, interface = interface, sources = sources, stats = stats)
 end

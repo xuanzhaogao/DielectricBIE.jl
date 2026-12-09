@@ -17,7 +17,7 @@ using Test
     for (nq, bound) in ((8, 3e-7),     # on the nodes 6.0e-8, 2e-15 off 6.0e-8 measured
                         (4, 3e-7),     # 4.5e-8, 4.5e-8
                         (6, 3e-7))     # 5.1e-8, 5.1e-8 (as before)
-        box = BI.single_dielectric_box3d(1.2, 0.8, 0.6, nq, 0.4, 4.0, 1.0, Float64)
+        box = flat_box_fixture(BI.single_dielectric_box3d(1.2, 0.8, 0.6, nq, 0.4, 4.0, 1.0, Float64))
         N = BI.num_points(box)
         X, Nn = BI._interface_targets_normals(box)
         X = Matrix{Float64}(X); Nn = Matrix{Float64}(Nn)
@@ -57,7 +57,7 @@ end
     tr(x) = Tuple(R * collect(x) .+ S)
     for (nq, bound) in ((6, 1e-9),     # Dᵀ 2.2e-10, D 2.2e-10 measured (1.3, 1.6 before)
                         (8, 1e-9))     # Dᵀ 2.8e-10, D 4.0e-10 (the same before, with 1,024 own-block entries)
-        itf0 = BI.single_dielectric_box3d(1.0, 1.0, 1.0, nq, 0.5, 4.0, 1.0, Float64)
+        itf0 = flat_box_fixture(BI.single_dielectric_box3d(1.0, 1.0, 1.0, nq, 0.5, 4.0, 1.0, Float64))
         itf = DielectricInterface([BI.rect_panel3d_discretize(tr.(p.corners)..., p.gl_xs, p.gl_ws,
                                                               Tuple(R * collect(p.normal)); is_edge = p.is_edge)
                                    for p in itf0.panels], itf0.eps_in, itf0.eps_out)

@@ -365,18 +365,16 @@ function multi_dielectric_box3d(
     @assert length(boxes) == length(epses) "Number of boxes must match number of permittivities"
     @assert length(boxes) >= 1 "At least one box is required"
 
-    ns, ws = gausslegendre(n_quad)
-    ns = T.(ns)
-    ws = T.(ws)
+    rule = gl_tensor_rule(n_quad)
 
     regions = _multi_box3d_face_regions(boxes, epses, eps_out)
 
-    panels_vec = Vector{FlatPanel{T, 3}}()
+    panels_vec = TensorPanel{T}[]
     eps_in_vec = Vector{T}()
     eps_out_vec = Vector{T}()
 
     for (ra, rb, rc, rd, fn, ei, eo, ie, ic) in regions
-        new_panels = rect_panel3d_adaptive_panels(ra, rb, rc, rd, ns, ws, fn, ie, ic, alpha, l_ec)
+        new_panels = rect_panel3d_adaptive_panels(ra, rb, rc, rd, rule, fn, ie, ic, alpha, l_ec)
         append!(panels_vec, new_panels)
         append!(eps_in_vec, fill(ei, length(new_panels)))
         append!(eps_out_vec, fill(eo, length(new_panels)))
@@ -400,13 +398,14 @@ function multi_dielectric_box3d_rhs_adaptive(
 
     regions = _multi_box3d_face_regions(boxes, epses, eps_out)
 
-    panels_vec = Vector{FlatPanel{T, 3}}()
+    panels_vec = TensorPanel{T}[]
     eps_in_vec = Vector{T}()
     eps_out_vec = Vector{T}()
 
+    rule = gl_tensor_rule(n_quad)
     for (ra, rb, rc, rd, fn, ei, eo, ie, ic) in regions
         new_panels = rect_panel3d_rhs_adaptive_panels(
-            ra, rb, rc, rd, n_quad, rhs, fn, ie, ic, alpha, l_ec, rhs_atol, max_depth;
+            ra, rb, rc, rd, n_quad, rhs, fn, ie, ic, alpha, l_ec, rhs_atol, max_depth; rule,
         )
         append!(panels_vec, new_panels)
         append!(eps_in_vec, fill(ei, length(new_panels)))
@@ -591,10 +590,11 @@ function multi_dielectric_box3d_rhs_adaptive(
         end
     end
 
-    panels_vec = Vector{FlatPanel{T, 3}}()
+    panels_vec = TensorPanel{T}[]
     eps_in_vec = Vector{T}()
     eps_out_vec = Vector{T}()
 
+    rule = gl_tensor_rule(n_quad)
     for (r, (ra, rb, rc, rd, fn, ei, eo, ie, ic)) in enumerate(regions)
         rough_ec = copy(fine_panels[r])
         refined = TempPanel3D{T}[]
@@ -614,7 +614,7 @@ function multi_dielectric_box3d_rhs_adaptive(
         for tpl in refined
             is_edge_flag = tpl.is_ab_edge || tpl.is_bc_edge || tpl.is_cd_edge || tpl.is_da_edge ||
                 tpl.is_a_corner || tpl.is_b_corner || tpl.is_c_corner || tpl.is_d_corner
-            push!(panels_vec, rect_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, ns, ws, tpl.normal; is_edge = is_edge_flag))
+            push!(panels_vec, _rect_tensor_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, rule, tpl.normal; is_edge = is_edge_flag))
         end
         append!(eps_in_vec, fill(ei, length(refined)))
         append!(eps_out_vec, fill(eo, length(refined)))

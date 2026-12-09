@@ -507,7 +507,8 @@ function eval_batch_core(br::BatchResult, targets, store, dg, c::CampaignInput)
     sources = [VolumeSource(copy(pos), copy(br.weights), br.densities[:, k];
                             lattice_basis = lb) for k in 1:K]
 
-    Φ = evaluate_batch_potential(br.interface, br.sigma, sources, targets.positions;
+    interface = _tensor_box_interface(br.interface)
+    Φ = evaluate_batch_potential(interface, br.sigma, sources, targets.positions;
         lhs_tol   = c.solve["lhs_tol"],
         volume_tol = c.solve["volume_tol"],
         c_pad      = c.c_pad,

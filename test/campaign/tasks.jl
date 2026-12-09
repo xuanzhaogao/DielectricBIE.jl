@@ -62,7 +62,7 @@ using DielectricBIE, Test, LinearAlgebra, Serialization
         Dict("lhs_tol" => 1e-6, "volume_tol" => 1e-8), 1, 5.0, "")
 
     targets_hex, store_hex = DielectricBIE._targets_and_store([br_hex], dg_hex)
-    pair_ids_out, V_hex = DielectricBIE.eval_batch_core(br_hex, targets_hex, store_hex, dg_hex, c_hex)
+    pair_ids_out, V_hex, rows_hex, nt_hex = DielectricBIE.eval_batch_core(br_hex, targets_hex, store_hex, dg_hex, c_hex)
 
     # Reference: hand-build the VolumeSources with the SAME correctly-derived
     # lattice_basis, independently of eval_batch_core's own construction (this is
@@ -85,6 +85,12 @@ using DielectricBIE, Test, LinearAlgebra, Serialization
         V_ref[kl, a] = LinearAlgebra.dot(store_hex.tw[kl], view(Φ_ref, store_hex.t_idx[kl], a))
     end
 
+    flat = flat_box_fixture(br_hex.interface)
+    br_old = BatchResult(br_hex.version, br_hex.batch_id, br_hex.pair_ids, br_hex.gidx, br_hex.weights,
+                         br_hex.densities, flat, br_hex.sigma, br_hex.stats)
+    pairs_old, V_old, rows_old, nt_old = DielectricBIE.eval_batch_core(br_old, targets_hex, store_hex, dg_hex, c_hex)
+    @test (pairs_old, rows_old, nt_old) == (pair_ids_out, rows_hex, nt_hex)
+    @test V_old ≈ V_hex rtol = 8eps()
     @test pair_ids_out == br_hex.pair_ids
     @test maximum(abs.(V_hex .- V_ref)) < 1e-9 * maximum(abs.(V_ref))
 end

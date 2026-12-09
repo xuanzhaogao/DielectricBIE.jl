@@ -151,7 +151,7 @@ end
 end
 
 @testset "sctl_gl_corrections: flat box equals SCTL's near_correction" begin
-    box = BI.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64)
+    box = flat_box_fixture(BI.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64))
     np = length(box.panels)
     R = gl_sctl_reference(box, Laplace3D_FxdU(); tol = 1e-10)
     C = sctl_gl_corrections(box, 1:np; tol = 1e-10)
@@ -170,7 +170,7 @@ end
 @testset "sctl_gl_corrections: proxy near radius" begin
     # n_quad = 5 under an order-8 proxy element: near targets are those of the 5-point rule (the proxy's own
     # radius, 2.5 times smaller here, leaves the node rule's 9.4e-8 error on the targets beyond the diameter)
-    b5 = BI.single_dielectric_box3d(1.2, 0.8, 0.6, 5, 0.4, 4.0, 1.0, Float64)
+    b5 = flat_box_fixture(BI.single_dielectric_box3d(1.2, 0.8, 0.6, 5, 0.4, 4.0, 1.0, Float64))
     P = b5.panels[1]; n = BI.num_points(P)
     X, Nrm = BI._interface_targets_normals(b5)
     C = sctl_gl_corrections(b5, 1:length(b5.panels); tol = 1e-10)
@@ -226,12 +226,12 @@ end
 
 @testset "sctl_gl_potential_corrections: single layer" begin
     # on a node of a proxied panel SCTL has no self row (its nodes are not the panel's): an error
-    b5 = BI.single_dielectric_box3d(1.2, 0.8, 0.6, 5, 0.4, 4.0, 1.0, Float64)
+    b5 = flat_box_fixture(BI.single_dielectric_box3d(1.2, 0.8, 0.6, 5, 0.4, 4.0, 1.0, Float64))
     X5 = reduce(hcat, collect.(b5.panels[1].points))
     @test_throws ArgumentError sctl_gl_potential_corrections(b5, [1], X5; tol = 1e-10)
     @test_throws ArgumentError sctl_gl_potential_corrections(b5, [1], X5[:, 3:3] .+ 1e-15; tol = 1e-10)
     # n_quad = 8: on a node the Duffy self row, just off it the near rule; the single layer is continuous
-    box = BI.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64)
+    box = flat_box_fixture(BI.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64))
     np = length(box.panels); N = BI.num_points(box)
     P = box.panels[1]; n = BI.num_points(P)
     X1 = reduce(hcat, collect.(P.points))
@@ -303,6 +303,6 @@ end
                                      (0.0, 0.0, 1.0))
     both(DielectricInterface([big], [4.0], [1.0]), [1])
     # an unknown kernel
-    box = BI.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64)
+    box = flat_box_fixture(BI.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64))
     @test_throws ArgumentError sctl_gl_corrections(box, [1]; tol = 1e-10, kernel = :S)
 end

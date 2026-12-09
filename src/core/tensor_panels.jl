@@ -231,3 +231,20 @@ tensor_local_points(p::TensorPanel) = [tensor_lpoint(p, u, v) for u in p.ru.x fo
 
 eachpoint(p::TensorPanel{T}) where T =
     (FlatPanelPointInfo{T, 3}(p.points[i], p.normal, p.weights[i], i) for i in eachindex(p.points))
+
+# The box surface interpolator uses one Gauss-Legendre rule in both directions.
+function _panel_rhs_rule(p::TensorPanel{T}) where T
+    !is_gcq(p.ru) && !is_gcq(p.rv) && p.ru.z0 == p.rv.z0 ||
+        throw(ArgumentError("box surface interpolation needs the same Gauss-Legendre rule in both directions"))
+    return T === Float64 ? (p.ru.z0, p.ru.bw) : (T.(p.ru.z0), T.(p.ru.bw))
+end
+
+interface_approx(itf::DielectricInterface{TensorPanel{T},T}, values::AbstractVector{T}; tol::T = sqrt(eps(T))) where T =
+    _interface_approx(itf, values, tol)
+
+rhs_approx(itf::DielectricInterface{TensorPanel{T},T}, rhs::Function; tol::T = sqrt(eps(T))) where T =
+    _rhs_approx(itf, rhs, tol)
+
+interface_uniform_samples(itf::DielectricInterface{TensorPanel{T},T}, values::AbstractVector{<:Real};
+                          n_sample::Int = 20, tol::T = sqrt(eps(T))) where T =
+    _interface_uniform_samples(itf, values; n_sample, tol)
