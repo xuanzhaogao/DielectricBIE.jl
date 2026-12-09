@@ -1,66 +1,12 @@
 abstract type AbstractPanel end
 
-# flat panel in D-dimensional space
-# discretized by tensor product gauss-legendre quadrature
-struct FlatPanel{T, D} <: AbstractPanel
-    # information about the panel
-    normal::NTuple{D, T}
-    corners::Vector{NTuple{D, T}} # corners are arranged in a anti-clockwise order (lb, rb, rt, lt)
-    is_edge::Bool
-
-    # quadrature information (same order in each tangential direction)
-    n_quad::Int
-    gl_xs::Vector{T}
-    gl_ws::Vector{T}
-
-    # quadrature points and weights
-    points::Vector{NTuple{D, T}}
-    weights::Vector{T}
-
-    # barycentric interpolation weights on GL nodes
-    bary_weights::Vector{T}
-end
-
-# Convenience constructor: computes barycentric weights automatically
-function FlatPanel(normal::NTuple{D,T}, corners, is_edge, n_quad, gl_xs, gl_ws, points, weights) where {T, D}
-    bary_weights = gl_barycentric_weights(gl_xs, gl_ws)
-    return FlatPanel{T,D}(normal, corners, is_edge, n_quad, gl_xs, gl_ws, points, weights, bary_weights)
-end
-
-Base.show(io::IO, p::FlatPanel{T, D}) where {T, D} = print(io, "FlatPanel in $D-dimensional space, with $(p.n_quad) quadrature points in $T")
-
-num_points(p::FlatPanel) = length(p.points)
-
-# Iterator for FlatPanel - iterates over quadrature points
-struct FlatPanelPointInfo{T, D}
+struct PanelPointInfo{T, D}
     point::NTuple{D, T}
     normal::NTuple{D, T}
     weight::T
     idx::Int
 end
 
-struct FlatPanelPointIterator{T, D}
-    panel::FlatPanel{T, D}
-end
-
-eachpoint(p::FlatPanel) = FlatPanelPointIterator(p)
-
-Base.length(it::FlatPanelPointIterator) = length(it.panel.points)
-Base.eltype(::FlatPanelPointIterator{T, D}) where {T, D} = FlatPanelPointInfo{T, D}
-
-function Base.iterate(it::FlatPanelPointIterator{T, D}, idx::Int = 1) where {T, D}
-    idx > length(it.panel.points) && return nothing
-    info = FlatPanelPointInfo{T, D}(
-        it.panel.points[idx],
-        it.panel.normal,
-        it.panel.weights[idx],
-        idx
-    )
-    return (info, idx + 1)
-end
-
-# dielectric interfaces is a collection of panels with different dielectric constants inside and outsize
-# in and out is defined accroding to normal direction of the panel
 struct DielectricInterface{P <: AbstractPanel, T}
     panels::Vector{P}
     eps_in::Vector{T}
@@ -87,7 +33,7 @@ end
 
 # Iterator for DielectricInterface - iterates over all quadrature points across all panels
 struct DielectricPointInfo{T, D}
-    panel_point::FlatPanelPointInfo{T, D}
+    panel_point::PanelPointInfo{T, D}
     eps_in::T
     eps_out::T
     global_idx::Int
@@ -162,11 +108,6 @@ function _panel_uv(interp::PanelRhsInterp{T}, p::NTuple{3, T}, tol::T) where T
     in_panel = abs(u) <= 1 + tol && abs(v) <= 1 + tol
     return u, v, on_plane && in_panel
 end
-
-_panel_rhs_rule(p::FlatPanel) = p.gl_xs, p.bary_weights
-
-interface_approx(itf::DielectricInterface{FlatPanel{T,3},T}, values::AbstractVector{T}; tol::T = sqrt(eps(T))) where T =
-    _interface_approx(itf, values, tol)
 
 function _interface_approx(interface::DielectricInterface{P,T}, values::AbstractVector{T}, tol::T) where {P,T}
     @assert length(values) == num_points(interface)
@@ -252,9 +193,6 @@ function _interface_approx(interface::DielectricInterface{P,T}, values::Abstract
     return approx
 end
 
-rhs_approx(itf::DielectricInterface{FlatPanel{T,3},T}, rhs::Function; tol::T = sqrt(eps(T))) where T =
-    _rhs_approx(itf, rhs, tol)
-
 function _rhs_approx(interface::DielectricInterface{P,T}, rhs::Function, tol::T) where {P,T}
     values = Vector{T}(undef, num_points(interface))
     for (i, point) in enumerate(eachpoint(interface))
@@ -262,10 +200,6 @@ function _rhs_approx(interface::DielectricInterface{P,T}, rhs::Function, tol::T)
     end
     return _interface_approx(interface, values, tol)
 end
-
-interface_uniform_samples(itf::DielectricInterface{FlatPanel{T,3},T}, values::AbstractVector{<:Real};
-                          n_sample::Int = 20, tol::T = sqrt(eps(T))) where T =
-    _interface_uniform_samples(itf, values; n_sample, tol)
 
 function _interface_uniform_samples(
     interface::DielectricInterface{P,T},

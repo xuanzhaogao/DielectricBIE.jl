@@ -19,7 +19,6 @@ pkg_root = pkgdir(DielectricBIE)
 end
 
 @testset "Visualization fallback warnings" begin
-    @test_logs (:warn, r"Makie.*backend") DielectricBIE.viz_2d(nothing)
     @test_logs (:warn, r"Makie.*backend") DielectricBIE.viz_3d(nothing)
     @test_logs (:warn, r"Makie.*backend") DielectricBIE.viz_3d_surface(nothing)
     @test_logs (:warn, r"Makie.*backend") DielectricBIE.viz_3d_interface_solution(nothing)

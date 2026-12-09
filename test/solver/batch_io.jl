@@ -3,13 +3,14 @@ using DielectricBIE
 using Test
 
 @testset "batch_io" begin
+    interface = single_dielectric_box3d(1.0, 1.0, 1.0, 2, 0.5, 2.0, 1.0)
     br = BatchResult(DielectricBIE.BATCH_FORMAT_VERSION, 7,
         [(1, 1), (1, 2)],
         [(1, 1, 1), (2, 1, 1)],
         [0.1, 0.1],
         [1.0 0.0; 0.5 0.25],
-        nothing,                          # interface: any serializable object
-        ones(4, 2),
+        interface,
+        ones(DielectricBIE.num_points(interface), 2),
         Dict{String,Any}("niter" => 3, "t_solve" => 1.5))
 
     mktempdir() do dir
@@ -23,6 +24,7 @@ using Test
         @test br2.pair_ids == br.pair_ids
         @test br2.gidx == br.gidx
         @test br2.densities == br.densities
+        @test br2.interface.panels[1].points == interface.panels[1].points
         @test br2.sigma == br.sigma
         @test br2.stats["niter"] == 3
 
@@ -36,5 +38,16 @@ using Test
             br.pair_ids, br.gidx, br.weights, br.densities, br.interface, br.sigma, br.stats)
         save_batch_result(p, bad)
         @test !is_complete_batch(p)
+    end
+end
+
+# Written on 0.1.0 before the panel type was removed.
+@testset "pre-0.2 solved batch" begin
+    fixture = joinpath(@__DIR__, "..", "fixtures", "batch_v1_pre_0_2.hex")
+    mktempdir() do dir
+        path = joinpath(dir, "batch_0007.jls")
+        write(path, hex2bytes(join(split(read(fixture, String)))))
+        @test_throws "DielectricBIE 0.2.0" load_batch_result(path)
+        @test !is_complete_batch(path)
     end
 end

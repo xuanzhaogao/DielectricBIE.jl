@@ -32,6 +32,10 @@ restartable: re-running a phase skips already-completed batches, and a killed jo
 recovered simply by rerunning the phase. `pending_batches(c, :prepare | :solve | :eval)` reports
 what is left to do.
 
+DielectricBIE 0.2.0 retired the legacy box panel type. If an older solved batch
+(`batches/batch_*.jls`) fails to load, rerun the solve phase or evaluate it with the
+version that wrote it. Finished `V/V_*.jls` blocks and `V_full.tsv` tables remain readable.
+
 Only the density assembly in `prepare` costs much (about 13 s per 46-pair batch of the Sec. 5.3 campaign), so run
 `prepare` with as many threads as the node has cores (`julia -t <cores>`).
 

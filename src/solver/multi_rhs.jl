@@ -60,7 +60,7 @@ function _rhs_volume_sources(
     screen_boxes::Union{Nothing, Vector{<:NamedTuple}} = nothing,
     screen_epses::Union{Nothing, Vector{Float64}} = nothing,
     screen_eps_out::Float64 = 1.0,
-) where {P <: Union{FlatPanel{Float64,3},TensorPanel{Float64}}}
+) where {P <: TensorPanel{Float64}}
     n_points = num_points(interface)
     K = length(vss)
     K == 0 && return zeros(Float64, n_points, 0)
@@ -137,8 +137,7 @@ post-scaling. Same solution, fewer iterations: 1.6–2.1× on the multi-material
 `examples/diag_precond_experiment.jl`, and exactly a no-op for a single-contrast geometry.
 
 `far` and `near` select operator backends (see [`dielectric_operator`](@ref)). The default far field is
-`SCTLFarField(tol = fmm_tol)`, which applies the K columns one after another on one tree. An explicitly supplied
-legacy `FlatPanel` interface defaults to `SCTLNearCorrection(tol = up_tol)`.
+`SCTLFarField(tol = fmm_tol)`, which applies the K columns one after another on one tree.
 """
 function solve_dielectric_box3d_block(
     interface::DielectricInterface{P, Float64},
@@ -150,11 +149,9 @@ function solve_dielectric_box3d_block(
     screen_epses::Union{Nothing, Vector{Float64}} = nothing,
     screen_eps_out::Float64 = 1.0,
     far::Union{Nothing, FarField} = nothing, near = nothing,
-) where {P <: Union{FlatPanel{Float64,3},TensorPanel{Float64}}}
+) where {P <: TensorPanel{Float64}}
     isempty(vss) || _require_screen_boxes(screen_boxes, screen_epses)
-    if near === nothing
-        near = P <: TensorPanel ? GCQNearQuad(quad_tol = up_tol) : SCTLNearCorrection(tol = up_tol)
-    end
+    near === nothing && (near = GCQNearQuad(quad_tol = up_tol))
     op = dielectric_operator(interface; far = something(far, SCTLFarField(tol = fmm_tol)), near)
     F = _rhs_volume_sources(interface, vss, SCTLFarField(tol = fmm_tol);
         screen_boxes = screen_boxes, screen_epses = screen_epses, screen_eps_out = screen_eps_out)
@@ -171,9 +168,7 @@ interface. `Σ` is the `N × K` density matrix from [`solve_dielectric_box3d_blo
 The incident term `u_inc` uses a [`PrecomputedVolumeField`](@ref) of each screened source (tolerance
 `volume_tol`, padding `c_pad`). Pass `screen_boxes` and `screen_epses` for volume screening. The exterior
 permittivity `screen_eps_out` defaults to 1. The induced term `u[σ]` uses the [`PotentialEvaluator`](@ref)
-given by `potential`. The default is [`SCTLPotential`](@ref)`(tol = lhs_tol)` for
-`FlatPanel` interfaces and [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))` for
-`TensorPanel` interfaces.
+given by `potential`. The default is [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))`.
 `range_factor` (of the former HCubature evaluator) is accepted and ignored. Targets are the quadrature points of
 `sources[1]`, so all sources must share one grid.
 """

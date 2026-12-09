@@ -12,14 +12,14 @@ Run `test/runtests.jl` from a shared environment holding SCTL.jl, the package an
 julia --project=@sctl -e 'using Pkg; Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl");
     Pkg.develop(path = ".");
     Pkg.add(["Test", "Random", "LinearAlgebra", "SparseArrays", "Serialization", "Distributed", "SlurmClusterManager",
-             "FastGaussQuadrature", "HCubature", "Krylov", "LegendrePolynomials", "SpecialFunctions", "StaticArrays",
-             "CRC32c", "Logging"]);
+             "FastGaussQuadrature", "HCubature", "Krylov", "SpecialFunctions", "StaticArrays",
+             "CRC32c", "Logging", "SHA"]);
     Pkg.build("SCTL")'
 OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
 ```
 
 The default run covers the fast tests. Set `BI_RUN_FULL_TESTS=1` for the full suite, including the box geometry,
-2D and 3D dense solver, and campaign pipeline tests:
+3D dense solver, and campaign pipeline tests:
 
 ```sh
 BI_RUN_FULL_TESTS=1 OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl

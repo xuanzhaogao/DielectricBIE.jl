@@ -11,6 +11,7 @@ isdefined(@__MODULE__, :write_fixture_campaign) || include("fixture_campaign.jl"
         delta = maximum(abs, res.V - V_old)
         relative = delta / maximum(abs, V_old)
         @info "campaign_small_vs_old" delta relative lhs_tol = c.solve["lhs_tol"] gmres_rtol = c.solve["gmres_rtol"]
-        @test relative <= max(c.solve["lhs_tol"], c.solve["gmres_rtol"])
+        # Compare the quadrature migration at the configured operator tolerance.
+        @test relative <= c.solve["lhs_tol"]
     end
 end

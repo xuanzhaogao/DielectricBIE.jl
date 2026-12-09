@@ -1,5 +1,4 @@
 using DielectricBIE
-using FastGaussQuadrature
 using Random
 using Test
 
@@ -35,17 +34,14 @@ end
 @testset "interface_approx reproduces high-order polynomial data" begin
     Random.seed!(1)
     n_quad = 32
-    ns, ws = gausslegendre(n_quad)
-    ns = Float64.(ns)
-    ws = Float64.(ws)
+    rule = DielectricBIE.gl_tensor_rule(n_quad)
 
-    panel = DielectricBIE.rect_panel3d_discretize(
+    panel = DielectricBIE._rect_tensor_panel3d_discretize(
         (-1.0, -1.0, 0.0),
         (1.0, -1.0, 0.0),
         (1.0, 1.0, 0.0),
         (-1.0, 1.0, 0.0),
-        ns,
-        ws,
+        rule,
         (0.0, 0.0, 1.0),
     )
     interface = DielectricBIE.DielectricInterface([panel], [2.0], [1.0])

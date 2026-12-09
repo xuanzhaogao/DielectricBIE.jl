@@ -43,11 +43,6 @@ end
     @test err isa ArgumentError &&
           err.msg == "panel 12: GL×GL aspect ratio $(4.1 / 1.0) exceeds GL_MAX_ASPECT = 4 (large aspect ratios are not supported yet)"
     @test check_gl_aspect(tp(10.0, 1.0; ru = rg), 1) === nothing             # GCQ panels have no limit
-    # flat panels: the corners' sides; curved panels: mean chords (not arc lengths)
-    ns, ws = BI.gausslegendre(4)
-    fp = BI.rect_panel3d_discretize((0.0, 0.0, 0.0), (3.0, 0.0, 0.0), (3.0, 0.5, 0.0), (0.0, 0.5, 0.0), ns, ws, (0.0, 0.0, 1.0))
-    @test panel_aspect(fp) ≈ 6
-    @test_throws ArgumentError check_gl_aspect(fp, 1)
     @test panel_aspect(CurvedPanel((0.0, 0.0, 0.0), (u, v) -> promote(2u, v / 2, 0.0), r, r)) ≈ 4
     arc = CurvedPanel((1.0, 0.0, 0.0), (u, v) -> promote(cos(π / 2 * u) - 1, sin(π / 2 * u), v / 4), r, r)
     @test panel_aspect(arc) ≈ sqrt(2) / 0.25

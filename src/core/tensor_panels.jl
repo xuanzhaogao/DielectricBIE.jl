@@ -224,7 +224,7 @@ num_points(p::TensorPanel) = length(p.points)
 tensor_local_points(p::TensorPanel) = [tensor_lpoint(p, u, v) for u in p.ru.x for v in p.rv.x]
 
 eachpoint(p::TensorPanel{T}) where T =
-    (FlatPanelPointInfo{T, 3}(p.points[i], p.normal, p.weights[i], i) for i in eachindex(p.points))
+    (PanelPointInfo{T, 3}(p.points[i], p.normal, p.weights[i], i) for i in eachindex(p.points))
 
 # The box surface interpolator uses one Gauss-Legendre rule in both directions.
 function _panel_rhs_rule(p::TensorPanel{T}) where T

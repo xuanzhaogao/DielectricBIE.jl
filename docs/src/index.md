@@ -4,7 +4,7 @@ CurrentModule = DielectricBIE
 
 # DielectricBIE.jl
 
-DielectricBIE.jl solves Laplace problems with dielectric interfaces in 2D and 3D using
+DielectricBIE.jl solves Laplace problems with three-dimensional dielectric interfaces using
 boundary integral equations. It provides single- and double-layer operators, panel-based
 quadrature with adaptive refinement, FMM acceleration with near-field correction, volume
 charge sources, many-right-hand-side (block) solves, and a batched four-index integral
@@ -27,7 +27,7 @@ conductors. They will be released from `main` once complete.
 
 ## Features
 
-- Laplace single- and double-layer operators in 2D and 3D.
+- Laplace single- and double-layer operators in 3D.
 - Dielectric interface builders for box geometries, with adaptive panel refinement.
 - Box meshes with generalized Chebyshev quadrature (GCQ) edge panels built from the exact
   edge-singularity powers (`edge_gcq_rule`), for one or several dielectric or perfectly
@@ -51,7 +51,7 @@ The public API is exported, so `using DielectricBIE` brings it into scope direct
 
 DielectricBIE.jl requires Julia 1.10 or later.
 
-DielectricBIE depends on SCTL.jl (its far field and the near quadrature of Gauss–Legendre panels), which is not
+DielectricBIE depends on SCTL.jl (its far field and the Gauss–Legendre element rows of the curved engine), which is not
 registered: add it first, then the package.
 
 ```julia
@@ -66,19 +66,6 @@ instruction" elsewhere). For a portable build set `ENV["SCTL_JL_MARCH"] = "-marc
 
 For local development, clone the repository, then add SCTL.jl and the package to an environment as in
 [Development](development.md).
-
-## Quickstart (2D)
-
-```julia
-using DielectricBIE
-
-# single_dielectric_box2d(Lx, Ly, n_quad, l_panel, l_corner, eps_in, eps_out[, T])
-interface = single_dielectric_box2d(1.0, 1.0, 8, 0.2, 0.05, 5.0, 1.0, Float64)
-lhs = lhs_dielectric_box2d(interface)
-rhs = rhs_dielectric_box2d(interface, PointSource((0.1, 0.1), 1.0), 5.0)
-
-sigma = solve_lu(lhs, rhs)
-```
 
 ## Quickstart (3D)
 

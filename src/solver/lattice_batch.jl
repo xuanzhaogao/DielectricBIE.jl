@@ -183,8 +183,7 @@ end
 Total potential `Φ_a = u_inc[ρ_a] + u[σ_a]` of a solved batch at arbitrary targets.
 
 - `u[σ_a]`: the layer-potential map of `potential`, a [`PotentialEvaluator`](@ref), by
-  default [`SCTLPotential`](@ref)`(tol = lhs_tol)` for `FlatPanel` interfaces and
-  [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))` for `TensorPanel` interfaces.
+  default [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))`.
   The map is built once for the target set and applied per column of Σ. `range_factor` (of the former HCubature evaluator) is
   accepted and ignored.
 - `u_inc[rho_a]`: batch-level near/far split on the Section 3 padded near region

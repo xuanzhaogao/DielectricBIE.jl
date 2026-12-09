@@ -19,9 +19,8 @@ Available: [`SCTLFarField`](@ref) (the default; SCTL.jl's PVFMM), or a backend o
 implements `far_field_operator(far, interface)`, returning an object `F` with
 `apply_far!(Y, F, X)` (`Y = D^T_nodes X`, both `N × K`).
 
-The near corrections that `dielectric_operator` builds for `F` with [`GCQNearQuad`](@ref) or
-[`SCTLNearCorrection`](@ref) omit the node-rule term for exactly the pairs whose
-node-rule term `F` omits, its pair decision `DielectricBIE.node_rule_policy(F)` (a near pair keeps its accurate
+The near corrections that `dielectric_operator` builds for `F` with [`GCQNearQuad`](@ref) follow
+`DielectricBIE.node_rule_policy(F)`, omitting the same node-rule terms as `F` (a near pair keeps its accurate
 quadrature value either way). By default that is the pairs at zero separation (`r² = 0`, `r²` the sum of the squared
 coordinate differences), including distinct nodes at the same position: what a direct sum that skips zero separation
 omits. An evaluator that skips other close pairs, e.g. those closer than a
@@ -350,12 +349,9 @@ Near-field quadrature of the dielectric operator: [`near_corrections`](@ref)`(q,
 `N × N` correction `C` = (accurate `D^T`) - (node-rule `D^T`), so that `D^T_nodes + C` is the corrected operator.
 
 Built in:
-- [`SCTLNearCorrection`](@ref): SCTL's near and singular quadrature of Gauss-Legendre × Gauss-Legendre panels
-  ([`sctl_gl_corrections`](@ref)) as a sparse correction, with any far field (`FlatPanel` interfaces, default);
 - [`GCQNearQuad`](@ref): the product-integration rules of every panel, GCQ edge and corner panels and
   Gauss-Legendre ones alike (`TensorPanel` and `CurvedPanel` interfaces, default; SCTL's for the Gauss-Legendre
   panels of `CurvedPanel` interfaces under `admission = :tensor`);
-- [`SCTLNearQuad`](@ref): SCTL's singular quadrature of `QuadElemList` as its whole operator (needs `SCTLFarField`);
 - [`CorrectionMatrix`](@ref) (a precomputed `C`) and [`FunctionNearQuad`](@ref) (`C = f(interface)`).
 
 A self-defined quadrature is a subtype with a `near_corrections` method:
@@ -378,12 +374,11 @@ evaluator omits (a near pair keeps its accurate quadrature value either way):
 
 `SCTLFarField`, and a direct evaluator (`node_rule_policy`'s default), omit the node-rule term only for the pairs at
 zero separation (`r = 0`, distinct nodes at one position included): a coincident-only correction, one that subtracts
-the node-rule term of every other near pair (as [`dt_node_rule_block`](@ref), [`sctl_gl_corrections`](@ref) and
-`near_corrections` of the built-in quadratures do), pairs with them safely. An evaluator of your own that skips other
+the node-rule term of every other near pair (as [`dt_node_rule_block`](@ref) and
+`near_corrections(GCQNearQuad(), interface)` do), pairs with them safely. An evaluator of your own that skips other
 pairs declares it (see [`FarField`](@ref)), and a correction for it must skip the same pairs.
 
-The built-in quadratures (`GCQNearQuad` and `SCTLNearCorrection`) need none of this:
-`dielectric_operator` builds their far operator and their correction together, under one pair decision
+With `GCQNearQuad`, `dielectric_operator` builds the far operator and correction together under one pair decision
 (`node_rule_policy`).
 """
 abstract type NearQuadrature end
@@ -395,7 +390,7 @@ abstract type NearQuadrature end
 The sparse near correction `C` of `q` (see [`NearQuadrature`](@ref)). With `sources` (panel indices) only the
 columns of those source panels, the others zero: what a combination of quadratures asks for. The default computes
 all columns and drops the others; a quadrature that can do less work implements the three-argument method (as
-[`GCQNearQuad`](@ref) and [`SCTLNearCorrection`](@ref) do).
+[`GCQNearQuad`](@ref) does).
 """
 function near_corrections end
 
@@ -421,7 +416,7 @@ end
 Near corrections of GCQ interfaces, `TensorPanel` and `CurvedPanel` ones: DielectricBIE's product integration, in
 Julia, for every panel the one near builder takes (the GCQ edge and corner panels and the Gauss-Legendre ×
 Gauss-Legendre ones, [`is_gl_panel`](@ref), alike); on `CurvedPanel` interfaces under `admission = :tensor` the GL×GL
-panels' corrections are SCTL's ([`sctl_gl_corrections`](@ref) at `quad_tol`).
+panels' corrections use SCTL elements at `quad_tol`.
 
 With `admission = :auto`, an interface whose panels all use the polyhedron mesher's typed maps uses `:planar`.
 Every other interface uses `:tensor`. Automatic planar admission defaults to `η_gcq = 1.5` and `max_depth = 80`.
@@ -447,7 +442,7 @@ The defaults elsewhere are `2.0` and `120`. Each explicit setting overrides its 
   the rim have a floor from the rounding of the mesh's Float64 node positions, not from the quadrature: on the lens,
   1.7e-11 (n_quad 8) to 1.7e-10 (n_quad 12) of max|row|, and about 1.9e-9 at ~5e-7 × the diameter across the rim.
   `quad_tol` goes to the GL×GL panels only, and `reuse` is ignored. The GL×GL panels are SCTL elements of their own
-  order, whose geometry is SCTL's interpolant of the map (see [`sctl_gl_corrections`](@ref)).
+  order, whose geometry is SCTL's interpolant of the map.
 
 `gcq_far` other than `:max` and `:direction`, `admission` other than `:auto`, `:tensor` and `:planar`, `quad_tol` or `η_gcq`
 not positive, `η_leaf` < 0 and `max_depth` < 0 are `ArgumentError`s. `verbose` logs counts and timings from the builder.
@@ -500,7 +495,7 @@ function _gcq_curved_near_corrections(q::GCQNearQuad, interface::DielectricInter
     Cgl = nothing
     if !isempty(gl)
         X, Nrm = _node_coords(interface)
-        tsl, blocks = _sctl_gl_blocks(interface, gl, :dt, X, Nrm, _node_owners(interface); tol = q.quad_tol, policy)
+        tsl, blocks = _curved_gl_near_blocks(interface, gl, :dt, X, Nrm, _node_owners(interface); tol = q.quad_tol, policy)
         Cgl = _blocks_to_csc(n, n, tsl, panel_column_ranges(interface), blocks; keep_zeros = true)
     end
     isempty(gcq) && return Cgl === nothing ? spzeros(n, n) : Cgl
@@ -600,54 +595,6 @@ function _gcq_curved_assemble(block::F, ps, gcq, m::Int) where F
 end
 
 """
-    SCTLNearQuad(; tol = nothing)
-
-SCTL's singular and near-singular quadrature (`QuadElemList`, `BoundaryIntegralOp`) for `FlatPanel` interfaces with
-`n_quad` in 4, 8, 12, 16, 20. It replaces the whole `D^T_nodes + C` by SCTL's operator, so it only combines with
-[`SCTLFarField`](@ref); `tol` (default: the far-field tolerance) is the target accuracy (SCTL's operator gets
-`tol / 100`, as its FMM loses about two digits).
-"""
-Base.@kwdef struct SCTLNearQuad <: NearQuadrature
-    tol::Union{Nothing, Float64} = nothing
-end
-
-near_corrections(::SCTLNearQuad, interface) =
-    error("SCTLNearQuad is SCTL's whole operator; use it with far = SCTLFarField()")
-
-"""
-    SCTLNearCorrection(; tol = 1e-10)
-
-SCTL's near correction as a sparse matrix, for interfaces of Gauss-Legendre × Gauss-Legendre panels
-([`is_gl_panel`](@ref): `FlatPanel`s of any `n_quad` up to 20, GL `CurvedPanel`s with 4, 8, 12, 16 or 20 nodes per
-direction): [`sctl_gl_corrections`](@ref)`(interface, panels; tol)`, SCTL's near test and singular / near-singular
-quadrature, each panel one SCTL element (a proxy element of the next SCTL order when its node count is not one), minus
-the node rule. A GCQ panel, and a `TensorPanel` interface (its GL×GL panels are [`GCQNearQuad`](@ref)'s, by product
-integration), throw an `ArgumentError`. The default for `FlatPanel` interfaces; unlike
-[`SCTLNearQuad`](@ref) it combines with any far field: in `dielectric_operator` its blocks omit the node-rule term for
-exactly the pairs the far operator omits it for (`node_rule_policy`, as for `GCQNearQuad`), `near_corrections`
-subtracts it for every pair but coincident ones.
-"""
-Base.@kwdef struct SCTLNearCorrection <: NearQuadrature
-    tol::Float64 = 1e-10
-end
-
-"""
-    sctl_near_list(interface; tol = 1e-10, radius = nothing, targets = nothing) -> SCTL.NearList
-
-SCTL's near classification of the panels of `interface`: target `t` is near panel `k` if it lies within the radius
-of one of the panel's nodes (SCTL's octree search). `SCTL.near_targets(nl, k)` lists them; targets default to the
-interface nodes (indices in node order).
-
-`radius` is one radius per node (a vector), or one for all (a number), so any panel type works (e.g. `TensorPanel`).
-Without it, `FlatPanel` interfaces get SCTL's radius at accuracy `tol`: the distance at which the panel's
-Gauss-Legendre node rule reaches `tol` (Bernstein ellipse).
-
-With [`dt_node_rule_block`](@ref) and `SCTL.assemble_near_correction` this is the scaffolding of a near quadrature
-written in Julia (see the guide).
-"""
-function sctl_near_list end
-
-"""
     dt_node_rule_block(interface, k, targets) -> Matrix
     dt_node_rule_block(interface, k, Xt, Nt) -> Matrix
 
@@ -674,50 +621,6 @@ function dt_node_rule_block(interface::DielectricInterface, k::Integer, targets:
     X, Nrm = _interface_targets_normals(interface)
     return dt_node_rule_block(interface, k, X[:, targets], Nrm[:, targets])
 end
-
-"""
-    sctl_gl_corrections(interface, sources; tol, kernel = :DT) -> SparseMatrixCSC{Float64, Int}
-
-SCTL's near correction of the GL×GL panels `sources` (panel indices, [`is_gl_panel`](@ref)): the `N × N` matrix,
-rows = interface nodes, nonzero only in the columns of `sources`, of (SCTL's accurate block) − (DielectricBIE's node
-rule) for every target near a source panel. `kernel = :DT` is `Dᵀ` (`w_j n_i·(x_i − y_j) / (4π r³)`, the node rule
-[`dt_node_rule_block`](@ref)); `kernel = :D` the double layer `w_j n_j·(y_j − x_i) / (4π r³)`. Added to the node rule
-(the far field) it gives the accurate operator.
-
-Each source panel is one SCTL element (`QuadElemList`) over its parameter square, with the panel's map:
-- order `n`, the panel's node count per direction, when `n` is one of SCTL's orders 4, 8, 12, 16, 20 (the same in u
-  and v): its nodes are the panel's (checked to 1e-13 of the panel's size). An interface node of such a panel is
-  passed to SCTL with the element node's exact coordinates, so that it gets SCTL's Duffy self row;
-- otherwise (`FlatPanel`) a proxy element of the next SCTL order, the density interpolated from the panel's nodes
-  (exact: it is a polynomial of lower degree). A `CurvedPanel` must have an SCTL order.
-The element's geometry is SCTL's order-`p` interpolant of the map, which bounds the accuracy on curved panels (unit
-sphere, 40 panels: `Dᵀ1` off by 2e-4 at `n = 8`, 5e-9 at 16, 9e-12 at 20). A target is near a panel within the
-near radius at `tol` of the panel's own node rule, which the far field sums: SCTL's (`far_field_nodes`) when the
-element is the panel; for a proxy, SCTL's formula (the accuracy ellipse of the panel's `n`-point rule, at the proxy's
-nodes) evaluated in Julia. On a flat panel, `Dᵀ` vanishes for targets in its plane with its normal and `D` for all
-targets in its plane: those rows are zero.
-
-Throws an `ArgumentError` for a `TensorPanel` interface (its GL×GL panels are [`GCQNearQuad`](@ref)'s, by product
-integration), a non-GL panel in `sources`, a GL panel above [`GL_MAX_ASPECT`](@ref)
-([`check_gl_aspect`](@ref)), a `CurvedPanel` whose node counts differ in u and v or are not an SCTL order (or whose
-nodes are not SCTL's), and more than 20 nodes per direction.
-"""
-function sctl_gl_corrections end
-
-"""
-    sctl_gl_potential_corrections(interface, sources, targets; tol) -> SparseMatrixCSC{Float64, Int}
-
-SCTL's near correction of the single-layer potential `∫ σ(y) / (4π |x − y|) dS_y` of the GL×GL panels `sources` at
-the points `targets` (`3 × Nt`): the `Nt × N` matrix of (SCTL's accurate block) − (the node rule
-`w_j / (4π |x − y_j|)`, zero where `x = y_j`), nonzero only in the columns of `sources`. Elements, proxies and near
-radii as for [`sctl_gl_corrections`](@ref); a target within max(1e-13 × a panel's size, 2^-48 × the extent or
-magnitude of the nodes' coordinates) of a node of a non-proxied panel lies on it (the potentials' snapping): it is
-passed to that panel's element with the element's node coordinates and gets SCTL's Duffy self row (each element its
-own copy of a coordinate shared by panels), while the node rule is formed at the target as given. A target on a node
-of a proxied panel throws an `ArgumentError` (SCTL has no self row there), as do the cases listed for
-`sctl_gl_corrections`.
-"""
-function sctl_gl_potential_corrections end
 
 """
     CorrectionMatrix(C)
@@ -759,10 +662,8 @@ _near_quadrature(f::Function) = FunctionNearQuad(f)
 """
     default_near_quadrature(interface) -> NearQuadrature
 
-[`SCTLNearCorrection`](@ref)`()` for `FlatPanel` interfaces. [`GCQNearQuad`](@ref)`()` with automatic
-admission for `TensorPanel` and `CurvedPanel` interfaces.
+[`GCQNearQuad`](@ref)`()` with automatic admission for `TensorPanel` and `CurvedPanel` interfaces.
 """
-default_near_quadrature(::DielectricInterface{<:FlatPanel}) = SCTLNearCorrection()
 default_near_quadrature(::DielectricInterface{<:Union{TensorPanel, CurvedPanel}}) = GCQNearQuad()
 
 # The mesher represents its flat maps as data. A general callable map requires explicit planar admission.
@@ -779,9 +680,8 @@ _resolve_admission(admission::Symbol, itf::DielectricInterface) =
 """
 default_far_field() = SCTLFarField()
 
-# The two operator parts (far-field evaluator, correction or `nothing`); a backend that computes the whole D^T
-# (SCTL's operator for SCTLNearQuad) overrides this for its (far, near) pair, and the built-in quadratures build a
-# matched pair. A self-defined correction is paired with the evaluator as it is: it carries no pair decision, and its
+# GCQNearQuad builds the far-field evaluator and correction under the same node-rule policy.
+# A self-defined correction is paired with the evaluator as it is: it carries no pair decision, and its
 # caller matches it to the evaluator's (NearQuadrature's docstring).
 _dt_parts(far::FarField, near::NearQuadrature, interface) =
     (far_field_operator(far, interface), near_corrections(near, interface))
@@ -816,7 +716,6 @@ Examples:
 ```julia
 A = dielectric_operator(interface)                                     # default far field and near quadrature
 A = dielectric_operator(interface; far = SCTLFarField(tol = 1e-12))          # SCTL's FMM at another tolerance
-A = dielectric_operator(interface; far = SCTLFarField(), near = SCTLNearQuad())  # all SCTL (FlatPanel)
 A = dielectric_operator(gcq_interface; far = SCTLFarField(), near = GCQNearQuad(quad_tol = 1e-12))
 A = dielectric_operator(gcq_interface; near = MyQuad(...))             # a self-defined quadrature
 ```
@@ -856,33 +755,10 @@ Base.:*(op::DielectricOperator, x::AbstractVector) = mul!(Vector{Float64}(undef,
 
 How the single-layer potential `u(x) = ∫ G(x - y) σ(y) dS_y` of a solved density is evaluated at targets off (or
 near) the interface: [`potential_operator`](@ref)`(ev, interface, targets)` returns a `LinearMap` `P` (`Nt × N`),
-applied to one density at a time (`P * σ`). [`SCTLPotential`](@ref) accepts Gauss-Legendre × Gauss-Legendre
-`FlatPanel` and `CurvedPanel` interfaces. [`GCQPotential`](@ref) accepts `TensorPanel` and `CurvedPanel` (GCQ)
+applied to one density at a time (`P * σ`). [`GCQPotential`](@ref) accepts `TensorPanel` and `CurvedPanel`
 interfaces, off and on the surface.
 """
 abstract type PotentialEvaluator end
-
-"""
-    SCTLPotential(; tol = 1e-10)
-
-SCTL's `BoundaryIntegralOp` for the Laplace single layer with the targets set: SCTL's near test (per-node Bernstein
-radius at `tol`), its near-singular rule (each target's closest point on the panel, dyadic refinement toward it) and
-PVFMM for the far field, the octree kept for all densities. Accurate to about `tol` at any distance from the surface,
-except for rounding: the near correction cancels the node rule's term of the nearest node, which for a target at
-distance `d` from a node costs about `1e-16 × (node spacing) / d` (1e-9 at `d = 5e-9`). Gauss-Legendre ×
-Gauss-Legendre panels ([`is_gl_panel`](@ref)) on `FlatPanel` interfaces of any `n_quad` ≤ 20 and on
-`CurvedPanel` interfaces: each is a proxy SCTL element of order 4, 8, 12, 16 or 20 with the panel's geometry, the
-density interpolated to its nodes (exact). `TensorPanel` interfaces and curved interfaces with GCQ edge or corner
-panels require [`GCQPotential`](@ref). On the surface: a target within max(1e-13 × the panel's size, 2^-48 × the extent of the
-nodes) of a node of a panel with 4, 8, 12, 16 or 20 nodes per direction (its own element) is moved onto the
-element's node, where SCTL's row is the Duffy self row; elsewhere, the proxies' nodes included, the near-singular rule
-(the single layer is continuous). One `potential_operator` map may be applied by several tasks at once: its
-applications run one at a time (SCTL's operator keeps its state). The `FlatPanel` default of
-`evaluate_batch_potential` and `four_index_matrix` (both with `tol = lhs_tol`), and the campaign's default for eval.
-"""
-Base.@kwdef struct SCTLPotential <: PotentialEvaluator
-    tol::Float64 = 1e-10
-end
 
 """
     potential_operator(ev::PotentialEvaluator, interface, targets) -> P
@@ -942,8 +818,7 @@ the GL-only snapping of `potential_tensor`. Build the operator with targets as a
   max(1e-13 × the panel's diameter, 2^-48 × the extent of nodes and targets) of its closest point there: it gets the
   panel's on-surface row at those parameters (the Duffy region around it), from every panel it lies on (a boundary
   shared by panels). A target on a GCQ panel in its weighted edge segment [0, 2^-K] (`ru.pw ≠ 0`; the edge u = 0
-  included) is an `ArgumentError`, raised before any row is computed. The GL×GL panels' rows are SCTL's
-  ([`sctl_gl_potential_corrections`](@ref)). `scope = :all` only.
+  included) is an `ArgumentError`, raised before any row is computed. The GL×GL panels' rows use SCTL elements. `scope = :all` only.
 
 One `potential_operator` map may be applied by several tasks at once: its applications run one at a time.
 
@@ -1001,9 +876,8 @@ function GCQPotential(; quad_tol::Real = 1e-12, η_gcq::Union{Nothing, Real} = n
                         summation)
 end
 
-_default_potential(interface::DielectricInterface, tol::Real) =
-    any(p -> p isa TensorPanel, interface.panels) ? GCQPotential(quad_tol = tol, far = SCTLFarField(tol = tol)) :
-                                                  SCTLPotential(tol = tol)
+_default_potential(::DielectricInterface{<:Union{TensorPanel, CurvedPanel}}, tol::Real) =
+    GCQPotential(quad_tol = tol, far = SCTLFarField(tol = tol))
 
 # Σ_j c_j / (4π |t - x_j|) at every target t (threaded over targets), without the node a target lies on
 function _pn_direct_slp(X::Matrix{Float64}, c::Vector{Float64}, T::Matrix{Float64})
@@ -1087,7 +961,7 @@ _matched_pottrg_far(far::FarField, interface::DielectricInterface, X::AbstractMa
 
 # A potential's LinearMap (m targets × n nodes) applying f to one density, one application at a time: a lock per map
 # around the whole apply [Codex P4 2(a)]. Its far evaluator and its BlockCorrection keep state across applications
-# (SCTL's PVFMM its tree and its density and output buffers, SCTL's BoundaryIntegralOp its own; the BlockCorrection its
+# (SCTL's PVFMM its tree and its density and output buffers, the BlockCorrection its
 # products' buffer), which concurrent applications of one map would share. The lock rather than scratch per call:
 # PVFMM's evaluator is not safe under concurrency whatever the caller allocates, and each application is threaded
 # inside already, so queueing costs it no parallelism (the serial path pays one uncontended lock)
@@ -1107,17 +981,10 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:T
                                        far = ev.far, summation = ev.summation)
 end
 
-# Forwarding adapters over _snap_targets (solver/near_blocks.jl) for the caller not yet on the one builder (the curved
-# GCQPotential, admission = :tensor), deleted with it (Task 5.3). The targets (3 × Nt) moved onto the nodes of the
-# panels `gl` they lie on to rounding: see _snap_targets. `node(k, j)`, when given: the coordinates a
-# target on node j of panel k is given (that owner's element-local copy), else the stored node. `hit` (a vector of
-# (k, j), one per target), when given, records the node each target was moved onto (its first owner, the lowest
-# (panel, node) at its coordinate); `hbox` is _snap_hbox(panels, targets), computed by the caller when it passes it. The
-# same as 2e740d4's but where snap balls overlap: there the nearest node, not the last in `gl` order.
-function _snap_to_gl_nodes(panels, gl, targets::AbstractMatrix; node = nothing, hit = nothing, hbox = nothing)
+# The curved engine uses its existing snap radius and records the first owner for its GCQ rows.
+function _snap_to_gl_nodes(panels, gl, targets::AbstractMatrix; hit = nothing, hbox = nothing)
     hb = hbox === nothing ? _snap_hbox(panels, targets) : hbox
-    Xs, owners = _snap_targets(panels, :all, targets; eligible = gl, node, hbox = hb)
-    node === nothing || (Xs = _owner_elem_coords(Xs, owners))
+    Xs, owners = _snap_targets(panels, :all, targets; eligible = gl, hbox = hb)
     if hit !== nothing
         for (t, ow) in enumerate(owners)
             isempty(ow) || (hit[t] = (ow[1].panel, ow[1].node))
@@ -1160,7 +1027,14 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:C
     # the GCQ panels' near targets and the targets on them, before any rows (one in a weighted edge segment throws)
     near = _gcq_curved_sl_targets(ps, gcq, Xt, hit; η_gcq = ev.η_gcq, gcq_far = ev.gcq_far, hbox)
     # the GL×GL panels: SCTL's (before the GCQ rows)
-    Cgl = isempty(gl) ? nothing : sctl_gl_potential_corrections(interface, gl, Xt; tol = ev.quad_tol)
+    Cgl = if !isempty(gl)
+        # Use mesh-only snapping for the GL element owners. The node rule uses Xt, the far sum's coordinates.
+        _, owners = _snap_targets(ps, :all, Xt; eligible = gl)
+        tsl, blocks = _curved_gl_near_blocks(interface, gl, :sl, Xt, nothing, owners;
+                                            tol = ev.quad_tol, policy = _NodeRulePolicy(0.0))
+        _blocks_to_csc(size(Xt, 2), num_points(interface), tsl, panel_column_ranges(interface), blocks;
+                       keep_zeros = true)
+    end
     Cgcq = _gcq_curved_sl_corrections(ps, gcq, Xt, hit, near)
     C = Cgl === nothing ? Cgcq : _add_corrections(Cgcq, Cgl)     # (not reassigned: the closure below captures it)
     F = _pottrg_far(ev.far, interface, Xt)
