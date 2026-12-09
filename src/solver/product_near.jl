@@ -1188,8 +1188,8 @@ end
 
 # Sum the far panels' node terms first, then add the near panels' integrated rows in panel order.
 # panel_values supplies each panel's row products, either streamed or computed from the stored rows.
-function _sum_replaced_potential(panel_values::F, interface::DielectricInterface{P,T},
-                                 X::AbstractMatrix, tsl, σ::AbstractVector) where {F,P,T}
+function _sum_replaced_potential(panel_values::F, interface::DielectricInterface,
+                                 X::AbstractMatrix, tsl, σ::AbstractVector) where F
     panels = interface.panels
     cols = panel_column_ranges(interface)
     m = size(X, 2)
@@ -1197,11 +1197,11 @@ function _sum_replaced_potential(panel_values::F, interface::DielectricInterface
     for k in eachindex(panels)
         foreach(t -> push!(near[t], k), tsl[k])
     end
-    u = zeros(T, m)
+    u = zeros(Float64, m)
     Threads.@threads :dynamic for it in 1:m
         x1, x2, x3 = X[1, it], X[2, it], X[3, it]
         nk = near[it]
-        acc = zero(T)
+        acc::Float64 = 0.0
         for (k, ps) in enumerate(panels)
             insorted(k, nk) && continue
             # the node rule without the node the target is on (r = 0)

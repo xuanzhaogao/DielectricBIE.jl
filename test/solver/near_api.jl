@@ -81,6 +81,22 @@ end
     @test_throws ArgumentError GCQPotential(summation = :replace)
 end
 
+@testset "replacement sum with integer permittivities" begin
+    p = near_api_square(gl_tensor_rule(4))
+    int_itf = DielectricInterface([p], [2], [1])
+    float_itf = DielectricInterface([p], [2.0], [1.0])
+    σ = ones(length(p.points))
+    X = [0.5 0.5; 0.5 0.5; 0.2 64.0]  # one near target and one far target
+    correction = GCQPotential(far = :direct, scope = :gl)
+    uc = potential_operator(correction, int_itf, X) * σ
+    ev = GCQPotential(far = :direct, scope = :gl, summation = :replace)
+    uf = potential_operator(ev, float_itf, X) * σ
+    @test all(isapprox.(uf, uc; rtol = 8eps(Float64)))
+    ui = potential_operator(ev, int_itf, X) * σ
+    @test eltype(ui) === Float64
+    @test ui == uf
+end
+
 struct NearAPIProbe
     min_distance::Base.RefValue{Float64}
 end
