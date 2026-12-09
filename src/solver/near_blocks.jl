@@ -289,13 +289,17 @@ struct _NearConfig
     max_depth::Int
     verbose::Bool
 end
-_near_config(q::GCQNearQuad) =
-    _NearConfig(q.admission, q.quad_tol, q.η_gcq, q.gcq_far, q.reuse, q.assume_flat, q.η_leaf, q.max_depth, q.verbose)
+function _near_config(q::Union{GCQNearQuad, GCQPotential}, admission::Symbol)
+    auto_planar = q.admission === :auto && admission === :planar
+    η = auto_planar && q.default_η_gcq ? 1.5 : q.η_gcq
+    depth = auto_planar && q.default_max_depth ? 80 : q.max_depth
+    return _NearConfig(admission, q.quad_tol, η, q.gcq_far, q.reuse, q.assume_flat, q.η_leaf, depth, q.verbose)
+end
+_near_config(q::GCQNearQuad) = _near_config(q, q.admission === :auto ? :tensor : q.admission)
+_near_config(q::Union{GCQNearQuad, GCQPotential}, itf::DielectricInterface) =
+    _near_config(q, _resolve_admission(q.admission, itf))
 _near_config(c::_NearConfig) = c
-_near_config(q::GCQPotential, itf::DielectricInterface) =
-    _NearConfig(_potential_admission(q, itf), q.quad_tol, q.η_gcq, q.gcq_far, q.reuse, q.assume_flat, q.η_leaf,
-                q.max_depth, q.verbose)
-_near_config(q, ::DielectricInterface) = _near_config(q)
+_near_config(c::_NearConfig, ::DielectricInterface) = c
 
 # ---- geometry and selection ----
 
@@ -604,9 +608,8 @@ decision of the far sum the blocks pair with, `node_rule_policy`); the panels no
 (Dᵀ at panel nodes with target normals `Nrm` and an owner for each target), `:sl` (single layer), or `:dl`
 (source-normal double layer on affine panels). Both `:sl` and `:dl` take arbitrary targets with `Nrm = nothing`.
 `owners[t]` holds the panel nodes target t lies on, from _node_owners at the nodes or _snap_targets for potentials.
-The builder uses their local_x in the anchor frame. `q` is a `GCQNearQuad`, a `GCQPotential` or its _NearConfig.
-For the single layer, a target without owners that lies on a
-TensorPanel to rounding (its height above the panel's plane within `hbox`: for potentials the mesh's rounding floor,
+The builder uses their local_x in the anchor frame. `q` is a `GCQNearQuad`, a `GCQPotential` or a resolved
+`_NearConfig`. For the single layer, a target without owners that lies on a TensorPanel to rounding (its height above the panel's plane within `hbox`: for potentials the mesh's rounding floor,
 _snap_floor; 0 by default) is placed on it (_place_points!), any other keeps its height [R-mm].
 `node_rule = false`: the blocks are the exact rows alone (potential_tensor's direct replacement sum). `batch`: the
 most targets of a panel's walk (≤ NEAR_BATCH; the rows do not depend on it). `contract = σ` (the one-shot potentials:
@@ -818,11 +821,6 @@ end
 
 # ---- entry points ----
 
-# whether the builder serves GCQNearQuad on this interface: TensorPanels, and CurvedPanels under the planar admission
-# (its curved panels with admission :tensor are the curved engine's until Task 5.3)
-_on_builder(q::GCQNearQuad, itf::DielectricInterface{<:TensorPanel}) = true
-_on_builder(q::GCQNearQuad, itf::DielectricInterface) = q.admission === :planar
-
 """
     _near_block_correction(q, itf, kernel; policy, sources = eachindex(itf.panels)) -> (BlockCorrection, stats)
 
@@ -914,7 +912,8 @@ builder's (TensorPanels; flat CurvedPanels under `admission = :planar`: an Argum
 R5-2]: the targets snapped onto the nodes they lie on (_snap_targets, `q.scope`'s panels: Xs, the one coordinate the
 far sum and the node rule see, and each target's owners), the far operator at Xs (`q.far`: _matched_pottrg_far), its
 pair decision, then the blocks (_near_panel_blocks, :sl): per source panel its near targets tsl[k] (sorted columns of
-Xs) and its block = exact row − node rule under that decision. An owned target gets its owner panel's self row (the
+Xs) and its block = exact row − node rule under that decision. With `summation = :replace`, the block contains
+the exact row and the evaluator skips the node sum for that near panel. An owned target gets its owner panel's self row (the
 Duffy rectangle in its fine cell, one row per panel at the parameters of its lowest owned node); every other source
 panel its near row with the coincident pairs skipped; a target on a TensorPanel but on no node, the panel's row at its
 foot (_place_points!).
@@ -929,14 +928,13 @@ function near_potential_blocks(itf::DielectricInterface, X::AbstractMatrix; q::G
 end
 
 # A potential build's parts [R3-3]: the targets snapped (scope), the far operator at the snapped coordinates and its
-# policy (built together, _matched_pottrg_far), the blocks under that policy. Returns (F, policy, Xs, owners, tsl, blocks,
-# stats), or with `contract = σ` (the one-shot wrappers) (F, policy, Xs, owners, tsl, vals, stats): the rows contracted
-# with σ as the builder produces them, no block kept (_near_panel_blocks). GCQPotential's, or a wrapper's configuration
-# (cf, scope, far: the planar potentials); node_rule = false for potential_tensor's exact rows, batch the wrappers'
-# chunk. The snapping's floor, also the on-surface tolerance (R-mm), is the mesh's (_snap_floor): a target's coordinate,
-# its owners and its rows depend on it and the mesh alone, not on the other targets [Codex P4 1(a)].
-_near_potential(itf::DielectricInterface, X::AbstractMatrix, q::GCQPotential; kw...) =
-    _near_potential(itf, X; cf = _near_config(q, itf), scope = q.scope, far = q.far, kw...)
+# policy (built together, _matched_pottrg_far), and the blocks under that policy. With node_rule = false the
+# blocks contain the exact rows, and F is nothing. With contract = σ the builder returns the contracted values
+# as it produces the rows, without retaining the blocks. Snapping and ownership use the mesh floor (_snap_floor)
+# and are independent of the other targets. Reuse can change a row within its certified bound if the target set changes.
+_near_potential(itf::DielectricInterface, X::AbstractMatrix, q::GCQPotential;
+                node_rule::Bool = q.summation === :correction, kw...) =
+    _near_potential(itf, X; cf = _near_config(q, itf), scope = q.scope, far = q.far, node_rule, kw...)
 
 function _near_potential(itf::DielectricInterface, X::AbstractMatrix; cf::_NearConfig, scope::Symbol, far,
                          node_rule::Bool = true, batch::Int = NEAR_BATCH,
@@ -947,20 +945,25 @@ function _near_potential(itf::DielectricInterface, X::AbstractMatrix; cf::_NearC
     hb = _snap_floor(itf.panels)                     # (the snapping's floor, also the on-surface tolerance)
     Xs, owners = _snap_targets(itf.panels, scope, X0; hbox = hb)
     t_targets = time() - t0
-    F, policy = _matched_pottrg_far(far, itf, Xs)
+    F, policy = node_rule ? _matched_pottrg_far(far, itf, Xs) : (nothing, _NodeRulePolicy(0.0))
     tsl, out, stats = _near_panel_blocks(itf, :sl, Xs, nothing, owners; q = cf, policy, hbox = hb, node_rule, batch,
                                          t_targets, contract)
     return contract === nothing ? (; F, policy, Xs, owners, tsl, blocks = out, stats) :
                                   (; F, policy, Xs, owners, tsl, vals = out, stats)
 end
 
-# The potential operator of a build on the builder: the far operator plus the blocks as a BlockCorrection (targets ×
-# the interface's nodes), applied to one density at a time, one application at a time (_serial_map). The
-# BlockCorrection contracts each row alone (rowwise): a target's value is its own row's whatever other targets the map
-# holds, and the one-shot wrappers' streamed rows (_near_potential's `contract`) give the same bits
-function _builder_potential_operator(itf::DielectricInterface, X::AbstractMatrix; kw...)
-    p = _near_potential(itf, X; kw...)
+# Reuse the stored near rows across applications. Contract each row in node order, as the streamed wrappers do.
+function _builder_potential_operator(itf::DielectricInterface, X::AbstractMatrix; summation::Symbol = :correction, kw...)
+    p = _near_potential(itf, X; node_rule = summation === :correction, kw...)
     n = num_points(itf); nt = size(p.Xs, 2)
+    if summation === :replace
+        return _serial_map(nt, n) do σ
+            σ_near = σ isa AbstractVector{Float64} ? σ : Vector{Float64}(σ)
+            _sum_replaced_potential(itf, p.Xs, p.tsl, σ) do k, cols
+                _row_dots(p.blocks[k], view(σ_near, cols))
+            end
+        end
+    end
     C = _block_correction(nt, n, p.tsl, panel_column_ranges(itf), p.blocks; rowwise = true)
     F = p.F
     return _serial_map(σ -> F * σ .+ C * σ, nt, n)

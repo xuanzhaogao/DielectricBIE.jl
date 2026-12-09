@@ -95,13 +95,16 @@ end
 """
     planar_slp_nodes(interface, σ; q = PlanarProductNearQuad(), far = :direct)
 
-Deprecated in favor of applying [`GCQPotential`](@ref) with `admission = :planar` and `scope = :all`
-at the interface nodes. `far` is `:direct` or a [`FarField`](@ref).
+Use [`GCQPotential`](@ref)`(admission = :planar, assume_flat = true, η_gcq = 1.5, max_depth = 80,
+scope = :all, far = :direct, reuse = true)` at the interface nodes. For a custom `q`, pass its settings
+including `reuse = q.reuse`. `far` is `:direct` or a [`FarField`](@ref).
 """
 function planar_slp_nodes(interface::DielectricInterface, σ::AbstractVector;
                           q::GCQNearQuad = _legacy_planar_quad(), far = :direct)
-    Base.depwarn("planar_slp_nodes is deprecated, use potential_operator with GCQPotential(admission = :planar, " *
-                 "scope = :all) at the interface nodes", :planar_slp_nodes)
+    Base.depwarn("planar_slp_nodes is deprecated, use potential_operator at the nodes with " *
+                 "GCQPotential(admission = :planar, assume_flat = true, η_gcq = 1.5, max_depth = 80, " *
+                 "scope = :all, far = :direct, reuse = q.reuse), with reuse = true by default. " *
+                 "For a custom q, forward its settings and the requested far field.", :planar_slp_nodes)
     _check_planar_compat(q, interface)
     X, _ = _node_coords(interface)
     return potential_operator(_planar_compat_evaluator(q, far, :all), interface, X) * σ
@@ -110,14 +113,18 @@ end
 """
     planar_slp_potential(interface, σ, targets; q = PlanarProductNearQuad(), far = :direct, fmm_tol = 1e-13, chunk = 64)
 
-Deprecated in favor of [`GCQPotential`](@ref) with `admission = :planar` and `scope = :none`.
-`far = :fmm` selects `SCTLFarField(tol = fmm_tol)`. Rows are contracted in batches of at most `min(chunk, 64)`.
+Use [`GCQPotential`](@ref)`(admission = :planar, assume_flat = true, η_gcq = 1.5, max_depth = 80,
+scope = :none, far = :direct, reuse = false)`. For a custom `q`, forward its quadrature settings and keep
+`reuse = false`. `far = :fmm` selects `SCTLFarField(tol = fmm_tol)`. The deprecated wrapper contracts rows in
+batches of at most `min(chunk, 64)`.
 """
 function planar_slp_potential(interface::DielectricInterface, σ::AbstractVector, targets::AbstractMatrix;
                               q::GCQNearQuad = _legacy_planar_quad(), far::Symbol = :direct,
                               fmm_tol::Real = 1e-13, chunk::Int = 64)
-    Base.depwarn("planar_slp_potential is deprecated, use potential_operator with GCQPotential(admission = :planar, " *
-                 "scope = :none) and SCTLFarField(tol = fmm_tol) for far = :fmm", :planar_slp_potential)
+    Base.depwarn("planar_slp_potential is deprecated, use potential_operator with " *
+                 "GCQPotential(admission = :planar, assume_flat = true, η_gcq = 1.5, max_depth = 80, " *
+                 "scope = :none, far = :direct, reuse = false). Forward any custom q settings except reuse, " *
+                 "and use SCTLFarField(tol = fmm_tol) for far = :fmm.", :planar_slp_potential)
     chunk >= 1 || throw(ArgumentError("planar_slp_potential: chunk must be positive, got $chunk"))
     _check_planar_compat(q, interface)
     farop = far === :fmm ? SCTLFarField(tol = fmm_tol) : far === :direct ? :direct :
@@ -167,14 +174,17 @@ end
     potential_tensor(interface, σ, targets; quad_tol = 1e-12, η_gcq = 2.0, gcq_far = :max)
 
 Deprecated TensorPanel single-layer potential. Its directly summed near rows replace the near panels' node
-rule, with GL-only snapping. The corresponding [`GCQPotential`](@ref) configuration has
-`far = :direct` and `scope = :gl`.
+rule with GL-only snapping. Use [`potential_operator`](@ref) with
+[`GCQPotential`](@ref)`(; quad_tol, η_gcq, gcq_far, far = :direct, scope = :gl, summation = :replace)`
+and pass a 3 × Nt matrix of targets.
 """
 function potential_tensor(interface::DielectricInterface{TensorPanel{T}, T}, σ::AbstractVector,
                           targets::AbstractVector; quad_tol = 1e-12, η_gcq = 2.0,
                           gcq_far::Symbol = :max) where T
-    Base.depwarn("potential_tensor is deprecated, use potential_operator with GCQPotential(far = :direct, scope = :gl)",
-                 :potential_tensor)
-    q = GCQPotential(; quad_tol, η_gcq, gcq_far, far = :direct, scope = :gl, admission = :tensor)
+    Base.depwarn("potential_tensor is deprecated, use potential_operator with " *
+                 "GCQPotential(; quad_tol, η_gcq, gcq_far, far = :direct, scope = :gl, summation = :replace) " *
+                 "and pass targets as a 3 × Nt matrix", :potential_tensor)
+    q = GCQPotential(; quad_tol, η_gcq, gcq_far, far = :direct, scope = :gl, summation = :replace,
+                     admission = :tensor)
     return _direct_gcq_potential(q, interface, targets, σ)
 end

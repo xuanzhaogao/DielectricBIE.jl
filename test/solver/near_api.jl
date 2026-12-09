@@ -3,9 +3,9 @@ import DielectricBIE as BI
 using LinearAlgebra, SparseArrays, Test
 include("../kernel/near_reference.jl")
 
-near_api_square(r, s = r; side = 1.0, z = 0.0) =
+near_api_square(r, s = r; side = 1.0, z = 0.0, kind = :gl) =
     TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, z), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
-                (0.0, 1.0, 0.0), side, side, r, s, :gl, 1)
+                (0.0, 1.0, 0.0), side, side, r, s, kind, 1)
 
 @testset "wrapper_call_forms and custom_flat_map" begin
     gl = gl_tensor_rule(4)
@@ -26,12 +26,18 @@ near_api_square(r, s = r; side = 1.0, z = 0.0) =
     σ = collect(range(-1.0, 2.0; length = length(P.points)))
     X = first(BI._node_coords(itf))
     T = [0.1 0.25 1.25; 0.2 0.5 0.5; 0.01 -0.31 0.8]
-    @test_deprecated r"GCQPotential" planar_slp_nodes(itf, σ; q)
-    @test_deprecated r"GCQPotential" planar_slp_potential(itf, σ, T; q, chunk = 1)
+    @test_deprecated r"η_gcq = 1.5.*max_depth = 80.*reuse = q.reuse" planar_slp_nodes(itf, σ; q)
+    @test_deprecated r"η_gcq = 1.5.*max_depth = 80.*reuse = false" planar_slp_potential(itf, σ, T; q, chunk = 1)
+
+    defaults = (; admission = :planar, assume_flat = true, η_gcq = 1.5, max_depth = 80, far = :direct)
+    @test potential_operator(GCQPotential(; defaults..., scope = :all, reuse = true), itf, X) * σ ==
+          planar_slp_nodes(itf, σ)
+    @test potential_operator(GCQPotential(; defaults..., scope = :none, reuse = false), itf, T) * σ ==
+          planar_slp_potential(itf, σ, T)
     for far in (:direct, SCTLFarField(; tol = 1e-11))
-        ev = GCQPotential(; params..., far)
+        ev = GCQPotential(; params..., far, scope = :all, reuse = q.reuse)
         @test planar_slp_nodes(itf, σ; q, far) == potential_operator(ev, itf, X) * σ
-        ev = GCQPotential(; params..., far, scope = :none)
+        ev = GCQPotential(; params..., far, scope = :none, reuse = false)
         for chunk in (1, 2, 64, 100)
             f = far === :direct ? :direct : :fmm
             @test planar_slp_potential(itf, σ, T; q, far = f, fmm_tol = 1e-11, chunk) ==
@@ -47,10 +53,32 @@ near_api_square(r, s = r; side = 1.0, z = 0.0) =
                                               gcq_far = :direction, sources = (1,))
     @test C == near_corrections(GCQNearQuad(reuse = false, quad_tol = 1e-9, η_gcq = 3, gcq_far = :direction), box, [1])
     @test stats.pairs == stats.unique == length(p.points)
-    @test_deprecated r"GCQPotential" potential_tensor(box, σbox, p.points)
-    ev = GCQPotential(; quad_tol = 1e-9, η_gcq = 3, gcq_far = :direction, far = :direct, scope = :gl)
+    @test_deprecated r"summation = :replace" potential_tensor(box, σbox, p.points)
+    ev = GCQPotential(; quad_tol = 1e-9, η_gcq = 3, gcq_far = :direction, far = :direct,
+                      scope = :gl, summation = :replace)
     @test potential_tensor(box, σbox, p.points; quad_tol = 1e-9, η_gcq = 3, gcq_far = :direction) ==
-          BI._direct_gcq_potential(ev, box, p.points, σbox)
+          potential_operator(ev, box, stack(p.points)) * σbox
+end
+
+@testset "replacement sum at an unsnapped GCQ node" begin
+    ru = gcq_tensor_rule(edge_gcq_rule(10.0, 1.0; tol = 1e-10))
+    p = near_api_square(ru, gl_tensor_rule(6); kind = :edge)
+    itf = DielectricInterface([p], [10.0], [1.0])
+    σ = ones(length(p.points))
+    x = p.points[1] .+ (0.0, 0.0, 1e-13)
+    X = reshape(collect(x), 3, 1)
+    Xs, owners = BI._snap_targets(itf.panels, :gl, X)
+    @test Xs == X && isempty(only(owners))
+    legacy = only(potential_tensor(itf, σ, [x]))
+    correction = only(potential_operator(GCQPotential(far = :direct, scope = :gl), itf, X) * σ)
+    err = abs(correction / legacy - 1)
+    @info "GCQ-node potential at height 1e-13" legacy correction relative_difference = err
+    @test err ≈ 2.94e-10 rtol = 0.2
+    ev = GCQPotential(far = :direct, scope = :gl, summation = :replace)
+    replacement = only(potential_operator(ev, itf, X) * σ)
+    @info "GCQ-node public replacement" replacement
+    @test replacement == legacy
+    @test_throws ArgumentError GCQPotential(summation = :replace)
 end
 
 struct NearAPIProbe
@@ -143,20 +171,46 @@ end
     patches, quads = polyhedron_patches(V, F; eps_in = 2.0)
     itf, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 0, n_quad = 4, tol = 1e-4, corner = :gcq)
     planar = near_corrections(PlanarProductNearQuad(), itf)
-    @test default_near_quadrature(itf).admission === :planar
+    @test GCQNearQuad().admission === :auto
+    @test BI._near_config(default_near_quadrature(itf), itf).admission === :planar
     @test near_corrections(default_near_quadrature(itf), itf) == planar
+    @test near_corrections(GCQNearQuad(), itf) == planar
     T = [0.1; 0.2; 1.5;;]
     σ = ones(size(planar, 2))
-    @test potential_operator(GCQPotential(far = :direct), itf, T) * σ ==
-          potential_operator(GCQPotential(far = :direct, admission = :planar), itf, T) * σ
+    @test potential_operator(GCQPotential(), itf, T) * σ ==
+          potential_operator(GCQPotential(admission = :planar, η_gcq = 1.5, max_depth = 80), itf, T) * σ
+    @test potential_operator(GCQPotential(far = :direct, scope = :none), itf, T) * σ ==
+          planar_slp_potential(itf, σ, T)
+    for build in (GCQNearQuad, GCQPotential)
+        config(q, mesh) = let cf = BI._near_config(q, mesh)
+            (cf.admission, cf.η, cf.max_depth)
+        end
+        @test config(build(), itf) == (:planar, 1.5, 80)
+        @test config(build(η_gcq = 2.0), itf) == (:planar, 2.0, 80)
+        @test config(build(max_depth = 120), itf) == (:planar, 1.5, 120)
+        p = near_api_square(gl_tensor_rule(4))
+        box = DielectricInterface([p], [2.0], [1.0])
+        @test config(build(), box) == (:tensor, 2.0, 120)
+        @test config(build(admission = :planar), itf) == (:planar, 2.0, 120)
+    end
     @test !BI._on_builder(GCQPotential(admission = :tensor), itf)
     @test !BI._on_builder(GCQNearQuad(admission = :tensor), itf)
 
     sphere = BI._precompile_sphere_mesh().interface
-    @test default_near_quadrature(sphere).admission === :tensor
+    @test BI._near_config(default_near_quadrature(sphere), sphere).admission === :tensor
+    @test !BI._on_builder(GCQNearQuad(), sphere)
     @test !BI._on_builder(GCQPotential(), sphere)
     @test BI._on_builder(GCQPotential(admission = :planar), sphere)
     σsphere = ones(BI.num_points(sphere))
     @test potential_operator(GCQPotential(far = :direct), sphere, T) * σsphere ==
           potential_operator(GCQPotential(far = :direct, admission = :tensor), sphere, T) * σsphere
+end
+
+# As in deprecated_wrappers.jl, @test_deprecated checks the message with --depwarn=yes.
+# The default suite runs this file once in a child with warnings enabled.
+if Base.JLOptions().depwarn == 0
+    @testset "near API warnings under the default suite" begin
+        code = "using Test; @testset \"Near API warnings\" begin include($(repr(@__FILE__))) end"
+        @test success(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) --depwarn=yes -t 1 -e $code`)
+    end
 end

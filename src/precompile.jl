@@ -80,9 +80,9 @@ _precompile_four_index(toml, far) =
         # The typed flat map selects planar quadrature for the same CurvedPanel interface API.
         z = (0.0, 0.0, 0.0)
         q = BilinearQuad(z, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), z)
-        map = _BilinearMap(q, 0.0, 0.0, 1.0, 1.0, false, (0, 0, 0, 0), UInt(0))
+        lmap = _BilinearMap(q, 0.0, 0.0, 1.0, 1.0, false, (0, 0, 0, 0), UInt(0))
         gl = gl_tensor_rule(4)
-        flat = DielectricInterface([CurvedPanel(z, map, gl, gl)], [2.0], [1.0])
+        flat = DielectricInterface([CurvedPanel(z, lmap, gl, gl)], [2.0], [1.0])
         near_corrections(default_near_quadrature(flat), flat; kernel = :sl)
         potential_operator(GCQPotential(far = :direct), flat, [0.3; 0.4; 0.05;;]) * ones(num_points(flat))
     end

@@ -538,8 +538,8 @@ came to −2.7e-15 of the reference at n_quad = 12, nlev = 12 (study 73, with th
 octahedron conv(±e_i) to C = 0.72048161272881. The floor is set by n_quad (2.9e-12, 3e-14, ≤ 3e-15 at 8, 10, 12),
 not by the edge rules or the self rows (`dielectric_edge_singularity/results/polyhedra3d/73_pec_capacitance_simple`).
 
-**Near quadrature.** `default_near_quadrature(itf)` selects the planar configuration of `GCQNearQuad` for a
-polyhedron mesh. It uses product integration and supports GCQ in both directions. For a flat panel described by a
+**Near quadrature.** `GCQNearQuad()` and `GCQPotential()` resolve to planar admission on a polyhedron mesh,
+with `η_gcq = 1.5` and `max_depth = 80` unless set explicitly. The planar builder supports GCQ in both directions. For a flat panel described by a
 callable map, pass `admission = :planar, assume_flat = true` to verify the map and use the planar rule.
 - Dᵀ vanishes for targets in a panel's plane, so on-surface rows need no singular quadrature.
 - A target off the plane gets the exact row of the panel's interpolation space, by adaptive
@@ -568,19 +568,30 @@ reuse = symmetry, η_leaf = η_leaf, max_depth = max_depth, verbose = verbose)` 
 The retired `endpoint_rule`, `self`, `split` and `duffy` keywords raise an `ArgumentError` that describes the builder’s quadrature rule.
 
 Replace `planar_slp_corrections(itf; q)` with `near_corrections(q, itf; kernel = :sl)` at the interface nodes.
-For `planar_slp_potential`, use `potential_operator(ev, itf, T) * σ` with `GCQPotential(admission = :planar,
-scope = :none)`. Choose `far = :direct` for the old default or `far = SCTLFarField(tol = fmm_tol)` for the old
+For `planar_slp_potential`, apply the following evaluator to the targets `T` with
+`potential_operator(ev, itf, T) * σ`:
+
+```julia
+ev = GCQPotential(admission = :planar, assume_flat = true, scope = :none, far = :direct,
+                  η_gcq = 1.5, max_depth = 80, reuse = false)
+```
+
+`assume_flat = true` allows a verified flat callable map. Use `far = SCTLFarField(tol = fmm_tol)` for the old
 `far = :fmm`. The deprecated wrapper still honors `chunk` as a batch bound of at most 64 targets.
 
-**On the surface.** For `planar_slp_nodes`, evaluate `GCQPotential` at the interface's nodes with `scope = :all`.
-The operator combines the node sum and the near correction.
+**On the surface.** For `planar_slp_nodes`, use `scope = :all` at the interface's nodes and enable reuse by default.
 
 ```julia
 X, _ = BI._node_coords(itf)
-ev = GCQPotential(admission = :planar, scope = :all, far = :direct, η_gcq = 1.5, max_depth = 80, reuse = true)
+ev = GCQPotential(admission = :planar, assume_flat = true, scope = :all, far = :direct,
+                  η_gcq = 1.5, max_depth = 80, reuse = true)
 u = potential_operator(ev, itf, X) * σ
 E = dot(BI.all_weights(itf) .* σ, u)                          # ∫σ Sσ for the Thomson energy
 ```
+
+With a custom translated `q`, pass its `quad_tol`, `η_gcq`, `gcq_far`, `η_leaf`, `max_depth` and `verbose`
+to the evaluator. Use `reuse = q.reuse` at the nodes and `reuse = false` for arbitrary probes.
+
 A node's own panel is integrated by one sinh-mapped Duffy rule over a rectangle in the node's own fine cell (the
 cell's shorter side whole, along the longer an interval as long, centred on the node), where the density is one
 polynomial, and by the traversal elsewhere with that rectangle left out: exact for every density of the span. A node
@@ -684,16 +695,20 @@ campaign's eval phase. They are computed by a [`PotentialEvaluator`](@ref) throu
   off and on the surface. On `TensorPanel` interfaces, both batch helpers default to
   `GCQPotential(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))`. It evaluates the node rule by SCTL's
   PVFMM (default) or the direct sum (`far = :direct`) under the same pair decision as its near corrections.
-  The default `admission = :auto` selects the planar builder for `TensorPanel`s and for polyhedron meshes.
-  Both the single layer and Dᵀ use the planar builder's rows (a target
+  The default `admission = :auto` selects `:tensor` on TensorPanels and `:planar` on polyhedron meshes.
+  Both routes use the shared builder's rows for the single layer and Dᵀ (a target
   on a node gets the Duffy self row of its panel, and a target elsewhere on a `TensorPanel` gets the Duffy row at
   its foot). In the curved path, [`DielectricBIE.gcq_curved_row`](@ref) evaluates targets on a panel at their
-  parameters (and SCTL's corrections for their GL×GL panels). [`potential_tensor`](@ref) is the `TensorPanel`
-  quadrature summed directly (the near rows replacing the node rule), and also works on the surface. In the planar
-  builder a target's snapping, ownership and near correction are independent of the other targets in its batch.
-  Near a node, the far sum and correction cancel the contribution ~wσ/δ (δ the distance) to about 40 eps of the
-  node's term (limitation L1). The direct sum and SCTL with `SCTL.has_feature(:EXACT_NEAR)` use the original coordinates.
-  Other SCTL builds sum close sources directly by default.
+  parameters (and SCTL's corrections for their GL×GL panels). On the shared builder, snapping and ownership
+  are batch-independent. With `reuse = true`, adding or reordering targets can change the near correction
+  within the certified reuse bound. In correction mode, the far sum and correction cancel a close node's
+  contribution ~wσ/δ (δ the distance) to about 40 eps of the node's term. The direct sum and SCTL with
+  `SCTL.has_feature(:EXACT_NEAR)` use the original coordinates. Other SCTL builds sum close sources directly by default.
+
+For [`potential_tensor`](@ref), use `GCQPotential(far = :direct, scope = :gl, summation = :replace)` with
+`potential_operator(ev, itf, X) * σ`. Pass the targets as a 3 × Nt matrix and forward any custom `quad_tol`,
+`η_gcq` or `gcq_far`. Replacement mode uses the integrated rows of near panels and keeps their node terms
+out of the sum. `scope = :gl` keeps the GL-only snapping.
 
 ```julia
 using DielectricBIE

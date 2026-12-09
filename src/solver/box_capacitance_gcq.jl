@@ -125,7 +125,7 @@ function box_capacitance_gcq(Lx::Real, Ly::Real, Lz::Real; nlev::Int = 8, n_quad
     X = reduce(vcat, [p.points for p in itf.panels])
     # Sσ at one node per orbit and U at the interior targets, in one call (one set of near lists)
     no = length(reps)
-    ev = GCQPotential(quad_tol = 1e-16, far = :direct, scope = :gl, admission = :tensor)
+    ev = GCQPotential(quad_tol = 1e-16, far = :direct, scope = :gl, summation = :replace, admission = :tensor)
     Uall = _direct_gcq_potential(ev, itf, vcat(X[reps], collect(targets)), σ)
     E = sum(W[o] * s[o] * Uall[o] for o in eachindex(reps))    # ∫σ Sσ
     U = Uall[no+1:end]

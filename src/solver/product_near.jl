@@ -107,8 +107,6 @@ tensor_isfar(p::TensorPanel, xl; quad_tol = 1e-12, η_gcq = 2.0, gcq_far::Symbol
 _check_admission(admission::Symbol) = admission === :tensor || admission === :planar ||
     throw(ArgumentError("admission must be :tensor or :planar, got :$admission"))
 
-# the planar rule's diameter of a flat panel: a polyhedron panel's corners' (its map's data), any other's by its
-# callable map, as _pn_geom measures them (the planar lists compared with that diameter)
 """
     _pn_geom(P) -> _AffineGeom
 
@@ -1037,7 +1035,9 @@ end
 The rows of the computed pairs of `plan` (_reuse_plan of the same ps, gs, Ts and kernel), batch by batch, each handed
 to `sink!(k, ix, R)` as it is produced: panel k, the batch's targets ix (indices into Ts[k], in their order) and R
 (nb_u × length(ix) × nb_v, as _near_rows! writes them), a buffer of the calling task that sink! must read before it
-returns (no row is kept here). The batches of a panel: its owned targets (its own nodes: the single layer's, and on a
+returns (no row is kept here). Snapped coordinates and ownership are decided before the reuse plan and are
+independent of the target batch. When reuse is enabled, changing the target set or order may change a row's representative
+within the certified reuse bound. The batches of a panel: its owned targets (its own nodes: the single layer's, and on a
 curved panel Dᵀ's) in their order, SELF_BATCH at a time by _self_rows!, then the others `batch` (≤ NEAR_BATCH) at a
 time by _near_rows!; an affine panel's in the frame plan.geom[k] (_canon_targets), a curved panel's in its own
 geometry gs[k]. The batches go over the threads, the owned ones (the Duffy rules) first, one workspace and row buffer
@@ -1186,24 +1186,16 @@ function _near_pair_rows(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVec
     return Rs, plan
 end
 
-# Sum a TensorPanel potential by replacing near panels' node sums with their integrated rows.
-function _direct_gcq_potential(q::GCQPotential, interface::DielectricInterface{TensorPanel{T}, T},
-                               targets::AbstractVector, σ::AbstractVector) where T
+# Sum the far panels' node terms first, then add the near panels' integrated rows in panel order.
+# panel_values supplies each panel's row products, either streamed or computed from the stored rows.
+function _sum_replaced_potential(panel_values::F, interface::DielectricInterface{P,T},
+                                 X::AbstractMatrix, tsl, σ::AbstractVector) where {F,P,T}
     panels = interface.panels
-    offs = cumsum([0; num_points.(panels)])
-    m = length(targets)
-    X0 = Matrix{Float64}(undef, 3, m)
-    for (t, x) in enumerate(targets)
-        X0[:, t] .= x
-    end
-    # the builder's exact rows (node_rule = false) of every panel, the targets snapped onto GL nodes only. Contracted
-    # with σ as the builder produces them, one value per (panel, near target) [Codex P4 4(b)]
-    p = _near_potential(interface, X0, q; node_rule = false, contract = σ)
-    X = p.Xs
-    # the panels near each target (in panel order): their rows replace their node rule
+    cols = panel_column_ranges(interface)
+    m = size(X, 2)
     near = [Int[] for _ in 1:m]
     for k in eachindex(panels)
-        foreach(t -> push!(near[t], k), p.tsl[k])
+        foreach(t -> push!(near[t], k), tsl[k])
     end
     u = zeros(T, m)
     Threads.@threads :dynamic for it in 1:m
@@ -1215,16 +1207,28 @@ function _direct_gcq_potential(q::GCQPotential, interface::DielectricInterface{T
             # the node rule without the node the target is on (r = 0)
             for (j, y) in enumerate(ps.points)
                 r2 = (x1 - y[1])^2 + (x2 - y[2])^2 + (x3 - y[3])^2
-                r2 == 0 || (acc += ps.weights[j] * σ[offs[k] + j] / (4π * sqrt(r2)))
+                r2 == 0 || (acc += ps.weights[j] * σ[cols[k][j]] / (4π * sqrt(r2)))
             end
         end
         u[it] = acc
     end
-    # the near rows
     for k in eachindex(panels)
-        ts = p.tsl[k]
+        ts = tsl[k]
         isempty(ts) && continue
-        u[ts] .+= p.vals[k]
+        u[ts] .+= panel_values(k, cols[k])
     end
     return u
+end
+
+# The one-shot callers stream the exact near rows to keep only one value per (panel, target).
+function _direct_gcq_potential(q::GCQPotential, interface::DielectricInterface{<:TensorPanel},
+                               targets::AbstractVector, σ::AbstractVector)
+    X = Matrix{Float64}(undef, 3, length(targets))
+    for (t, x) in enumerate(targets)
+        X[:, t] .= x
+    end
+    p = _near_potential(interface, X, q; node_rule = false, contract = σ)
+    return _sum_replaced_potential(interface, p.Xs, p.tsl, σ) do k, _
+        p.vals[k]
+    end
 end

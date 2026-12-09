@@ -132,7 +132,7 @@ pp_okey(ow) = [(o.panel, o.node) for o in ow]
     oct = pp_octahedron(nlev = 0, n_quad = 4, tol = 1e-8)
     To = reshape([0.2, 0.3, 1.1], 3, 1)
     @test_throws "curved engine" DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :tensor))
-    planar = DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :planar))
+    planar = DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :planar, η_gcq = 1.5, max_depth = 80))
     @test size(planar[1]) == (3, 1)
     @test DB.near_potential_blocks(oct, To; q = GCQPotential()) == planar
 end
@@ -811,7 +811,9 @@ end
     # (the same sum, then each panel's exact block times σ) to the rounding of the products and sums: 16 eps × the sum
     # of the terms' magnitudes (`floor`; near a node its node-rule and row terms are far larger than the potential)
     ut = DB.potential_tensor(itf, σ, [Tuple(T[:, t]) for t in axes(T, 2)])
-    pm = DB._near_potential(itf, T, GCQPotential(far = :direct, scope = :gl); node_rule = false)
+    ev_replace = GCQPotential(far = :direct, scope = :gl, summation = :replace)
+    @test potential_operator(ev_replace, itf, T) * σ == ut
+    pm = DB._near_potential(itf, T, ev_replace; node_rule = false)
     ps = itf.panels
     uref = zeros(m); floor = zeros(m)
     for t in 1:m, (k, P) in enumerate(ps)
