@@ -1,6 +1,15 @@
 # SCTL element orders supported by the curved engine's Gauss-Legendre panels.
 const _CURVED_GL_ORDERS = (4, 8, 12, 16, 20)
 
+function _curved_gl_order(P::CurvedPanel, k::Integer)
+    nu, nv = length(P.ru.x), length(P.rv.x)
+    nu == nv && nu in _CURVED_GL_ORDERS ||
+        throw(ArgumentError("curved GL×GL panel $k has $nu × $nv nodes. Curved GL panels need the same order in " *
+                            "u and v and an order supported by SCTL on this branch ($_CURVED_GL_ORDERS). " *
+                            "Curved work continues on perf/curved-builder."))
+    return nu
+end
+
 """
     _curved_gl_near_blocks(interface, gl, kernel, X, Nrm, owners; tol, policy) -> (tsl, blocks)
 
@@ -32,11 +41,8 @@ function _curved_gl_near_blocks(interface::DielectricInterface{<:CurvedPanel}, g
         P = ps[k]
         is_gl_panel(P) || throw(ArgumentError("curved GL×GL quadrature: panel $k has a GCQ rule"))
         check_gl_aspect(P, Int(k))
-        nu, nv = length(P.ru.x), length(P.rv.x)
-        nu == nv && nu in _CURVED_GL_ORDERS ||
-            throw(ArgumentError("curved GL×GL panel $k has $nu × $nv nodes; it needs the same number in " *
-                                "u and v, one of SCTL's orders $(_CURVED_GL_ORDERS)"))
-        push!(get!(() -> Int[], by_order, nu), k)
+        order = _curved_gl_order(P, k)
+        push!(get!(() -> Int[], by_order, order), k)
     end
 
     hb = _snap_floor(ps)

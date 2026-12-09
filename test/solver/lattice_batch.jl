@@ -311,6 +311,30 @@ end
           only(potential_operator(product, itf, T[:, 1:1]) * vec(Σ))
 end
 
+@testset "Curved batch potentials require a supported SCTL GL order" begin
+    r = DielectricBIE.gl_tensor_rule(6)
+    panel = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, u * u / 4), r, r)
+    itf = DielectricInterface([panel], [4.0], [1.0])
+    sources = [VolumeSource([(0.5, 0.5, 0.5)], [1.0], [1.0])]
+    Σ = ones(DielectricBIE.num_points(itf), 1)
+    targets = only(sources).positions
+    opts = (; lhs_tol = 1e-8, volume_tol = 1e-8,
+            screen_boxes = [(center = (0.0, 0.0, 0.0), Lx = 2.0, Ly = 2.0, Lz = 2.0)],
+            screen_epses = [4.0])
+    calls = (() -> evaluate_batch_potential(itf, Σ, sources, targets; opts...),
+             () -> four_index_matrix(itf, sources, Σ; opts...))
+    for run in calls
+        err = try
+            run()
+            nothing
+        catch err
+            err
+        end
+        @test err isa ArgumentError && occursin("order supported by SCTL", err.msg) &&
+              occursin("perf/curved-builder", err.msg)
+    end
+end
+
 @testset "volume-source screening requires explicit boxes" begin
     centers = (-1.0, 1.0)
     boxes = [(center = (x, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0) for x in centers]

@@ -71,13 +71,17 @@ end
     @test Xs == X && isempty(only(owners))
     legacy = only(potential_tensor(itf, σ, [x]))
     correction = only(potential_operator(GCQPotential(far = :direct, scope = :gl), itf, X) * σ)
-    err = abs(correction / legacy - 1)
-    @info "GCQ-node potential at height 1e-13" legacy correction relative_difference = err
-    @test err ≈ 2.94e-10 rtol = 0.2
+    # The full node sum is cancelled on this near panel. Its rounding depends on the summation order.
+    node_sum = sum(abs(p.weights[j] * σ[j]) / (4π * norm(x .- p.points[j])) for j in eachindex(p.points))
+    correction_error = abs(correction - legacy)
+    rounding_bound = 16eps(Float64) * node_sum
+    @info "GCQ-node potential at height 1e-13" legacy correction correction_error rounding_bound
+    @test correction_error <= rounding_bound
     ev = GCQPotential(far = :direct, scope = :gl, summation = :replace)
     replacement = only(potential_operator(ev, itf, X) * σ)
     @info "GCQ-node public replacement" replacement
     @test replacement == legacy
+    @test correction_error > abs(replacement - legacy)
     @test_throws ArgumentError GCQPotential(summation = :replace)
 end
 

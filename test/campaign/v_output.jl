@@ -20,8 +20,8 @@ using DielectricBIE, Test
     end
 end
 
-@testset "pre-0.2 V rows" begin
-    fixture = joinpath(@__DIR__, "..", "fixtures", "v_rows_v2_pre_0_2.hex")
+@testset "legacy V rows" begin
+    fixture = joinpath(@__DIR__, "..", "fixtures", "v_rows_format2.hex")
     mktempdir() do dir
         path = joinpath(dir, "V_0007.jls")
         write(path, hex2bytes(join(split(read(fixture, String)))))

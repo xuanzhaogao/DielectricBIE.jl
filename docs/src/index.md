@@ -51,14 +51,15 @@ The public API is exported, so `using DielectricBIE` brings it into scope direct
 
 DielectricBIE.jl requires Julia 1.10 or later.
 
-DielectricBIE depends on SCTL.jl (its far field and the Gauss–Legendre element rows of the curved engine), which is not
-registered: add it first, then the package.
+To install the development version, first develop and build the unregistered SCTL.jl fork, then install
+DielectricBIE from its repository. SCTL supplies the far field and the Gauss–Legendre element rows of the curved
+engine. The registered DielectricBIE 0.1.0 release predates the SCTL dependency.
 
 ```julia
 using Pkg
 Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")   # Pkg.add(url) fails on its git submodules
 Pkg.build("SCTL")                                             # compiles the C++ shim (a few minutes)
-Pkg.add("DielectricBIE")
+Pkg.add(url = "https://github.com/xuanzhaogao/DielectricBIE.jl", rev = "dev")
 ```
 
 SCTL's C++ shim is built with `-march=native`: the package runs on AVX-512 CPUs (a build there fails with "Illegal

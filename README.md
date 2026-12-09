@@ -27,13 +27,15 @@ conductors. They will be released from `main` once complete.
 
 ## Installation
 
-Requires Julia 1.10 or later. Develop and build the unregistered dependency SCTL.jl before installing DielectricBIE.
+Requires Julia 1.10 or later. To install the development version, first develop and build the unregistered
+SCTL.jl fork, then install DielectricBIE from its repository. The registered DielectricBIE 0.1.0 release predates
+the SCTL dependency.
 
 ```julia
 using Pkg
 Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")
 Pkg.build("SCTL")
-Pkg.add("DielectricBIE")
+Pkg.add(url = "https://github.com/xuanzhaogao/DielectricBIE.jl", rev = "dev")
 ```
 
 For a portable SCTL build on x86-64 CPUs with AVX2, set `ENV["SCTL_JL_MARCH"] = "-march=x86-64-v3"` before

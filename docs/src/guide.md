@@ -384,20 +384,16 @@ The meshers split these panels to aspect ratio at most [`GL_MAX_ASPECT`](@ref), 
 
 ### Removed APIs
 
-```@raw html
-<ul>
-<li>Box meshers such as <code>single_dielectric_box3d</code> and <code>multi_dielectric_box3d</code>
-produce <code>TensorPanel</code>s with <code>:gl</code> rules in place of <code>Flat&#80;anel</code>s.</li>
-<li><code>GCQNearQuad</code> replaces <code>SCTL&#78;earCorrection</code> and <code>SCTL&#78;earQuad</code>.
-<code>GCQPotential</code> replaces <code>SCTL&#80;otential</code>.</li>
-<li>Use the shared near builder through <code>near_corrections(q, itf, sources)</code> in place of
-<code>sctl&#95;gl_corrections</code> and <code>potential_operator(ev, itf, targets)</code> in place of
-<code>sctl&#95;gl_potential_corrections</code>. Use <code>DielectricBIE.gcq_near</code> for pair admission
-in place of <code>sctl&#95;near_list</code>.</li>
-<li>The 2D functions, including <code>laplace&#50;d_*</code>, the <code>*box&#50;d*</code> solvers and
-meshers, and <code>viz&#95;2d</code>, were removed without replacements.</li>
-</ul>
-```
+- Box meshers such as `single_dielectric_box3d` and `multi_dielectric_box3d` now produce `TensorPanel`s
+  with `:gl` rules in place of `FlatPanel`s.
+- `GCQNearQuad` replaces `SCTLNearCorrection` and `SCTLNearQuad`. `GCQPotential` replaces `SCTLPotential`.
+- Use the shared near builder through `near_corrections(q, itf, sources)` in place of `sctl_gl_corrections`
+  for Dᵀ. The former source-normal `kernel = :D` has no public successor.
+- When migrating `sctl_gl_potential_corrections`, replace the entire node sum plus correction with
+  `potential_operator(ev, itf, targets) * σ`. The operator includes both terms.
+- Use `DielectricBIE.gcq_near` for pair admission in place of `sctl_near_list`.
+- The 2D functions, including `laplace2d_*`, the `*box2d*` solvers and meshers, and `viz_2d`, were removed
+  without replacements.
 
 ## Flat-faced polyhedra
 
@@ -580,7 +576,11 @@ charge does not improve. The defaults are unchanged.
 
 Potentials at points off the interface are needed for `evaluate_batch_potential`, `four_index_matrix` and a
 campaign's eval phase. They are computed by a [`PotentialEvaluator`](@ref) through
-[`potential_operator`](@ref)`(ev, interface, targets)`:
+[`potential_operator`](@ref)`(ev, interface, targets)`.
+
+The batch defaults use SCTL elements for Gauss–Legendre panels in the curved engine. Those panels
+need an equal order of 4, 8, 12, 16 or 20 in both directions. Curved work continues on
+`perf/curved-builder`.
 
 - **[`GCQPotential`](@ref)`(quad_tol = …)`** is the evaluator for `TensorPanel` and `CurvedPanel` interfaces,
   off and on the surface. Both batch helpers default to

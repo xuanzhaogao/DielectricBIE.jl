@@ -1017,6 +1017,7 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:C
                             "only, got scope = :$(ev.scope)"))
     ps = interface.panels
     gl = findall(is_gl_panel, ps); gcq = findall(!is_gl_panel, ps)
+    foreach(k -> _curved_gl_order(ps[k], k), gl)
     foreach(k -> _gcq_check_vrule(ps[k], "GCQPotential"), gcq)
     # every target within the snap radius of a node, of any panel, moved onto it (`hit`: which), so that the far field,
     # SCTL's correction and the node rule subtracted below all skip that pair (r = 0)

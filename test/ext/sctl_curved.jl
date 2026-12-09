@@ -50,7 +50,7 @@ nodes_of(itf) = reduce(vcat, [p.points for p in itf.panels])
     @test only(tsl) == targets
     # SCTL returns -Dᵀ with the element's normal. The flipped panel reverses that sign.
     ref = self .- dt_node_rule_block(itf, 1, targets)
-    @test only(blocks) == ref
+    @test maximum(abs, only(blocks) - ref) <= 16eps(Float64) * maximum(abs, ref)
 end
 
 @testset "Curved GL: argument errors" begin

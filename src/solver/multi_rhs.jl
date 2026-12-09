@@ -169,6 +169,8 @@ The incident term `u_inc` uses a [`PrecomputedVolumeField`](@ref) of each screen
 `volume_tol`, padding `c_pad`). Pass `screen_boxes` and `screen_epses` for volume screening. The exterior
 permittivity `screen_eps_out` defaults to 1. The induced term `u[σ]` uses the [`PotentialEvaluator`](@ref)
 given by `potential`. The default is [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))`.
+Gauss–Legendre panels evaluated by the curved engine require an equal order of 4, 8, 12, 16 or 20
+in both directions. Curved work continues on `perf/curved-builder`.
 `range_factor` (of the former HCubature evaluator) is accepted and ignored. Targets are the quadrature points of
 `sources[1]`, so all sources must share one grid.
 """

@@ -1,4 +1,3 @@
-using SHA
 import DielectricBIE as BI
 
 function box_mesh_cases(f)
@@ -45,18 +44,4 @@ function box_mesh_cases(f)
     f("multi_volume", BI.multi_dielectric_box3d_rhs_adaptive(4, 0.3, boxes, es, grid_vs, 1e-4; max_depth = 4))
     f("multi_sources", BI.multi_dielectric_box3d_rhs_adaptive(4, 0.3, boxes, es, [grid_vs, vs], [1.0, 1.0],
                                                              1e-4; max_depth = 4))
-end
-
-# Hash the raw floating-point bit patterns in panel order, including panel boundaries and grading flags.
-function box_mesh_digest(itf)
-    io = IOBuffer()
-    for (i, p) in enumerate(itf.panels)
-        write(io, Int64(length(p.points)), p.is_edge, itf.eps_in[i], itf.eps_out[i])
-        write(io, p.normal...)
-        for y in p.points
-            write(io, y...)
-        end
-        write(io, p.weights)
-    end
-    return bytes2hex(sha256(take!(io)))
 end

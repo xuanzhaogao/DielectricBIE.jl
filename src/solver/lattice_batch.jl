@@ -184,6 +184,8 @@ Total potential `Φ_a = u_inc[ρ_a] + u[σ_a]` of a solved batch at arbitrary ta
 
 - `u[σ_a]`: the layer-potential map of `potential`, a [`PotentialEvaluator`](@ref), by
   default [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))`.
+  Gauss–Legendre panels evaluated by the curved engine require an equal order of 4, 8, 12, 16 or 20
+  in both directions. Curved work continues on `perf/curved-builder`.
   The map is built once for the target set and applied per column of Σ. `range_factor` (of the former HCubature evaluator) is
   accepted and ignored.
 - `u_inc[rho_a]`: batch-level near/far split on the Section 3 padded near region
@@ -220,14 +222,10 @@ function evaluate_batch_potential(interface, Σ::AbstractMatrix,
     end
 
     _require_screen_boxes(screen_boxes, screen_epses)
-    screened = [screened_volume_source(screen_boxes, screen_epses, screen_eps_out, vs, SharpScreening())
-                for vs in sources]
-
-    Φ = Matrix{Float64}(undef, nt, K)
-
     # scattered part: build the corrected map once, apply per column
     ev = potential === nothing ? _default_potential(interface, lhs_tol) : potential
     pottrg = potential_operator(ev, interface, targets)
+    Φ = Matrix{Float64}(undef, nt, K)
     for a in 1:K
         Φ[:, a] = pottrg * Σ[:, a]
     end
@@ -235,6 +233,8 @@ function evaluate_batch_potential(interface, Σ::AbstractMatrix,
     # incident part: Section 3 near/far split (Eq. 3.9) on the screened source.
     # screened_volume_source preserves positions, so the geometry is identical for
     # every column and is built once.
+    screened = [screened_volume_source(screen_boxes, screen_epses, screen_eps_out, vs, SharpScreening())
+                for vs in sources]
     geom = near_field_geometry(screened[1]; c_pad = c_pad)
     near_idx = findall(i -> in_near_region(geom, targets, i), 1:nt)
     far_idx = setdiff(1:nt, near_idx)

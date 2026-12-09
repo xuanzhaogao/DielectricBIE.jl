@@ -32,11 +32,8 @@ restartable: re-running a phase skips already-completed batches, and a killed jo
 recovered simply by rerunning the phase. `pending_batches(c, :prepare | :solve | :eval)` reports
 what is left to do.
 
-```@raw html
-<p>This version cannot read solved batch files (<code>batches/batch_*.jls</code>) written by
-DielectricBIE 0.1.x versions that used <code>Flat&#80;anel</code>.
-Rerun the solve phase or read the batches with a DielectricBIE 0.1.x checkout.</p>
-```
+Solved batch files (`batches/batch_*.jls`) written before the `FlatPanel` removal (format version 1)
+must be re-solved or read with a checkout from before that change.
 
 Finished `V/V_*.jls` blocks and `V_full.tsv` tables remain readable.
 

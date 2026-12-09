@@ -58,7 +58,7 @@ jobs:
           # what test/ (and the extensions it loads) use or import directly, as the package's own test target does
           Pkg.add(["Test", "Random", "LinearAlgebra", "SparseArrays", "Serialization", "Distributed", "SlurmClusterManager",
                    "FastGaussQuadrature", "HCubature", "Krylov", "SpecialFunctions", "StaticArrays",
-                   "CRC32c", "Logging", "SHA"])
+                   "CRC32c", "Logging"])
           Pkg.build("SCTL")
       - name: Run the tests
         # OpenMP codes (SCTL and FINUFFT) get 2 threads, the runner's cores: unset, each call starts one per
