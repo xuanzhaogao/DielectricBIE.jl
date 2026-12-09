@@ -18,16 +18,15 @@ struct TempPanel3D{T}
     normal::NTuple{3, T}
 end
 
-# mesh a rectangle surface panel with tensor product Gauss-Legendre quadrature points
-function rect_panel3d_discretize(
+# Tensor product Gauss-Legendre nodes in the box mesh's historical order and arithmetic.
+function _rect_panel3d_nodes(
     a::NTuple{3, T},
     b::NTuple{3, T},
     c::NTuple{3, T},
     d::NTuple{3, T},
     ns::Vector{T},
     ws::Vector{T},
-    normal::NTuple{3, T};
-    is_edge::Bool = false,
+    normal::NTuple{3, T},
 ) where T
 
     # check edge lengths
@@ -58,9 +57,23 @@ function rect_panel3d_discretize(
         end
     end
 
-    corners = [a, b, c, d]
+    return points, weights
+end
 
-    return FlatPanel(normal, corners, is_edge, length(ns), ns, ws, points, weights)
+function _box_tensor_panel(corners, normal::NTuple{3,T}, is_edge, rule, points, weights) where T
+    a, b, _, d = corners
+    ab = b .- a; ad = d .- a
+    Lu = norm(ab); Lv = norm(ad)
+    # Keep the stored nodes and weights bitwise. The local map uses an exact corner as anchor for near rows.
+    return TensorPanel{T}(normal, corners, is_edge, :gl, a, (zero(T), zero(T), zero(T)), ab ./ Lu, ad ./ Lv,
+                          Lu, Lv, rule, rule, 0, points, weights)
+end
+
+function _rect_tensor_panel3d_discretize(a::NTuple{3,T}, b::NTuple{3,T}, c::NTuple{3,T}, d::NTuple{3,T},
+                                         rule::TensorRule1D, normal::NTuple{3,T}; is_edge::Bool = false) where T
+    ns, ws = T === Float64 ? (rule.z0, rule.wz) : (T.(rule.z0), T.(rule.wz))
+    points, weights = _rect_panel3d_nodes(a, b, c, d, ns, ws, normal)
+    return _box_tensor_panel([a, b, c, d], normal, is_edge, rule, points, weights)
 end
 
 function divide_temp_panel3d(tpl::TempPanel3D{T}, n_divide_x::Int, n_divide_y::Int) where T
@@ -98,7 +111,7 @@ function divide_temp_panel3d(tpl::TempPanel3D{T}, n_divide_x::Int, n_divide_y::I
 end
 
 # alpha controls the coarse grid aspect ratio; l_ec is the maximum length of an edge/corner panel
-function rect_panel3d_adaptive_panels(a::NTuple{3, T}, b::NTuple{3, T}, c::NTuple{3, T}, d::NTuple{3, T}, ns::Vector{T}, ws::Vector{T}, normal::NTuple{3, T}, is_edge::NTuple{4, Bool}, is_corner::NTuple{4, Bool}, alpha::T, l_ec::T) where T
+function rect_panel3d_adaptive_panels(a::NTuple{3, T}, b::NTuple{3, T}, c::NTuple{3, T}, d::NTuple{3, T}, rule::TensorRule1D, normal::NTuple{3, T}, is_edge::NTuple{4, Bool}, is_corner::NTuple{4, Bool}, alpha::T, l_ec::T) where T
     Lab = norm(b .- a)
     Lda = norm(a .- d)
     n_divide_x, n_divide_y = best_grid_mn(Lab, Lda, alpha)
@@ -123,10 +136,10 @@ function rect_panel3d_adaptive_panels(a::NTuple{3, T}, b::NTuple{3, T}, c::NTupl
         end
     end
 
-    panels = Vector{FlatPanel{T, 3}}()
+    panels = TensorPanel{T}[]
     for tpl in fine
         is_edge = tpl.is_ab_edge || tpl.is_bc_edge || tpl.is_cd_edge || tpl.is_da_edge || tpl.is_a_corner || tpl.is_b_corner || tpl.is_c_corner || tpl.is_d_corner
-        push!(panels, rect_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, ns, ws, tpl.normal; is_edge = is_edge))
+        push!(panels, _rect_tensor_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, rule, tpl.normal; is_edge = is_edge))
     end
 
     return panels

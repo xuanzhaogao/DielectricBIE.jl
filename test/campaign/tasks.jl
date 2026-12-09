@@ -1,6 +1,4 @@
 using DielectricBIE, Test, LinearAlgebra, Serialization
-# the default potential evaluator (SCTLPotential) needs SCTL.jl
-using SCTL
 
 @testset "eval_batch_core propagates lattice_basis on a skewed grid" begin
     # Regression guard for tasks.jl's `lb = ((At[1]/nx, ...), ...)` /
@@ -64,7 +62,7 @@ using SCTL
         Dict("lhs_tol" => 1e-6, "volume_tol" => 1e-8), 1, 5.0, "")
 
     targets_hex, store_hex = DielectricBIE._targets_and_store([br_hex], dg_hex)
-    pair_ids_out, V_hex = DielectricBIE.eval_batch_core(br_hex, targets_hex, store_hex, dg_hex, c_hex)
+    pair_ids_out, V_hex, _, _ = DielectricBIE.eval_batch_core(br_hex, targets_hex, store_hex, dg_hex, c_hex)
 
     # Reference: hand-build the VolumeSources with the SAME correctly-derived
     # lattice_basis, independently of eval_batch_core's own construction (this is

@@ -54,17 +54,6 @@ function orient_outward(V, F)
     return vol > 0 ? (F, vol) : (F[[1, 3, 2], :], -vol)
 end
 
-# bilinear quadrilateral c, c + A, c + A + B + C, c + B (A, B, C as tuples), in plain coordinates
-struct BilinearQuad
-    c::NTuple{3, Float64}
-    A::NTuple{3, Float64}
-    B::NTuple{3, Float64}
-    C::NTuple{3, Float64}
-end
-(q::BilinearQuad)(U, V) = q.c .+ U .* q.A .+ V .* q.B .+ (U * V) .* q.C
-# Q(U, V) - Q(Ua, Va) from the parameter differences
-_bilinear_offset(q::BilinearQuad, Ua, Va, dU, dV) = dU .* (q.A .+ (Va + dV) .* q.C) .+ dV .* (q.B .+ Ua .* q.C)
-
 """
     polyhedron_patches(V, F; eps_in, eps_out = 1.0) -> (patches, quads)
 
@@ -110,7 +99,7 @@ end
 Mesh the patches of `polyhedron_patches` (the file header). `integers = false` leaves the integer powers out of the
 GCQ rules' families (`edge_gcq_rule`). `edge = :gl` puts Gauss-Legendre on the edge panels
 too (an h-graded reference, with `nlev` levels toward the vertices only: use it with care). `corner = :gcq` gives
-the corner panels the GCQ rule in both directions (`n_corner` is then unused; needs `PlanarProductNearQuad`).
+the corner panels the GCQ rule in both directions (`n_corner` is then unused; uses `GCQNearQuad` with planar admission).
 `ninterp` is the GCQ rules' interpolation points per fine segment (`edge_gcq_rule`; the nodes are unchanged);
 `grid_tol` (default `:auto`: `tol`, the fine grid resolves the family to `tol`, study 73; `density_tol / 10` with
 `density_tol`; `nothing` the bare dyadic grid, `edge_gcq_rule`) and `density_tol` set the component-resolved training
@@ -132,6 +121,7 @@ function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 
     rule(i) = edge == :gl ? rgl : get!(() -> gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, ninterp, grid_tol, density_tol, floor,
                                                                            integers)),
                                        cache, round.(powers[i], digits = 9))
+    gid = objectid(g)
     panels = CurvedPanel[]; ein = Float64[]; eout = Float64[]
     for (k, P) in enumerate(g.patches)
         q = quads[k]
@@ -141,20 +131,23 @@ function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 
             throw(ArgumentError("patch $k: expected edges at U = 0, V = 0 and seams at U = 1, V = 1"))
         for (U0, U1, V0, V1, s) in polyhedron_quad_rects(nlev)
             dU = U1 - U0; dV = V1 - V0
+            # the geometry's curves on the sub-rectangle's sides (0: inside the patch); side_curve's rows are the patch
+            # sides U = 0, U = 1, V = 0, V = 1 (_side_uv's order)
+            sU0 = U0 == 0 ? sc[1] : 0; sU1 = U1 == 1 ? sc[2] : 0; sV0 = V0 == 0 ? sc[3] : 0; sV1 = V1 == 1 ? sc[4] : 0
             xU(V) = q.A .+ V .* q.C; xV(U) = q.B .+ U .* q.C
             if s == 3            # edge V = 0 at the panel's u = 0: U = U0 + v dU, V = u dV
                 anchor = q(U0, 0.0)
-                lmap = (u, v) -> _bilinear_offset(q, U0, 0.0, v * dU, u * dV)
+                lmap = _BilinearMap(q, U0, 0.0, dU, dV, true, (sV0, sU0, sV1, sU1), gid)
                 dmap = (u, v) -> (dV .* xV(U0 + v * dU), dU .* xU(u * dV))
                 ru, rv, kind, flip = rule(sc[3]), rgl, :edge, true
             elseif s == 1        # edge U = 0 at the panel's u = 0: U = u dU, V = V0 + v dV
                 anchor = q(0.0, V0)
-                lmap = (u, v) -> _bilinear_offset(q, 0.0, V0, u * dU, v * dV)
+                lmap = _BilinearMap(q, 0.0, V0, dU, dV, false, (sU0, sV0, sU1, sV1), gid)
                 dmap = (u, v) -> (dU .* xU(V0 + v * dV), dV .* xV(u * dU))
                 ru, rv, kind, flip = rule(sc[1]), rgl, :edge, false
             else                 # GL × GL (s = -1: the corner panel at the vertex)
                 anchor = q(U0, V0)
-                lmap = (u, v) -> _bilinear_offset(q, U0, V0, u * dU, v * dV)
+                lmap = _BilinearMap(q, U0, V0, dU, dV, false, (sU0, sV0, sU1, sV1), gid)
                 dmap = (u, v) -> (dU .* xU(V0 + v * dV), dV .* xV(U0 + u * dU))
                 if s == -1 && corner == :gcq && edge == :gcq
                     # u is measured from the edge U = 0, v from the edge V = 0

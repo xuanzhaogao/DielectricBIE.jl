@@ -11,10 +11,10 @@
 # benchmarks: fmm_experiment/cut_orbital/rhs_surface_correction.md.
 #
 # The integrands vary on the scale of the density, finer than the interface mesh of the solve resolves, so they live on
-# their own source surface: SCTL Gauss-Legendre elements on the interface rectangles, graded toward the cut densities.
+# their own source surface: Gauss-Legendre tensor panels on the interface rectangles, graded toward the cut densities.
 # psi and H are evaluated at its nodes (TKM near the density, point charges elsewhere); the node rule of both layers
-# is one FMM (three densities, charges and dipoles), and SCTL's singular and near-singular quadrature corrects the
-# near pairs at the targets (the interface nodes). The corrections depend on the geometry only: built once.
+# is evaluated by SCTL (three densities, charges and dipoles). The product builder corrects the near pairs at the
+# targets (the interface nodes). The corrections depend on the geometry only: built once.
 
 """
     GCQSurface
@@ -22,7 +22,7 @@
 The source surface of the surface corrections: nodes `X`, unit normals `Nrm` (+e_k of their rectangle), weights `W`
 and the jump `coef` = a_minus − a_plus of a = 1/ε across their rectangle; near corrections (accurate minus node rule,
 unit coefficient) of the double layer `CD` and the single layer `CS` from the nodes to the targets (targets × nodes),
-from SCTL ([`gcq_surface_corrections`](@ref)).
+from the product builder ([`gcq_surface_corrections`](@ref)).
 """
 struct GCQSurface
     X::Matrix{Float64}
@@ -36,12 +36,42 @@ end
 """
     gcq_surface_corrections(rects, targets; order = 8, tol = 1e-10) -> GCQSurface
 
-SCTL Gauss-Legendre elements of `order`² nodes on the rectangles `rects` (`(k, c, lo, hi, coef)`: the plane
+Gauss-Legendre tensor panels of `order`² nodes on the rectangles `rects` (`(k, c, lo, hi, coef)`: the plane
 x[k] = c, `lo`..`hi` in the two other axes in increasing order, normal +e_k, coefficient `coef`), and the near
 corrections of the Laplace double layer (source normal) and single layer from them to `targets` (3 × Nt) at
-accuracy `tol`. Needs `using SCTL`.
+accuracy `tol`.
 """
-function gcq_surface_corrections end
+function gcq_surface_corrections(rects, targets::AbstractMatrix; order::Int = 8, tol::Real = 1e-10)
+    rule = gl_tensor_rule(order)
+    panels = TensorPanel{Float64}[]
+    for (k, c, lo, hi, _) in rects
+        t1, t2 = _surf_tang(k)
+        anchor = ntuple(d -> d == k ? c : d == t1 ? lo[1] : lo[2], 3)
+        n = ntuple(d -> Float64(d == k), 3)
+        u = ntuple(d -> Float64(d == t1), 3)
+        v = ntuple(d -> Float64(d == t2), 3)
+        Lu, Lv = hi .- lo
+        # Keep the auxiliary surface's cyclic tangent order (u × v = +e_k).
+        k == 2 && ((u, v, Lu, Lv) = (v, u, Lv, Lu))
+        push!(panels, TensorPanel(n, anchor, (0.0, 0.0, 0.0), u, v, Lu, Lv, rule, rule, :gl, k))
+    end
+    eps = ones(length(panels))
+    itf = DielectricInterface(panels, eps, eps)
+    X, Nrm = _node_coords(itf)
+    Y, owners = _snap_targets(panels, :none, targets)
+    q = GCQNearQuad(quad_tol = tol, reuse = false)
+    hbox = _snap_floor(panels)
+    policy = node_rule_policy(SCTLFarField(tol = tol), Y)
+    cols = panel_column_ranges(itf)
+    m, n = size(Y, 2), size(X, 2)
+    td, bd, _ = _near_panel_blocks(itf, :dl, Y, nothing, owners; q, policy, hbox)
+    CD = _blocks_to_csc(m, n, td, cols, bd; keep_zeros = false)
+    ts, bs, _ = _near_panel_blocks(itf, :sl, Y, nothing, owners; q, policy, hbox)
+    CS = _blocks_to_csc(m, n, ts, cols, bs; keep_zeros = false)
+    coef = repeat(Float64[r[5] for r in rects], inner = order^2)
+    W = reduce(vcat, (p.weights for p in panels); init = Float64[])
+    return GCQSurface(X, Nrm, W, coef, CD, CS)
+end
 
 _surf_tang(k) = k == 1 ? (2, 3) : k == 2 ? (1, 3) : (1, 2)
 _box_lohi(b) = (ntuple(d -> b.center[d] - (b.Lx, b.Ly, b.Lz)[d] / 2, 3), ntuple(d -> b.center[d] + (b.Lx, b.Ly, b.Lz)[d] / 2, 3))
@@ -144,10 +174,10 @@ end
 
 sum_m coef_m (D_m[psi] - S_m[s]) at the targets `Y` (those of `S`'s corrections), for psi (`Ψs`, 3 × nodes) and its
 Hessian (`Hs`, 6 × nodes) at the source nodes: the node rule by the far field `far` (three densities, charges and
-dipoles along the normals: [`layer_field`](@ref)) plus SCTL's near corrections.
+dipoles along the normals: [`layer_field`](@ref)) plus the product near corrections.
 """
 function _gcq_surface_layers(S::GCQSurface, Y::AbstractMatrix, Ψs::AbstractMatrix, Hs::AbstractMatrix;
-                             tol = 1e-12, far::FarField = FMM3DFarField(tol))
+                             tol = 1e-12, far::FarField = SCTLFarField(tol = tol))
     Sd = _gcq_surface_sdensity(Hs, S.Nrm)
     cw = S.coef .* S.W
     L = layer_field(far, S.X, S.Nrm, .-(cw' .* Sd), cw' .* Ψs, Y)

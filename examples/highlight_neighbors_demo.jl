@@ -1,7 +1,7 @@
-# The near panels of one panel, by SCTL's near test (sctl_near_list): the panels holding nodes within SCTL's near
-# radius of the highlighted panel, colored by how many of their nodes are near it. Needs SCTL.jl and CairoMakie in the
-# environment (SCTL.jl installed as in the user guide, "Operator backends").
-using DielectricBIE, SCTL
+# Panels holding nodes near a highlighted panel, colored by the number of near nodes.
+# The classification uses the same panel-local near predicate as the product quadrature.
+using DielectricBIE
+import DielectricBIE as BI
 using LinearAlgebra
 using CairoMakie
 
@@ -14,14 +14,14 @@ interface = single_dielectric_box3d(Lx, Ly, Lz, n_quad, l_ec, eps_in, eps_out)
 n_panels = length(interface.panels)
 println("panels: ", n_panels)
 
-tol = 1e-6
-nl = sctl_near_list(interface; tol)
-owner = reduce(vcat, [fill(k, DielectricBIE.num_points(p)) for (k, p) in enumerate(interface.panels)])
+q = GCQNearQuad(quad_tol = 1e-6)
 neighbor_list = Dict{Tuple{Int, Int}, Int}()
-for k in 1:n_panels, t in SCTL.near_targets(nl, k)
-    j = owner[t]
+for (k, panel) in enumerate(interface.panels), (j, target_panel) in enumerate(interface.panels)
     j == k && continue
-    neighbor_list[(k, j)] = get(neighbor_list, (k, j), 0) + 1
+    n_near = count(target_panel.points) do x
+        BI.gcq_near(panel, x .- panel.anchor; q.quad_tol, q.η_gcq, q.gcq_far)[1]
+    end
+    n_near > 0 && (neighbor_list[(k, j)] = n_near)
 end
 println("near panel pairs total: ", length(neighbor_list))
 

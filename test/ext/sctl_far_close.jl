@@ -1,5 +1,5 @@
 # SCTLFarField's close node pairs (through ParticleFMM with SCTL.has_feature(:EXACT_NEAR), else summed directly instead
-# of by PVFMM) and the default far field with SCTL loaded.
+# of by PVFMM) and the default far field.
 using DielectricBIE
 import DielectricBIE as BI
 using LinearAlgebra

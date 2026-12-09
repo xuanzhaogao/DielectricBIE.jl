@@ -1,12 +1,41 @@
 # Geometry of curved GCQ panels in pure Julia: differences y(b) - y(a) of panel points that stay accurate however close
 # the points are (the tangents integrated along the parameter segment), the point of a panel closest to a target, its
-# tangents and diameter. Used by the near and self rows of `CurvedPanel`s (gcq_curved_near.jl).
+# tangents and diameter, and n·(y(b) - y(a)) from the map's second derivatives. Used by the near traversal's curved
+# geometry (_CurvedGeom: near_geometry.jl, near_walk.jl, near_leaf.jl, near_self.jl) and the curved rows' callers.
+
+# The curved rows' scales, × the panel's diameter (_curved_diam of its corners):
+# - GCQ_CURVED_PLAIN: leaves at least this far from the target take the plain difference x - y(u, v) of positions,
+#   which is cheaper and rounds below 1e-13 of |x - y| there; nearer ones x - y = w - (y(u, v) - y(foot)), the tangents
+#   integrated over the parameter step (_curved_step). Dᵀ rows of targets on neighbouring panels of the same smooth
+#   surface, where n·(x - y) ~ |x - y|², have a floor whatever this cutoff: the mesh data's rounding (~1e-16 × the
+#   diameter, in anchors and node positions) amplified by the near-tangent n·(x - y), measured against a
+#   128-bit-geometry reference at 1.7e-11 of max|row| on the lens at nlev 4 with n_quad 8 (7.1e-11 at nlev 5) and
+#   1.7e-10 at nlev 4 with n_quad 12 (a cutoff of 1e-2 is no better). Rows of targets across the rim, on the other cap
+#   ~5e-7 × the diameter from P's edge, have a floor of about 1.9e-9 from the Float64 node positions their separations
+#   are formed from: the quadrature itself, with exact separations, is at the 1e-12 level there (1.3e-12 against an
+#   exact reference no more accurate than that; study results/curved3d/54_gcq_julia_near).
+# - GCQ_CURVED_ON: a target this close to the panel's interior lies on it (gcq_curved_row's test of an `x` without `on`,
+#   and of `x` against the point at `on`).
+# - GCQ_CURVED_HESS: a target on the panel (w = 0) takes Dᵀ's n·(x - y) from the map's second derivatives
+#   (_curved_nd_hess) at points this close: the path integral of x - y gives n·(x - y) ~ κ|x - y|²/2 only to
+#   ~1e-16 |x - y| (the innermost rows floor at 1e-12 … 1e-11) and plain differences of positions only to ~1e-16 × the
+#   diameter. At 1e-2, leaf points between 1e-2 and ~1e-1 × the diameter (past GCQ_CURVED_PLAIN) took n·(x - y) from
+#   plain differences, which left 8.2e-13 of max|row| on the lens's innermost Dᵀ self rows and 4.6e-13 … 6.6e-13 on the
+#   split sphere's (4.9e-14 and 3.3e-15 at 1e-1, for 11-36 % more time per Dᵀ row).
+# - GCQ_CURVED_ETA (no diameter): the curved admission factor, a box a leaf for its target once the distance of its
+#   point nearest the target's foot exceeds η × its longer physical side there (near_walk.jl).
+const GCQ_CURVED_PLAIN = 1e-3
+const GCQ_CURVED_ON = 1e-13
+const GCQ_CURVED_HESS = 1e-1
+const GCQ_CURVED_ETA = 1.5
 
 _curved_diam(P, ua, ub, va, vb) = (c = [collect(curved_lpoint(P, u, v)) for (u, v) in
                                          ((ua, va), (ub, va), (ub, vb), (ua, vb))];
                                    maximum(norm(c[i] - c[j]) for i in 1:4 for j in 1:4))
 
 _dot3(a, b) = a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+_cross3(a, b) = (a[2] * b[3] - a[3] * b[2], a[3] * b[1] - a[1] * b[3], a[1] * b[2] - a[2] * b[1])
+_norm3(a) = sqrt(_dot3(a, a))
 
 _tangents(P, u, v) = P.dmap === nothing ? curved_frame(P, u, v)[1:2] : P.dmap(u, v)
 
@@ -30,6 +59,18 @@ function _curved_closest(P, x)
     return u, v, sqrt(sum(abs2, x .- curved_lpoint(P, u, v)))
 end
 
+# A point x (P's anchor frame) as a target of the curved panel P: its closest point (u*, v*) of P (the foot), its
+# distance, and w = x - y(u*, v*) formed from P's node y_i nearest x, (x - y_i) + (y_i - y(u*, v*)), the second from
+# the tangents (_curved_diff): never a difference of x and a position near it, so that w keeps its relative precision
+# however near x lies to P
+function _curved_target(P, x::NTuple{3, Float64})
+    nv = length(P.rv.x)
+    i = argmin(k -> sum(abs2, x .- P.lpoints[k]), eachindex(P.lpoints))
+    us, vs, dist = _curved_closest(P, x)
+    w = (x .- P.lpoints[i]) .+ _curved_diff(P, (us, vs), (P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]))
+    return us, vs, dist, w
+end
+
 # y(b) - y(a) for parameter points a, b of panel P: ∫ of the tangents along the straight segment, so accurate
 # relative to its own size however small. The map is analytic over the parameter square: Gauss with n points is
 # exact to rounding for a segment of parameter length λ once λ^(2n) ≲ 1e-16 (2 points below 1e-4, 16 up to 1)
@@ -50,4 +91,70 @@ function _curved_step(P, a, Δ)
         s1 += wi / 2 * (yu[1] * du + yv[1] * dv); s2 += wi / 2 * (yu[2] * du + yv[2] * dv); s3 += wi / 2 * (yu[3] * du + yv[3] * dv)
     end
     return (s1, s2, s3)
+end
+
+# n·(y(c + Δ) - y(c)) for n normal to P at c, from the second derivatives of the map along the parameter segment:
+# Taylor's remainder ∫₀¹ (1 - σ) n·y''(σ) dσ of y(σ) = y(c + σΔ), whose first-order term n·y'(0) vanishes. It is
+# accurate relative to itself (~κ|Δy|²/2), where differences of positions or of the tangents' path integral are
+# accurate only relative to |Δy|. Gauss-Legendre in σ with 2/4/8/16 points by the parameter length λ = |Δ|, as
+# _curved_step (8 points at λ = 0.9√2 were 6e-11 … 4e-8 off); y'' from ForwardDiff of P.dmap, or of lmap twice
+function _curved_nd_hess(P, c::NTuple{2, Float64}, Δ::NTuple{2, Float64}, n)
+    λ = hypot(Δ[1], Δ[2])
+    t, w = _DIFF_GL[λ < 1e-4 ? 2 : λ < 1e-2 ? 4 : λ < 0.1 ? 8 : 16]
+    s = 0.0
+    for q in eachindex(t)
+        σ = (1 + t[q]) / 2
+        s += w[q] / 2 * (1 - σ) * _curved_nd2(P, c, Δ, n, σ)
+    end
+    return s
+end
+# y(c + Δ) - y(c) and n·(y(c + Δ) - y(c)) (n normal to P at c) from one path integral: at each of _curved_step's Gauss
+# points σ the tangents in dual numbers, their values the step's integrand (yu Δu + yv Δv: _curved_step's sum, the
+# same terms in the same order) and their σ-derivatives n·y''(σ) (_curved_nd_hess's), so that a point of an on-surface
+# Dᵀ row within the second-derivative band costs one integral of the map's tangents, not two and a position (without
+# P.dmap: the two integrals apart). The dual numbers' tag is the closure's, whose type holds P's, as
+# ForwardDiff.derivative makes it: a dmap that differentiates the patch map itself nests its own tags inside ours, and
+# ForwardDiff orders tags by the count they get when first compiled, so ours must be compiled with P's type, before
+# those (a tag of _curved_step_nd alone was compiled into the package image by the precompile workload, its count fixed
+# there, and a fresh session's first nested tag then got a smaller count: "Cannot determine ordering of Dual tags")
+function _curved_step_nd(P, c::NTuple{2, Float64}, Δ::NTuple{2, Float64}, n)
+    P.dmap === nothing && return _curved_step(P, c, Δ), _curved_nd_hess(P, c, Δ, n)
+    du, dv = Δ
+    s1 = s2 = s3 = s = 0.0
+    (du == 0 && dv == 0) && return (s1, s2, s3), s
+    λ = hypot(du, dv)
+    t, w = _DIFF_GL[λ < 1e-4 ? 2 : λ < 1e-2 ? 4 : λ < 0.1 ? 8 : 16]
+    tangents = τ -> P.dmap(c[1] + τ * du, c[2] + τ * dv)
+    Tg = typeof(ForwardDiff.Tag(tangents, Float64))
+    for q in eachindex(t)
+        σ = (1 + t[q]) / 2
+        yu, yv = tangents(ForwardDiff.Dual{Tg}(σ, 1.0))
+        g1 = yu[1] * du + yv[1] * dv; g2 = yu[2] * du + yv[2] * dv; g3 = yu[3] * du + yv[3] * dv
+        wq = w[q] / 2
+        s1 += wq * ForwardDiff.value(g1); s2 += wq * ForwardDiff.value(g2); s3 += wq * ForwardDiff.value(g3)
+        s += wq * (1 - σ) * ForwardDiff.partials(_dot3(n, yu) * du + _dot3(n, yv) * dv, 1)
+    end
+    return (s1, s2, s3), s
+end
+
+# n·y''(σ) for y(σ) = y(c + σΔ)
+function _curved_nd2(P, c, Δ, n, σ)
+    if P.dmap === nothing
+        ny = t -> _dot3(n, P.lmap(c[1] + t * Δ[1], c[2] + t * Δ[2]))
+        return ForwardDiff.derivative(s -> ForwardDiff.derivative(ny, s), σ)
+    end
+    return ForwardDiff.derivative(σ) do t
+        yu, yv = P.dmap(c[1] + t * Δ[1], c[2] + t * Δ[2])
+        _dot3(n, yu) * Δ[1] + _dot3(n, yv) * Δ[2]
+    end
+end
+
+# The second-derivative n·(x - y) drops n·y'(0): a Dᵀ target on the panel at c must have its normal n there to
+# rounding (a tilt of 1e-13 moves the innermost lens Dᵀ self row by 1.6e-12 of max|row|). An ArgumentError (`who`
+# names the caller) when |n·y_u| or |n·y_v| exceeds 1e-14 × |n| |y_u| or |n| |y_v|
+function _curved_check_normal(P, c::NTuple{2, Float64}, n, who::AbstractString)
+    yu, yv = _tangents(P, c[1], c[2])
+    abs(_dot3(n, yu)) <= 1e-14 * _norm3(n) * _norm3(yu) && abs(_dot3(n, yv)) <= 1e-14 * _norm3(n) * _norm3(yv) ||
+        throw(ArgumentError("$who: n is not the normal of the panel at $c"))
+    return nothing
 end

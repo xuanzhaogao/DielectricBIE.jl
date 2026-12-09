@@ -27,6 +27,22 @@ const OCT_F = reduce(hcat, [(i == 1 ? 1 : -1) * (j == 3 ? 1 : -1) * (k == 5 ? 1 
     @test_throws ArgumentError orient_outward(V, F[:, 1:7])            # not closed
 end
 
+@testset "polyhedron mesh: the GCQ rules' grid_tol" begin
+    # the default grid_tol = :auto refines the fine grid until the family is resolved to tol (the study-73 pipeline);
+    # nothing keeps the bare dyadic grid (no certificate); other values are refused
+    F, _ = orient_outward(OCT_V, OCT_F)
+    patches, quads = polyhedron_patches(OCT_V, F; eps_in = Inf)
+    g = CurvedGeometry(patches)
+    _, rules, _ = polyhedron_mesh(g, quads; nlev = 1, n_quad = 6, tol = 1e-10, corner = :gcq)
+    for r in values(rules)
+        c = DB.gcq_certificate(r)
+        @test c["grid_tol"] == 1e-10 && c["component_resolution"] <= 1e-10
+    end
+    _, rules0, _ = polyhedron_mesh(g, quads; nlev = 1, n_quad = 6, tol = 1e-10, corner = :gcq, grid_tol = nothing)
+    @test all(r -> isempty(DB.gcq_certificate(r)), values(rules0))
+    @test_throws ArgumentError polyhedron_mesh(g, quads; nlev = 1, tol = 1e-10, grid_tol = :fine)
+end
+
 @testset "polyhedron mesh without the integer powers" begin
     # the octahedron's edges (arccos(-1/3), an irrational multiple of π) have no integer density power: the rule without
     # the chain s^n has the same panels and fewer (or as many) nodes
@@ -60,7 +76,7 @@ end
     @test norm(C1 - C0, Inf) < 1e-12 * norm(C0, Inf)
     # a charge inside: the total induced charge is 1 - 1/ε
     src = PointSource((0.1, 0.05, 0.02), 1.0)
-    A = dielectric_operator(itf; far = FMM3DFarField(1e-12), near = PlanarProductNearQuad())
+    A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = PlanarProductNearQuad())
     σ, st = solve_dielectric_box3d_gcq(A, rhs_dielectric_box3d(itf, src, 2.0), itf; rtol = 1e-12)
     @test st.solved
     @test abs(dot(DB.all_weights(itf), σ) / 0.5 - 1) < 1e-4
@@ -109,10 +125,8 @@ end
         @test maximum(norm(collect(x .- y)) for (x, y) in zip(C.points, T.points)) < 1e-14
         σ = randn(DB.num_points(T))
         ut = DB.potential_tensor(DB.DielectricInterface{typeof(T), Float64}([T], [Inf], [1.0]), σ, T.points; quad_tol = 1e-16)
-        # (the moment endpoint rule and own-cell self rows: exact for every density of the span; the defaults, scaled
-        # GCQ endpoints and 3 × 3 self rows, to the rule's tolerance for resolved densities: planar_block_self.jl)
-        uc = planar_slp_nodes(DB.DielectricInterface{CurvedPanel, Float64}([C], [Inf], [1.0]), σ;
-                              q = PlanarProductNearQuad(endpoint_rule = :moment, self = :cell))
+        # (the one rule: own-cell self rows and the moment builder's clusters, exact for every density of the span)
+        uc = planar_slp_nodes(DB.DielectricInterface{CurvedPanel, Float64}([C], [Inf], [1.0]), σ)
         @test maximum(abs.(uc .- ut)) < 1e-12 * maximum(abs.(ut))
     end
     # σ = 1 (in the GCQ span to the rule's tol) on GCQ × GL and GCQ × GCQ panels: the closed form at their own nodes
@@ -163,19 +177,23 @@ end
         # two faces of a perfect-conductor octahedron sharing an edge, as given and turned and moved away from the
         # origin (generic coordinates): σ = 1 (in the GCQ span, p1 < 0), the Dᵀ row sums at the nodes beside the edge on
         # the other face (down to 2.6e-7 of the panel from it) against the closed form. Differences of Float64 positions
-        # left 1.2e-11 and 2.7e-11; the check itself is good to ~2e-12 (the node rule, up to ~2e4, added back to C). Both
-        # endpoint rules: σ = 1 is in the GCQ family, which the scaled GCQ rule of endpoint_rule = :gcq integrates to tol
+        # left 1.2e-11 and 2.7e-11; the check itself is good to ~2e-12 (the node rule, up to ~2e4, added back to C). The
+        # same panels with their maps as plain closures (`wrapped`: flat callable maps, whose shared sides are located
+        # geometrically) are held to the same bound: placed by projection instead, they erred by 1.6e-11 and 4.1e-11
         F0, _ = orient_outward(OCT_V, OCT_F)
         ta = 1; tb = findfirst(t -> t != ta && length(intersect(F0[:, t], F0[:, ta])) == 2, axes(F0, 2))
         ax = normalize([0.3, -0.81, 0.47]); K = [0 -ax[3] ax[2]; ax[3] 0 -ax[1]; -ax[2] ax[1] 0]
         rot = I + sin(0.7310281) * K + (1 - cos(0.7310281)) * K^2
-        for V in (OCT_V, rot * OCT_V .+ [37.3, -51.9, 93.1]), rule in (:moment, :gcq)
+        wrap(P) = CurvedPanel(P.anchor, (u, v) -> P.lmap(u, v), P.ru, P.rv; kind = P.kind, flip = P.flip, dmap = P.dmap)
+        for V in (OCT_V, rot * OCT_V .+ [37.3, -51.9, 93.1]), wrapped in (false, true)
             patches, quads = polyhedron_patches(V, F0; eps_in = Inf)
             nlev = 1; npq = length(polyhedron_quad_rects(nlev))
             itf, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev, n_quad = 6, tol = 1e-14, corner = :gcq)
             sel = [K for t in (ta, tb) for k in 3(t - 1) + 1:3t for K in (k - 1) * npq + 1:k * npq]
-            sub = DB.DielectricInterface{CurvedPanel, Float64}(itf.panels[sel], itf.eps_in[sel], itf.eps_out[sel])
-            C = DB.near_corrections(PlanarProductNearQuad(endpoint_rule = rule), sub)
+            sub = DB.DielectricInterface{CurvedPanel, Float64}(wrapped ? wrap.(itf.panels[sel]) : itf.panels[sel],
+                                                              itf.eps_in[sel], itf.eps_out[sel])
+            @test all(P -> (P.lmap isa DB._BilinearMap) != wrapped, sub.panels)
+            C = DB.near_corrections(PlanarProductNearQuad(), sub)
             X, N = DB._interface_targets_normals(sub); X = Matrix{Float64}(X); N = Matrix{Float64}(N)
             offs = cumsum([0; DB.num_points.(sub.panels)])
             owner(t) = searchsortedlast(offs, t - 1)
@@ -203,6 +221,7 @@ end
             end
             @test count > 50
             @test worst < 5e-12
+            @info "Dᵀ row sums beside an edge" wrapped worst count
         end
     end
 end
@@ -217,9 +236,9 @@ end
     itf, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 12, n_quad = 4, tol = 1e-4, corner = :gcq)
     k = findlast(P -> P.kind == :gl, itf.panels)               # a GL panel of the last level, at a vertex
     P = itf.panels[k]
-    @test DB._flat_geom(P).diam < 1e-3
+    @test DB._pn_geom(P).diam < 1e-3
     X = reduce(hcat, [collect(y) for y in P.points])
-    @test maximum(abs.(X' * collect(P.normals[1]) .- dot(collect(P.anchor), collect(P.normals[1])))) > 1e-13 * DB._flat_geom(P).diam
+    @test maximum(abs.(X' * collect(P.normals[1]) .- dot(collect(P.anchor), collect(P.normals[1])))) > 1e-13 * DB._pn_geom(P).diam
     one = DB.DielectricInterface{CurvedPanel, Float64}([P], [Inf], [1.0])
     C = near_corrections(PlanarProductNearQuad(), one)
     n = DB.num_points(P)

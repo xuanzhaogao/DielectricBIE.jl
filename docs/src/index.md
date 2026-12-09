@@ -4,7 +4,7 @@ CurrentModule = DielectricBIE
 
 # DielectricBIE.jl
 
-DielectricBIE.jl solves Laplace problems with dielectric interfaces in 2D and 3D using
+DielectricBIE.jl solves Laplace problems with three-dimensional dielectric interfaces using
 boundary integral equations. It provides single- and double-layer operators, panel-based
 quadrature with adaptive refinement, FMM acceleration with near-field correction, volume
 charge sources, many-right-hand-side (block) solves, and a batched four-index integral
@@ -27,7 +27,7 @@ conductors. They will be released from `main` once complete.
 
 ## Features
 
-- Laplace single- and double-layer operators in 2D and 3D.
+- Laplace single- and double-layer operators in 3D.
 - Dielectric interface builders for box geometries, with adaptive panel refinement.
 - Box meshes with generalized Chebyshev quadrature (GCQ) edge panels built from the exact
   edge-singularity powers (`edge_gcq_rule`), for one or several dielectric or perfectly
@@ -51,34 +51,22 @@ The public API is exported, so `using DielectricBIE` brings it into scope direct
 
 DielectricBIE.jl requires Julia 1.10 or later.
 
+To install the development version, first develop and build the unregistered SCTL.jl fork, then install
+DielectricBIE from its repository. SCTL supplies the far field and the Gauss–Legendre element rows of the curved
+engine. The registered DielectricBIE 0.1.0 release predates the SCTL dependency.
+
 ```julia
 using Pkg
-Pkg.add("DielectricBIE")
+Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")   # Pkg.add(url) fails on its git submodules
+Pkg.build("SCTL")                                             # compiles the C++ shim (a few minutes)
+Pkg.add(url = "https://github.com/xuanzhaogao/DielectricBIE.jl", rev = "dev")
 ```
 
-The near-corrected 3D operators, solvers and potentials need the unregistered SCTL.jl: run
-`Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl"); Pkg.build("SCTL")` once, then `using DielectricBIE, SCTL`.
-Its C++ shim is built with `-march=native`, so a build on an AVX-512 machine fails with "Illegal instruction" on CPUs
-without AVX-512: set `ENV["SCTL_JL_MARCH"] = "-march=x86-64-v3"` before `Pkg.build` for a portable build.
+SCTL's C++ shim is built with `-march=native`: the package runs on AVX-512 CPUs (a build there fails with "Illegal
+instruction" elsewhere). For a portable build set `ENV["SCTL_JL_MARCH"] = "-march=x86-64-v3"` before `Pkg.build`.
 
-For local development, clone the repository and run:
-
-```sh
-julia --project -e 'using Pkg; Pkg.instantiate()'
-```
-
-## Quickstart (2D)
-
-```julia
-using DielectricBIE
-
-# single_dielectric_box2d(Lx, Ly, n_quad, l_panel, l_corner, eps_in, eps_out[, T])
-interface = single_dielectric_box2d(1.0, 1.0, 8, 0.2, 0.05, 5.0, 1.0, Float64)
-lhs = lhs_dielectric_box2d(interface)
-rhs = rhs_dielectric_box2d(interface, PointSource((0.1, 0.1), 1.0), 5.0)
-
-sigma = solve_lu(lhs, rhs)
-```
+For local development, clone the repository, then add SCTL.jl and the package to an environment as in
+[Development](development.md).
 
 ## Quickstart (3D)
 

@@ -1,8 +1,9 @@
-# The curved GCQ row engine (src/kernel/gcq_curved_near.jl): tensor_near_row's quadtree on the exact map of a
-# `CurvedPanel` for targets off the panel, checked against tensor_near_row on an affine panel and against brute-force
-# Gauss on the lens; for targets on it (own nodes), the Duffy region plus the quadtree, checked against an exact
-# identity on the sphere, tensor_near_row on an affine panel and an adaptive reference on the lens. Last, what the
-# mesher's map closures, the engine's geometry and a row allocate. No SCTL.
+# The curved GCQ rows (src/kernel/gcq_curved_near.jl): the near traversal (_near_rows!) on the exact map of a
+# `CurvedPanel` (_CurvedGeom) for targets off the panel, checked against the converged reference _near_row_ref
+# (near_reference.jl) on an affine panel and against brute-force Gauss on the lens; for targets on it (own nodes), the
+# Duffy region plus the traversal of the rest (_self_rows!), checked against an exact identity on the sphere,
+# tensor_near_row on an affine panel and an adaptive reference on the lens. Then what the mesher's map closures, the
+# curved geometry and a row allocate, and the traversal itself on a curved panel (its leaves, batches). No SCTL.
 using DielectricBIE
 import DielectricBIE as BI
 using LinearAlgebra
@@ -11,6 +12,7 @@ using HCubature
 using Test
 
 include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
+include(joinpath(@__DIR__, "near_reference.jl"))      # _near_row_ref; pnw_tiles (the exact check of a walk's leaves)
 
 # Brute-force rows (:dt, :sl) of P for targets X (P's anchor frame) with normals N: nq-point Gauss-Legendre on each fine
 # u-segment × nq points on each of 8 equal v-pieces, Gauss-Jacobi for the weight u^pw on the weighted edge segment (the
@@ -54,7 +56,8 @@ end
 
 @testset "gcq_curved_row: off-panel targets" begin
     # bounds: about 10× the largest value measured at -t 1, 2 and 8 (OMP_NUM_THREADS alike), which differ at rounding
-    # (a) an affine CurvedPanel on a GCQ edge TensorPanel of a box: the same rows as tensor_near_row
+    # (a) an affine CurvedPanel on a GCQ edge TensorPanel of a box: the TensorPanel's rows by the converged reference
+    # _near_row_ref (η = 8, 24-point leaves; tensor_near_row's 12-point leaves are themselves 4.7e-14 off at h = 0.1)
     itf = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 2, n_quad = 8,
                                       rule = edge_gcq_rule(10.0, 1.0; tol = 1e-8))
     Pt = first(p for p in itf.panels if p.kind == :edge)
@@ -71,11 +74,11 @@ end
     worst_dt = 0.0
     for (i, δ) in enumerate(10.0 .^ range(-7, -1, length = 20))
         x = o .+ (vpos[mod1(i, length(vpos))] * Lv) .* ev .- δ .* nP
-        rt = tensor_near_row(kdt, Pt, x)
+        rt = _near_row_ref(kdt, Pt, x; η = 8.0, M = 24)
         rc = BI.gcq_curved_row(:dt, Pc, x; n = nt)
         worst_dt = max(worst_dt, maximum(abs, rc .- rt) / maximum(abs, rt))
     end
-    @test worst_dt <= 1e-13                                             # 9.6e-15 measured
+    @test worst_dt <= 1e-13                                             # 9.1e-15 measured
     # single layer: 10 targets 1e-6 … 1e-1 above the plane, over points near the edge (one inside the weighted edge
     # segment [0, 2^-K]), in the middle and at the far end, at node rows and between them
     ksl(d) = 1 / (4π * norm(d))
@@ -84,11 +87,11 @@ end
     worst_sl = 0.0
     for (i, h) in enumerate(10.0 .^ range(-6, -1, length = 10))
         x = o .+ (upos[mod1(i, length(upos))] * Lu) .* eu .+ (vpos[mod1(3i, length(vpos))] * Lv) .* ev .+ h .* nP
-        rt = tensor_near_row(ksl, Pt, x)
+        rt = _near_row_ref(ksl, Pt, x; η = 8.0, M = 24)
         rc = BI.gcq_curved_row(:sl, Pc, x)
         worst_sl = max(worst_sl, maximum(abs, rc .- rt) / maximum(abs, rt))
     end
-    @test worst_sl <= 2e-14                                             # 2.1e-15
+    @test worst_sl <= 3e-14                                             # 2.7e-15
 
     # (b) the lens edge panel (curved, weighted edge rule) against brute force: 4 nodes of neighbouring panels (the
     # same patch, the patch beside, the cap's top GL panel, the other cap across the rim) and 4 points off the surface,
@@ -427,15 +430,17 @@ end
         @test err isa ArgumentError && occursin("edge segment", err.msg)
     end
 
-    # (f) a box of the quadtree overlapping R splits whatever its distance (so that R is never integrated twice): at
-    # (0.375, 0.45), with η = 0.05, a cluster box overlapping R is not near; against η = 1.5 the row moves by 9.5e-9
-    # (coarse leaves), by 0.18 when that box is a leaf (R counted twice; measured with the forced split taken out).
-    # x within 1e-13 × diam of curved_lpoint(P, on) is replaced by it (the row is the same); x farther, or n not normal
-    # to P at `on`, throws
+    # (f) a box of the traversal overlapping R splits whatever its distance (so that R is never integrated twice): at
+    # (0.375, 0.45), with η = 0.05, a cluster box overlapping R is not near; against η = 1.5 the row moves by 1.4e-10
+    # (coarse leaves: 1.3e-11 at η = 0.25, 7.8e-15 at 0.5, η = 1.5 within 4.5e-16 of η = 6; 4.9e-5 while held boxes
+    # only peeled their clusters), by 0.18 when that box is a leaf (R counted twice; measured on the retired curved
+    # engine with the forced split taken out). The leaves at η = 0.05 tile the panel minus R exactly
+    # (curved_walk_tiles). x within 1e-13 × diam of curved_lpoint(P, on) is replaced by it (the row is the same); x
+    # farther, or n not normal to P at `on`, throws
     xh = BI.curved_lpoint(Pc, 0.375, 0.45)
     rh = BI.gcq_curved_row(:sl, Pc, xh; on = (0.375, 0.45))
     e_eta = maximum(abs, BI.gcq_curved_row(:sl, Pc, xh; on = (0.375, 0.45), η = 0.05) .- rh) / maximum(abs, rh)
-    @test e_eta <= 1e-7                                                 # 9.5e-9 measured
+    @test e_eta <= 2e-9                                                 # 1.4e-10 measured
     on14 = (Pc.ru.x[1], Pc.rv.x[4]); x14 = BI.curved_lpoint(Pc, on14...)
     r14 = BI.gcq_curved_row(:sl, Pc, x14; on = on14)
     @test BI.gcq_curved_row(:sl, Pc, x14 .+ (1e-15, -1e-15, 1e-15); on = on14) == r14
@@ -453,6 +458,24 @@ end
 # Vararg{Any, N} makes Julia 1.10 specialize on the arguments; with a bare `args...` it does not, and @allocated counts
 # the boxed result (16-64 B)
 _allocs(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocated f(args...))
+
+@testset "curved_hess_fresh_session: on-surface Dᵀ rows of a lens panel in a new process" begin
+    # The second-derivative band's dual numbers (_curved_step_nd) nest the lens dmap's own ForwardDiff tags; with a
+    # tag compiled into the package image their order depended on the session's history, and a new process's first own
+    # Dᵀ row threw "Cannot determine ordering of Dual tags" (here the suite's earlier tags hid it)
+    code = """
+        using DielectricBIE
+        import DielectricBIE as BI
+        include($(repr(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))))
+        ps = curved_gcq_mesh(CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0)); nlev = 0, n_quad = 8,
+                             tol = 1e-6).interface.panels
+        P = ps[findfirst(p -> p.kind == :edge, ps)]
+        r = BI.gcq_curved_row(:dt, P, P.lpoints[4]; n = P.normals[4], on = (P.ru.x[1], P.rv.x[4]))
+        all(isfinite, r) && maximum(abs, r) > 0 || exit(2)
+        """
+    cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -t 1 -e $code`
+    @test success(pipeline(cmd; stdout = devnull, stderr = devnull))
+end
 
 @testset "gcq_curved_row: allocation" begin
     # the lens edge panel of (b) and (d): the mesher's map closures and the engine's geometry allocate nothing (before
@@ -474,11 +497,131 @@ _allocs(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocated f(arg
         @test _allocs(BI._curved_step, P, c, Δ) == 0
         @test _allocs(BI._curved_nd_hess, P, c, Δ, n) == 0
     end
-    # rows: the buffers (16.8 kB), the result, and for an own node the Duffy rule's points and basis matrices. Measured:
-    # 1.73 MB (own, innermost u-node), 20.8 kB (off the panel: a node of the next GCQ panel)
+    # rows: a one-shot row its traversal workspace's buffers (grown to the rules), the target and the result. Measured:
+    # 72.7 kB (own, innermost u-node; 1.73 MB on the retired curved engine), 50.6 kB (off the panel: a node of the next
+    # GCQ panel; 20.8 kB). With a workspace of the panel reused (_GCQCurvedWS, as _gcq_curved_rows passes it), warm: the
+    # target, the row buffer and the result, 12.1 kB and 10.5 kB
     own = (P, x, n, on) -> BI.gcq_curved_row(:dt, P, x; n, on)
     @test _allocs(own, P, P.lpoints[4], P.normals[4], (P.ru.x[1], P.rv.x[4])) <= 3.5e6
     Q = ps[gcq[2]]
     off = (P, x, n) -> BI.gcq_curved_row(:dt, P, x; n)
-    @test _allocs(off, P, (Q.anchor .- P.anchor) .+ Q.lpoints[1], Q.normals[1]) <= 4.2e4
+    @test _allocs(off, P, (Q.anchor .- P.anchor) .+ Q.lpoints[1], Q.normals[1]) <= 1e5
+    ws = BI._GCQCurvedWS(P)
+    ownw = (P, x, n, on, ws) -> BI.gcq_curved_row(:dt, P, x; n, on, ws)
+    offw = (P, x, n, ws) -> BI.gcq_curved_row(:dt, P, x; n, ws)
+    @test _allocs(ownw, P, P.lpoints[4], P.normals[4], (P.ru.x[1], P.rv.x[4]), ws) <= 2.5e4
+    @test _allocs(offw, P, (Q.anchor .- P.anchor) .+ Q.lpoints[1], Q.normals[1], ws) <= 2.5e4
+end
+
+# ---- The curved geometry on the near traversal (_CurvedGeom: near_walk.jl, near_leaf.jl, near_self.jl) ----
+# The rows above come through gcq_curved_row, one target at a time; here the traversal itself, as the builder drives it
+# (Task 5.3): a curved panel's walk tiles the panel exactly (minus an own target's Duffy rectangle), each target from
+# its own roots, and a batch of targets gets each one's row alone, bit for bit, in any order and as gcq_curved_row's.
+
+# the leaves of each target of a walk of the curved geometry g: target => the boxes admitted for it
+function gcn_walk(g, T, tix)
+    L = Dict(t => BI._NearBox[] for t in tix)
+    BI._near_walk!((b, far) -> foreach(t -> push!(L[t], b), far), g, g.P.ru, g.P.rv, T, BI._NearWS(), collect(tix),
+                   BI._near_roots(g, g.P.ru, g.P.rv, collect(tix)))
+    return L
+end
+
+# the lens edge panel P of the tests above (n_quad 8), its geometry, and targets of each kind with their normals: nodes
+# of neighbouring panels and points off the surface (placed by _near_point), a target 1e-18 above (0.3, 0.625) given
+# by its foot and w (below the absolute parameters' resolution), and own nodes (w = 0) in their cells with their Duffy
+# rectangles as exclusions (_self_region)
+function gcn_targets()
+    gm = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
+    ps = curved_gcq_mesh(gm; nlev = 0, n_quad = 8, tol = 1e-6).interface.panels
+    P = ps[findfirst(p -> p.kind == :edge, ps)]
+    g = BI._near_geom(P)
+    nv = length(P.rv.x)
+    xs = Tuple{NTuple{3, Float64}, NTuple{3, Float64}}[((ps[k].anchor .- P.anchor) .+ ps[k].lpoints[j], ps[k].normals[j])
+                                                       for (k, j) in ((2, 5), (8, 30), (13, 7))]
+    for (u, v, s) in ((0.02, 0.5, 0.05), (0.5, 0.05, -1e-6), (3e-8, 0.3, 1e-9))
+        nn = BI.curved_frame(P, u, v)[3]
+        push!(xs, (BI.curved_lpoint(P, u, v) .+ (s * g.diam) .* nn, nn))
+    end
+    feet = [BI._near_point(P, g, x) for (x, _) in xs]
+    n18 = BI.curved_frame(P, 0.3, 0.625)[3]
+    push!(feet, (0.3, 0.625, 1e-18 .* n18)); push!(xs, ((NaN, NaN, NaN), n18))
+    own = [(1, 4), (length(P.ru.x), 1), (9, nv), (12, 5)]
+    no = length(feet); nt = no + length(own)
+    ur = [[f[1] for f in feet]; [P.ru.x[a] for (a, _) in own]]
+    vr = [[f[2] for f in feet]; [P.rv.x[b] for (_, b) in own]]
+    W = zeros(3, nt); N = zeros(3, nt)
+    for t in 1:no
+        W[:, t] .= feet[t][3]; N[:, t] .= xs[t][2]
+    end
+    for (i, (a, b)) in enumerate(own)
+        N[:, no + i] .= P.normals[(a - 1) * nv + b]
+    end
+    cell = [t <= no ? (0, 0) : BI._self_cell(P, ur[t], vr[t]) for t in 1:nt]
+    excl = [t <= no ? (NaN, NaN, NaN, NaN) : BI._self_region(g, P.ru, P.rv, cell[t]..., ur[t], vr[t])[1] for t in 1:nt]
+    return P, g, xs, own, BI._NearTargets(ur, vr, W, N, cell, excl)
+end
+
+@testset "curved_walk_tiles: a curved panel's leaves tile [0,1]² minus an own target's rectangle, each target alone" begin
+    P, g, xs, own, T = gcn_targets()
+    @test g isa BI._CurvedGeom && g.η == BI.GCQ_CURVED_ETA == 1.5 && g.diam == BI._curved_diam(P, 0.0, 1.0, 0.0, 1.0)
+    nt = length(T.ur)
+    L = gcn_walk(g, T, 1:nt)
+    @test all(t -> pnw_tiles(L[t], T.excl[t]), 1:nt)
+    @test all(t -> all(b -> b.ref == t, L[t]), 1:nt)                  # each target from its own roots
+    @test all(b -> b.depth < 120, reduce(vcat, values(L)))            # admitted, never forced by the depth cap
+    # the target 1e-18 above the panel is resolved by boxes rebased at its foot, the others never need them
+    @test any(b -> b.ou.t1 != 0 || b.ov.t1 != 0, L[7])
+    @test all(t -> all(b -> b.ou.t1 == 0 && b.ov.t1 == 0, L[t]), [1:6; 8:nt])
+    # the whole weighted edge segment [0, s₁] is never a leaf (its own node weights for u^pw are interpolatory)
+    s1 = P.ru.segs[1][2]
+    @test !any(b -> b.ku == 1 && b.ua == 0 && b.ub == s1, reduce(vcat, values(L)))
+    # at a coarse admission (η = 0.05: boxes overlapping an own target's rectangle are leaves for it by distance) the
+    # rectangle is still cut out exactly (gcq_curved_row (f): 0.18 off when it is counted twice)
+    L05 = gcn_walk(BI._CurvedGeom(P, g.diam, 0.05), T, 1:nt)
+    @test all(t -> pnw_tiles(L05[t], T.excl[t]), 1:nt)
+    # the admission is the target's alone: a box of a batch (ref = 0) is an ArgumentError on a curved panel
+    @test_throws ArgumentError BI._box_shape(g, only(BI._near_roots(P.ru, P.rv)), T)
+end
+
+@testset "curved_rows_batch_independent: a batch's rows (Dᵀ, single layer) are each target's alone and gcq_curved_row's" begin
+    P, g, xs, own, T = gcn_targets()
+    nt = length(T.ur); nbu, nbv = size(P.ru.P, 2), size(P.rv.P, 2)
+    nv = length(P.rv.x); no = nt - length(own)
+    for kern in (Val(:dt), Val(:sl))
+        Tk = kern isa Val{:dt} ? T : BI._NearTargets(T.ur, T.vr, T.w, nothing, T.cell, T.excl)
+        Rb = zeros(nbu, nt, nbv)
+        BI._self_rows!(Rb, g, P.ru, P.rv, Tk, BI._NearWS(); kern)      # own targets: self rows; the others: near rows
+        Rp = zeros(nbu, nt, nbv)
+        BI._self_rows!(Rp, g, P.ru, P.rv, Tk, BI._NearWS(); kern, tix = reverse(collect(1:nt)))
+        alone = map(1:nt) do t
+            R = zeros(nbu, nt, nbv)
+            BI._self_rows!(R, g, P.ru, P.rv, Tk, BI._NearWS(); kern, tix = [t])
+            R[:, t, :]
+        end
+        @test all(t -> Rb[:, t, :] == alone[t] && Rp[:, t, :] == alone[t], 1:nt)
+        @test all(isfinite, Rb)
+        # gcq_curved_row's rows: the same traversal, one target at a time (the target 1e-18 above has no x)
+        k = kern isa Val{:dt} ? :dt : :sl
+        same = map([1:6; no + 1:nt]) do t
+            n = Tuple(T.nrm[:, t])
+            r = t <= no ? BI.gcq_curved_row(k, P, xs[t][1]; n) :
+                (j = (own[t - no][1] - 1) * nv + own[t - no][2];
+                 BI.gcq_curved_row(k, P, P.lpoints[j]; n, on = (T.ur[t], T.vr[t])))
+            r == vec(permutedims(Rb[:, t, :]))
+        end
+        @test all(same)
+    end
+    # a Dᵀ target on the panel with a normal that is not the panel's: an ArgumentError, before any row
+    T2 = BI._NearTargets(T.ur, T.vr, T.w, copy(T.nrm), T.cell, T.excl)
+    T2.nrm[:, nt] .= normalize(T2.nrm[:, nt] .+ 1e-6)
+    R = zeros(nbu, nt, nbv)
+    @test_throws ArgumentError BI._self_rows!(R, g, P.ru, P.rv, T2, BI._NearWS(); kern = Val(:dt), tix = [nt])
+    @test all(iszero, R)
+    # an affine panel has no Dᵀ self row (its own nodes lie in its plane)
+    Pa = first(p for p in single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 0, n_quad = 4,
+                                                       rule = edge_gcq_rule(10.0, 1.0; tol = 1e-4)).panels)
+    Ta = BI._self_targets(Pa)
+    Ta = BI._NearTargets(Ta.ur, Ta.vr, Ta.w, zeros(3, length(Ta.ur)), Ta.cell, Ta.excl)
+    @test_throws ArgumentError BI._self_rows!(zeros(size(Pa.ru.P, 2), length(Ta.ur), size(Pa.rv.P, 2)), BI._near_geom(Pa),
+                                              Pa.ru, Pa.rv, Ta, BI._NearWS(); kern = Val(:dt))
 end

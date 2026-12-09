@@ -2,7 +2,6 @@
 
 using SparseArrays
 using LinearAlgebra
-using FMM3D
 using Krylov
 
 """
@@ -36,121 +35,6 @@ function pair_density_source(xsf_i::AbstractString, xsf_j::AbstractString; tol::
     return VolumeSource(dg_i, _pair_density_array(dg_i, dg_j); tol = tol)
 end
 
-"""
-    BatchedDielectricOperator
-
-Matrix-capable adjoint-double-layer + diagonal operator for the dielectric BIE. A single
-batched FMM (`nd = K`) serves an N x K block; the sparse near correction and the diagonal
-contrast term are applied as batched mat-mat / broadcasts.
-"""
-struct BatchedDielectricOperator
-    sources::Matrix{Float64}        # 3 x n
-    weights::Vector{Float64}        # n
-    norms::Matrix{Float64}          # 3 x n
-    thresh::Float64
-    corrections::BlockCorrection{Float64}   # per-panel dense blocks
-    diag::Vector{Float64}           # n
-    n::Int
-end
-
-Base.size(op::BatchedDielectricOperator) = (op.n, op.n)
-Base.size(op::BatchedDielectricOperator, d::Integer) = d <= 2 ? op.n : 1
-Base.eltype(::BatchedDielectricOperator) = Float64
-
-"""
-    batched_lhs_dielectric_box3d_fmm3d_corrected(interface, fmm_tol, up_tol, max_order; kw...)
-        -> BatchedDielectricOperator
-
-The dielectric operator `τ I + Dᵀ` for blocks of densities: one FMM3D call at `fmm_tol` (`nd = K`) for the node rule
-of all `K` columns, plus SCTL's near and self corrections of every panel,
-[`sctl_gl_corrections`](@ref)`(interface, 1:npanels; tol = up_tol)` (needs `using SCTL`). The same operator as
-`dielectric_operator(interface; far = FMM3DFarField(fmm_tol), near = SCTLNearCorrection(tol = up_tol))`. `max_order`
-and the keywords of the former upsampling quadrature (`correct_edges`, `adaptive_*`) are accepted and ignored.
-"""
-function batched_lhs_dielectric_box3d_fmm3d_corrected(
-    interface::DielectricInterface{P, Float64},
-    fmm_tol::Real, up_tol::Real, max_order::Integer; kw...
-) where {P <: AbstractPanel}
-    n = num_points(interface)
-    sources = zeros(Float64, 3, n)
-    weights = zeros(Float64, n)
-    norms = zeros(Float64, 3, n)
-    for (i, point) in enumerate(eachpoint(interface))
-        weights[i] = point.panel_point.weight
-        sources[1, i] = point.panel_point.point[1]
-        sources[2, i] = point.panel_point.point[2]
-        sources[3, i] = point.panel_point.point[3]
-        norms[1, i] = point.panel_point.normal[1]
-        norms[2, i] = point.panel_point.normal[2]
-        norms[3, i] = point.panel_point.normal[3]
-    end
-
-    corrections = sctl_gl_corrections(interface, 1:length(interface.panels); tol = Float64(up_tol))
-
-    diag = Vector{Float64}(undef, n)
-    offset = 0
-    for i in 1:length(interface.panels)
-        eps_in = interface.eps_in[i]; eps_out = interface.eps_out[i]
-        np = num_points(interface.panels[i])
-        t = dielectric_tau(eps_in, eps_out)
-        for j in 1:np
-            diag[offset + j] = t
-        end
-        offset += np
-    end
-
-    return BatchedDielectricOperator(sources, weights, norms, Float64(fmm_tol),
-        BlockCorrection(corrections, interface), diag, n)
-end
-
-# matrix matvec: one batched FMM for all K columns
-function LinearAlgebra.mul!(Y::AbstractMatrix, op::BatchedDielectricOperator, X::AbstractMatrix)
-    n = op.n; K = size(X, 2)
-    size(X, 1) == n || throw(DimensionMismatch())
-    charges = Matrix{Float64}(undef, K, n)
-    # glue loops are threaded over i (n nodes >> K); each i touches disjoint columns/rows.
-    # Needs Julia started with threads (julia -t N / JULIA_NUM_THREADS), independent of OMP.
-    Threads.@threads for i in 1:n
-        @inbounds begin
-            wi = op.weights[i]
-            for k in 1:K
-                charges[k, i] = wi * X[i, k]
-            end
-        end
-    end
-    vals = lfmm3d(op.thresh, op.sources, charges = charges, pg = 2, nd = K)
-    grad = reshape(vals.grad, K, 3, n)    # (K, 3, n); handles nd==1 singleton drop
-    C = op.corrections * X                # n x K (per-panel blocks, threaded)
-    Threads.@threads for i in 1:n
-        @inbounds begin
-            n1 = op.norms[1, i]; n2 = op.norms[2, i]; n3 = op.norms[3, i]; di = op.diag[i]
-            for k in 1:K
-                gn = n1 * grad[k, 1, i] + n2 * grad[k, 2, i] + n3 * grad[k, 3, i]
-                Y[i, k] = -gn / (4π) + C[i, k] + di * X[i, k]
-            end
-        end
-    end
-    return Y
-end
-
-function LinearAlgebra.mul!(y::AbstractVector, op::BatchedDielectricOperator, x::AbstractVector)
-    Y = reshape(y, op.n, 1)
-    mul!(Y, op, reshape(x, op.n, 1))
-    return y
-end
-
-Base.:*(op::BatchedDielectricOperator, X::AbstractMatrix) =
-    mul!(Matrix{Float64}(undef, op.n, size(X, 2)), op, X)
-Base.:*(op::BatchedDielectricOperator, x::AbstractVector) =
-    mul!(Vector{Float64}(undef, op.n), op, x)
-
-# thin wrapper so tests can call block_gmres directly on the operator
-function _block_gmres_solve(op::BatchedDielectricOperator, F::AbstractMatrix;
-        rtol::Float64 = 1e-10, atol::Float64 = 0.0, itmax::Int = 500)
-    Σ, stats = Krylov.block_gmres(op, Matrix{Float64}(F); rtol = rtol, atol = atol, itmax = itmax)
-    return Σ, stats
-end
-
 # true iff every source is sampled on identical grid points (=> one FMM tree can serve all)
 function _sources_share_positions(vss::AbstractVector)
     length(vss) <= 1 && return true
@@ -162,54 +46,37 @@ function _sources_share_positions(vss::AbstractVector)
 end
 
 """
-    rhs_dielectric_box3d_fmm3d(interface, vss::Vector{VolumeSource}, thresh) -> N×K matrix
+    _rhs_volume_sources(interface, vss::Vector{VolumeSource}, far::SCTLFarField; screen_boxes, screen_epses,
+                        screen_eps_out) -> N×K matrix
 
-Multi-source right-hand side: column k is the BIE RHS for source `vss[k]`, mirroring the
-single-source `rhs_dielectric_box3d_fmm3d(interface, vs, thresh)` (each source screened via
-the interface, `eps_src = 1`). When all (screened) sources share identical grid points, a
-single `nd = K` batched FMM is used; otherwise the per-source method is looped.
+Column k is the BIE right-hand side of source `vss[k]`, screened using `screen_boxes`, `screen_epses`
+and `screen_eps_out`. The resulting source is passed to `rhs_dielectric_box3d` with `eps_src = 1`. When all screened sources share their grid
+points, one ParticleFMM tree serves all K densities (`_point_charge_fields`); otherwise each source is its own call.
 """
-function rhs_dielectric_box3d_fmm3d(
+function _rhs_volume_sources(
     interface::DielectricInterface{P, Float64},
     vss::Vector{<:VolumeSource{Float64, 3}},
-    thresh::Float64;
+    far::SCTLFarField;
     screen_boxes::Union{Nothing, Vector{<:NamedTuple}} = nothing,
     screen_epses::Union{Nothing, Vector{Float64}} = nothing,
     screen_eps_out::Float64 = 1.0,
-) where {P <: FlatPanel{Float64, 3}}
+) where {P <: TensorPanel{Float64}}
     n_points = num_points(interface)
     K = length(vss)
     K == 0 && return zeros(Float64, n_points, 0)
-    # Default: interface-based screening (single eps region). With `screen_boxes` given,
-    # screen each source box-based (multi-region) — the interface may span several eps
-    # regions (e.g. a heterojunction substrate) where interface-based screening is undefined.
-    screened = screen_boxes === nothing ?
-        [screened_volume_source(interface, vs, SharpScreening()) for vs in vss] :
-        [screened_volume_source(screen_boxes, screen_epses, screen_eps_out, vs, SharpScreening()) for vs in vss]
-
-    if !_sources_share_positions(screened)
-        F = Matrix{Float64}(undef, n_points, K)
-        for k in 1:K
-            F[:, k] = rhs_dielectric_box3d_fmm3d(interface, screened[k], 1.0, thresh)
-        end
-        return F
-    end
-
-    # shared grid -> one nd=K batched FMM (matches the per-source formula exactly)
-    sources = screened[1].positions
-    n = size(sources, 2)
-    charges = Matrix{Float64}(undef, K, n)
-    @inbounds for k in 1:K, s in 1:n
-        charges[k, s] = screened[k].weights[s] * screened[k].density[s]
-    end
+    _require_screen_boxes(screen_boxes, screen_epses)
+    screened = [screened_volume_source(screen_boxes, screen_epses, screen_eps_out, vs, SharpScreening())
+                for vs in vss]
+    _sources_share_positions(screened) ||
+        return reduce(hcat, [rhs_dielectric_box3d(interface, sv, 1.0, far) for sv in screened])
+    # shared grid: one tree for all K densities (the per-source formula, the same points and charges)
+    sources = first(_volume_source_fmm_sources(screened[1]))
+    charges = reduce(vcat, [permutedims(last(_volume_source_fmm_sources(sv))) for sv in screened])     # K × Ns
     targets, normals = _interface_targets_normals(interface)
-    vals = lfmm3d(thresh, sources, charges = charges, targets = targets, pgt = 2, nd = K)
-    grad = reshape(vals.gradtarg, K, 3, n_points)
+    g = _point_charge_fields(far, sources, charges, targets; grad = true)                             # 3 × N × K
     F = Matrix{Float64}(undef, n_points, K)
     @inbounds for k in 1:K, i in 1:n_points
-        F[i, k] = (normals[1, i] * grad[k, 1, i] +
-                   normals[2, i] * grad[k, 2, i] +
-                   normals[3, i] * grad[k, 3, i]) / (4π)
+        F[i, k] = normals[1, i] * g[1, i, k] + normals[2, i] * g[2, i, k] + normals[3, i] * g[3, i, k]
     end
     return F
 end
@@ -251,13 +118,15 @@ function dielectric_diagonal_scaling(interface::DielectricInterface{P, Float64})
 end
 
 """
-    solve_dielectric_box3d_block(interface, vss::Vector{VolumeSource}; kw...) -> (Σ, stats)
+    solve_dielectric_box3d_block(interface, vss::Vector{VolumeSource};
+                                 screen_boxes, screen_epses, screen_eps_out = 1.0, kw...) -> (Σ, stats)
 
-Low-level multi-RHS solve on a prebuilt shared interface: builds the batched operator and the
-N×K RHS, then block-GMRES solves A Σ = F for the layer densities Σ (N×K).
+Low-level multi-RHS solve on a prebuilt shared interface: builds the operator and the N×K RHS (SCTL's FMM at
+`fmm_tol`, one tree for sources on one grid), then block-GMRES solves A Σ = F for the layer densities Σ (N×K).
+Pass the dielectric boxes and permittivities with `screen_boxes`, `screen_epses` and `screen_eps_out`.
 
-The near and self corrections are SCTL's ([`SCTLNearCorrection`](@ref)`(tol = up_tol)`, every panel, edges
-included), so the solve needs `using SCTL`. `max_order` and `correct_edges`, of the former upsampling quadrature,
+The near and self interactions of the box mesh use [`GCQNearQuad`](@ref)`(quad_tol = up_tol)`.
+`max_order` and `correct_edges`, of the former upsampling quadrature,
 are accepted for compatibility and ignored.
 
 `precondition` (default `true`) applies the diagonal contrast scaling of
@@ -267,11 +136,8 @@ meaning; `Krylov.block_gmres` applies `N` to the returned solution, so `Σ` need
 post-scaling. Same solution, fewer iterations: 1.6–2.1× on the multi-material benchmark of
 `examples/diag_precond_experiment.jl`, and exactly a no-op for a single-contrast geometry.
 
-`far` and `near` select other operator backends (see [`dielectric_operator`](@ref)): e.g.
-`far = SCTLFarField(tol = 1e-9)` (SCTL's FMM) or additionally `near = SCTLNearQuad()` (SCTL's whole operator).
-Unset, `far` is `FMM3DFarField(fmm_tol)` and `near` is `SCTLNearCorrection(tol = up_tol)`; with both unset the
-operator is [`batched_lhs_dielectric_box3d_fmm3d_corrected`](@ref) (the same operator, one vectorized FMM per
-iteration).
+`far` and `near` select operator backends (see [`dielectric_operator`](@ref)). The default far field is
+`SCTLFarField(tol = fmm_tol)`, which applies the K columns one after another on one tree.
 """
 function solve_dielectric_box3d_block(
     interface::DielectricInterface{P, Float64},
@@ -283,40 +149,46 @@ function solve_dielectric_box3d_block(
     screen_epses::Union{Nothing, Vector{Float64}} = nothing,
     screen_eps_out::Float64 = 1.0,
     far::Union{Nothing, FarField} = nothing, near = nothing,
-) where {P <: FlatPanel{Float64, 3}}
-    op = if far === nothing && near === nothing
-        batched_lhs_dielectric_box3d_fmm3d_corrected(interface, fmm_tol, up_tol, max_order)
-    else
-        dielectric_operator(interface; far = something(far, FMM3DFarField(fmm_tol)),
-            near = something(near, SCTLNearCorrection(tol = up_tol)))
-    end
-    F = rhs_dielectric_box3d_fmm3d(interface, vss, fmm_tol;
+) where {P <: TensorPanel{Float64}}
+    isempty(vss) || _require_screen_boxes(screen_boxes, screen_epses)
+    near === nothing && (near = GCQNearQuad(quad_tol = up_tol))
+    op = dielectric_operator(interface; far = something(far, SCTLFarField(tol = fmm_tol)), near)
+    F = _rhs_volume_sources(interface, vss, SCTLFarField(tol = fmm_tol);
         screen_boxes = screen_boxes, screen_epses = screen_epses, screen_eps_out = screen_eps_out)
     N = precondition ? Diagonal(dielectric_diagonal_scaling(interface)) : I
     return Krylov.block_gmres(op, F; N = N, rtol = rtol, atol = atol, itmax = itmax)
 end
 
 """
-    four_index_matrix(interface, sources, Σ; lhs_tol, volume_tol, c_pad=5.0, potential=nothing) -> K×K
+    four_index_matrix(interface, sources, Σ; lhs_tol, volume_tol, screen_boxes, screen_epses,
+                      screen_eps_out = 1.0, c_pad = 5.0, potential = nothing) -> K×K
 
 Four-index contraction `V[a,b] = ∫ ρ_a (u_inc[ρ_b] + u[σ_b])` for `K` sources sharing one
 interface. `Σ` is the `N × K` density matrix from [`solve_dielectric_box3d_block`](@ref).
-The incident term `u_inc` is evaluated with a [`PrecomputedVolumeField`](@ref) of each
-screened source (tolerance `volume_tol`, padding `c_pad`); the induced term `u[σ]` by
-`potential`, a [`PotentialEvaluator`](@ref), by default [`SCTLPotential`](@ref)`(tol = lhs_tol)`
-(needs `using SCTL`). `range_factor` (of the former HCubature evaluator) is accepted and
-ignored. Targets are the quadrature points of `sources[1]`, so all sources must share one grid.
+The incident term `u_inc` uses a [`PrecomputedVolumeField`](@ref) of each screened source (tolerance
+`volume_tol`, padding `c_pad`). Pass `screen_boxes` and `screen_epses` for volume screening. The exterior
+permittivity `screen_eps_out` defaults to 1. The induced term `u[σ]` uses the [`PotentialEvaluator`](@ref)
+given by `potential`. The default is [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))`.
+Gauss–Legendre panels evaluated by the curved engine require an equal order of 4, 8, 12, 16 or 20
+in both directions. Curved work continues on `perf/curved-builder`.
+`range_factor` (of the former HCubature evaluator) is accepted and ignored. Targets are the quadrature points of
+`sources[1]`, so all sources must share one grid.
 """
 function four_index_matrix(interface, sources::Vector{<:VolumeSource{Float64, 3}},
         Σ::AbstractMatrix; lhs_tol::Float64, volume_tol::Float64, c_pad::Float64 = 5.0,
-        range_factor::Float64 = 5.0, potential::Union{Nothing, PotentialEvaluator} = nothing)
+        range_factor::Float64 = 5.0, potential::Union{Nothing, PotentialEvaluator} = nothing,
+        screen_boxes::Union{Nothing, Vector{<:NamedTuple}} = nothing,
+        screen_epses::Union{Nothing, Vector{Float64}} = nothing,
+        screen_eps_out::Float64 = 1.0)
     K = length(sources)
     K == 0 && return zeros(Float64, 0, 0)
+    _require_screen_boxes(screen_boxes, screen_epses)
     targets = sources[1].positions
-    pottrg = potential_operator(something(potential, SCTLPotential(tol = lhs_tol)), interface, targets)
+    ev = potential === nothing ? _default_potential(interface, lhs_tol) : potential
+    pottrg = potential_operator(ev, interface, targets)
     u_inc = Vector{Vector{Float64}}(undef, K)
     for b in 1:K
-        sb = screened_volume_source(interface, sources[b], SharpScreening())
+        sb = screened_volume_source(screen_boxes, screen_epses, screen_eps_out, sources[b], SharpScreening())
         fld = PrecomputedVolumeField(sb; tol = volume_tol, c_pad = c_pad, compute_grad = false)
         u_inc[b] = volume_field_potential(fld, targets)
     end

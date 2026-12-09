@@ -44,9 +44,9 @@ _permutations3() = [(1, 2, 3), (1, 3, 2), (2, 1, 3), (2, 3, 1), (3, 1, 2), (3, 2
 The operator A = τ I + Dᵀ + C of a `TensorPanel` interface (`lhs_dielectric_box3d_gcq_dense`) restricted
 to densities constant on the node orbits: `M[o, o′] = Σ_{j ∈ o′} A[reps[o], j]`, one row per orbit
 (`box_node_orbits`). Exact for symmetric densities when the operator commutes with the symmetry. The rows
-are direct sums (the node rule, no FMM) plus the near corrections of `laplace3d_DT_tensor_corrections`
-(`quad_tol`, `η_gcq`); the corrections are computed for all targets and the dense matrix is only
-`length(reps)²`.
+are direct sums (the node rule, no FMM) plus the near corrections of `GCQNearQuad(; quad_tol, η_gcq)`, both
+leaving out the pairs closer than 2^-54 × box (`lhs_dielectric_box3d_gcq_dense`'s pair decision); the corrections
+are computed for all targets and the dense matrix is only `length(reps)²`.
 """
 function symmetric_dense_operator(interface::DielectricInterface{TensorPanel{Float64}, Float64},
                                   orbit::AbstractVector{<:Integer}, reps::AbstractVector{<:Integer};
@@ -55,21 +55,20 @@ function symmetric_dense_operator(interface::DielectricInterface{TensorPanel{Flo
     Nx = reduce(vcat, [fill(p.normal, num_points(p)) for p in interface.panels])
     w = all_weights(interface); τ = _tensor_tau(interface)
     N = length(X); no = length(reps)
-    # pairs FMM3D would skip are skipped by the near corrections' plain term too (see
-    # laplace3d_DT_tensor_corrections), so the node rule skips them here
-    rcut = 2.0^-54 * maximum(maximum(x[d] for x in X) - minimum(x[d] for x in X) for d in 1:3)
+    # one pair decision for the node sum and the corrections (_box_direct_policy: the coincident pairs left out of both)
+    policy = _box_direct_policy()
     M = zeros(no, no)
     Threads.@threads :dynamic for o in 1:no
         i = reps[o]; xi = X[i]; ni = Nx[i]
         @inbounds for j in 1:N
-            (j == i || norm(xi .- X[j]) < rcut) && continue
+            _skip_pair((xi[1] - X[j][1])^2 + (xi[2] - X[j][2])^2 + (xi[3] - X[j][3])^2, policy.rcut2) && continue
             M[o, orbit[j]] += laplace3d_grad(X[j], xi, ni) * w[j]
         end
         M[o, o] += τ[i]
     end
     # near corrections of the representative rows, column by column (CSC, no transposed copy); each
     # thread owns the columns of M of its source orbits
-    C, _ = laplace3d_DT_tensor_corrections(interface; quad_tol, η_gcq)
+    C = _near_csc(GCQNearQuad(; quad_tol, η_gcq), interface, :dt; policy)
     repo = zeros(Int, N); foreach(o -> repo[reps[o]] = o, 1:no)
     cols = [Int[] for _ in 1:no]; foreach(j -> push!(cols[orbit[j]], j), 1:N)
     rv, nz = rowvals(C), nonzeros(C)
@@ -99,14 +98,13 @@ powers (`edge_gcq_rule` at `tol`, `qmax`). σ is constant on the node orbits of 
 so the system is `symmetric_dense_operator` (one row per orbit; `quad_tol`, `η_gcq`) solved by LU.
 
 Two estimates of C are returned:
-- `C`: the Thomson energy Q² / (4π ∫σ Sσ), Sσ at one node per orbit (`potential_tensor` on the
-  surface). The energy is stationary at the equilibrium density, so its error is second order in the
+- `C`: the Thomson energy Q² / (4π ∫σ Sσ), Sσ at one node per orbit (the directly summed GCQ potential on the surface). The energy is stationary at the equilibrium density, so its error is second order in the
   error of σ: the default mesh (N ≈ 150k for a cube, ~25 s on 8 threads) gives the unit cube's C to
   ~5e-15, and runs with `n_quad ≥ 12`, `nlev ≥ 8` agree to about 2.3e-15 (n_quad 16 against 12 at nlev 8).
 - `C_point`: Q / (4π U(x)) at the interior `targets` (first order in the error of σ; ~2.2e-12 here).
 
-Sσ at the nodes of the Gauss-Legendre panels is SCTL's Duffy self row ([`potential_tensor`](@ref)): `n_quad` must be
-one of SCTL's orders (4, 8, 12, 16, 20; otherwise an `ArgumentError`), and `using SCTL` is needed.
+For each node's own panel, the potential uses a Duffy rectangle in the node's cell and the traversal of its
+complement, on both Gauss-Legendre and GCQ panels.
 
 Returns `(; C, C_point, Q, σ, interface, orbit, reps)`, with `Q = wᵀσ` the discrete total charge.
 """
@@ -125,9 +123,10 @@ function box_capacitance_gcq(Lx::Real, Ly::Real, Lz::Real; nlev::Int = 8, n_quad
     σ = s[orbit]
     Q = dot(w, σ)
     X = reduce(vcat, [p.points for p in itf.panels])
-    # Sσ at one node per orbit and U at the interior targets, in one call (one set of SCTL elements and near lists)
+    # Sσ at one node per orbit and U at the interior targets, in one call (one set of near lists)
     no = length(reps)
-    Uall = potential_tensor(itf, σ, vcat(X[reps], collect(targets)); quad_tol = 1e-16)
+    ev = GCQPotential(quad_tol = 1e-16, far = :direct, scope = :gl, summation = :replace, admission = :tensor)
+    Uall = _direct_gcq_potential(ev, itf, vcat(X[reps], collect(targets)), σ)
     E = sum(W[o] * s[o] * Uall[o] for o in eachindex(reps))    # ∫σ Sσ
     U = Uall[no+1:end]
     return (; C = Q^2 / (4π * E), C_point = Q ./ (4π .* U), Q, σ, interface = itf, orbit, reps)

@@ -1,42 +1,38 @@
 # Operators and solve for `TensorPanel` interfaces (GCQ edge panels):
-#     (τ I + D^T_FMM + C) σ = rhs,   τ = (ε_out + ε_in) / (2 (ε_out - ε_in)),
-# in DielectricBIE's sign convention, with C the sparse near correction of
-# `laplace3d_DT_tensor_corrections`.
+#     (τ I + D^T_far + C) σ = rhs,   τ = (ε_out + ε_in) / (2 (ε_out - ε_in)),
+# in DielectricBIE's sign convention, with C the near correction of the one near builder (solver/near_blocks.jl) under
+# the pair decision of the far sum it is added to (node_rule_policy).
 
 function _tensor_tau(interface::DielectricInterface)
     return reduce(vcat, [fill(dielectric_tau(interface.eps_in[i], interface.eps_out[i]), num_points(p))
                          for (i, p) in enumerate(interface.panels)])
 end
 
-"""
-    lhs_dielectric_box3d_gcq_fmm3d(interface, fmm_tol; reuse=true, quad_tol=1e-12, η_gcq=2.0, gcq_far=:max)
-
-FMM-accelerated operator for a `TensorPanel` interface: FMM D^T plus the sparse
-near correction (`laplace3d_DT_tensor_corrections`: SCTL's for the Gauss-Legendre × Gauss-Legendre panels, which
-needs `using SCTL`) plus the diagonal τ. Returns (A::LinearMap, stats), where
-`stats` reports the number of near pairs and of distinct near rows computed for the GCQ panels. `η_gcq` and
-`gcq_far` set the near test of GCQ panels (see `tensor_isfar`).
-"""
-function lhs_dielectric_box3d_gcq_fmm3d(interface::DielectricInterface{TensorPanel{Float64}, Float64},
-                                        fmm_tol::Float64; reuse::Bool = true, quad_tol = 1e-12, η_gcq = 2.0,
-                                        gcq_far::Symbol = :max)
-    D = laplace3d_DT_fmm3d(interface, fmm_tol)
-    C0, stats = laplace3d_DT_tensor_corrections(interface; reuse, quad_tol, η_gcq, gcq_far)
-    C = BlockCorrection(C0, interface)
-    τ = _tensor_tau(interface)
-    n = length(τ)
-    return LinearMap{Float64}(x -> D * x .+ C * x .+ τ .* x, n, n), stats
-end
+# The pair decision of the box operators that sum the node rule directly (lhs_dielectric_box3d_gcq_dense,
+# symmetric_dense_operator) and of the corrections added to them: a direct sum's and SCTL's far field's, the coincident
+# pairs left out of both (rcut = 0)
+_box_direct_policy() = _NodeRulePolicy(0.0)
 
 """
-    lhs_dielectric_box3d_gcq_dense(interface; kw...)
+    lhs_dielectric_box3d_gcq_dense(interface; reuse=true, quad_tol=1e-12, η_gcq=2.0, gcq_far=:max)
 
-Dense version of `lhs_dielectric_box3d_gcq_fmm3d` (for tests and small problems).
+The dielectric operator of a `TensorPanel` interface as a dense matrix (for tests and small problems): the node rule
+summed directly, plus `GCQNearQuad(; reuse, quad_tol, η_gcq, gcq_far)`'s near correction, plus the diagonal τ, the
+coincident pairs left out of the node rule and the correction alike (`dielectric_operator(interface; far =
+SCTLFarField(), near = GCQNearQuad(...))` is the same operator with SCTL's far field).
 """
-function lhs_dielectric_box3d_gcq_dense(interface::DielectricInterface{TensorPanel{Float64}, Float64}; kw...)
-    C, _ = laplace3d_DT_tensor_corrections(interface; kw...)
+function lhs_dielectric_box3d_gcq_dense(interface::DielectricInterface{TensorPanel{Float64}, Float64}; reuse::Bool = true,
+                                        quad_tol = 1e-12, η_gcq = 2.0, gcq_far::Symbol = :max)
+    X = first(_node_coords(interface))
+    policy = _box_direct_policy()
     A = laplace3d_DT(interface)
-    A .+= C
+    # the pairs the policy skips (laplace3d_DT skips only the diagonal, not distinct nodes at one position): a KD search
+    # within 2 rcut, then the policy's own decision on the r² the subtraction forms
+    for (t, nb) in enumerate(inrange(KDTree(X), X, 2 * policy.rcut)), j in nb
+        r2 = (X[1, t] - X[1, j])^2 + (X[2, t] - X[2, j])^2 + (X[3, t] - X[3, j])^2
+        _skip_pair(r2, policy.rcut2) && (A[t, j] = 0.0)
+    end
+    A .+= _near_csc(GCQNearQuad(; reuse, quad_tol, η_gcq, gcq_far), interface, :dt; policy)
     A[diagind(A)] .+= _tensor_tau(interface)
     return A
 end

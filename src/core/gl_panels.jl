@@ -1,10 +1,7 @@
 # Gauss-Legendre × Gauss-Legendre panels and their aspect ratio.
 #
-# A GL×GL panel is a `FlatPanel`, or a `TensorPanel`/`CurvedPanel` whose rules in u and v are both
-# Gauss-Legendre (decided by the rules, not by `kind`: a GL corner panel is GL×GL too). The near quadrature
-# treats each one as one SCTL element, accurate only for moderate aspect ratios: the meshers split GL×GL
-# panels to aspect ratio ≤ GL_MAX_ASPECT and the near quadrature refuses larger ones (`check_gl_aspect`).
-# GCQ panels (a rule with several fine segments) have no limit and are never split.
+# GL×GL panels have Gauss-Legendre rules in both directions, including GL corner panels.
+# The meshers split high-aspect GL×GL panels. The curved engine checks this limit for its SCTL elements.
 #
 # The aspect ratio is longer side / shorter side; a curved panel's sides are its mean chords across u and
 # across v at 1/4, 1/2 and 3/4 of the other parameter (also the length of GCQNearQuad's curved near test).
@@ -24,14 +21,11 @@ const _GL_ASPECT_LIMIT = GL_MAX_ASPECT * (1 + 1e-8)
 """
     is_gl_panel(p) -> Bool
 
-Whether `p` is a Gauss-Legendre × Gauss-Legendre panel: every `FlatPanel`; a `TensorPanel` or `CurvedPanel`
-when neither of its rules `ru`, `rv` is a GCQ rule (whatever its `kind`, e.g. a GL corner panel). Any other type
-is an `ArgumentError`: a new panel type defines its own method (and the SCTL extension's `_panel_param`, its map).
+Whether `p` is a `TensorPanel` or `CurvedPanel` with Gauss-Legendre rules in both directions
+(regardless of its `kind`). Other panel types must define their own method.
 """
-is_gl_panel(::FlatPanel) = true
 is_gl_panel(p::Union{TensorPanel, CurvedPanel}) = !is_gcq(p.ru) && !is_gcq(p.rv)
-is_gl_panel(p) = throw(ArgumentError("is_gl_panel: unknown panel type $(typeof(p)) (FlatPanel, TensorPanel and " *
-                                     "CurvedPanel are known)"))
+is_gl_panel(p) = throw(ArgumentError("is_gl_panel: unknown panel type $(typeof(p))"))
 
 _aspect(a, b) = Float64(max(a, b) / min(a, b))
 
@@ -45,15 +39,9 @@ end
 """
     panel_aspect(p) -> Float64
 
-Aspect ratio of a panel, longer side / shorter side: for a 3D `FlatPanel` from its corners (lb, rb, rt, lt; the
-mean of opposite sides), for a `TensorPanel` from `Lu` and `Lv`, for a `CurvedPanel` from its mean chords across u
-and across v at 1/4, 1/2 and 3/4 of the other parameter.
+Aspect ratio of a panel, longer side / shorter side. A `TensorPanel` uses `Lu` and `Lv`.
+A `CurvedPanel` uses the mean chords across each parameter at 1/4, 1/2 and 3/4 of the other parameter.
 """
-function panel_aspect(p::FlatPanel{T, 3}) where T
-    c = p.corners
-    return _aspect(norm(c[2] .- c[1]) + norm(c[3] .- c[4]), norm(c[4] .- c[1]) + norm(c[3] .- c[2]))
-end
-
 panel_aspect(p::TensorPanel) = _aspect(p.Lu, p.Lv)
 
 panel_aspect(p::CurvedPanel) = _aspect(_mean_chords((u, v) -> curved_lpoint(p, u, v))...)

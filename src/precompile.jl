@@ -1,10 +1,9 @@
-# Precompile workload: small instances of the expensive first calls that need no SCTL (GCQ rules, box, multi-box and
-# curved meshes, a right-hand side, a curved GCQ panel's rows), so that scripts and the tests do not compile them again
-# in every process. The operators, solves, potentials and the campaign need SCTL's quadrature for Gauss-Legendre
-# panels: they are in the SCTL extension's workload (ext/DielectricBIESCTLExt.jl), which uses the helpers below.
+# Precompile workload: small instances of the expensive first calls (GCQ rules, box, multi-box and curved meshes, a
+# right-hand side, a curved GCQ panel's rows; on AVX-512 CPUs also the operators, solves, potentials and the campaign,
+# which call SCTL), so that scripts and the tests do not compile them again in every process.
 using PrecompileTools: @setup_workload, @compile_workload
 
-# the unit sphere as six cube-sphere patches, each oriented outward (also used by the SCTL extension's workload)
+# the unit sphere as six cube-sphere patches, each oriented outward
 function _precompile_sphere()
     ps = SurfacePatch[]
     for a in 1:3, s in (-1.0, 1.0)
@@ -54,7 +53,10 @@ function _precompile_campaign(dir)
     return toml
 end
 
-# the campaign with loose tolerances (far = :fmm3d or :sctl)
+# whether the CPU has AVX-512 (libsctljl, built -march=native, needs it)
+_avx512() = Sys.islinux() && occursin("avx512f", read("/proc/cpuinfo", String))
+
+# the campaign with loose tolerances (far = :sctl)
 _precompile_four_index(toml, far) =
     gcq_four_index(load_campaign(toml); far, nlev = 0, n_quad = 3, quad_tol = 1e-4, edge_tol = 1e-3, rhs_tol = 1e-2,
                    lhs_tol = 1e-4, gmres_rtol = 1e-6, tau = 1e-6, fg_tol = 1e-6, verbose = false)
@@ -70,11 +72,51 @@ _precompile_four_index(toml, far) =
                                     (center = (1.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0)], [4.0, 2.0], 1.0;
                                    nlev = 0, n_quad = 3, tol = 1e-3)
         # and a GCQ edge panel's rows (the pure-Julia engine of GCQNearQuad and GCQPotential on curved interfaces,
-        # which the SCTL extension's workload covers only on AVX-512 CPUs): an own-node Dᵀ row and an off-panel single
-        # layer row
+        # which the SCTL part below covers only on AVX-512 CPUs): an own-node Dᵀ row and an off-panel single layer row
         ps = _precompile_sphere_mesh().interface.panels
         P = ps[findfirst(!is_gl_panel, ps)]
         gcq_curved_row(:dt, P, P.lpoints[1]; n = P.normals[1], on = (P.ru.x[1], P.rv.x[1]))
         gcq_curved_row(:sl, P, P.lpoints[1] .+ 0.05 .* P.normals[1])
+        # The typed flat map selects planar quadrature for the same CurvedPanel interface API.
+        z = (0.0, 0.0, 0.0)
+        q = BilinearQuad(z, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), z)
+        lmap = _BilinearMap(q, 0.0, 0.0, 1.0, 1.0, false, (0, 0, 0, 0), UInt(0))
+        gl = gl_tensor_rule(4)
+        flat = DielectricInterface([CurvedPanel(z, lmap, gl, gl)], [2.0], [1.0])
+        near_corrections(default_near_quadrature(flat), flat; kernel = :sl)
+        potential_operator(GCQPotential(far = :direct), flat, [0.3; 0.4; 0.05;;]) * ones(num_points(flat))
+    end
+    # the SCTL backends on small problems. libsctljl needs AVX-512 (built -march=native: an Illegal instruction
+    # otherwise), so on other CPUs nothing of it is run at precompile time
+    if _avx512()
+        @compile_workload begin
+            src = PointSource((0.1, 0.15, 0.2), 1.0)
+            T = [0.0 0.3 2.0; 0.0 0.2 0.0; 0.55 0.0 0.0]
+            # GL box on the product route, using SCTL's far field.
+            itf = single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64)
+            b = rhs_dielectric_box3d(itf, src, 4.0)
+            far = SCTLFarField(tol = 1e-6)
+            σ = dielectric_operator(itf; far, near = GCQNearQuad(quad_tol = 1e-6)) * b
+            potential_operator(GCQPotential(; quad_tol = 1e-6, far), itf, T) * σ
+            # GCQ box: SCTL's far field (the default and at another tolerance), the GCQ potential, the point-charge
+            # field
+            gi = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 0, n_quad = 3,
+                                             rule = edge_gcq_rule(10.0, 1.0; tol = 1e-3))
+            bi = rhs_dielectric_box3d(gi, src, 10.0)
+            σi, _ = solve_dielectric_box3d_gcq(dielectric_operator(gi; far = SCTLFarField(tol = 1e-6)), bi, gi;
+                                               rtol = 1e-6)
+            potential_operator(GCQPotential(far = SCTLFarField(tol = 1e-6)), gi, T) * σi
+            solve_dielectric_box3d_gcq(dielectric_operator(gi), bi, gi; rtol = 1e-6)
+            point_charge_field(SCTLFarField(), rand(3, 20), rand(20), rand(3, 5))
+            # curved sphere with GCQ edge panels: GCQNearQuad (the GCQ rows in Julia, SCTL's for the GL panels)
+            m = _precompile_sphere_mesh()
+            solve_dielectric_box3d_gcq(dielectric_operator(m.interface; near = GCQNearQuad(quad_tol = 1e-6)),
+                                       rhs_dielectric_box3d(m.interface, PointSource((0.0, 0.0, 2.0), 1.0), 1.0),
+                                       m.interface; rtol = 1e-6)
+            # the campaign
+            mktempdir() do dir
+                _precompile_four_index(_precompile_campaign(dir), :sctl)
+            end
+        end
     end
 end

@@ -1,7 +1,5 @@
 using DielectricBIE, Test, LinearAlgebra, HCubature, SpecialFunctions
 import DielectricBIE as BI
-# the near corrections of GL×GL panels are SCTL's (sctl_gl_corrections): they need SCTL.jl
-using SCTL
 include(joinpath(@__DIR__, "fixture_cut.jl"))
 
 @testset "GCQ campaign mode: densities cut by a face" begin
@@ -65,7 +63,7 @@ include(joinpath(@__DIR__, "fixture_cut.jl"))
     # Gaussian blob (to 6 sigma) sampled at h = 0.2 and 0.133 (TKM on the screened samples rho / eps is off by 2e-2 to
     # 6e-2 at any h here)
     # (the solver tolerances change V by 4e-8 relative from quad_tol = edge_tol = 1e-8, gmres_rtol = tau = fg_tol = 1e-10)
-    kw = (; far = :fmm3d, nlev = 1, quad_tol = 1e-6, edge_tol = 1e-5, rhs_tol = 1e-3, lhs_tol = 1e-6, gmres_rtol = 1e-6,
+    kw = (; far = :sctl, nlev = 1, quad_tol = 1e-6, edge_tol = 1e-5, rhs_tol = 1e-3, lhs_tol = 1e-6, gmres_rtol = 1e-6,
             tau = 1e-6, fg_tol = 1e-8, verbose = false)
     rs = map((31, 46)) do n
         gcq_four_index(load_campaign(write_cut_campaign(mktempdir(), n; L = 6.0)); kw...)

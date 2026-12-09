@@ -5,7 +5,7 @@ using DielectricBIE
 using DielectricBIE: VolumeSource
 using DielectricBIE: AbstractPanel, DielectricInterface
 
-import DielectricBIE: viz_2d, viz_3d, viz_3d_surface, viz_3d_interface_solution, viz_3d_zslice, num_points, eachpoint
+import DielectricBIE: viz_3d, viz_3d_surface, viz_3d_interface_solution, viz_3d_zslice, num_points, eachpoint
 import DielectricBIE: plot_campaign_geometry
 
 function _resample_volume_to_uniform(axes::NTuple{3, Vector{T}}, density::AbstractArray{T, 3}) where {T}
@@ -64,30 +64,6 @@ function _resample_volume_to_uniform(axes::NTuple{3, Vector{T}}, density::Abstra
     return (xsu, ysu, zsu), out
 end
 
-function viz_2d!(ax::Axis, interface::DielectricInterface{P, T}; show_normals::Bool = true) where {P <: AbstractPanel, T}
-    t = 0.05
-
-    for panel in interface.panels
-        a, b = panel.corners
-        lines!(ax, [a[1], b[1]], [a[2], b[2]], color = :blue)
-
-        show_normals || continue
-        norm = panel.normal
-        for (x1, x2) in panel.points
-            lines!(ax, [x1, x1 + t * norm[1]], [x2, x2 + t * norm[2]], color = :black, linewidth = 0.2)
-        end
-    end
-end
-
-function viz_2d(interface::DielectricInterface{P, T}; show_normals::Bool = true, size = (600, 600)) where {P <: AbstractPanel, T}
-    fig = Figure(size = size)
-    ax = Axis(fig[1, 1], aspect = DataAspect())
-
-    viz_2d!(ax, interface; show_normals = show_normals)
-
-    return fig
-end
-
 function viz_3d!(
     ax::Axis3,
     interface::DielectricInterface{P, T};
@@ -112,7 +88,7 @@ function viz_3d!(
     if highlight_panel !== nothing
         n_panels = length(interface.panels)
         (1 <= highlight_panel <= n_panels) || throw(ArgumentError("highlight_panel must be between 1 and $(n_panels)"))
-        # neighbor_list: (i, j) => value, panel j a neighbor of panel i, colored by value (e.g. from sctl_near_list,
+        # neighbor_list: (i, j) => value, panel j a neighbor of panel i, colored by value (e.g. from the near-target lists,
         # see examples/highlight_neighbors_demo.jl); without it only the panel is highlighted
         for ((i, j), ord) in something(neighbor_list, Dict{Tuple{Int, Int}, Int}())
             i == highlight_panel || continue

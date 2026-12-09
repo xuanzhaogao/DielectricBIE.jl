@@ -158,7 +158,8 @@ function _gcq_near_pairs(itf, X; quad_tol, nsample = 20_000)
     ts = size(X, 2) <= nsample ? collect(axes(X, 2)) : round.(Int, range(1, size(X, 2), length = nsample))
     cnt = Threads.Atomic{Int}(0)
     Threads.@threads for p in itf.panels
-        n = count(t -> !tensor_isfar(p, Tuple(view(X, :, t)) .- p.anchor; quad_tol, gcq_far = :direction), ts)
+        near(t) = _gcq_isnear(p, Tuple(view(X, :, t)) .- p.anchor; quad_tol, η_gcq = 2.0, gcq_far = :direction)
+        n = count(near, ts)
         Threads.atomic_add!(cnt, n)
     end
     return cnt[]
@@ -200,7 +201,7 @@ end
 
 # Hessian (6 × n: xx, yy, zz, xy, xz, yz) of the volume potential of sv at the points X: TKM near the source, point
 # charges elsewhere
-function _gcq_volume_hessian(sv, X; tol, c_pad, far = FMM3DFarField)
+function _gcq_volume_hessian(sv, X; tol, c_pad, far = tol -> SCTLFarField(tol = tol))
     fld = PrecomputedVolumeField(sv; tol, c_pad, compute_grad = false)
     return volume_field_hessian(fld, X; far = far(tol))
 end
@@ -306,8 +307,8 @@ function _gcq_balance(costs, n)
 end
 
 _gcq_far(kind::Symbol) = kind === :sctl ? (tol -> SCTLFarField(tol = tol)) :
-                         kind === :fmm3d ? (tol -> FMM3DFarField(tol)) :
-                         throw(ArgumentError("far must be :sctl or :fmm3d, got :$kind"))
+    kind === :fmm3d ? throw(ArgumentError("far = :fmm3d: FMM3D was removed; the far field is SCTL's (far = :sctl)")) :
+    throw(ArgumentError("far must be :sctl, got :$kind"))
 
 function _gcq_put(sync, part, name, x)
     mkpath(sync)
@@ -329,8 +330,8 @@ The four-index matrix of campaign `c` on one GCQ interface (see the file header)
 
 - `pairs`: the pair list (default: as `prepare`, `pair_overrides` or every pair within `neighbor_cutoff`).
 - `support`: the truncation of the pair densities (`:global` or `:pair`, see [`gcq_pair_shapes`](@ref)).
-- `far = :sctl` (SCTL's ParticleFMM; needs `using SCTL`) or `:fmm3d`, for the operator and for every point-charge
-  field.
+- `far = :sctl` (SCTL's ParticleFMM, the only one; `:fmm3d`, FMM3D, was removed: an `ArgumentError`), for the
+  operator and for every point-charge field.
 - Tolerances: `n_quad`, `rhs_tol`, `lhs_tol` (operator far field), `gmres_rtol` and `volume_tol` default to the
   campaign's `[solve]` values. `quad_tol` and `edge_tol` set the GCQ near quadrature and edge rules, `fg_tol` the F
   and G fields, `tau` the low-rank truncation (relative to the largest singular value of W^{1/2} F).
@@ -345,10 +346,10 @@ The four-index matrix of campaign `c` on one GCQ interface (see the file header)
   quadrature (a tensor product of 1D rules, `_cutcell_interval`); the RHS at the nodes near it depends on `cut_rhs`:
   - `:auto` (default): the half-space formula (`_gcq_halfspace_dz`) for a class cut by one horizontal face with the
     nodes near it on horizontal faces, the surface corrections otherwise;
-  - `:surface`: the surface corrections for every cut class (`gcq_surface.jl`: double and single layers of ψ and its
-    Hessian on SCTL Gauss-Legendre elements of `cut_order`² nodes on the interface rectangles, at most
-    `cut_κ (d + cut_L0)` in size at distance d from the cut densities (`cut_L0` = 8 grid steps by default), SCTL's near
-    quadrature at `cut_tol`; needs `using SCTL`);
+  - `:surface`: the surface corrections for every cut class (`gcq_surface.jl`). The double and single layers of ψ
+    and its Hessian use Gauss–Legendre TensorPanels of `cut_order`² nodes on the interface rectangles, of size at
+    most `cut_κ (d + cut_L0)` at distance d from the cut densities (`cut_L0` defaults to 8 grid steps).
+    SCTL evaluates the node rule, and the product builder computes the `:dl` and `:sl` corrections at `cut_tol`.
   - `:halfspace`: the half-space formula, an error where it does not apply.
   See `gcq_cut.jl` and `gcq_surface.jl`.
 - `field_derivs`: how the TKM field of each shape gives the potential, gradient and Hessian at the nodes and the
@@ -470,8 +471,6 @@ function gcq_four_index(c::CampaignInput; part::Int = 1, nparts::Int = 1, sync =
                 (Tuple(minimum(C; dims = 2)), Tuple(maximum(C; dims = 2)))
             end
             L0 = cut_L0 === nothing ? 8 * minimum(norm, (ea, eb, ec)) : Float64(cut_L0)
-            Base.get_extension(@__MODULE__, :DielectricBIESCTLExt) === nothing &&
-                throw(ArgumentError("the surface corrections of cut densities (cut_rhs = :surface) need `using SCTL`"))
             rects = _gcq_surface_rects(_gcq_interface_rects(c.boxes, c.epses, c.eps_out), env; κ = cut_κ, L0)
             snodes = _gcq_surface_snap(rects, nodes, nrm)
             surf = gcq_surface_corrections(rects, snodes; order = cut_order, tol = cut_tol)

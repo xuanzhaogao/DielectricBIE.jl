@@ -2,8 +2,6 @@ using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra
 using Test
-# the near corrections of GL×GL panels are SCTL's (sctl_gl_corrections): they need SCTL.jl
-using SCTL
 
 @testset "dielectric_tau and conductor edge powers" begin
     @test dielectric_tau(10.0, 1.0) ≈ 0.5 * (1.0 + 10.0) / (1.0 - 10.0)
@@ -66,7 +64,7 @@ end
     m = multi_dielectric_box3d_gcq(boxes, [12.0, 3.0], 1.0; nlev = 0, n_quad = 3, tol = 1e-3)
     itf = m.interface
     src = DielectricBIE.PointSource((0.3, 0.1, 0.8), 1.0)
-    A = first(DielectricBIE.lhs_dielectric_box3d_gcq_fmm3d(itf, 1e-12; quad_tol = 1e-8))
+    A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = GCQNearQuad(quad_tol = 1e-8))
     b = DielectricBIE.rhs_dielectric_box3d(itf, src, 1.0)
     σ0, st0 = solve_dielectric_box3d_gcq(A, b, itf; rtol = 1e-10, precondition = false)
     σ1, st1 = solve_dielectric_box3d_gcq(A, b, itf; rtol = 1e-10)

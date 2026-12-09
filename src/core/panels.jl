@@ -1,66 +1,13 @@
 abstract type AbstractPanel end
 
-# flat panel in D-dimensional space
-# discretized by tensor product gauss-legendre quadrature
-struct FlatPanel{T, D} <: AbstractPanel
-    # information about the panel
-    normal::NTuple{D, T}
-    corners::Vector{NTuple{D, T}} # corners are arranged in a anti-clockwise order (lb, rb, rt, lt)
-    is_edge::Bool
-
-    # quadrature information (same order in each tangential direction)
-    n_quad::Int
-    gl_xs::Vector{T}
-    gl_ws::Vector{T}
-
-    # quadrature points and weights
-    points::Vector{NTuple{D, T}}
-    weights::Vector{T}
-
-    # barycentric interpolation weights on GL nodes
-    bary_weights::Vector{T}
-end
-
-# Convenience constructor: computes barycentric weights automatically
-function FlatPanel(normal::NTuple{D,T}, corners, is_edge, n_quad, gl_xs, gl_ws, points, weights) where {T, D}
-    bary_weights = gl_barycentric_weights(gl_xs, gl_ws)
-    return FlatPanel{T,D}(normal, corners, is_edge, n_quad, gl_xs, gl_ws, points, weights, bary_weights)
-end
-
-Base.show(io::IO, p::FlatPanel{T, D}) where {T, D} = print(io, "FlatPanel in $D-dimensional space, with $(p.n_quad) quadrature points in $T")
-
-num_points(p::FlatPanel) = length(p.points)
-
-# Iterator for FlatPanel - iterates over quadrature points
-struct FlatPanelPointInfo{T, D}
+struct PanelPointInfo{T, D}
     point::NTuple{D, T}
     normal::NTuple{D, T}
     weight::T
     idx::Int
 end
 
-struct FlatPanelPointIterator{T, D}
-    panel::FlatPanel{T, D}
-end
-
-eachpoint(p::FlatPanel) = FlatPanelPointIterator(p)
-
-Base.length(it::FlatPanelPointIterator) = length(it.panel.points)
-Base.eltype(::FlatPanelPointIterator{T, D}) where {T, D} = FlatPanelPointInfo{T, D}
-
-function Base.iterate(it::FlatPanelPointIterator{T, D}, idx::Int = 1) where {T, D}
-    idx > length(it.panel.points) && return nothing
-    info = FlatPanelPointInfo{T, D}(
-        it.panel.points[idx],
-        it.panel.normal,
-        it.panel.weights[idx],
-        idx
-    )
-    return (info, idx + 1)
-end
-
-# dielectric interfaces is a collection of panels with different dielectric constants inside and outsize
-# in and out is defined accroding to normal direction of the panel
+# An interface consists of TensorPanels or CurvedPanels. Each panel's normal points from eps_in to eps_out.
 struct DielectricInterface{P <: AbstractPanel, T}
     panels::Vector{P}
     eps_in::Vector{T}
@@ -87,7 +34,7 @@ end
 
 # Iterator for DielectricInterface - iterates over all quadrature points across all panels
 struct DielectricPointInfo{T, D}
-    panel_point::FlatPanelPointInfo{T, D}
+    panel_point::PanelPointInfo{T, D}
     eps_in::T
     eps_out::T
     global_idx::Int
@@ -163,7 +110,7 @@ function _panel_uv(interp::PanelRhsInterp{T}, p::NTuple{3, T}, tol::T) where T
     return u, v, on_plane && in_panel
 end
 
-function interface_approx(interface::DielectricInterface{FlatPanel{T, 3}, T}, values::AbstractVector{T}; tol::T = sqrt(eps(T))) where T
+function _interface_approx(interface::DielectricInterface{P,T}, values::AbstractVector{T}, tol::T) where {P,T}
     @assert length(values) == num_points(interface)
     n_panels = length(interface.panels)
     interps = Vector{PanelRhsInterp{T}}(undef, n_panels)
@@ -183,7 +130,8 @@ function interface_approx(interface::DielectricInterface{FlatPanel{T, 3}, T}, va
         inv22 = bb / det
         scale = max(norm(bma), norm(dma))
 
-        n_quad = panel.n_quad
+        ns, bw = _panel_rhs_rule(panel)
+        n_quad = length(ns)
         vals = Matrix{T}(undef, n_quad, n_quad)
         idx = offset + 1
         for ii in 1:n_quad
@@ -194,7 +142,7 @@ function interface_approx(interface::DielectricInterface{FlatPanel{T, 3}, T}, va
         end
         offset += n_quad * n_quad
 
-        interps[i] = PanelRhsInterp(cc, bma, dma, inv11, inv12, inv22, scale, n_quad, panel.gl_xs, panel.bary_weights, vals)
+        interps[i] = PanelRhsInterp(cc, bma, dma, inv11, inv12, inv22, scale, n_quad, ns, bw, vals)
         centers[1, i] = cc[1]
         centers[2, i] = cc[2]
         centers[3, i] = cc[3]
@@ -246,25 +194,25 @@ function interface_approx(interface::DielectricInterface{FlatPanel{T, 3}, T}, va
     return approx
 end
 
-function rhs_approx(interface::DielectricInterface{FlatPanel{T, 3}, T}, rhs::Function; tol::T = sqrt(eps(T))) where T
+function _rhs_approx(interface::DielectricInterface{P,T}, rhs::Function, tol::T) where {P,T}
     values = Vector{T}(undef, num_points(interface))
     for (i, point) in enumerate(eachpoint(interface))
         values[i] = T(rhs(point.panel_point.point, point.panel_point.normal))
     end
-    return interface_approx(interface, values; tol = tol)
+    return _interface_approx(interface, values, tol)
 end
 
-function interface_uniform_samples(
-    interface::DielectricInterface{FlatPanel{T, 3}, T},
+function _interface_uniform_samples(
+    interface::DielectricInterface{P,T},
     values::AbstractVector{<:Real};
     n_sample::Int = 20,
     tol::T = sqrt(eps(T)),
-) where T
+) where {P,T}
     n_sample >= 2 || throw(ArgumentError("n_sample must be >= 2"))
     length(values) == num_points(interface) || throw(ArgumentError("values length must match num_points(interface)"))
 
     vals = T.(values)
-    approx = interface_approx(interface, vals; tol = tol)
+    approx = _interface_approx(interface, vals, tol)
     # Group panels by coplanar surface (normal + plane offset).
     function canonical_normal(n::NTuple{3, T})
         nn = norm(n)

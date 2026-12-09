@@ -13,7 +13,7 @@ end
 
 # Extract the quadrature-point coordinates and outward normals of every point on
 # an interface as two 3 x num_points matrices (points used as evaluation targets,
-# no quadrature weights). Shared by the rhs_dielectric_box3d_{fmm3d,hybrid,field}
+# no quadrature weights). Shared by the rhs_dielectric_box3d{,_hybrid,_field}
 # assemblers, which all consume targets+normals in this layout.
 function _interface_targets_normals(interface::DielectricInterface{P, T}) where {P <: AbstractPanel, T}
     n_points = num_points(interface)
@@ -162,8 +162,9 @@ function _rhs_volume_targets_hybrid(
     n_far = length(far_idxs)
     if n_far > 0
         far_targets = targets[:, far_idxs]
-        # point charges, 1/(4π r) (FMM3D at fmm_tol unless `far` is given)
-        grad_far = point_charge_field(something(far, FMM3DFarField(fmm_tol)), sources, charges, far_targets; grad = true)
+        # point charges, 1/(4π r) (SCTL's FMM at fmm_tol unless `far` is given)
+        grad_far = point_charge_field(something(far, SCTLFarField(tol = fmm_tol)), sources, charges, far_targets;
+                                      grad = true)
         for (k, i) in enumerate(far_idxs)
             rhs_vals[i] = _rhs_from_grad(view(normals, :, i), view(grad_far, :, k), eps_src, one(T))
         end

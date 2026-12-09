@@ -1,19 +1,18 @@
 using DielectricBIE
 import DielectricBIE as BI
-using LinearAlgebra, Krylov
+using LinearAlgebra, Krylov, SparseArrays
 using Random
 using SpecialFunctions: erf
-using SCTL       # the near corrections of the corrected operator (SCTLNearCorrection)
 using Test
 
 @testset "dielectric_box3d" begin
     eps_box = 4.0
-    # coarse mesh (1008 points): this checks dense == FMM and LU/GMRES convergence; the
-    # flux check is a loose sanity bound.
+    # coarse mesh (1008 points): this checks dense == SCTL's far field (a direct sum below 40000 nodes, uncorrected)
+    # and LU/GMRES convergence; the flux check is a loose sanity bound.
     interface = BI.single_dielectric_box3d(1.2, 0.8, 0.6, 3, 0.3, eps_box, 1.0, Float64; alpha = sqrt(2))
 
     lhs = BI.lhs_dielectric_box3d(interface)
-    lhs_fmm3d = BI.lhs_dielectric_box3d_fmm3d(interface, 1e-12)
+    lhs_far = dielectric_operator(interface; far = SCTLFarField(tol = 1e-12), near = spzeros(size(lhs)...))
     rhs = BI.rhs_dielectric_box3d(interface, BI.PointSource((0.1, 0.1, 0.1), 1.0), eps_box)
     ws = BI.all_weights(interface)
 
@@ -21,10 +20,10 @@ using Test
     @test norm(lhs * x - rhs) < 1e-10
 
     x_trial = randn(BI.num_points(interface))
-    @test norm(lhs * x_trial - lhs_fmm3d * x_trial) < 1e-8
+    @test norm(lhs * x_trial - lhs_far * x_trial) < 5e-15 * norm(lhs * x_trial)     # 5.0e-16 measured
 
-    x_gmres = BI.solve_gmres(lhs_fmm3d, rhs, 1e-12, 1e-12)
-    @test norm(lhs_fmm3d * x_gmres - rhs) < 1e-10
+    x_gmres = BI.solve_gmres(lhs_far, rhs, 1e-12, 1e-12)
+    @test norm(lhs_far * x_gmres - rhs) < 1e-10
 
     total_flux = dot(ws, x)
     @test isapprox(total_flux + 1.0 / eps_box, 1.0, atol = 1e-1)
@@ -37,9 +36,10 @@ end
     eps_box = 4.0
     interface = BI.single_dielectric_box3d(1.2, 0.8, 0.6, 4, 0.2, eps_box, 1.0, Float64; alpha = sqrt(2))
 
-    # FMM3D plus SCTL's near correction. (The uncorrected FMM operator's GMRES solve and
+    # SCTL's far field plus product near correction. (The uncorrected operator's GMRES solve and
     # flux are already checked, more tightly, in the "dielectric_box3d" testset above.)
-    lhs_corrected = dielectric_operator(interface; far = FMM3DFarField(1e-6), near = SCTLNearCorrection(tol = 1e-6))
+    lhs_corrected = dielectric_operator(interface; far = SCTLFarField(tol = 1e-6),
+                                        near = GCQNearQuad(quad_tol = 1e-6))
     rhs = BI.rhs_dielectric_box3d(interface, BI.PointSource((0.1, 0.1, 0.1), 1.0), eps_box)
     ws = BI.all_weights(interface)
 
@@ -120,7 +120,7 @@ end
     end
     @test norm(rhs_direct - rhs_manual) <= 1e-12
 
-    rhs_fmm = BI.rhs_dielectric_box3d_fmm3d(interface, vs, eps_src, 1e-8)
+    rhs_fmm = BI.rhs_dielectric_box3d(interface, vs, eps_src, SCTLFarField(tol = 1e-8))
     @test norm(rhs_fmm - rhs_direct) / norm(rhs_direct) < 1e-6
 end
 
@@ -151,11 +151,11 @@ end
 @testset "screened_volume_source" begin
     eps_in = 4.0
     eps_out = 1.0
+    boxes = [(center = (0.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0)]
     interface = BI.single_dielectric_box3d(1.0, 1.0, 1.0, 2, 0.2, eps_in, eps_out, Float64; alpha = sqrt(2))
 
     # mode is required (no default)
     vs_small = BI.VolumeSource([(0.0, 0.0, 0.0), (0.8, 0.0, 0.0)], [0.5, 0.25], [2.0, -3.0])
-    @test_throws MethodError BI.screened_volume_source(interface, vs_small)
     @test_throws MethodError BI.screened_volume_source(1.0, 1.0, 1.0, vs_small, eps_in, eps_out)
 
     # bandwidth validation
@@ -173,7 +173,7 @@ end
     ]
     vs = BI.VolumeSource(points, ones(length(points)), fill(rho0, length(points)))
 
-    sharp = BI.screened_volume_source(interface, vs, BI.SharpScreening())
+    sharp = BI.screened_volume_source(boxes, [eps_in], eps_out, vs, BI.SharpScreening())
     sharp_box = BI.screened_volume_source(1.0, 1.0, 1.0, vs, eps_in, eps_out, BI.SharpScreening())
     @test sharp.density ≈ sharp_box.density
     @test sharp.density ≈ [rho0/eps_in, rho0/eps_in, rho0/eps_in, rho0/eps_in, rho0/eps_out]
@@ -189,7 +189,7 @@ end
         H(p[3] - min_corner[3]) * H(max_corner[3] - p[3])
 
     # SoftMixPermittivity
-    soft_eps = BI.screened_volume_source(interface, vs, BI.SoftMixPermittivity(bandwidth))
+    soft_eps = BI.screened_volume_source(boxes, [eps_in], eps_out, vs, BI.SoftMixPermittivity(bandwidth))
     soft_eps_box = BI.screened_volume_source(1.0, 1.0, 1.0, vs, eps_in, eps_out, BI.SoftMixPermittivity(bandwidth))
     @test soft_eps.density ≈ soft_eps_box.density
     ref_eps = [rho0 / (eps_in * screen(p) + eps_out * (1 - screen(p))) for p in points]
@@ -198,7 +198,7 @@ end
     @test soft_eps.density[end] ≈ rho0 / eps_out atol = 1e-12
 
     # SoftMixInversePermittivity
-    soft_inv = BI.screened_volume_source(interface, vs, BI.SoftMixInversePermittivity(bandwidth))
+    soft_inv = BI.screened_volume_source(boxes, [eps_in], eps_out, vs, BI.SoftMixInversePermittivity(bandwidth))
     soft_inv_box = BI.screened_volume_source(1.0, 1.0, 1.0, vs, eps_in, eps_out, BI.SoftMixInversePermittivity(bandwidth))
     @test soft_inv.density ≈ soft_inv_box.density
     ref_inv = [rho0 * (screen(p) / eps_in + (1 - screen(p)) / eps_out) for p in points]
@@ -207,8 +207,10 @@ end
     @test soft_inv.density[end] ≈ rho0 / eps_out atol = 1e-12
 
     # RHS convenience overloads use sharp screening internally
-    vs_sharp = BI.screened_volume_source(interface, vs_small, BI.SharpScreening())
-    @test BI.rhs_dielectric_box3d(interface, vs_small) ≈ BI.rhs_dielectric_box3d(interface, vs_sharp, 1.0)
+    vs_sharp = BI.screened_volume_source(boxes, [eps_in], eps_out, vs_small, BI.SharpScreening())
+    @test_throws "screen_boxes" BI.Rhs_dielectric_box3d(interface, vs_small)
+    rhs = BI.rhs_dielectric_box3d(interface, vs_small; screen_boxes = boxes, screen_epses = [eps_in], screen_eps_out = eps_out)
+    @test rhs ≈ BI.rhs_dielectric_box3d(interface, vs_sharp, 1.0)
 end
 
 @testset "dielectric_box3d volume backend wiring" begin

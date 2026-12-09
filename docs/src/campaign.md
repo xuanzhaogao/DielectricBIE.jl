@@ -9,6 +9,10 @@ file-backed pipeline driven from a TOML campaign description. It groups pair den
 into batches that share one boundary operator, solves each batch, then evaluates and
 contracts every pair against a shared target set.
 
+The box mesh uses Gauss–Legendre tensor panels. The solve uses `GCQNearQuad` and eval uses `GCQPotential`.
+Both use SCTL's far field and take their operator tolerance from `[solve] lhs_tol`. An optional `[backend]` table
+can specify `far = "sctl"`. Remove the former `near` and `potential` keys when migrating an existing TOML file.
+
 ## Pipeline
 
 ```
@@ -27,6 +31,11 @@ Every phase writes its outputs atomically (temp file + rename), so a run is cras
 restartable: re-running a phase skips already-completed batches, and a killed job is
 recovered simply by rerunning the phase. `pending_batches(c, :prepare | :solve | :eval)` reports
 what is left to do.
+
+Solved batch files (`batches/batch_*.jls`) written before the `FlatPanel` removal (format version 1)
+must be re-solved or read with a checkout from before that change.
+
+Finished `V/V_*.jls` blocks and `V_full.tsv` tables remain readable.
 
 Only the density assembly in `prepare` costs much (about 13 s per 46-pair batch of the Sec. 5.3 campaign), so run
 `prepare` with as many threads as the node has cores (`julia -t <cores>`).
@@ -69,10 +78,15 @@ n_centers_per_batch = 1
 far_pad_steps = 2.0
 ```
 
+The pipeline uses the boxes, their permittivities and the exterior permittivity in `[dielectrics]` to screen
+volume sources during solve and evaluation. Calls to the lower-level `evaluate_batch_potential`,
+`four_index_matrix` or `solve_dielectric_box3d_block` require `screen_boxes` and `screen_epses`.
+The exterior permittivity `screen_eps_out` defaults to 1. Implicit screening from interface bounds has been removed.
+
 ## Running serially
 
 ```julia
-using DielectricBIE, SCTL    # both phases need SCTL: the solve's near corrections, the eval phase's SCTLPotential
+using DielectricBIE
 
 c = load_campaign("campaign.toml")
 prepare(c)
@@ -137,7 +151,7 @@ Notes for cluster runs:
 on **one** GCQ interface (`TensorPanel`s with GCQ edge rules), instead of one interface per batch:
 
 ```julia
-using DielectricBIE, SCTL
+using DielectricBIE
 
 c = load_campaign("campaign.toml")
 run_gcq_campaign(c)                    # -> <root>/gcq/V_full_eV.jls, V_full.tsv, V_full_eV.tsv, report.txt
@@ -172,9 +186,9 @@ Requirements and tolerances:
     - `:surface`: g = ∇N[aρ] (a = 1/ε) at every node, from ψ = ∇N[ρ] and its Hessian H, plus double- and single-layer
       corrections on the interface rectangles:
       g = (a_A + a_B)/2 ψ + Σ_m (a_A − a_B)_m (D_m[ψ] − S_m[Hn − tr(H) n]).
-      The layers live on their own SCTL Gauss-Legendre elements (`cut_order`² nodes), graded toward the cut densities
-      (size at most `cut_κ (d + cut_L0)` at distance d). SCTL's singular and near-singular quadrature (`cut_tol`)
-      and one FMM evaluate them. Needs `using SCTL`.
+      The layers live on their own Gauss-Legendre tensor panels (`cut_order`² nodes), graded toward the cut densities
+      (size at most `cut_κ (d + cut_L0)` at distance d). Product quadrature (`cut_tol`)
+      and one FMM evaluate them.
     - `:halfspace`: for one horizontal face with the nodes near the density on horizontal faces, ∂z N[χρ] by the
       in-plane Fourier transform of the half-space Green's function, exact in z, and point charges with the cut-cell
       weights elsewhere.
@@ -191,7 +205,7 @@ Requirements and tolerances:
     6e-2 at every h.
 - The tolerances default to the campaign's `[solve]` values. Further keywords: `nlev`, `quad_tol`, `edge_tol`, `tau`,
   `fg_tol`, `refine_targets`, `target_skin`, `cut_rhs`, `cut_order`, `cut_κ`, `cut_L0`, `cut_tol`, and `far = :sctl`
-  (`using SCTL`) or `:fmm3d`.
+  (the one far field: `:fmm3d`, FMM3D, was removed and is an `ArgumentError`).
 
 For the Sec. 5.3 campaign (198 graphene orbitals, 2623 pairs, Si|SiO₂ substrate), the comparison is:
 
@@ -244,7 +258,7 @@ processes on a two-socket node:
 SYNC=/dev/shm/gcq_$SLURM_JOB_ID; mkdir -p $SYNC
 for k in 1 2 3 4; do
   JULIA_NUM_THREADS=24 OMP_NUM_THREADS=24 numactl --cpunodebind=$(( (k - 1) / 2 )) --membind=$(( (k - 1) / 2 )) \
-    julia --project -e "using DielectricBIE, SCTL;
+    julia --project -e "using DielectricBIE;
                         run_gcq_campaign(load_campaign(\"campaign.toml\"); part = $k, nparts = 4, sync = \"$SYNC\")" &
 done
 wait

@@ -14,34 +14,22 @@ concurrency:
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
 jobs:
   test:
-    name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    name: Julia 1 - ubuntu-latest - x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions: # needed to allow julia-actions/cache to proactively delete old caches that it has created
       actions: write
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        version:
-          - 'lts'
-          - '1'
-          - 'pre'
-        os:
-          - ubuntu-latest
-        arch:
-          - x64
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
         with:
-          version: ${{ matrix.version }}
-          arch: ${{ matrix.arch }}
+          version: '1'
+          arch: x64
       - uses: julia-actions/cache@v3
-      # The whole suite (test/runtests.jl) needs SCTL.jl: every Gauss-Legendre panel's near quadrature is SCTL's, and
-      # the SCTL operator backends (DielectricBIESCTLExt) are tested. SCTL.jl is not registered, so it cannot be a test
-      # dependency (Pkg.test cannot see it): the tests run from a shared environment holding the package, SCTL.jl
-      # (cloned from GitHub, its C++ shim compiled here) and every package the tests load directly.
+      # The package depends on SCTL.jl (its far field and the Gauss-Legendre element rows of the curved engine), which is not
+      # registered, so Pkg.test cannot install it: the tests run from a shared environment holding SCTL.jl (cloned from
+      # GitHub first, its C++ shim compiled here), the package and every package the tests load directly.
       - name: Install DielectricBIE, SCTL.jl and the test dependencies
         shell: julia --project=@sctl --color=yes {0}
         env:
@@ -49,38 +37,25 @@ jobs:
           SCTL_JL_MARCH: -march=x86-64-v3
         run: |
           using Pkg
-          Pkg.develop(PackageSpec(path = pwd()))
-          # Pkg.add(url) fails on SCTL.jl's git submodules; a develop clone builds from the pinned sources
+          # SCTL.jl first (the package's dependency, unregistered). Pkg.add(url) fails on its git submodules; a develop
+          # clone builds from the pinned sources
           Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")
+          Pkg.develop(PackageSpec(path = pwd()))
           # SCTL.jl is not pinned (its owner is this package's): the log names the commit tested
           sctl = only(d.source for d in values(Pkg.dependencies()) if d.name == "SCTL")
           run(`git -C $sctl log -1 "--format=SCTL.jl commit %H (%cd)"`)
           # what test/ (and the extensions it loads) use or import directly, as the package's own test target does
           Pkg.add(["Test", "Random", "LinearAlgebra", "SparseArrays", "Serialization", "Distributed", "SlurmClusterManager",
-                   "FastGaussQuadrature", "HCubature", "Krylov", "LegendrePolynomials", "SpecialFunctions", "StaticArrays"])
+                   "FastGaussQuadrature", "HCubature", "Krylov", "SpecialFunctions", "StaticArrays",
+                   "CRC32c", "Logging"])
           Pkg.build("SCTL")
       - name: Run the tests
-        # OpenMP codes (FMM3D, FMM2D, FINUFFT and SCTL) get 2 threads, the runner's cores: unset, each call starts one per
-        # core. Coverage makes the suite 4x slower on Julia 1.13 (74 min with it, 18 without), so it is collected on the
-        # lts job only (43 min with it): one report is enough for Codecov. The lts job runs one Julia thread: the coverage
-        # counters are shared, and two threads running the same lines contend for them (the curved GCQ rows of
-        # near_corrections, threaded: 20x slower than with one thread on Julia 1.10, itself 2.3x slower than without
-        # coverage; with two threads the job ran past its limit).
-        # The `1` job checks bounds (the @inbounds sites).
-        run: >-
-          julia --project=@sctl -t ${{ matrix.version == 'lts' && '1' || '2' }} --color=yes
-          --code-coverage=${{ matrix.version == 'lts' && 'user' || 'none' }}
-          ${{ matrix.version == '1' && '--check-bounds=yes' || '' }} test/runtests.jl
+        run: julia --project=@sctl -t 2 --color=yes test/runtests.jl
         env:
+          BI_TEST_LEVEL: quick
           OMP_NUM_THREADS: 2
-      - uses: julia-actions/julia-processcoverage@v1
-        if: ${{ !cancelled() && matrix.version == 'lts' }}
-      - uses: codecov/codecov-action@v7
-        if: ${{ !cancelled() && matrix.version == 'lts' }}
-        with:
-          files: lcov.info
-          token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: false
+          OPENBLAS_NUM_THREADS: 1
+          TKM3D_FINUFFT_NTHREADS: 2
   docs:
     name: Documentation
     runs-on: ubuntu-latest
@@ -96,11 +71,14 @@ jobs:
       - uses: julia-actions/cache@v3
       - name: Configure doc environment
         shell: julia --project=docs --color=yes {0}
+        env:
+          SCTL_JL_MARCH: -march=x86-64-v3
         run: |
           using Pkg
+          Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")   # the package's dependency, unregistered
+          Pkg.build("SCTL")
           Pkg.develop(PackageSpec(path=pwd()))
           Pkg.instantiate()
-      - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-docdeploy@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,7 +1,5 @@
 using DielectricBIE, Test, LinearAlgebra
 import DielectricBIE as BI
-# the near corrections of GL×GL panels are SCTL's (sctl_gl_corrections): they need SCTL.jl
-using SCTL
 include(joinpath(@__DIR__, "fixture_campaign.jl"))
 
 # the fixture's Gaussian blob on an n^3 grid of the same 3.0 cell
@@ -47,7 +45,7 @@ end
     txt = replace(txt, r"boxes = .*" => "boxes = [[$xm, $(c0[2]), $(c0[3]), $(36ex1 + 8), 8.0, 6.0, 2.0]]")
     write(toml, txt)
     c = load_campaign(toml)
-    kw = (; far = :fmm3d, nlev = 1, n_quad = 4, rhs_tol = 1e-4, lhs_tol = 1e-9, gmres_rtol = 1e-10, volume_tol = 1e-8,
+    kw = (; far = :sctl, nlev = 1, n_quad = 4, rhs_tol = 1e-4, lhs_tol = 1e-9, gmres_rtol = 1e-10, volume_tol = 1e-8,
             quad_tol = 1e-6, edge_tol = 1e-6, tau = 1e-10, fg_tol = 1e-10, verbose = false)
     rd = gcq_four_index(c; kw...)
     rn = gcq_four_index(c; kw..., vform = :nearfar, tile = 12ex1, rnear = 0.0)

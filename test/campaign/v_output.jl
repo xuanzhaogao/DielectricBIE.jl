@@ -19,3 +19,16 @@ using DielectricBIE, Test
         @test length(got) == 9
     end
 end
+
+@testset "legacy V rows" begin
+    fixture = joinpath(@__DIR__, "..", "fixtures", "v_rows_format2.hex")
+    mktempdir() do dir
+        path = joinpath(dir, "V_0007.jls")
+        write(path, hex2bytes(join(split(read(fixture, String)))))
+        v = DielectricBIE.load_v_rows(path)
+        @test v.batch_id == 7
+        @test v.source_pairs == v.target_pairs == [(1, 1)]
+        @test v.rows == [1]
+        @test v.V == [0.75;;]
+    end
+end

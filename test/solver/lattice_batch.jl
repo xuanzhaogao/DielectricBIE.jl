@@ -2,8 +2,6 @@
 using DielectricBIE
 using Test
 using LinearAlgebra
-# the default potential evaluator (SCTLPotential) needs SCTL.jl
-using SCTL
 
 @testset "lattice_batch" begin
     fixdir = joinpath(@__DIR__, "..", "fixtures")
@@ -61,9 +59,12 @@ using SCTL
     b_e = assemble_lattice_batch([dg_e], insts_e, [(1, 1), (1, 2)]; support_rtol = 1e-6)
     res_e = solve_dielectric_lattice_batch(c_e.boxes, c_e.epses, c_e.eps_out, b_e;
         n_quad = 4, rhs_atol = 1e-2, l_ec = 2.0, fmm_tol = 1e-6, gmres_rtol = 1e-8)
+    screening = (; screen_boxes = c_e.boxes, screen_epses = c_e.epses, screen_eps_out = c_e.eps_out)
+    screen_source(vs) = DielectricBIE.screened_volume_source(c_e.boxes, c_e.epses, c_e.eps_out, vs,
+                                                           DielectricBIE.SharpScreening())
     # Φ on the batch grid, evaluated once and checked by two testsets below
     # ("near-branch wiring" and "V via evaluate_batch_potential == four_index_matrix").
-    Φ_e = evaluate_batch_potential(res_e.interface, res_e.sigma, res_e.sources, b_e.positions;
+    Φ_e = evaluate_batch_potential(res_e.interface, res_e.sigma, res_e.sources, b_e.positions; screening...,
         lhs_tol = 1e-6, volume_tol = 1e-8, c_pad = 5.0)
 
     # Well-resolved source shared by the "near/far split consistency" testset and the
@@ -109,10 +110,9 @@ using SCTL
         # comparing them here would be checking two discretizations against each
         # other rather than checking the code under test. Reference against the
         # same near_field_geometry the code under test uses instead.
-        pottrg = potential_operator(SCTLPotential(tol = 1e-6), res_e.interface, targets)
+        pottrg = potential_operator(GCQPotential(quad_tol = 1e-6, far = SCTLFarField(tol = 1e-6)), res_e.interface, targets)
         for a in 1:2
-            sa = DielectricBIE.screened_volume_source(res_e.interface, res_e.sources[a],
-                DielectricBIE.SharpScreening())
+            sa = screen_source(res_e.sources[a])
             fld = DielectricBIE.PrecomputedVolumeField(sa;
                 tol = 1e-8, c_pad = 5.0, compute_grad = false)
             Φ_inc = DielectricBIE.volume_field_potential(fld, targets)
@@ -134,11 +134,10 @@ using SCTL
         den2 = den .* (pts[1, :] .- 1.5).^2                    # second, distinct density
         vs_res2 = VolumeSource(copy(pts), fill(h^3, nres^3), den2)
         Σ0_2 = zeros(DielectricBIE.num_points(res_e.interface), 2)
-        Φ2 = evaluate_batch_potential(res_e.interface, Σ0_2, [vs_res, vs_res2], targets;
+        Φ2 = evaluate_batch_potential(res_e.interface, Σ0_2, [vs_res, vs_res2], targets; screening...,
             lhs_tol = 1e-6, volume_tol = 1e-8, c_pad = 5.0)
         for (a, v) in enumerate((vs_res, vs_res2))
-            sa2 = DielectricBIE.screened_volume_source(res_e.interface, v,
-                DielectricBIE.SharpScreening())
+            sa2 = screen_source(v)
             vals2 = DielectricBIE.TKM3D.ltkm3dc(1e-8, sa2.positions;
                 charges = sa2.weights .* sa2.density, targets = targets, pgt = 1,
                 kmax = DielectricBIE._estimate_tkm3dc_kmax(sa2))
@@ -150,7 +149,7 @@ using SCTL
         end
 
         # all-far branch: only the distant ring as targets
-        Φf = evaluate_batch_potential(res_e.interface, Σ0_2, [vs_res, vs_res2], far;
+        Φf = evaluate_batch_potential(res_e.interface, Σ0_2, [vs_res, vs_res2], far; screening...,
             lhs_tol = 1e-6, volume_tol = 1e-8, c_pad = 5.0)
         @test size(Φf) == (size(far, 2), 2)
         @test all(isfinite, Φf)
@@ -158,7 +157,7 @@ using SCTL
         # mismatched source positions are rejected
         vs_bad = VolumeSource(pts .+ 0.1, fill(h^3, nres^3), den2)
         @test_throws ArgumentError evaluate_batch_potential(res_e.interface, Σ0_2,
-            [vs_res, vs_bad], far; lhs_tol = 1e-6, volume_tol = 1e-8, c_pad = 5.0)
+            [vs_res, vs_bad], far; screening..., lhs_tol = 1e-6, volume_tol = 1e-8, c_pad = 5.0)
     end
 
     @testset "V via evaluate_batch_potential == four_index_matrix" begin
@@ -166,11 +165,11 @@ using SCTL
         # `four_index_matrix` docstring, which points here). Since Task 5's
         # migration, both sides build the incident term the same way --
         # `PrecomputedVolumeField` on the same screened source at the same
-        # `c_pad` -- and both use the default `SCTLPotential(tol = lhs_tol)`
+        # `c_pad` -- and both use the default `GCQPotential` at `lhs_tol`
         # with identical arguments for the layer term. The incident and layer
         # code paths are therefore identical, and the measured difference
         # between `V` and `V_ref` below is zero by construction up to rounding
-        # (2e-21 relative with SCTLPotential), not an
+        # at solver precision, not an
         # agreement demonstrated by this test. What this test still genuinely
         # verifies is contraction index ordering and column mapping: `V` is
         # hand-rolled here as `dot(weights .* densities[:, a], Φ[:, bb])`
@@ -179,7 +178,7 @@ using SCTL
         # `V` is not symmetric, so such a bug would not cancel out. The 1e-6
         # tolerance is kept as a harmless upper bound on the (rounding-level)
         # difference.
-        V_ref = four_index_matrix(res_e.interface, res_e.sources, res_e.sigma;
+        V_ref = four_index_matrix(res_e.interface, res_e.sources, res_e.sigma; screening...,
                                   lhs_tol = 1e-6, volume_tol = 1e-8)
         # Φ_e is evaluate_batch_potential on b_e.positions = the group grid = what four_index uses
         Φ = Φ_e
@@ -198,8 +197,7 @@ using SCTL
 
         # The batch split agrees with the shared helper on the screened source.
         targets = b_e.positions
-        sa = DielectricBIE.screened_volume_source(res_e.interface, res_e.sources[1],
-            DielectricBIE.SharpScreening())
+        sa = screen_source(res_e.sources[1])
         g = DielectricBIE.near_field_geometry(sa; c_pad = 5.0)
         @test all(DielectricBIE.in_near_region(g, targets, i) for i in 1:size(targets, 2))
 
@@ -219,9 +217,9 @@ using SCTL
         # (see the well-resolved measurement immediately after, which is the gate).
         far = hcat(([6.0 * cos(t), 6.0 * sin(t), 0.0] for t in range(0, 2π; length = 9)[1:8])...)
         mixed = hcat(targets, far)
-        Φ2 = evaluate_batch_potential(res_e.interface, res_e.sigma, res_e.sources, mixed;
+        Φ2 = evaluate_batch_potential(res_e.interface, res_e.sigma, res_e.sources, mixed; screening...,
             lhs_tol = 1e-6, volume_tol = 1e-8, c_pad = 2.0)
-        Φ5 = evaluate_batch_potential(res_e.interface, res_e.sigma, res_e.sources, mixed;
+        Φ5 = evaluate_batch_potential(res_e.interface, res_e.sigma, res_e.sources, mixed; screening...,
             lhs_tol = 1e-6, volume_tol = 1e-8, c_pad = 5.0)
         scale = maximum(abs.(Φ5))
         bound = maximum(abs.(Φ2 .- Φ5)) / scale
@@ -243,8 +241,7 @@ using SCTL
         # better resolved than this (~9-12 points per orbital width vs ~3.2 points
         # per sigma here), so this is a conservative upper bound on the real effect.
         nres_g, pts_g, vs_g = nres, pts, vs_res     # the shared 24^3 source built above
-        sa_g = DielectricBIE.screened_volume_source(res_e.interface, vs_g,
-            DielectricBIE.SharpScreening())
+        sa_g = screen_source(vs_g)
         g2_g = DielectricBIE.near_field_geometry(sa_g; c_pad = 2.0)
         g5_g = DielectricBIE.near_field_geometry(sa_g; c_pad = 5.0)
         loB_g, hiB_g, _ = DielectricBIE.source_box(sa_g)
@@ -266,9 +263,9 @@ using SCTL
         @test nflip_g > 0   # the straddle points must actually flip classification
 
         Σ0_g = zeros(DielectricBIE.num_points(res_e.interface), 1)
-        Φ2_g = evaluate_batch_potential(res_e.interface, Σ0_g, [vs_g], targets_g;
+        Φ2_g = evaluate_batch_potential(res_e.interface, Σ0_g, [vs_g], targets_g; screening...,
             lhs_tol = 1e-6, volume_tol = 1e-8, c_pad = 2.0)
-        Φ5_g = evaluate_batch_potential(res_e.interface, Σ0_g, [vs_g], targets_g;
+        Φ5_g = evaluate_batch_potential(res_e.interface, Σ0_g, [vs_g], targets_g; screening...,
             lhs_tol = 1e-6, volume_tol = 1e-8, c_pad = 5.0)
         scale_g = maximum(abs.(Φ5_g))
         bound_g = maximum(abs.(Φ2_g .- Φ5_g)) / scale_g
@@ -289,6 +286,89 @@ using SCTL
 
         # far_pad is gone
         @test_throws MethodError evaluate_batch_potential(res_e.interface, res_e.sigma,
-            res_e.sources, targets; lhs_tol = 1e-6, volume_tol = 1e-8, far_pad = 0.1)
+            res_e.sources, targets; screening..., lhs_tol = 1e-6, volume_tol = 1e-8, far_pad = 0.1)
     end
+end
+
+@testset "TensorPanel batch potentials use the product evaluator" begin
+    itf = single_dielectric_box3d_gcq(2.0, 2.0, 2.0, 4.0, 1.0; nlev = 0, n_quad = 4, corner = :gl)
+    @test all(is_gl_panel, itf.panels)
+    _, grid = DielectricBIE.read_xsf(joinpath(@__DIR__, "..", "fixtures", "orb_lat.xsf"))
+    sources = [VolumeSource(grid)]
+    T = only(sources).positions
+    Σ = ones(DielectricBIE.num_points(itf), 1)
+    tol = 1e-8
+    boxes = [(center = (0.0, 0.0, 0.0), Lx = 2.0, Ly = 2.0, Lz = 2.0)]
+    opts = (; lhs_tol = tol, volume_tol = tol, screen_boxes = boxes, screen_epses = [4.0])
+    product = GCQPotential(quad_tol = tol, far = SCTLFarField(tol = tol))
+    Φ = evaluate_batch_potential(itf, Σ, sources, T; opts..., potential = product)
+    @test evaluate_batch_potential(itf, Σ, sources, T; opts...) == Φ
+    V = four_index_matrix(itf, sources, Σ; opts..., potential = product)
+    @test four_index_matrix(itf, sources, Σ; opts...) == V
+    source = only(sources)
+    @test only(V) ≈ dot(source.weights .* source.density, vec(Φ))
+    @test laplace3d_pottrg_near(itf, Tuple(T[:, 1]), vec(Σ), tol) ==
+          only(potential_operator(product, itf, T[:, 1:1]) * vec(Σ))
+end
+
+@testset "Curved batch potentials require a supported SCTL GL order" begin
+    r = DielectricBIE.gl_tensor_rule(6)
+    panel = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, u * u / 4), r, r)
+    itf = DielectricInterface([panel], [4.0], [1.0])
+    sources = [VolumeSource([(0.5, 0.5, 0.5)], [1.0], [1.0])]
+    Σ = ones(DielectricBIE.num_points(itf), 1)
+    targets = only(sources).positions
+    opts = (; lhs_tol = 1e-8, volume_tol = 1e-8,
+            screen_boxes = [(center = (0.0, 0.0, 0.0), Lx = 2.0, Ly = 2.0, Lz = 2.0)],
+            screen_epses = [4.0])
+    calls = (() -> evaluate_batch_potential(itf, Σ, sources, targets; opts...),
+             () -> four_index_matrix(itf, sources, Σ; opts...))
+    for run in calls
+        err = try
+            run()
+            nothing
+        catch err
+            err
+        end
+        @test err isa ArgumentError && occursin("order supported by SCTL", err.msg) &&
+              occursin("perf/curved-builder", err.msg)
+    end
+end
+
+@testset "volume-source screening requires explicit boxes" begin
+    centers = (-1.0, 1.0)
+    boxes = [(center = (x, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0) for x in centers]
+    epses = fill(4.0, length(boxes))
+    unit_box(x) = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 4.0, 1.0; nlev = 0, n_quad = 4, corner = :gl,
+                                             center = (x, 0.0, 0.0))
+    left, right = unit_box.(centers)
+    itf = DielectricInterface(vcat(left.panels, right.panels), vcat(left.eps_in, right.eps_in),
+                              vcat(left.eps_out, right.eps_out))
+    source = DielectricBIE.GaussianVolumeSource((0.0, 0.0, 0.0), 0.06, 8, 1e-9)
+    @test maximum(abs, source.positions) < 0.5
+    sources = [source]
+    targets = [0.0; 0.0; 3.0;;]
+    density = zeros(DielectricBIE.num_points(itf), 1)
+    opts = (; lhs_tol = 1e-8, volume_tol = 1e-8)
+
+    # Direct vacuum quadrature of the original, unscreened Gaussian samples.
+    vacuum = sum(source.density[j] * source.weights[j] / (4π * norm(targets[:, 1] - source.positions[:, j]))
+                 for j in eachindex(source.weights))
+    explicit = evaluate_batch_potential(itf, density, sources, targets; opts...,
+                                        screen_boxes = boxes, screen_epses = epses, screen_eps_out = 1.0)
+    @info "gap source potential" explicit = only(explicit) vacuum
+    @test only(explicit) ≈ vacuum rtol = 1e-12
+    @test_throws ArgumentError begin
+        implicit = evaluate_batch_potential(itf, density, sources, targets; opts...)
+        @info "gap source implicit screening accepted" implicit = only(implicit)
+    end
+    @test_throws "screen_boxes" four_index_matrix(itf, sources, density; opts...)
+    @test !applicable(DielectricBIE.screened_volume_source, itf, source, DielectricBIE.SharpScreening())
+
+    single = unit_box(0.0)
+    single_boxes = [(center = (0.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0)]
+    single_density = zeros(DielectricBIE.num_points(single), 1)
+    screened = evaluate_batch_potential(single, single_density, sources, targets; opts...,
+                                        screen_boxes = single_boxes, screen_epses = [4.0], screen_eps_out = 1.0)
+    @test only(screened) ≈ vacuum / 4 rtol = 1e-12
 end

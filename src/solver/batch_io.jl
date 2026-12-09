@@ -3,7 +3,8 @@
 # tmp-then-rename on the SAME filesystem, so a batch file either exists complete or
 # not at all; status scans never see partial writes.
 
-const BATCH_FORMAT_VERSION = 1
+const BATCH_FORMAT_VERSION = 2
+const _BATCH_MAGIC = b"DBI"
 
 """
     BatchResult
@@ -11,7 +12,8 @@ const BATCH_FORMAT_VERSION = 1
 Everything the post-eval phase needs from one solved batch: the raw truncated pair
 densities (global-grid indexed), the adapted interface, the layer densities Σ, and
 solve stats. Positions are NOT stored — they are recomputed from `gidx` + the template.
-Files are tied to the exact code version that wrote them — the `version` field guards the BatchResult layout only, not the serialized `interface` type; after changing interface/panel struct layouts, re-solve affected batches.
+The file header records the format version before the serialized data. The version covers
+the BatchResult layout and the serialized interface type.
 """
 struct BatchResult
     version::Int
@@ -31,6 +33,7 @@ function save_batch_result(path::AbstractString, br::BatchResult)
     isempty(d) || mkpath(d)
     tmp = string(path, ".tmp.", getpid(), "_", rand(UInt32))
     open(tmp, "w") do io
+        write(io, _BATCH_MAGIC, UInt8(br.version))
         serialize(io, br)
     end
     mv(tmp, path; force = true)
@@ -40,11 +43,32 @@ end
 """
     load_batch_result(path) -> BatchResult
 
-Deserialize and validate (format version, internal shape consistency). Throws on any
-problem — callers treating a batch as done must use `is_complete_batch` first.
+Read the format version, then deserialize and validate the batch. Solved batch files
+written before the FlatPanel removal (format version 1) must be re-solved or read
+with a checkout from before that change.
 """
 function load_batch_result(path::AbstractString)
-    br = open(deserialize, path)
+    br = open(path) do io
+        magic = read(io, length(_BATCH_MAGIC))
+        # Format 1 wrote the Julia Serialization header directly before the payload.
+        if magic == b"7JL"
+            throw(ArgumentError("$path: solved batch files written before the FlatPanel removal (format version 1) " *
+                                "are unsupported. Re-run the solve phase or read them with a checkout from before " *
+                                "that change."))
+        end
+        magic == _BATCH_MAGIC || throw(ArgumentError("$path: invalid solved batch header"))
+        version = read(io, UInt8)
+        version == BATCH_FORMAT_VERSION ||
+            throw(ArgumentError("$path: unsupported solved batch format version $(Int(version)). " *
+                                "Expected version $BATCH_FORMAT_VERSION."))
+        try
+            deserialize(io)
+        catch err
+            err isa UndefVarError || rethrow()
+            throw(ArgumentError("$path: solved batch references unavailable serialized name `$(err.var)`. " *
+                                "Re-run the solve phase or read it with the version that wrote it."))
+        end
+    end
     br isa BatchResult || error("$path: not a BatchResult")
     br.version == BATCH_FORMAT_VERSION ||
         error("$path: format version $(br.version) ≠ $(BATCH_FORMAT_VERSION)")

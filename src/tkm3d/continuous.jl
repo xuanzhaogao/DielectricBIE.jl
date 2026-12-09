@@ -187,7 +187,7 @@ end
 # planner (FFTW_ESTIMATE) picks a pathological multithreaded plan for the upsampled mode
 # grids at high thread counts (measured: one type-1 on a 413x375x325 grid is 0.7 s at 16
 # threads but 27.7 s at 96; a good plan execs in ~0.5 s at ANY thread count). Capping
-# FINUFFT here loses no FFT throughput and leaves the FMM (lfmm3d, a separate library) on
+# FINUFFT here loses no FFT throughput and leaves the FMM (SCTL's PVFMM, a separate library) on
 # the full OpenMP pool. Override via TKM3D_FINUFFT_NTHREADS (0 = FINUFFT's omp default).
 _ltkm_default_nthreads() = (v = get(ENV, "TKM3D_FINUFFT_NTHREADS", ""); isempty(v) ? 16 : parse(Int, v))
 
