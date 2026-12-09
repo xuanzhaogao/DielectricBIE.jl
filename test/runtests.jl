@@ -16,6 +16,7 @@ using DielectricBIE
 using SCTL       # (a dependency of the package: the tests call some of its functions directly)
 using LinearAlgebra
 using Test
+include("fixtures/flat_box3d.jl")
 
 @testset "DielectricBIE.jl" begin
     run_full = get(ENV, "BI_RUN_FULL_TESTS", "0") == "1"
@@ -74,6 +75,7 @@ using Test
 
     # multi-box 3d
     include("shape/multi_box3d.jl")
+    include("shape/box3d_mesh_same_nodes.jl")
 
     # single box with GCQ edge panels (tensor panels, FMM + near corrections)
     include("solver/dielectric_box3d_gcq.jl")
@@ -108,6 +110,9 @@ using Test
     include("campaign/tasks.jl")
     include("campaign/gcq.jl")
     include("campaign/gcq_cut.jl")
+    include("campaign/surface_dl.jl")
+    include("campaign/gcq_surface.jl")
+    include("campaign/campaign_small_vs_old.jl")
     include("campaign/gcq_nearfar.jl")
     if run_full
         include("campaign/pipeline.jl")

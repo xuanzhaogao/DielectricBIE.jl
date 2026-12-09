@@ -54,7 +54,7 @@ The same screening geometry can be supplied as positional arguments
 function rhs_dielectric_box3d(interface::DielectricInterface{P, T}, vs::VolumeSource{T, 3};
                               screen_boxes::Union{Nothing, Vector{<:NamedTuple}} = nothing,
                               screen_epses::Union{Nothing, Vector{T}} = nothing,
-                              screen_eps_out::T = one(T)) where {T, P <: FlatPanel{T, 3}}
+                              screen_eps_out::T = one(T)) where {T, P <: Union{FlatPanel{T,3},TensorPanel{T}}}
     _require_screen_boxes(screen_boxes, screen_epses)
     return rhs_dielectric_box3d(interface, screen_boxes, screen_epses, screen_eps_out, vs)
 end
@@ -144,7 +144,7 @@ function rhs_dielectric_box3d(
     epses::Vector{T},
     eps_out::T,
     vs::VolumeSource{T, 3},
-) where {T, P <: FlatPanel{T, 3}}
+) where {T, P <: Union{FlatPanel{T,3},TensorPanel{T}}}
     return rhs_dielectric_box3d(interface, screened_volume_source(boxes, epses, eps_out, vs, SharpScreening()), one(T))
 end
 
@@ -157,6 +157,6 @@ function rhs_dielectric_box3d_hybrid(
     fmm_tol::Float64;
     tkm_kmax::Union{Nothing, Float64} = nothing,
     c_pad::Float64 = 5.0,
-) where {P <: FlatPanel{Float64, 3}}
+) where {P <: Union{FlatPanel{Float64,3},TensorPanel{Float64}}}
     return rhs_dielectric_box3d_hybrid(interface, screened_volume_source(boxes, epses, eps_out, vs, SharpScreening()), 1.0, fmm_tol; tkm_kmax = tkm_kmax, c_pad = c_pad)
 end

@@ -860,11 +860,17 @@ Without `reuse`, no key: every pair is computed.
 """
 function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets}, kernel::Symbol;
                      reuse::Bool = true, η_leaf::Real = 1.0, max_depth::Int = 120)
-    kernel in (:dt, :sl) || throw(ArgumentError("_reuse_plan: kernel must be :dt or :sl, got :$kernel"))
+    kernel in (:dt, :sl, :dl) || throw(ArgumentError("_reuse_plan: kernel must be :dt, :sl or :dl, got :$kernel"))
+    # The existing reuse bounds cover the target-normal and single-layer kernels.
+    kernel === :dl && (reuse = false)
     np = length(ps)
     length(gs) == np && length(Ts) == np ||
         throw(DimensionMismatch("_reuse_plan: $np panels, $(length(gs)) geometries, $(length(Ts)) target sets"))
     for (k, T) in enumerate(Ts)
+        if kernel === :dl
+            gs[k] isa _AffineGeom && T.nrm !== nothing && all(==((0, 0)), T.cell) ||
+                throw(ArgumentError("_reuse_plan: :dl needs affine panels, source normals and no self rows"))
+        end
         kernel == :dt && T.nrm === nothing && throw(ArgumentError("_reuse_plan: Dᵀ rows need the targets' normals"))
         kernel == :dt && gs[k] isa _AffineGeom && any(!=((0, 0)), T.cell) &&
             throw(ArgumentError("_reuse_plan: panel $k has owned targets in a Dᵀ build (an own node lies in its " *
@@ -1050,7 +1056,7 @@ returns, from plan.src as it then stands. A plan's rows computed once more find 
 function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                           plan::_ReusePlan, kernel::Symbol; η_leaf::Real = 1.0, max_depth::Int = 120,
                           batch::Int = NEAR_BATCH) where F
-    kernel in (:dt, :sl) || throw(ArgumentError("_near_pair_rows!: kernel must be :dt or :sl, got :$kernel"))
+    kernel in (:dt, :sl, :dl) || throw(ArgumentError("_near_pair_rows!: kernel must be :dt, :sl or :dl, got :$kernel"))
     for k in eachindex(ps), t in eachindex(plan.tier[k])          # the panels of gated representatives record
         plan.tier[k][t] == 0x02 || continue
         k2 = plan.src[k][t][1]
@@ -1125,7 +1131,7 @@ function _pair_batch!(sink!::F, P, g0, gc, perm::Vector{UInt8}, T0::_NearTargets
         _self_rows!(R, g, P.ru, P.rv, T, ws; kern = kernel == :dt ? Val(:dt) : Val(:sl), η_leaf, max_depth, panel = k)
     else
         rec = record === nothing ? nothing : _LeafRecord(length(ix))
-        _near_rows!(R, g, P.ru, P.rv, T, ws, kernel == :dt ? Val(:dt) : Val(:sl); η_leaf, max_depth, panel = k, rec)
+        _near_rows!(R, g, P.ru, P.rv, T, ws, kernel === :dl ? Val(:dl) : kernel == :dt ? Val(:dt) : Val(:sl); η_leaf, max_depth, panel = k, rec)
         if rec !== nothing
             gap, nleaf, scale = record
             for (f, t) in enumerate(ix)

@@ -291,10 +291,12 @@ end
 
 # the kernels: Dᵀ n·(x - y) / (4π |x - y|³), the single layer 1 / (4π |x - y|), or any callable kern(x - y); `s` the
 # Jacobian (over 4π for the two)
-_near_kscale(::Union{Val{:dt}, Val{:sl}}, J::Float64) = J / (4π)
+_near_kscale(::Union{Val{:dt}, Val{:sl}, Val{:dl}}, J::Float64) = J / (4π)
 _near_kscale(kern, J::Float64) = J
 @inline _near_kval(::Val{:sl}, s, n1, n2, n3, d1, d2, d3, r2) = s / sqrt(r2)
 @inline _near_kval(::Val{:dt}, s, n1, n2, n3, d1, d2, d3, r2) = s * (n1 * d1 + n2 * d2 + n3 * d3) / (r2 * sqrt(r2))
+# For the affine source-normal layer, n·(x - y) is the same at every point of the panel.
+@inline _near_kval(::Val{:dl}, s, h, n2, n3, d1, d2, d3, r2) = s * h / (r2 * sqrt(r2))
 @inline _near_kval(kern::F, s, n1, n2, n3, d1, d2, d3, r2) where F = s * kern((d1, d2, d3))
 _near_nrm(nrm::Matrix{Float64}, t::Int) = @inbounds (nrm[1, t], nrm[2, t], nrm[3, t])
 _near_nrm(::Nothing, t::Int) = (0.0, 0.0, 0.0)
@@ -331,6 +333,7 @@ function _near_kernel!(K, kern::F, g::_AffineGeom, J::Union{Float64, AbstractMat
         e = (dv * g.b[1], dv * g.b[2], dv * g.b[3]); udv = ur * dv
         w = (T.w[1, t], T.w[2, t], T.w[3, t])
         n = _near_nrm(T.nrm, t)
+        kern isa Val{:dl} && (n = (_dot3(n, w), 0.0, 0.0))
         bad = 0.0
         if kern isa Val
             @simd for i in eachindex(pu)

@@ -312,11 +312,11 @@ using DielectricBIE, Krylov
 interface = single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.05, 4.0, 1.0, Float64)
 rhs = rhs_dielectric_box3d(interface, PointSource((0.1, 0.1, 0.1), 1.0), 4.0)
 
-A = dielectric_operator(interface; far = SCTLFarField(tol = 1e-10), near = SCTLNearQuad())
+A = dielectric_operator(interface; far = SCTLFarField(tol = 1e-10), near = GCQNearQuad(quad_tol = 1e-10))
 sigma, stats = Krylov.gmres(A, rhs; rtol = 1e-8)
 ```
 
-Here are timings of `SCTLNearQuad` for this box on 32 cores of an AMD EPYC 9474F, at tolerance 1e-8,
+The former FlatPanel mesh of this box was timed with `SCTLNearQuad` on 32 cores of an AMD EPYC 9474F, at tolerance 1e-8,
 with Julia's BLAS at one thread and the right-hand side `rhs` from the example above. The error is the
 maximum relative error of `Dᵀσ` for a smooth density. The GMRES runs took 14–15 iterations.
 
@@ -344,18 +344,19 @@ Things to know about the SCTL backends:
 
 ### Batch mode
 
-[`solve_dielectric_box3d_block`](@ref), `solve_dielectric_lattice_batch` and the campaign solve phase take
-`far` / `near` too. Block GMRES then applies the chosen operator to all `K` right-hand sides of an iteration:
+[`solve_dielectric_box3d_block`](@ref) and `solve_dielectric_lattice_batch` accept `far` and `near`.
+Block GMRES applies the chosen operator to all `K` right-hand sides of an iteration:
 
 ```julia
 sigma, stats = solve_dielectric_box3d_block(interface, vss; rtol = 1e-8,
     screen_boxes = boxes, screen_epses = epses, screen_eps_out = eps_out,
-    far = SCTLFarField(tol = 1e-10), near = SCTLNearQuad())
+    far = SCTLFarField(tol = 1e-10), near = GCQNearQuad(quad_tol = 1e-10))
 ```
 
-Without `far` and `near` the operator is SCTL's far field at `fmm_tol` plus `SCTLNearCorrection(tol = up_tol)`.
-SCTL's FMM evaluates the `K` densities one after another on the same octree. For a [lattice campaign](campaign.md),
-add a `[backend]` table to the `.toml` (`far = "sctl"`, optionally `near = "sctl"`; see [`campaign_backend`](@ref)).
+The box meshers return Gauss–Legendre `TensorPanel` interfaces. Their default block solve uses SCTL's far field
+at `fmm_tol` and `GCQNearQuad(quad_tol = up_tol)`. SCTL's FMM evaluates the `K` densities one after another on
+the same octree. In a [lattice campaign](campaign.md), `[backend]` may specify `far = "sctl"` (see
+[`campaign_backend`](@ref)). Remove legacy `near` and `potential` keys from campaign TOML files.
 
 ### Self-defined near quadratures (e.g. for GCQ panels)
 
@@ -488,8 +489,7 @@ Each panel is one SCTL element over its parameter square:
   such limit.
 
 ```julia
-interface = single_dielectric_box3d(1.0, 1.0, 1.0, 8, 0.25, 10.0, 1.0, Float64)   # FlatPanels
-C = sctl_gl_corrections(interface, eachindex(interface.panels); tol = 1e-12)       # SCTLNearCorrection(tol = 1e-12)'s
+C = sctl_gl_corrections(flat_interface, eachindex(flat_interface.panels); tol = 1e-12) # Existing FlatPanel interface
 ```
 
 A quadrature that can compute only some panels' columns can implement
@@ -701,10 +701,10 @@ using DielectricBIE
 screening = (; screen_boxes = boxes, screen_epses = epses, screen_eps_out = eps_out)
 Φ = evaluate_batch_potential(interface, Σ, sources, targets; screening..., lhs_tol = 1e-8, volume_tol = 1e-8)
 V = four_index_matrix(interface, sources, Σ; screening..., lhs_tol = 1e-8, volume_tol = 1e-8,
-                      potential = SCTLPotential(tol = 1e-10)) # For FlatPanel interfaces
+                      potential = GCQPotential(quad_tol = 1e-10)) # TensorPanel box interface
 ```
 
-A campaign's eval phase uses `SCTLPotential(tol = lhs_tol)` (see [`campaign_potential`](@ref)).
+A campaign's eval phase builds a `GCQPotential` with SCTL's far field, both at `lhs_tol` (see [`campaign_potential`](@ref)).
 
 `SCTLPotential` replaced an evaluator that corrected the FMM by adaptive cubature for targets within
 `5 × (panel size) / n_quad` of a panel's center. Here is a comparison on a box of 80,896 nodes (`n_quad = 8`,

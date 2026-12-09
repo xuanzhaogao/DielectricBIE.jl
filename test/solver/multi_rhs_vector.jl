@@ -41,7 +41,7 @@ using Test
     end
 
     @testset "block solve == per-column gmres" begin
-        op = dielectric_operator(interface; far = SCTLFarField(tol = 1e-6), near = SCTLNearCorrection(tol = 1e-6))
+        op = dielectric_operator(interface; far = SCTLFarField(tol = 1e-6), near = GCQNearQuad(quad_tol = 1e-6))
         @test_throws "screen_boxes" solve_dielectric_box3d_block(interface, [vs1, vs2])
         Σ, _ = solve_dielectric_box3d_block(interface, [vs1, vs2]; screening...,
             fmm_tol = 1e-6, up_tol = 1e-6, max_order = 8, rtol = 1e-8, itmax = 300)

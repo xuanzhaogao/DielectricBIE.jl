@@ -349,6 +349,10 @@ _owns(ow::Vector{_Owner}, k::Int) = any(o -> o.panel == k, ow)
 function _panel_list(ps, P::TensorPanel, _, _, (c, R), tree, X::Matrix{Float64}, Nrm, owners, kernel::Symbol,
                      cf::_NearConfig, _, hb::Float64)
     cand = sort!(inrange(tree, collect(c), R))
+    if kernel === :dl
+        near = (t, xl) -> _gcq_isnear(P, xl; quad_tol = cf.quad_tol, η_gcq = cf.η, gcq_far = cf.gcq_far)
+        return _dl_panel_list(near, ps, P, P.o, cand, X, owners, hb)
+    end
     ts = Int[]; zero = falses(0)
     ax = kernel === :dt ? _axis_plane(P) : 0
     for t in cand
@@ -408,6 +412,7 @@ function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tr
                      kernel::Symbol, cf::_NearConfig, g::_AffineGeom, hb::Float64)
     cand = sort!(inrange(tree, collect(c), R))
     ts = filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
+    kernel === :dl && return _dl_panel_list((t, xl) -> true, ps, P, g.o, ts, X, owners, hb)
     zero = falses(length(ts))
     kernel === :dt || return ts, zero
     nP = P.normals[1]
@@ -418,6 +423,30 @@ function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tr
         zero[r] = abs(_dot3(nP, xl)) <= hb && c2 <= 1e-24
     end
     return ts, zero
+end
+
+_dl_panel_normal(P::TensorPanel) = P.normal
+_dl_panel_normal(P::CurvedPanel) = P.normals[1]
+
+# The row and its plane certificate use the same source normal. Targets need neither a normal nor a node owner.
+# A rounding-scale height gives an analytic zero; retain the row if the far sum has a rounded node term to cancel.
+function _dl_panel_list(near, ps, P, o, candidates, X, owners, hb)
+    n = _dl_panel_normal(P)
+    ax = P isa TensorPanel ? _axis_plane(P) : 0
+    ts = Int[]; zero = falses(0)
+    for t in candidates
+        xl = _target_local(ps, P, X, owners[t], t)
+        inplane = abs(_dot3(n, xl .- o)) <= hb
+        inplane && _dl_node_terms_zero(P, ax, X, t) && continue
+        near(t, xl) && (push!(ts, t); push!(zero, inplane))
+    end
+    return ts, zero
+end
+
+function _dl_node_terms_zero(P, ax, X, t)
+    ax != 0 && return X[ax, t] == P.points[1][ax]
+    x = (X[1, t], X[2, t], X[3, t])
+    return all(j -> _dot3(_node_normal(P, j), x .- P.points[j]) == 0, eachindex(P.points))
 end
 
 """
@@ -451,7 +480,8 @@ function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm
         end
         a = b + 1
     end
-    return _NearTargets(ur, vr, W, kernel === :dt ? Nrm[:, ts] : nothing, cell, fill(_NO_EXCL, nt))
+    normals = kernel === :dl ? repeat(collect(_dl_panel_normal(P)), 1, nt) : kernel === :dt ? Nrm[:, ts] : nothing
+    return _NearTargets(ur, vr, W, normals, cell, fill(_NO_EXCL, nt))
 end
 
 # the panel whose node places a target on panel k: k when k owns it (its self row), else its first owner's; 0 for none
@@ -571,9 +601,11 @@ end
 The one near builder [R3-7]: for every panel k of `sources` (indices; repeats and order ignored) its near targets
 tsl[k] (sorted columns of X) and its block (tsl[k] × the panel's nodes) = exact row - node rule under `policy` (the
 decision of the far sum the blocks pair with, `node_rule_policy`); the panels not in `sources` empty. `kernel` :dt
-(Dᵀ at targets with the normals Nrm, on panel nodes: every target needs an owner) or :sl (the single layer, Nrm
-`nothing`); `owners[t]` the panel nodes target t lies on (_node_owners for a square build: the nodes; _snap_targets'
-for potentials: their local_x in the anchor frame is all the builder reads). `q` a `GCQNearQuad` or a _NearConfig. Single layer: a target without owners that lies on a
+(Dᵀ at panel nodes with target normals `Nrm` and an owner for each target), `:sl` (single layer), or `:dl`
+(source-normal double layer on affine panels). Both `:sl` and `:dl` take arbitrary targets with `Nrm = nothing`.
+`owners[t]` holds the panel nodes target t lies on, from _node_owners at the nodes or _snap_targets for potentials.
+The builder uses their local_x in the anchor frame. `q` is a `GCQNearQuad`, a `GCQPotential` or its _NearConfig.
+For the single layer, a target without owners that lies on a
 TensorPanel to rounding (its height above the panel's plane within `hbox`: for potentials the mesh's rounding floor,
 _snap_floor; 0 by default) is placed on it (_place_points!), any other keeps its height [R-mm].
 `node_rule = false`: the blocks are the exact rows alone (potential_tensor's direct replacement sum). `batch`: the
@@ -595,7 +627,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
                             contract::Union{Nothing, AbstractVector{<:Real}} = nothing)
     cf = _near_config(q, itf)
     _check_admission(cf.admission); _check_gcq_far(cf.gcq_far)
-    kernel in (:dt, :sl) || throw(ArgumentError("near builder: kernel must be :dt or :sl, got :$kernel"))
+    kernel in (:dt, :sl, :dl) || throw(ArgumentError("near builder: kernel must be :dt, :sl or :dl, got :$kernel"))
     ps = itf.panels; np = length(ps)
     X = Matrix{Float64}(X); m = size(X, 2)
     size(X, 1) == 3 || throw(DimensionMismatch("near builder: the targets must be 3 × m, got $(size(X))"))
@@ -631,6 +663,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     _tforeach_checked(1:np) do k
         gs[k] = _builder_geom(ps[k], cf)
     end
+    if kernel === :dl && any(k -> !(gs[k] isa _AffineGeom), prod)
+        throw(ArgumentError("near builder: :dl needs affine source panels"))
+    end
     sels = Vector{Any}(undef, np); encl = Vector{Tuple{NTuple{3, Float64}, Float64}}(undef, np)
     _tforeach_checked(prod) do k
         sels[k], encl[k] = _builder_sel(ps[k], cf)
@@ -638,8 +673,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     # the lists and the placed targets of each product panel, the largest enclosure first; hb the mesh's rounding floor
     # (the analytic zero rows' certificate)
     zero = Vector{BitVector}(undef, np)
-    hb = kernel === :dt ? _snap_floor(ps) : 0.0
-    TT = kernel === :dt ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
+    hb = kernel in (:dt, :dl) ? _snap_floor(ps) : 0.0
+    TT = kernel in (:dt, :dl) ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
     Ts = Vector{TT}(undef, length(prod))
     if m == 0                                                   # (no targets: empty lists, no KD tree)
         for (i, k) in enumerate(prod)
@@ -755,6 +790,11 @@ function _assemble_block!(B::Matrix{Float64}, zero::BitVector, P, ts::Vector{Int
         end
     end
     node_rule || return B
+    if kernel === :dl
+        # The existing :d subtraction uses y - x. Reverse its normals to match Laplace3D_DxU.
+        normals = [.-_node_normal(P, j) for j in eachindex(P.points)]
+        return _sub_node_rule!(B, P.points, P.weights, ts, X, nothing, :d, policy; normals)
+    end
     return _sub_node_rule!(B, P.points, P.weights, ts, X, Nrm, kernel, policy)
 end
 

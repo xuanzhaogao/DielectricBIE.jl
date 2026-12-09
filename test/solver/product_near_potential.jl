@@ -191,7 +191,7 @@ end
     # as given), alone and beside a far target; one 1.8e-12 off it (below 2^-48 × the extent of the nodes and that far
     # target, the floor that was the batch's: Codex P4 1(a)) does not lie on it, alone or beside it, and its rows are
     # the same either way
-    box = DB.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64)
+    box = flat_box_fixture(DB.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64))
     P1 = box.panels[1]; X1 = reduce(hcat, collect.(P1.points)); n1 = size(X1, 2)
     far = [1000.0, 0.1, 0.2]
     @test 2e-14 < 1e-13 * DB._gl_diam(P1) < 2.0^-49 * 1000 < 2.0^-48 * 1000
@@ -694,7 +694,7 @@ end
     Tc = Matrix{Float64}(Xc[:, 1:7:end]) .+ 0.01 .* Matrix{Float64}(Nc[:, 1:7:end])
     push!(maps, (potential_operator(GCQPotential(quad_tol = 1e-8, far = SCTLFarField(tol = 1e-10)), sph, Tc),
                  DB.num_points(sph)))
-    fb = DB.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64)
+    fb = flat_box_fixture(DB.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64))
     push!(maps, (potential_operator(SCTLPotential(tol = 1e-10), fb, rand(rng, 3, 200) .* 2 .- 1), DB.num_points(fb)))
     for (i, (A, n)) in enumerate(maps)
         S = [randn(rng, n) for _ in 1:4]

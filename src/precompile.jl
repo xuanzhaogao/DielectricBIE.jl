@@ -92,13 +92,12 @@ _precompile_four_index(toml, far) =
         @compile_workload begin
             src = PointSource((0.1, 0.15, 0.2), 1.0)
             T = [0.0 0.3 2.0; 0.0 0.2 0.0; 0.55 0.0 0.0]
-            # FlatPanel box: the default near correction (sctl_gl_corrections), the whole D^T by SCTL, the off-surface
-            # potential
+            # GL box on the product route, using SCTL's far field.
             itf = single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64)
             b = rhs_dielectric_box3d(itf, src, 4.0)
-            σ = dielectric_operator(itf; far = SCTLFarField(tol = 1e-6)) * b
-            dielectric_operator(itf; far = SCTLFarField(tol = 1e-6), near = SCTLNearQuad()) * b
-            potential_operator(SCTLPotential(tol = 1e-6), itf, T) * σ
+            far = SCTLFarField(tol = 1e-6)
+            σ = dielectric_operator(itf; far, near = GCQNearQuad(quad_tol = 1e-6)) * b
+            potential_operator(GCQPotential(; quad_tol = 1e-6, far), itf, T) * σ
             # GCQ box: SCTL's far field (the default and at another tolerance), the GCQ potential, the point-charge
             # field
             gi = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 0, n_quad = 3,

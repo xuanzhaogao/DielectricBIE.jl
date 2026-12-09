@@ -1,11 +1,11 @@
-# The incident field g = grad N[a rho] by the surface corrections of the GCQ campaign mode (gcq_surface.jl, SCTL's
+# The incident field g = grad N[a rho] by the surface corrections of the GCQ campaign mode (gcq_surface.jl, product
 # quadrature) at points on the faces of boxes, against an independent reference: for a Gaussian rho and a box,
 # 1/(4 pi r) = int_0^inf (4 pi t)^(-3/2) exp(-r^2 / 4t) dt gives N[chi_box rho](y) = int_0^inf prod_d E_d(t, y_d) dt,
-# E_d a Gaussian times an erf difference. (Included by test/ext/sctl.jl.)
-using DielectricBIE, SCTL, Test, LinearAlgebra
+# E_d a Gaussian times an erf difference.
+using DielectricBIE, Test, LinearAlgebra
 import DielectricBIE as BI
 
-@testset "GCQ campaign mode: surface corrections of cut densities (SCTL)" begin
+@testset "GCQ campaign mode: surface corrections of cut densities" begin
     erf = BI.erf
     σ = 0.5; cρ = (0.6, 0.05, 0.1)                                    # next to the face z = 0 and the edge x = 0.8, z = 0
     ρf(x) = exp(-((x[1] - cρ[1])^2 + (x[2] - cρ[2])^2 + (x[3] - cρ[3])^2) / (2σ^2)) / (2π * σ^2)^1.5
@@ -73,8 +73,8 @@ import DielectricBIE as BI
     end
 end
 
-include(joinpath(@__DIR__, "..", "campaign", "fixture_cut.jl"))
-@testset "GCQ campaign mode: cut densities, :surface (SCTL)" begin
+isdefined(@__MODULE__, :write_cut_campaign) || include("fixture_cut.jl")
+@testset "GCQ campaign mode: cut densities, :surface" begin
     # four of the pairs (cut ones and the uncut onsite pair of the orbital above the face), to keep the solves few
     # (SCTL's far field, the only one since Task 5.2; at these tolerances the checks below measured 3.8e-5, 1.5e-6 and
     # 2.4e-11 with it, as with the removed one)
