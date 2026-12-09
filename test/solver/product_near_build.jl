@@ -359,13 +359,12 @@ DB.node_rule_policy(F::PnbCutOp) = DB._NodeRulePolicy(F.rcut)
     @test e < 64eps()
     # the ~1e29 term is skipped on both sides: it is in neither K nor the error at B's node above A
     @test a1.K[above] < 1e-6 * term && a1.err[above] < 1e-4 * eps() * term
-    # without the cutoff on both sides (rcut = 0, the direct sum and the correction alike: the built-in far fields'):
-    # consistent too, but the ~1e29 term enters both, and its cancellation leaves an error of its rounding at B's node,
-    # ~eps × 1e29
+    # With rcut = 0, both copies of the node below B contribute to K. Their cancellation in the action
+    # can be exact, so bound its error by rounding of S + K without requiring a nonzero residual.
     F0 = pnb_cut_op(itf, 0.0)
     a0 = pnb_action(itf, F0, q, σ)
     @info "assembled action at B's node above A: rcut = 0 on both sides against the policy" err_rcut0 = a0.err[above] err_policy = a1.err[above] term
-    @test a0.K[above] > term / 2 && a0.err[above] > 1e6 * a1.err[above]
+    @test a0.K[above] - a1.K[above] ≈ term * (σ[mid] + σ[cols[2][5]]) rtol = 16eps()
     @test maximum(a0.err ./ (a0.S .+ a0.K)) < 64eps()
     # the mismatch one pair decision rules out: the far sum keeps the pair (rcut = 0) while the correction skips it (a
     # cutoff rcut): the whole term is left

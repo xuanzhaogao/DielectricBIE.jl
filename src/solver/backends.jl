@@ -35,9 +35,9 @@ abstract type FarField end
     SCTLFarField(; tol = 1e-10, close = nothing)
 
 Far field by SCTL.jl's `ParticleFMM` (PVFMM, OpenMP, no MPI) at relative accuracy `tol`, keeping the octree across
-applications; with fewer than 40000 nodes it is an exact direct sum. PVFMM's gradients lose about 1.5 digits, so it
-runs with `-log10(tol) + 2` digits (at most 15; PVFMM reaches about 1e-11 at best). A block of `K` densities is `K`
-evaluations on the same tree.
+applications. With fewer than 40000 targets or a build without PVFMM, it uses a full-precision direct sum.
+PVFMM's gradients lose about 1.5 digits, so it runs with `-log10(tol) + 2` digits (at most 15; PVFMM reaches about
+1e-11 at best). A block of `K` densities is `K` evaluations on the same tree.
 
 Close node pairs (the GCQ nodes on both sides of an edge, 1e-10 apart and less) must come out of the far field to
 rounding, as the near corrections cancel their node-rule terms. PVFMM works in its unit box, whose coordinates are
@@ -150,7 +150,12 @@ function apply_far! end
 
 # PVFMM's gradients (Laplace3D_FxdU) lose about 1.5 digits relative to the requested accuracy: ask for 2 more
 const _EXTRA_DIGITS = 2
-_digits(tol::Real) = clamp(ceil(Int, -log10(tol)) + _EXTRA_DIGITS, 1, 15)
+function _digits(tol::Real, nt::Integer)
+    digits = clamp(ceil(Int, -log10(tol)) + _EXTRA_DIGITS, 1, 15)
+    # ParticleFMM's direct sum uses these digits in its reciprocal square root. The correction subtracts
+    # full-precision node terms, so even a small kernel error can be amplified by cancellation at a close pair.
+    return (nt < 40000 || !SCTL.has_feature(:PVFMM)) ? 15 : digits
+end
 
 struct SCTLDTFar
     fmm::ParticleFMM{Laplace3D_FxdU}
@@ -165,7 +170,7 @@ end
 function far_field_operator(far::SCTLFarField, interface::DielectricInterface)
     X, Nrm = _interface_targets_normals(interface)
     X = Matrix{Float64}(X); n = size(X, 2)
-    fmm = ParticleFMM(Laplace3D_FxdU(); digits = _digits(far.tol))
+    fmm = ParticleFMM(Laplace3D_FxdU(); digits = _digits(far.tol, n))
     set_sources!(fmm, X)
     set_targets!(fmm, X)
     # close pairs: through ParticleFMM when it sums them at full precision (SCTL.has_feature(:EXACT_NEAR)), else
@@ -919,7 +924,7 @@ function _pottrg_far(far::SCTLFarField, interface::DielectricInterface, targets:
     nt = size(T, 2); n = length(w)
     direct = _close_potential_sources(X, T, close)
     Xdirect = X[:, direct]
-    fmm = ParticleFMM(Laplace3D_FxU(); digits = _digits(far.tol))
+    fmm = ParticleFMM(Laplace3D_FxU(); digits = _digits(far.tol, nt))
     set_sources!(fmm, X); set_targets!(fmm, T)
     F = Matrix{Float64}(undef, 1, n); U = Matrix{Float64}(undef, 1, nt)
     return LinearMap{Float64}(nt, n) do σ
