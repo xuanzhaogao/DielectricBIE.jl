@@ -73,4 +73,4 @@ Base.show(io::IO, p::CurvedPanel) =
 num_points(p::CurvedPanel) = length(p.points)
 
 eachpoint(p::CurvedPanel) =
-    (FlatPanelPointInfo{Float64, 3}(p.points[i], p.normals[i], p.weights[i], i) for i in eachindex(p.points))
+    (PanelPointInfo{Float64, 3}(p.points[i], p.normals[i], p.weights[i], i) for i in eachindex(p.points))

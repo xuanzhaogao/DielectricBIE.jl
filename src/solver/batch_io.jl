@@ -41,10 +41,18 @@ end
     load_batch_result(path) -> BatchResult
 
 Deserialize and validate (format version, internal shape consistency). Throws on any
-problem — callers treating a batch as done must use `is_complete_batch` first.
+problem. Solved batches containing the panel type retired in DielectricBIE 0.2.0
+must be re-solved or evaluated with the version that wrote them.
 """
 function load_batch_result(path::AbstractString)
-    br = open(deserialize, path)
+    br = try
+        open(deserialize, path)
+    catch err
+        err isa UndefVarError || rethrow()
+        throw(ArgumentError("$path: solved batch references unavailable serialized name `$(err.var)`. " *
+                            "DielectricBIE 0.2.0 removed the legacy box panel type. " *
+                            "Re-run the solve phase or evaluate the batch with the version that wrote it."))
+    end
     br isa BatchResult || error("$path: not a BatchResult")
     br.version == BATCH_FORMAT_VERSION ||
         error("$path: format version $(br.version) ≠ $(BATCH_FORMAT_VERSION)")

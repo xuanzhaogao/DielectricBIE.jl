@@ -60,12 +60,6 @@ function _rect_panel3d_nodes(
     return points, weights
 end
 
-function rect_panel3d_discretize(a::NTuple{3,T}, b::NTuple{3,T}, c::NTuple{3,T}, d::NTuple{3,T},
-                                 ns::Vector{T}, ws::Vector{T}, normal::NTuple{3,T}; is_edge::Bool = false) where T
-    points, weights = _rect_panel3d_nodes(a, b, c, d, ns, ws, normal)
-    return FlatPanel(normal, [a, b, c, d], is_edge, length(ns), ns, ws, points, weights)
-end
-
 function _box_tensor_panel(corners, normal::NTuple{3,T}, is_edge, rule, points, weights) where T
     a, b, _, d = corners
     ab = b .- a; ad = d .- a
@@ -80,17 +74,6 @@ function _rect_tensor_panel3d_discretize(a::NTuple{3,T}, b::NTuple{3,T}, c::NTup
     ns, ws = T === Float64 ? (rule.z0, rule.wz) : (T.(rule.z0), T.(rule.wz))
     points, weights = _rect_panel3d_nodes(a, b, c, d, ns, ws, normal)
     return _box_tensor_panel([a, b, c, d], normal, is_edge, rule, points, weights)
-end
-
-# Convert a solved legacy batch without moving its nodes or changing the indexing of its density.
-_tensor_box_interface(itf::DielectricInterface) = itf
-function _tensor_box_interface(itf::DielectricInterface{FlatPanel{Float64,3}})
-    rules = Dict{Int, TensorRule1D}()
-    panels = map(itf.panels) do p
-        rule = get!(() -> gl_tensor_rule(p.n_quad), rules, p.n_quad)
-        _box_tensor_panel(p.corners, p.normal, p.is_edge, rule, p.points, p.weights)
-    end
-    return DielectricInterface(panels, itf.eps_in, itf.eps_out)
 end
 
 function divide_temp_panel3d(tpl::TempPanel3D{T}, n_divide_x::Int, n_divide_y::Int) where T

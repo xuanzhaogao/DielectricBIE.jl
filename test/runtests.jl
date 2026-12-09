@@ -1,4 +1,4 @@
-# SCTL, FMM2D and FINUFFT are OpenMP codes: unset, every call starts one OpenMP thread per core on top of Julia's
+# SCTL and FINUFFT are OpenMP codes: unset, every call starts one OpenMP thread per core on top of Julia's
 # threads, and an FMM of a few hundred points takes a second instead of milliseconds. Set before the libraries load.
 haskey(ENV, "OMP_NUM_THREADS") || (ENV["OMP_NUM_THREADS"] = string(Threads.nthreads()))
 
@@ -16,7 +16,6 @@ using DielectricBIE
 using SCTL       # (a dependency of the package: the tests call some of its functions directly)
 using LinearAlgebra
 using Test
-include("fixtures/flat_box3d.jl")
 
 @testset "DielectricBIE.jl" begin
     run_full = get(ENV, "BI_RUN_FULL_TESTS", "0") == "1"
@@ -25,7 +24,6 @@ include("fixtures/flat_box3d.jl")
     # utilities
     include("utils/linear_algebra.jl")
     include("utils/barycentric.jl")
-    include("utils/quad_order.jl")
     include("utils/best_grid.jl")
     include("utils/edge_gcq.jl")
     include("utils/gcq_global_interpolation.jl")      # the global GCQ interpolant (retained SVD data, global_interp!)
@@ -51,7 +49,6 @@ include("fixtures/flat_box3d.jl")
     include("shape/volume_field_window.jl")
 
     # kernel functions
-    include("kernel/laplace2d.jl")
     include("kernel/laplace3d.jl")
     include("kernel/curved_geometry_ops.jl")
     include("kernel/duffy.jl")
@@ -99,8 +96,6 @@ include("fixtures/flat_box3d.jl")
     include("ext/sctl.jl")
     include("ext/sctl_curved.jl")
     include("ext/sctl_far_close.jl")
-    include("ext/sctl_gl.jl")
-    include("ext/sctl_rounding.jl")
 
     # campaign
     include("campaign/toml_input.jl")
@@ -121,7 +116,6 @@ include("fixtures/flat_box3d.jl")
 
     # solver functions
     if run_full
-        include("solver/dielectric_box2d.jl")
         include("solver/dielectric_box3d.jl")
     end
 end

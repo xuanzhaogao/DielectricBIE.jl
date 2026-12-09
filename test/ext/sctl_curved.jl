@@ -53,11 +53,11 @@ end
     @test maximum(abs, Dt(z) .- z ./ 6) < 1.5e-4                  # 7.6e-5
     y2 = (3 .* z .^ 2 .- 1) ./ 2
     @test maximum(abs, Dt(y2) .- y2 ./ 10) < 8e-5                 # 4.0e-5
-    # the GL×GL panels' columns are sctl_gl_corrections' at quad_tol (η_gcq and gcq_far concern the GCQ panels only)
+    # Restrict to the curved engine's GL×GL panels and compare with the full correction.
     gl = findall(is_gl_panel, itf.panels)
     glc = falses(length(X)); foreach(r -> glc[r] .= true, panel_column_ranges(itf)[gl])
     @test !isempty(gl) && !all(glc)
-    @test Cm[:, glc] == sctl_gl_corrections(itf, gl; tol = 1e-10)[:, glc]
+    @test Cm[:, glc] == near_corrections(GCQNearQuad(quad_tol = 1e-10), itf, gl)[:, glc]
 end
 
 @testset "GCQNearQuad (curved): Gauss identity on the lens (singular edge rules)" begin
@@ -78,7 +78,7 @@ end
 
 @testset "GCQNearQuad (curved): the columns of some source panels" begin
     # with `sources` (panel indices, in any order) only their columns are computed: the full call's, exactly for the
-    # GCQ edge panels (gcq_curved_row) and to rounding for the GL×GL panels (sctl_gl_corrections). SCTL gets the nodes
+    # GCQ edge panels (gcq_curved_row) and to rounding for the GL×GL panels (SCTL elements). SCTL gets the nodes
     # of the GL panels in `sources` at its elements' coordinates, which can differ from the interface's in the last bit
     # (on Julia 1.14, 12 to 24 of a panel's 64 nodes; none on 1.13), so the rows of the other GL panels' nodes depend on
     # the source set: by 3.2e-16 on 1.14, 2.3e-14 of the largest GL entry. GCQNearQuad() has quad_tol = 1e-12, as the
@@ -194,7 +194,7 @@ square_int(f, c) = c === nothing ?
     @test worst[1, 2] < 1e-8                                          # 7.5e-11 measured (as SCTLCurvedNearQuad's)
     # the GL panel G is an SCTL element of order 8, its geometry the order-8 interpolant of the map (before SCTL's
     # GL routine, with DielectricBIE's split proxies, at most 9.2e-12 and 7.5e-11, as for P). These are G's columns,
-    # sctl_gl_corrections' under either quadrature: the worst, 4.6e-6, is P's node next to G (a = n_u)
+    # the same under either quadrature: the worst, 4.6e-6, is P's node next to G (a = n_u)
     @test worst[2, 1] < 1e-5                                          # 4.6e-6 measured
     @test worst[2, 2] < 5e-8                                          # 2.0e-8 measured
 end

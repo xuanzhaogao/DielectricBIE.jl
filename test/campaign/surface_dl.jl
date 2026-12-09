@@ -31,10 +31,11 @@ import DielectricBIE as BI
     for t in 1:3
         @test rc[1][findfirst(==(t), tc[1]), :] ≈ -rows[1][findfirst(==(t), ts[1]), :] rtol = 2e-12
     end
+    row_error = Float64[]
     for t in 1:3
         x, y, z = X[:, t]
         function cardinal_integral(i, j)
-            value, _ = hcubature((0.0, 0.0), (1.0, 1.0); atol = 1e-14, rtol = 2e-12) do uv
+            value, _ = hcubature((0.0, 0.0), (1.0, 1.0); atol = 2e-17, rtol = 1e-13) do uv
                 u, v = uv
                 basis(i, u) * basis(j, v) * z / (4π * ((x - u)^2 + (y - v)^2 + z^2)^1.5)
             end
@@ -42,8 +43,11 @@ import DielectricBIE as BI
         end
         ref = [cardinal_integral(i, j) for i in eachindex(rule.x) for j in eachindex(rule.x)]
         row = rows[1][findfirst(==(t), ts[1]), :]
-        @test maximum(abs, row - ref) <= 3e-12 * sum(abs, ref)
+        push!(row_error, maximum(abs, row - ref) / sum(abs, ref))
+        @test last(row_error) <= 1e-13
     end
+
+    @info "source-normal double-layer cardinal error" maximum_relative_error = maximum(row_error)
 
     ts, C, _ = build(X, owners)
     t = 5

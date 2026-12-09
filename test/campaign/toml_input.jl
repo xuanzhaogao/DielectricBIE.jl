@@ -45,6 +45,7 @@ end
         far, near = DielectricBIE.campaign_backend(c)
         @test far isa SCTLFarField && far.tol == c.solve["lhs_tol"]
         @test near isa GCQNearQuad && near.quad_tol == c.solve["lhs_tol"]
+        @test DielectricBIE.campaign_backend(cfg("\n[backend]\nfar = \"sctl\"\n")) == (far, near)
         ev = DielectricBIE.campaign_potential(c)
         @test ev isa GCQPotential && ev.quad_tol == c.solve["lhs_tol"] && ev.far.tol == c.solve["lhs_tol"]
         for (key, vals) in [("near", ("sctl", "upsampled")), ("potential", ("sctl", "hcubature"))]

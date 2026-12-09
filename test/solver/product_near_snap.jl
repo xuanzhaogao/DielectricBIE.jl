@@ -3,12 +3,11 @@
 # panel, every coincident node term skipped, SCTL's element-local self rows) are product_near_potential.jl's (and Task
 # 5.2's for curved panels). The old helpers,
 # now forwarding adapters (_snap_to_gl_nodes, _snap_hbox), against test-local verbatim copies of 2e740d4's on that
-# commit's test cases; the migrated public SCTLPotential on its own SCTL elements and proxy elements.
+# commit's test cases.
 using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra, Random
 using Test
-using SCTL                                   # SCTLPotential's elements (QuadElemList, node_coord)
 include("near_baseline_refs.jl")             # ref_snap_to_gl_nodes, ref_snap_hbox
 include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
 
@@ -135,23 +134,18 @@ end
     X = [h 0.25; 0.0 -0.1; 0.0 1e-9]
     Xs, owners = DB._snap_targets(ps, :all, X)
     @test Xs == X && okey.(owners) == [[(2, 1)], NTuple{2, Int}[]]
-    # an element-local lookup (`node`: SCTLPotential's element nodes) that differs from the stored node by rounding:
-    # the common coordinate stays the stored one, the copy goes to the owner (elem_x), and _owner_elem_coords to the evaluator
-    # that matches targets to element nodes by equality; a target on the copy itself moves onto the stored node
+    # An adjacent coordinate rounds onto the stored node.
     cp = (h + 2.0^-97, 2.0^-90, 0.0)
-    node(k, j) = (k, j) == (2, 1) ? cp : ps[k].points[j]
     Xc = hcat(X, collect(cp))
-    Xs, owners = DB._snap_targets(ps, :all, Xc; node)
+    Xs, owners = DB._snap_targets(ps, :all, Xc)
     @test Xs == [X [h, 0.0, 0.0]]
-    @test okey.(owners) == [[(2, 1)], NTuple{2, Int}[], [(2, 1)]] && owners[1][1].elem_x == cp
-    @test owners[1][1].local_x == DB._owner_of(ps[2], 2, 1, 1).local_x       # (the anchor frame's, whatever `node` says)
-    @test DB._owner_elem_coords(Xs, owners) == [collect(cp) X[:, 2] collect(cp)]
+    @test okey.(owners) == [[(2, 1)], NTuple{2, Int}[], [(2, 1)]]
+    @test owners[1][1].local_x == DB._owner_of(ps[2], 2, 1, 1).local_x
     # scope :none (planar probes): nothing moves; a target equal to a stored node owns it all the same, with the record
     # of :all (scope decides where targets move, not what they lie on: Codex P4 3(b)), the others own nothing
     Xn, own = DB._snap_targets(ps, :none, Xc)
     @test Xn == Xc && okey.(own) == [[(2, 1)], NTuple{2, Int}[], NTuple{2, Int}[]]
     @test own[1] == DB._snap_targets(ps, :all, Xc)[2][1]
-    @test DB._snap_targets(ps, :none, Xc; node)[2][1] == owners[1]          # (its element copy too)
     @test DB._snap_targets(ps, :all, zeros(3, 0)) == (zeros(3, 0), Vector{DB._Owner}[])
     @test_throws ArgumentError DB._snap_targets(ps, :some, X)
     @test_throws ArgumentError DB._snap_targets(ps, :all, X; eligible = [3])
@@ -177,25 +171,19 @@ end
     @test Xn == Xb && own[1] == owa[1] && own[3] == owa[3] && isempty(own[2]) && isempty(own[4])
 end
 
-@testset "snap_sctl_local: shared coordinates, each owner its element-local copy" begin
-    # two panels share a stored node; each element computes its own copy of it from its own map (SCTL's elements),
-    # equal to the stored node to rounding but not to each other. Xs keeps the common far coordinate, each owner its
-    # own copy, in (panel, node) order whatever the order of `eligible`; the monolithic evaluator gets the first's
+@testset "snap_shared_panel_nodes: stable order under an eligible-panel subset" begin
     P1 = snap_panel([(0.0, 0.0, 0.0), (0.5, 0.25, 0.0), (0.0, 0.5, 0.0)])
     P2 = snap_panel([(0.5, 0.25, 0.0), (1.0, 0.0, 0.0), (1.0, 0.5, 0.0)])
     ps = [P1, P2]
     c1 = (0.5 + 2.0^-53, 0.25, 0.0); c2 = (0.5, 0.25 - 2.0^-55, 2.0^-80)
-    node(k, j) = (k, j) == (1, 2) ? c1 : (k, j) == (2, 1) ? c2 : ps[k].points[j]
     y = [0.5, 0.25, 0.0]
     X = [y collect(c1) collect(c2) y .+ [0.0, 1e-15, 0.0]]
     for el in (nothing, [2, 1])
-        Xs, owners = DB._snap_targets(ps, :all, X; eligible = el, node)
+        Xs, owners = DB._snap_targets(ps, :all, X; eligible = el)
         @test Xs == [y y y y]
         for ow in owners
             @test okey(ow) == [(1, 2), (2, 1)]
-            @test ow[1].elem_x == c1 && ow[2].elem_x == c2
         end
-        @test DB._owner_elem_coords(Xs, owners) == repeat(collect(c1), 1, 4)
     end
 end
 
@@ -297,61 +285,4 @@ end
     ok = nmoved[] >= 30 && nhit[] >= 1000
     ok || @info "snap_adapters: targets moved $(nmoved[]), snapped $(nhit[]) (both gl sets)"
     @test ok
-end
-
-@testset "snap_sctl_public: SCTLPotential on own and proxy elements" begin
-    # a box at n_quad 8 (each panel its own SCTL element: on this box 630 of the 2,560 nodes are SCTL's element nodes
-    # only to rounding) and one at n_quad 6 beside it (order-8 proxies, whose nodes are not the panel's). Targets: own
-    # nodes (the stored coordinates), 2e-15 off them along the normal, the element nodes themselves; proxy nodes and
-    # 2e-15 off them; references 1e-7 inside. The migrated caller snaps onto the own elements only (eligible), passes
-    # the selected element node to set_target_coord! (SCTL matches it by equality: its Duffy self row), leaves the
-    # proxies' targets alone (SCTL's off-node rule is accurate there), and so gives the unmigrated caller's targets
-    b8 = flat_box_fixture(DB.single_dielectric_box3d(1.2, 0.8, 0.6, 8, 0.4, 4.0, 1.0, Float64))
-    b6 = flat_box_fixture(DB.single_dielectric_box3d(1.2, 0.8, 0.6, 6, 0.4, 4.0, 1.0, Float64))
-    sh(x) = x .+ (2.0, 0.0, 0.0)
-    p6 = [DB.rect_panel3d_discretize(sh.(p.corners)..., p.gl_xs, p.gl_ws, p.normal; is_edge = p.is_edge)
-          for p in b6.panels]
-    itf = DielectricInterface([b8.panels; p6], [b8.eps_in; b6.eps_in], [b8.eps_out; b6.eps_out])
-    ps = itf.panels
-    n8 = length(b8.panels); N8 = DB.num_points(b8)
-    X, Nn = DB._interface_targets_normals(itf)
-    X = Matrix{Float64}(X); Nn = Matrix{Float64}(Nn)
-    # the own elements' node coordinates, as SCTLPotential forms them (an order-8 element list of the n_quad-8 panels)
-    el = QuadElemList(8, n8) do e, u, v
-        DB._panel_param(ps[e])[1](u, v)
-    end
-    Xe = Matrix{Float64}(first(node_coord(el))); close(el)
-    own = Dict(k => Xe[:, (k - 1) * 64 + 1:k * 64] for k in 1:n8)
-    @test all(k -> maximum(t -> norm(own[k][:, t] .- ps[k].points[t]), 1:64) <= 1e-13 * DB._gl_diam(ps[k]), 1:n8)
-    ids = 1:7:N8; pids = N8 .+ (1:11:DB.num_points(itf) - N8)
-    m = length(ids); mp = length(pids)
-    @test count(t -> Xe[:, t] != X[:, t], ids) > 0           # element nodes that differ from the stored ones
-    T = hcat(X[:, ids], X[:, ids] .+ 2e-15 .* Nn[:, ids], Xe[:, ids], X[:, pids], X[:, pids] .+ 2e-15 .* Nn[:, pids])
-    Xt = DB._sctl_potential_targets(ps, own, T)
-    # the unmigrated caller's targets, bit for bit (so the same SCTL evaluator gives the same values)
-    @test Xt == ref_snap_to_gl_nodes(ps, sort!(collect(keys(own))), T; node = (k, j) -> view(own[k], :, j))
-    @test Xt[:, 1:m] == Xe[:, ids] && Xt[:, m+1:2m] == Xe[:, ids] && Xt[:, 2m+1:3m] == Xe[:, ids]
-    @test Xt[:, 3m+1:end] == T[:, 3m+1:end]                 # proxies never snapped to
-    _, owners = DB._snap_targets(ps, :all, T; eligible = sort!(collect(keys(own))), node = (k, j) -> view(own[k], :, j))
-    @test all(ow -> all(o -> o.panel <= n8, ow), owners) && all(isempty, owners[3m+1:end])
-    # what set_target_coord! receives: _sctl_potential_op returns the very array it passed to it (and the operator's
-    # target count), the public operator is that operator applied
-    op, Pm, Xop = DB._sctl_potential_op(SCTLPotential(tol = 1e-10), itf, T)
-    @test Xop == Xt && op.ntrg == size(T, 2)
-    # the public operator: on own nodes, off them by 2e-15 and on the element nodes the same values (the same targets,
-    # to SCTL's rounding: 1 ulp measured, its sums depend on a target's place in its tree), all of them the limit from
-    # inside (SCTL's self row: 0.53 off before the element node was passed); the proxies' targets their off-node
-    # values, at the same distance from the reference. (Outside the suite, this case's values are bitwise those of the
-    # unmigrated caller, nearbase 2e740d4: results/polyhedra3d/110_near_quad_throughput/t41/.)
-    σ = [cos(2X[1, j]) + X[2, j] * X[3, j] + 0.5 for j in axes(X, 2)]
-    u = potential_operator(SCTLPotential(tol = 1e-10), itf, T) * σ
-    uo = potential_operator(SCTLPotential(tol = 1e-10), itf, hcat(X[:, ids] .- 1e-7 .* Nn[:, ids],
-                                                                    X[:, pids] .- 1e-7 .* Nn[:, pids])) * σ
-    @test all(isfinite, u) && compute_potential(op, Pm * σ) == u
-    close(op)
-    @test maximum(abs, u[1:m] .- u[m+1:2m]) <= 4eps() * maximum(abs, u)
-    @test maximum(abs, u[1:m] .- u[2m+1:3m]) <= 4eps() * maximum(abs, u)
-    @test maximum(abs, u[1:m] .- uo[1:m]) < 3e-7              # 6.0e-8 measured on b8 alone (sctl_rounding.jl)
-    @test maximum(abs, u[3m+1:3m+mp] .- uo[m+1:end]) < 3e-7
-    @test maximum(abs, u[3m+mp+1:end] .- uo[m+1:end]) < 3e-7
 end

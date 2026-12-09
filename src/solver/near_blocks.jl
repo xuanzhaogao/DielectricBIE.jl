@@ -27,17 +27,13 @@
 #   sum the blocks are added to). Every source panel, GCQ or Gauss-Legendre × Gauss-Legendre alike, goes this way.
 
 """
-    _Owner(panel, node, u, v, local_x, elem_x)
+    _Owner(panel, node, u, v, local_x)
 
-A panel node that a target lies on: the panel, the node's index in it, the node's parameters, its coordinates in the
-panel's anchor frame (`local_x`: the exact local coordinates the builder's placement starts from; NaN parameters for a
-panel without tensor rules, whose local_x is the stored node, _owner_of), and its absolute coordinates as the target's
-evaluator sees the node (`elem_x`: an element-local copy, SCTLPotential's SCTL element node from a snapping's `node`
-lookup, which may differ from the stored node by rounding; else the stored node). The two frames are two fields: the
-builder reads local_x only, a monolithic evaluator elem_x only (_owner_elem_coords). In a square build node t is target
-t, its own owner; _snap_targets gives potential targets theirs. The target's common far coordinate, which the far sum
-and the node rule see, is kept apart (a column of the targets): the owners of one target may hold different copies of
-it.
+A panel node that a target lies on: the panel and node indices, the node's parameters
+and its coordinates in the panel's anchor frame. A panel without tensor rules has NaN
+parameters and uses its stored node as `local_x`. In a square build node t is target t
+and its own owner. For potential targets, _snap_targets finds all owners at the common
+far coordinate.
 """
 struct _Owner
     panel::Int
@@ -45,16 +41,15 @@ struct _Owner
     u::Float64
     v::Float64
     local_x::NTuple{3, Float64}
-    elem_x::NTuple{3, Float64}
 end
 
 _owner_of(P::TensorPanel, k::Int, i::Int, nv::Int) =
     (u = P.ru.x[(i - 1) ÷ nv + 1]; v = P.rv.x[(i - 1) % nv + 1];
-     _Owner(k, i, u, v, NTuple{3, Float64}(tensor_lpoint(P, u, v)), NTuple{3, Float64}(P.points[i])))
+     _Owner(k, i, u, v, NTuple{3, Float64}(tensor_lpoint(P, u, v))))
 _owner_of(P::CurvedPanel, k::Int, i::Int, nv::Int) =
-    _Owner(k, i, P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1], P.lpoints[i], NTuple{3, Float64}(P.points[i]))
+    _Owner(k, i, P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1], P.lpoints[i])
 _owner_of(P, k::Int, i::Int, nv::Int) =
-    (y = NTuple{3, Float64}(P.points[i]); _Owner(k, i, NaN, NaN, y, y))
+    (y = NTuple{3, Float64}(P.points[i]); _Owner(k, i, NaN, NaN, y))
 _nv(P::Union{TensorPanel, CurvedPanel}) = length(P.rv.x)
 _nv(P) = 1
 
@@ -79,15 +74,15 @@ end
 # ---- snapping: potential targets onto the nodes they lie on [R2-4] ----
 
 """
-    _snap_targets(panels, scope, X; eligible = nothing, node = nothing, hbox = nothing) -> (Xs, owners)
+    _snap_targets(panels, scope, X; eligible = nothing, hbox = nothing) -> (Xs, owners)
 
 The targets X (3 × m) of a potential moved onto the panel nodes they lie on to rounding, and the nodes each then lies
 on. The far sum and the node rule skip a target's pair with a node only at r = 0, and SCTL gives its Duffy self row
 only to a target equal to its element's node: a target a rounding error off a node would keep the node rule's
 uncancelled ~1/r in one of them. Moved onto the node, all of them skip the same pairs, and its rows are the node's.
 
-The panels whose nodes count are all of them, or `eligible` (panel ids, any order, repeats ignored; SCTLPotential: its
-own SCTL elements, never a proxy, whose nodes are not the panel's). `scope` decides only onto which of their nodes a
+The panels whose nodes count are all of them, or `eligible` (panel ids, any order, repeats ignored).
+`scope` decides only onto which of their nodes a
 target may be moved: :all every panel's, :gl the GL×GL ones' (`is_gl_panel`; the legacy potential_tensor), :none none
 (the planar probes, evaluated where they are). A target equal to a node's stored coordinate (`points[j]`) is kept
 there, whatever the scope; otherwise it moves onto the nearest node of the scope within that node's snap radius,
@@ -101,13 +96,11 @@ scope (the scope moves coordinates; what a coordinate lies on is its own [Codex 
 A node shared by panels has an owner on each; nodes of one panel that round to one coordinate are all owners, and that
 panel's row is integrated once, at the parameters of the lowest node index (_placing_owner), every coincident node term
 skipped; a target on no node owns none. Each owner is _owner_of's record (parameters, coordinates in the panel's anchor
-frame), with elem_x = `node(k, j)` when `node` is given: an element-local copy of the node, which may differ from the
-stored one by rounding (SCTLPotential: SCTL's element nodes), passed to a monolithic evaluator by _owner_elem_coords;
-local_x stays the anchor frame's, the builder's. A target's result depends only on its coordinate, the panels, `scope`,
+frame). A target's result depends only on its coordinate, the panels, `scope`,
 `eligible` and `hbox` (by default the mesh's): not on the other targets, their order or that of `eligible`, nor on the
 threads [Codex P4 1(a)].
 """
-function _snap_targets(panels, scope::Symbol, X::AbstractMatrix; eligible = nothing, node = nothing,
+function _snap_targets(panels, scope::Symbol, X::AbstractMatrix; eligible = nothing,
                        hbox::Union{Nothing, Real} = nothing)
     scope in (:all, :gl, :none) || throw(ArgumentError("_snap_targets: scope must be :all, :gl or :none, got :$scope"))
     size(X, 1) == 3 || throw(DimensionMismatch("_snap_targets: the targets must be 3 × m, got $(size(X))"))
@@ -138,7 +131,7 @@ function _snap_targets(panels, scope::Symbol, X::AbstractMatrix; eligible = noth
     reach = 2 * maximum(h)
     _tforeach(cld(m, SNAP_CHUNK)) do c
         for t in SNAP_CHUNK * (c - 1) + 1:min(SNAP_CHUNK * c, m)
-            _snap_one!(Xs, owners, t, tree, Y, id, h, mv, reach, panels, node)
+            _snap_one!(Xs, owners, t, tree, Y, id, h, mv, reach, panels)
         end
     end
     return Xs, owners
@@ -165,7 +158,7 @@ end
 # tie stays with the lower (panel, node)); then every candidate at that coordinate an owner (all are candidates: their
 # distance is the chosen one's, within reach)
 function _snap_one!(Xs::Matrix{Float64}, owners::Vector{Vector{_Owner}}, t::Int, tree, Y::Matrix{Float64},
-                    id::Vector{NTuple{2, Int}}, h::Vector{Float64}, mv::BitVector, reach::Float64, panels, node)
+                    id::Vector{NTuple{2, Int}}, h::Vector{Float64}, mv::BitVector, reach::Float64, panels)
     x1, x2, x3 = Xs[1, t], Xs[2, t], Xs[3, t]
     cand = sort!(inrange(tree, SVector(x1, x2, x3), reach))
     best = 0
@@ -191,18 +184,10 @@ function _snap_one!(Xs::Matrix{Float64}, owners::Vector{Vector{_Owner}}, t::Int,
     for c in cand
         (Y[1, c] == y1 && Y[2, c] == y2 && Y[3, c] == y3) || continue
         k, j = id[c]
-        push!(owners[t], _snap_owner(panels[k], k, j, node))
+        P = panels[k]
+        push!(owners[t], _owner_of(P, k, j, _nv(P)))
     end
     return nothing
-end
-
-# an owner of _snap_targets: _owner_of's record, its element copy node(k, j) when the caller has a lookup (local_x stays
-# in the anchor frame: the builder reads it)
-function _snap_owner(P, k::Int, j::Int, node)
-    o = _owner_of(P, k, j, _nv(P))
-    node === nothing && return o
-    y = node(k, j)
-    return _Owner(k, j, o.u, o.v, o.local_x, (Float64(y[1]), Float64(y[2]), Float64(y[3])))
 end
 
 # The floor of the snap radius, the builder's on-surface tolerance and its coplanarity certificate [R-mm, R-nn, R-rr]:
@@ -229,19 +214,6 @@ function _points_box(pts, (l1, l2, l3, h1, h2, h3))
         h1 = max(h1, y[1]); h2 = max(h2, y[2]); h3 = max(h3, y[3])
     end
     return (l1, l2, l3, h1, h2, h3)
-end
-
-# the targets of an evaluator that matches a target to its element's node by equality (SCTLPotential's monolithic
-# one): an owned target at its first owner's elem_x (from a snapping with `node`: that element's copy of the node; the
-# first, the lowest (panel, node), stands for all, as one coordinate per target is all such an evaluator takes; a split
-# build gives each element its own copy instead, _sctl_gl_blocks), the others at Xs
-function _owner_elem_coords(Xs::AbstractMatrix, owners::AbstractVector{Vector{_Owner}})
-    Xe = Matrix{Float64}(Xs)
-    for (t, ow) in enumerate(owners)
-        isempty(ow) && continue
-        Xe[1, t], Xe[2, t], Xe[3, t] = ow[1].elem_x
-    end
-    return Xe
 end
 
 # the nodes and their normals (3 × N each), panel by panel on the threads (behind _node_coords! the panel's type is

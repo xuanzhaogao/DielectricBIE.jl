@@ -300,11 +300,6 @@ end
     tol = 1e-8
     boxes = [(center = (0.0, 0.0, 0.0), Lx = 2.0, Ly = 2.0, Lz = 2.0)]
     opts = (; lhs_tol = tol, volume_tol = tol, screen_boxes = boxes, screen_epses = [4.0])
-    sources_panels = eachindex(itf.panels)
-    @test_throws ArgumentError potential_operator(SCTLPotential(), itf, T)
-    @test_throws "GCQPotential" potential_operator(SCTLPotential(), itf, T)
-    @test_throws "GCQPotential" sctl_gl_corrections(itf, sources_panels; tol)
-    @test_throws "GCQPotential" sctl_gl_potential_corrections(itf, sources_panels, zeros(2, 1); tol)
     product = GCQPotential(quad_tol = tol, far = SCTLFarField(tol = tol))
     Φ = evaluate_batch_potential(itf, Σ, sources, T; opts..., potential = product)
     @test evaluate_batch_potential(itf, Σ, sources, T; opts...) == Φ

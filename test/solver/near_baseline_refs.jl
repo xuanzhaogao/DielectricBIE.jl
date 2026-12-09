@@ -183,7 +183,7 @@ end
 
 # ---- snapping at 2e740d4 (src/kernel/laplace3d_tensor_near.jl:516-541), verbatim but for the names (ref_ prefix) and
 # the DB. of package functions: the reference of the forwarding adapters _snap_to_gl_nodes and _snap_hbox
-# (product_near_snap.jl) and of SCTLPotential's unmigrated targets ----
+# (product_near_snap.jl) ----
 
 function ref_snap_to_gl_nodes(panels, gl, targets::AbstractMatrix; node = (k, j) -> panels[k].points[j], hit = nothing,
                               hbox = nothing)

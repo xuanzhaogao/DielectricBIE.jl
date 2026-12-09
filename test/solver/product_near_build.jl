@@ -9,7 +9,6 @@ import DielectricBIE as DB
 using LinearAlgebra, SparseArrays, Random
 using Logging: NullLogger, with_logger
 using Test
-using SCTL                  # SCTL's GL×GL blocks of FlatPanels and curved panels (_sctl_gl_blocks)
 include(joinpath(@__DIR__, "..", "kernel", "near_reference.jl"))     # _near_row_ref, _near_row_abs_ref
 include("near_baseline_refs.jl")                                       # ref_pn_lists, ref_box_dt_structure
 
@@ -461,22 +460,19 @@ function pnb_cutoff_diff(itf, gl, t0, B0, B1, X, Nrm, rc)
 end
 
 @testset "assembled_action_policy: SCTL's GL×GL blocks subtract the node rule under the policy" begin
-    # (a FlatPanel box: SCTL's GL routine serves FlatPanel interfaces; a TensorPanel's GL×GL panels are the product
-    # route's and SCTL refuses them)
-    bx = pnb_boxes()
-    @test_throws ArgumentError DB._sctl_gl_blocks(bx, [1], :dt, DB._node_coords(bx)..., DB._node_owners(bx);
-                                                  tol = 1e-12, policy = DB._NodeRulePolicy(0.0))
-    itf = flat_box_fixture(DB.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64))
+    rule = DB.gl_tensor_rule(4)
+    square(z) = CurvedPanel((0.0, 0.0, z), (u, v) -> (u, v, zero(u)), rule, rule)
+    itf = DielectricInterface([square(0.0), square(0.04)], [4.0, 4.0], [1.0, 1.0])
     X, Nrm = DB._node_coords(itf); owners = DB._node_owners(itf)
     gl = findall(is_gl_panel, itf.panels)
-    t0, B0 = DB._sctl_gl_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = DB._NodeRulePolicy(0.0))
+    t0, B0 = DB._curved_gl_near_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = DB._NodeRulePolicy(0.0))
     rc = 0.05                                                             # a cutoff that skips real pairs here
-    t1, B1 = DB._sctl_gl_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = DB._NodeRulePolicy(rc))
+    t1, B1 = DB._curved_gl_near_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = DB._NodeRulePolicy(rc))
     @test t0 == t1
     nsk, ok = pnb_cutoff_diff(itf, gl, t0, B0, B1, X, Nrm, rc)
     @test nsk > 0 && ok
-    # the public adapter is these blocks under rcut = 0, every entry stored
-    C = sctl_gl_corrections(itf, gl; tol = 1e-12)
+    # The curved GCQ correction stores every entry of these blocks under rcut = 0.
+    C = near_corrections(GCQNearQuad(quad_tol = 1e-12, admission = :tensor), itf, gl)
     cols = panel_column_ranges(itf)
     @test all(k -> all(j -> rowvals(C)[nzrange(C, cols[k][j])] == t0[k] && nonzeros(C)[nzrange(C, cols[k][j])] == B0[k][:, j],
                        eachindex(cols[k])), gl)
@@ -725,20 +721,23 @@ end
     # threads) and in fresh processes on 1 and 3 threads
     h = pnb_hash_builds()
     helper = joinpath(@__DIR__, "near_builder_meshes.jl")
-    procs = map((1, 3)) do nt
+    hs = map((1, 3)) do nt
         cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -t $nt -e "include(\"$helper\"); println(\"HASH \", pnb_hash_builds())"`
-        err = tempname()                               # (stderr kept: shown when the process fails)
-        (open(pipeline(addenv(cmd, "OMP_NUM_THREADS" => "1"); stderr = err)), err)
+        err = tempname()
+        try
+            pr = open(pipeline(addenv(cmd, "OMP_NUM_THREADS" => "1"); stderr = err))
+            output = read(pr, String)
+            ok = success(pr)
+            ok || println(stderr, "determinism subprocess failed; its stderr:\n", read(err, String))
+            @test ok
+            m = match(r"HASH (\d+)", output)
+            m === nothing ? nothing : parse(UInt32, m.captures[1])
+        finally
+            rm(err; force = true)
+        end
     end
-    outs = map(((pr, _),) -> read(pr, String), procs)
-    for (pr, err) in procs
-        success(pr) || println(stderr, "determinism subprocess failed; its stderr:\n", read(err, String))
-        rm(err; force = true)
-    end
-    @test all(((pr, _),) -> success(pr), procs)
-    hs = [(m = match(r"HASH (\d+)", o); m === nothing ? nothing : parse(UInt32, m.captures[1])) for o in outs]
     @info "builder hashes by thread count" threads = (Threads.nthreads(), 1, 3) hashes = (h, hs...)
-    @test hs == [h, h]
+    @test hs == (h, h)
 end
 
 # ---- the rectangular build (potentials: targets that are not the nodes) ----
@@ -867,10 +866,6 @@ end
         @test sums !== nothing && length(sums) >= 4
         @test maximum(((s, r),) -> abs(s - r) / abs(r), sums) <= 3e-14        # ~0.4999996, the solid angle: 3e-15
     end
-    # GL×GL TensorPanels (the gap pair with flat = false, turned coplanar ones): the product route's, see
-    # coplanar_tensor_product (SCTL's GL routine refuses a TensorPanel interface)
-    itf = pnb_gap_pair((0.0, 0.0, 0.0), gap; flat = false)
-    @test_throws ArgumentError sctl_gl_corrections(itf, 1:3; tol = 1e-12)
 end
 
 # ---- the mesh's floor far from the origin and TensorPanels' in-plane rows (ruling R-rr; Codex P3 item 2) ----
@@ -916,7 +911,7 @@ end
         okp = all(k -> pnb_inplane_rows(itf, k, tsl, B, X, Nrm, pol)[2], eachindex(itf.panels))
         # SCTL's GL×GL panels: their in-plane targets get -(node rule), never SCTL's row
         gl = findall(DB.is_gl_panel, itf.panels)
-        ts2, B2 = DB._sctl_gl_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = pol)
+        ts2, B2 = DB._curved_gl_near_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = pol)
         ins = [pnb_inplane_rows(itf, k, ts2, B2, X, Nrm, pol) for k in gl]
         (; s, zero = st.analytic_zero, okp, nsctl = sum(r -> length(r[1]), ins), oks = all(last, ins),
          C = pnb_capacitance(itf, PlanarProductNearQuad()))
