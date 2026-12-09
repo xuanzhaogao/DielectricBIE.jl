@@ -6,7 +6,7 @@
 
 DielectricBIE.jl solves Laplace problems with three-dimensional dielectric interfaces using
 boundary integral equations. It provides single- and double-layer operators, panel-based
-quadrature with adaptive refinement, FMM acceleration with near-field correction, volume
+quadrature with adaptive refinement, SCTL/PVFMM acceleration with GCQ near-field correction, volume
 charge sources, many-right-hand-side (block) solves, and a batched four-index integral
 pipeline that can run distributed across a cluster.
 
@@ -26,8 +26,8 @@ conductors. They will be released from `main` once complete.
 
 ## Installation
 
-Requires Julia 1.10 or later. To install the development version, first develop and build the unregistered
-SCTL.jl fork, then install DielectricBIE from its repository. The registered DielectricBIE 0.1.0 release predates
+Requires Julia 1.10 or later. On `dev`, SCTL.jl is an unregistered hard dependency. Develop and build it
+first, then install DielectricBIE from its repository. The registered DielectricBIE 0.1.0 release predates
 the SCTL dependency.
 
 ```julia
@@ -37,8 +37,10 @@ Pkg.build("SCTL")
 Pkg.add(url = "https://github.com/xuanzhaogao/DielectricBIE.jl", rev = "dev")
 ```
 
-For a portable SCTL build on x86-64 CPUs with AVX2, set `ENV["SCTL_JL_MARCH"] = "-march=x86-64-v3"` before
-`Pkg.build("SCTL")`. A native (`-march=native`) build from an AVX-512 machine crashes with “Illegal instruction” on CPUs without AVX-512.
+`Pkg.build("SCTL")` compiles the C++ shim with `-march=native` by default. The resulting library crashes
+with an illegal instruction on CPUs that lack the instruction set it was built for. For a portable build,
+set `ENV["SCTL_JL_MARCH"]` before building, for example to `"-march=x86-64-v3"` for x86-64-v3 CPUs.
+The [installation guide](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/#Installation) tracks the planned `sctl_capi_jll`.
 
 ## Quickstart
 
@@ -68,14 +70,18 @@ The [documentation](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/) covers:
 
 ## Tests
 
-Run `test/runtests.jl` from an environment with DielectricBIE, SCTL.jl, and the test dependencies.
+Set up the `@sctl` test environment with DielectricBIE, SCTL.jl, and the test dependencies.
+See [Development](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/development/#Tests).
 
-- **Quick** uses `BI_TEST_LEVEL=quick`. CI runs this level with two threads.
-- **Default** runs the standard suite with both level variables unset.
-- **Full** uses `BI_RUN_FULL_TESTS=1`, which takes precedence over the quick setting.
-
-Run the full suite before merging on Genoa or another AVX-512 or AVX2 host with an SCTL build for that CPU.
-See the setup and commands in [Development](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/development/#Tests).
+```sh
+# Quick, as in CI
+BI_RUN_FULL_TESTS=0 BI_TEST_LEVEL=quick OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 TKM3D_FINUFFT_NTHREADS=2 \
+    julia --project=@sctl -t 2 test/runtests.jl
+# Default
+env -u BI_TEST_LEVEL -u BI_RUN_FULL_TESTS OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
+# Full, run before merging
+BI_RUN_FULL_TESTS=1 OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
+```
 
 ## License
 
