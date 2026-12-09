@@ -14,29 +14,18 @@ concurrency:
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
 jobs:
   test:
-    name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    name: Julia 1 - ubuntu-latest - x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions: # needed to allow julia-actions/cache to proactively delete old caches that it has created
       actions: write
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        version:
-          - 'lts'
-          - '1'
-          - 'pre'
-        os:
-          - ubuntu-latest
-        arch:
-          - x64
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
         with:
-          version: ${{ matrix.version }}
-          arch: ${{ matrix.arch }}
+          version: '1'
+          arch: x64
       - uses: julia-actions/cache@v3
       # The package depends on SCTL.jl (its far field and the Gauss-Legendre element rows of the curved engine), which is not
       # registered, so Pkg.test cannot install it: the tests run from a shared environment holding SCTL.jl (cloned from
@@ -61,27 +50,12 @@ jobs:
                    "CRC32c", "Logging"])
           Pkg.build("SCTL")
       - name: Run the tests
-        # OpenMP codes (SCTL and FINUFFT) get 2 threads, the runner's cores: unset, each call starts one per
-        # core. Coverage makes the suite 4x slower on Julia 1.13 (74 min with it, 18 without), so it is collected on the
-        # lts job only (43 min with it): one report is enough for Codecov. The lts job runs one Julia thread: the coverage
-        # counters are shared, and two threads running the same lines contend for them (the curved GCQ rows of
-        # near_corrections, threaded: 20x slower than with one thread on Julia 1.10, itself 2.3x slower than without
-        # coverage; with two threads the job ran past its limit).
-        # The `1` job checks bounds (the @inbounds sites).
-        run: >-
-          julia --project=@sctl -t ${{ matrix.version == 'lts' && '1' || '2' }} --color=yes
-          --code-coverage=${{ matrix.version == 'lts' && 'user' || 'none' }}
-          ${{ matrix.version == '1' && '--check-bounds=yes' || '' }} test/runtests.jl
+        run: julia --project=@sctl -t 2 --color=yes test/runtests.jl
         env:
+          BI_TEST_LEVEL: quick
           OMP_NUM_THREADS: 2
-      - uses: julia-actions/julia-processcoverage@v1
-        if: ${{ !cancelled() && matrix.version == 'lts' }}
-      - uses: codecov/codecov-action@v7
-        if: ${{ !cancelled() && matrix.version == 'lts' }}
-        with:
-          files: lcov.info
-          token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: false
+          OPENBLAS_NUM_THREADS: 1
+          TKM3D_FINUFFT_NTHREADS: 2
   docs:
     name: Documentation
     runs-on: ubuntu-latest

@@ -20,6 +20,11 @@ function pnb_octahedron(; nlev = 1, n_quad = 5, tol = 1e-6)
     return itf
 end
 
+# the builder's blocks with no node rule subtracted (the policy skips every pair: rcut = Inf): the exact rows
+pnb_rows(itf, kernel, q; sources = eachindex(itf.panels)) =
+    (X = DB._node_coords(itf); DB._near_panel_blocks(itf, kernel, X[1], kernel == :dt ? X[2] : nothing, DB._node_owners(itf);
+                                                     sources, q, policy = DB._NodeRulePolicy(Inf)))
+
 # CRC32c of the arrays of the box Dᵀ build (every panel by the traversal, reuse on) and the octahedron's planar Dᵀ
 # and single layer (reuse on), as the public CSC and as the operator's BlockCorrection
 function pnb_hash_builds()

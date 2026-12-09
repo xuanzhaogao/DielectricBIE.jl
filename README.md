@@ -3,7 +3,6 @@
 [![Stable](https://img.shields.io/badge/docs-stable-blue.svg)](https://xuanzhaogao.github.io/DielectricBIE.jl/stable/)
 [![Dev](https://img.shields.io/badge/docs-dev-blue.svg)](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/)
 [![Build Status](https://github.com/xuanzhaogao/DielectricBIE.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/xuanzhaogao/DielectricBIE.jl/actions/workflows/CI.yml?query=branch%3Amain)
-[![Coverage](https://codecov.io/gh/xuanzhaogao/DielectricBIE.jl/branch/main/graph/badge.svg)](https://codecov.io/gh/xuanzhaogao/DielectricBIE.jl)
 
 DielectricBIE.jl solves Laplace problems with three-dimensional dielectric interfaces using
 boundary integral equations. It provides single- and double-layer operators, panel-based
@@ -66,6 +65,17 @@ The [documentation](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/) covers:
   restartable four-index runs, with optional distributed/Slurm execution.
 - [API reference](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/api/)
 - [Development](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/development/) — tests and docs builds.
+
+## Tests
+
+Run `test/runtests.jl` from an environment with DielectricBIE, SCTL.jl, and the test dependencies.
+
+- **Quick** uses `BI_TEST_LEVEL=quick`. CI runs this level with two threads.
+- **Default** runs the standard suite with both level variables unset.
+- **Full** uses `BI_RUN_FULL_TESTS=1`, which takes precedence over the quick setting.
+
+Run the full suite before merging on Genoa or another AVX-512 or AVX2 host with an SCTL build for that CPU.
+See the setup and commands in [Development](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/development/#Tests).
 
 ## License
 

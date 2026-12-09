@@ -15,13 +15,21 @@ julia --project=@sctl -e 'using Pkg; Pkg.develop(url = "https://github.com/xuanz
              "FastGaussQuadrature", "HCubature", "Krylov", "SpecialFunctions", "StaticArrays",
              "CRC32c", "Logging"]);
     Pkg.build("SCTL")'
-OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
 ```
 
-The default run covers the fast tests. Set `BI_RUN_FULL_TESTS=1` for the full suite, including the box geometry,
-3D dense solver, and campaign pipeline tests:
+| Level | Setting | Coverage |
+| --- | --- | --- |
+| Quick | `BI_TEST_LEVEL=quick` | CI runs unit and API tests, small integration cases, and the SCTL regressions on two threads. |
+| Default | Both level variables unset | Runs the standard suite, including larger meshes, convergence, and cross-process determinism tests. |
+| Full | `BI_RUN_FULL_TESTS=1` | Adds the box geometry, 3D dense solver, and serial and distributed campaign pipeline tests. |
+
+Run the full suite before merging on Genoa or another AVX-512 or AVX2 host with an SCTL build for that CPU.
+`BI_RUN_FULL_TESTS=1` takes precedence over `BI_TEST_LEVEL`.
 
 ```sh
+BI_TEST_LEVEL=quick OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 TKM3D_FINUFFT_NTHREADS=2 \
+    julia --project=@sctl -t 2 test/runtests.jl
+OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
 BI_RUN_FULL_TESTS=1 OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
 ```
 
