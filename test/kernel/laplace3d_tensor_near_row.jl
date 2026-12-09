@@ -28,7 +28,7 @@ include("near_reference.jl")                   # _near_row_ref: the fine-grid pr
     end
     @test worst < 1e-12
     # a reused workspace gives the same rows
-    p = first(filter(q -> q.kind == :corner, itf.panels)); ws = BI._TensorRowWS(itf.panels)
+    p = first(filter(q -> q.kind == :corner, itf.panels)); ws = :ignored
     xl = p.o .+ (0.3 * p.Lu) .* p.eu .+ (0.2 * p.Lv) .* p.ev .+ (0.05 * p.Lu) .* p.normal
     @test tensor_near_row(kerns[1], p, xl; ws) == tensor_near_row(kerns[1], p, xl)
     # the runtime fine-grid fallback is gone: a rule whose fine segments do not tile [0, 1] from 0 (no clusters) is

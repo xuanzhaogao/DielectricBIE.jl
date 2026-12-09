@@ -319,8 +319,8 @@ _near_nrm(::Nothing, t::Int) = (0.0, 0.0, 0.0)
 end
 
 # K[i, f, j] = J(u_i, v_j) kern(x_t - y(u_i, v_j)) for t = far[f], at the offsets pu[i], pv[j] from the box's lower
-# corner (J a number for a parallelogram, a matrix for a bilinear panel). An error at r² = 0 (_near_r2's). A callable
-# kern is called in order (v point, target, u point), the two kernels vectorized.
+# corner (J a number for a parallelogram, a matrix for a bilinear panel). A callable kern can have a finite value at
+# zero separation. The Laplace kernels guard r² = 0 directly. All use (v point, target, u point) order.
 function _near_kernel!(K, kern::F, g::_AffineGeom, J::Union{Float64, AbstractMatrix{Float64}}, b::_NearBox,
                        T::_NearTargets, far::Vector{Int}, pu, pv, panel::Int) where F
     Js = J isa Float64 ? _near_kscale(kern, J) : J
@@ -341,7 +341,7 @@ function _near_kernel!(K, kern::F, g::_AffineGeom, J::Union{Float64, AbstractMat
         else
             for i in eachindex(pu)
                 k, r2 = _near_kpoint(kern, Js, i, j, du0 + pu[i], dv, udv, vr, w, e, g.a, g.c, n)
-                bad += ifelse(r2 > 0, 0.0, 1.0)
+                bad += ifelse(r2 > 0 || isfinite(k), 0.0, 1.0)
                 K[i, f, j] = k
             end
         end
@@ -638,14 +638,15 @@ admission factor is the geometry's η, not 1 + 2 η_leaf (near_walk.jl).
 function _near_rows!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _CurvedGeom}, ru::TensorRule1D,
                      rv::TensorRule1D, T::_NearTargets, ws::_NearWS, kern::F; tix::Vector{Int} = collect(eachindex(T.ur)),
                      roots::Vector{_NearBox} = _near_roots(g, ru, rv, tix), η_leaf::Real = 1.0, max_depth::Int = 120,
-                     panel::Int = 0, rec::Union{Nothing, _LeafRecord} = nothing) where F
+                     panel::Int = 0, rec::Union{Nothing, _LeafRecord} = nothing,
+                     admission::Union{Nothing, _RectAdmission} = nothing) where F
     size(R) == (size(ru.P, 2), length(T.ur), size(rv.P, 2)) ||
         throw(DimensionMismatch("_near_rows!: R must be $((size(ru.P, 2), length(T.ur), size(rv.P, 2))), got $(size(R))"))
     kern isa Val{:dt} && T.nrm === nothing && throw(ArgumentError("_near_rows!: Dᵀ rows need the targets' normals"))
     kern isa Val{:dt} && g isa _CurvedGeom && _curved_check_normals(g, T, tix)
     tu, tv = _tensor_near_tables(ru), _tensor_near_tables(rv)
     st = ws.mapstat; h0, m0, f0 = st[2], st[3], st[4]
-    _near_walk!(g, ru, rv, T, ws, tix, roots; η_leaf, max_depth) do b, far
+    _near_walk!(g, ru, rv, T, ws, tix, roots; η_leaf, max_depth, admission) do b, far
         _near_leaf!(R, g, kern, b, far, T, ws, ru, rv, tu, tv, panel, rec)
     end
     if NEAR_MAP_STATS_ON[]

@@ -206,12 +206,8 @@ end
     @info "box rows with reuse" sr.computed sr.exact sr.gated sr.uncertified
     @test tsr == tsl && sr.exact > 0 && sr.computed + sr.exact + sr.gated == st.computed
     @test all(k -> isempty(B[k]) || maximum(abs, Br[k] .- B[k]) <= 1e-11 * maximum(abs, B[k]), eachindex(B))
-    # the box builder this replaced (the nearbase algorithm, deleted in Task 3.3) made each entry of a GCQ panel's column
-    # -tensor_near_row(∂_{n_x} G)_j - plain_j (nodes in the anchor frame): on a sample of the near pairs, the values
-    # differing by the old quadrature's error (reported, not asserted [R5-6]; the real nearbase and the deleted builder
-    # are compared outside the suite: results/.../110_near_quad_throughput/t32, structure identical, values ≤ 7.7e-14 of
-    # a column's largest entry), and the sign of the correction (Codex Phase 1 item 7): Val(:dt) − plain has the sign of
-    # the old -_tensor_dnG − plain wherever an entry is above 1e-3 of the sample's largest
+    # Check the correction sign on a sample of GCQ entries against an independent quadrature minus the node rule.
+    # The nearbase builder comparison is recorded separately (study 110, t32 and t61).
     C = near_corrections(GCQNearQuad(), itf)
     X, Nrm = DB._node_coords(itf); ps = itf.panels; cols = panel_column_ranges(itf)
     own = [(k, i) for k in eachindex(ps) for i in eachindex(cols[k])]
@@ -220,12 +216,13 @@ end
         P = ps[k]; ts = rowvals(C)[nzrange(C, first(cols[k]))]
         for t in ts[randperm(rng, length(ts))[1:min(3, end)]]
             kt, it = own[t]; nx = Tuple(Nrm[:, t]); x = Tuple(X[:, t])
-            row = DB.tensor_near_row(d -> DB._tensor_dnG(nx, d), P, (ps[kt].anchor .- P.anchor) .+ DB.tensor_local_points(ps[kt])[it])
+            xl = (ps[kt].anchor .- P.anchor) .+ DB.tensor_local_points(ps[kt])[it]
+            row = _near_row_ref(d -> DB._tensor_dnG(nx, d), P, xl; η = 6, M = 24)
             append!(old, [-row[j] - DB.laplace3d_grad(P.points[j], x, nx) * P.weights[j] for j in eachindex(cols[k])])
             append!(new, [C[t, c] for c in cols[k]])
         end
     end
-    @info "box Dᵀ correction vs the old box builder's entries (2-box mesh, nlev 1, sample)" entries = length(old) max_abs_diff = maximum(abs, new .- old) max_entry = maximum(abs, old)
+    @info "box Dᵀ correction vs the independent sign reference (2-box mesh, nlev 1, sample)" entries = length(old) max_abs_diff = maximum(abs, new .- old) max_entry = maximum(abs, old)
     big = findall(>(1e-3 * maximum(abs, old)), abs.(old))
     @test length(old) > 1000 && !isempty(big) && all(sign.(new[big]) .== sign.(old[big]))
 end

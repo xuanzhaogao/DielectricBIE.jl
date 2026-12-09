@@ -146,19 +146,13 @@ function _gl_interp!(E, r::TensorRule1D, ts)
     @inbounds for (a, t) in enumerate(ts)
         τ = 2t - 1
         j = findfirst(==(t), r.x)
-        j === nothing && (j = findfirst(==(τ), r.z0))
-        if j !== nothing
-            for i in axes(E, 2)
-                E[a, i] = i == j ? 1.0 : 0.0
-            end
-            continue
-        end
-        sm = 0.0
-        for i in axes(E, 2)
-            c = r.bw[i] / (τ - r.z0[i]); E[a, i] = c; sm += c
-        end
-        for i in axes(E, 2)
-            E[a, i] /= sm
+        row = view(E, a, :)
+        if j === nothing
+            sm = _barycentric!(row, r.z0, r.bw, τ)
+            row ./= sm
+        else
+            fill!(row, 0.0)
+            row[j] = 1.0
         end
     end
     return E
@@ -173,14 +167,14 @@ segment containing t, through the interpolation matrix `P`, times t^pw.
 """
 function tensor_rule_interp(r::TensorRule1D, ts)
     E = zeros(length(ts), length(r.x))
+    nz = length(r.z0)
     for (a, t) in enumerate(ts)
         k = clamp(searchsortedlast([sa for (sa, _) in r.segs], t), 1, length(r.segs))
         sa, sb = r.segs[k]
         τ = 2 * (t - sa) / (sb - sa) - 1
-        j = findfirst(==(τ), r.z0)
-        ℓ = j === nothing ? (c = r.bw ./ (τ .- r.z0); c ./ sum(c)) :
-                            [i == j ? 1.0 : 0.0 for i in eachindex(r.z0)]
-        nz = length(r.z0)
+        ℓ = similar(r.z0, promote_type(Float64, typeof(τ)))
+        _barycentric!(ℓ, r.z0, r.bw, τ)
+        ℓ ./= sum(ℓ)
         E[a, :] .= (r.P[(k - 1) * nz .+ (1:nz), :]' * ℓ) .* (r.pw == 0 ? 1.0 : t^r.pw)
     end
     return E

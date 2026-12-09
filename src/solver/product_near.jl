@@ -94,11 +94,58 @@ function _gcq_isnear(p::TensorPanel, xl; quad_tol::Real, η_gcq::Real, gcq_far::
     return eu + ev >= quad_tol
 end
 
+"""
+    tensor_isfar(p, xl; quad_tol=1e-12, η_gcq=2.0, gcq_far=:max)
+
+Whether the panel's own rule may be used for target `xl` (in p's anchor frame): the complement of the near predicate,
+`!DielectricBIE.gcq_near(p, xl; quad_tol, η_gcq, gcq_far)[1]` (its rule there; computed by its flag alone,
+`_gcq_isnear`), with these defaults. Module-qualified, not exported.
+"""
+tensor_isfar(p::TensorPanel, xl; quad_tol = 1e-12, η_gcq = 2.0, gcq_far::Symbol = :max) =
+    !_gcq_isnear(p, xl; quad_tol, η_gcq, gcq_far)
+
 _check_admission(admission::Symbol) = admission === :tensor || admission === :planar ||
     throw(ArgumentError("admission must be :tensor or :planar, got :$admission"))
 
 # the planar rule's diameter of a flat panel: a polyhedron panel's corners' (its map's data), any other's by its
 # callable map, as _pn_geom measures them (the planar lists compared with that diameter)
+"""
+    _pn_geom(P) -> _AffineGeom
+
+The near traversal's geometry of a flat panel: a polyhedron panel's from its map's data (`_near_geom`), any other
+`CurvedPanel`'s from its callable map, y(u, v) = o + u a + v b + u v c with o, a, b, c from the corners, accepted when
+the map agrees with it to 1e-12 of the diameter at three probe points (an `ArgumentError` otherwise: a curved map).
+Either way the rules' fine segments must tile [0, 1] (`_pn_check_segs`).
+"""
+_pn_geom(P::CurvedPanel{<:_BilinearMap}) = (_pn_check_segs(P); _near_geom(P))
+function _pn_geom(P::CurvedPanel)
+    _pn_check_segs(P)
+    y(u, v) = curved_lpoint(P, u, v)
+    o = y(0.0, 0.0); a = y(1.0, 0.0) .- o; b = y(0.0, 1.0) .- o
+    g = _AffineGeom(o, a, b, y(1.0, 1.0) .- o .- a .- b, _curved_diam(P, 0.0, 1.0, 0.0, 1.0))
+    all(_norm3(y(u, v) .- _point(g, u, v)) <= 1e-12 * g.diam for (u, v) in ((0.3, 0.7), (0.8, 0.1), (0.5, 0.5))) ||
+        throw(ArgumentError("near builder: the panel's map is not bilinear"))
+    return g
+end
+
+# An ArgumentError unless the fine segments of each of P's rules tile its parameter interval [0, 1] exactly: each
+# [a, b] running forward (a < b: ends that join can still double back, [0, 0.75], [0.75, 0.25], [0.25, 1], or hold a
+# segment of zero width), the first from 0, each from the end of the one before (==), the last to 1. The traversal integrates a rule's segments as given
+# (a rule without clusters segment by segment, near_walk.jl's roots), so a gap, an overlap or a short rule would give a
+# wrong integral silently (σ = 1 on the unit square with [0, 0.4] and [0.6, 1]: 0.1262 at the centre, against
+# 0.2805). The retired planar engine checked the same (exempting a rule of one segment, which it took to be [0, 1]).
+function _pn_check_segs(P::CurvedPanel)
+    for (r, dir) in ((P.ru, 'u'), (P.rv, 'v'))
+        sg = r.segs
+        !isempty(sg) && sg[1][1] == 0 && sg[end][2] == 1 && all(sg[k][1] == sg[k - 1][2] for k in 2:length(sg)) &&
+            all(a < b for (a, b) in sg) ||
+            throw(ArgumentError("near builder: the fine segments of a panel's rule in $dir must tile [0, 1] " *
+                                "(each [a, b] with a < b, the first from 0, each from the end of the one before, the " *
+                                "last to 1); got $sg"))
+    end
+    return nothing
+end
+
 _planar_diam(P::CurvedPanel{<:_BilinearMap}) = _corner_diam(P.lmap)
 _planar_diam(P::CurvedPanel) = _curved_diam(P, 0.0, 1.0, 0.0, 1.0)
 
@@ -1131,4 +1178,47 @@ function _near_pair_rows(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVec
         end
     end
     return Rs, plan
+end
+
+# Sum a TensorPanel potential by replacing near panels' node sums with their integrated rows.
+function _direct_gcq_potential(q::GCQPotential, interface::DielectricInterface{TensorPanel{T}, T},
+                               targets::AbstractVector, σ::AbstractVector) where T
+    panels = interface.panels
+    offs = cumsum([0; num_points.(panels)])
+    m = length(targets)
+    X0 = Matrix{Float64}(undef, 3, m)
+    for (t, x) in enumerate(targets)
+        X0[:, t] .= x
+    end
+    # the builder's exact rows (node_rule = false) of every panel, the targets snapped onto GL nodes only. Contracted
+    # with σ as the builder produces them, one value per (panel, near target) [Codex P4 4(b)]
+    p = _near_potential(interface, X0, q; node_rule = false, contract = σ)
+    X = p.Xs
+    # the panels near each target (in panel order): their rows replace their node rule
+    near = [Int[] for _ in 1:m]
+    for k in eachindex(panels)
+        foreach(t -> push!(near[t], k), p.tsl[k])
+    end
+    u = zeros(T, m)
+    Threads.@threads :dynamic for it in 1:m
+        x1, x2, x3 = X[1, it], X[2, it], X[3, it]
+        nk = near[it]
+        acc = zero(T)
+        for (k, ps) in enumerate(panels)
+            insorted(k, nk) && continue
+            # the node rule without the node the target is on (r = 0)
+            for (j, y) in enumerate(ps.points)
+                r2 = (x1 - y[1])^2 + (x2 - y[2])^2 + (x3 - y[3])^2
+                r2 == 0 || (acc += ps.weights[j] * σ[offs[k] + j] / (4π * sqrt(r2)))
+            end
+        end
+        u[it] = acc
+    end
+    # the near rows
+    for k in eachindex(panels)
+        ts = p.tsl[k]
+        isempty(ts) && continue
+        u[ts] .+= p.vals[k]
+    end
+    return u
 end

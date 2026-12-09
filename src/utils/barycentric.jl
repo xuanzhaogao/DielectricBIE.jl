@@ -54,7 +54,9 @@ function _barycentric!(ℓ, z0, bw, τ)
     end
     s = 0.0
     @inbounds for i in eachindex(z0)
-        ℓ[i] = bw[i] / (τ - z0[i]); s += ℓ[i]
+        term = bw[i] / (τ - z0[i])
+        ℓ[i] = term
+        s += term
     end
     return s
 end

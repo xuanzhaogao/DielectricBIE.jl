@@ -90,6 +90,7 @@ using Test
     include("solver/lattice_batch.jl")
     include("solver/batch_io.jl")
     include("solver/deprecated_wrappers.jl")
+    include("solver/near_api.jl")
 
     # operator backends (far field x near quadrature)
     include("ext/sctl_hard_dependency.jl")

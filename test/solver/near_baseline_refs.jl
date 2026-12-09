@@ -214,9 +214,8 @@ end
 # ---- the TensorPanel GCQPotential at 2e740d4 (src/solver/backends.jl:722-771), verbatim but for the names (ref_
 # prefix), the DB. of package functions and its far operator (the unmatched one of 2e740d4: SCTL's _pottrg_far, the
 # only far field since Task 5.2). The package functions it calls keep their 2e740d4 algorithm:
-# tensor_near_row (the old box walk; its fine-grid fallback, for rules without clusters only, is the multiple roots
-# now) and tensor_isfar. One change: 2e740d4 took its GL×GL panels' rows from SCTL (sctl_gl_potential_corrections),
-# which refuses TensorPanels since Task 5.2: here they are tensor_near_row's too, as its GCQ panels'. The reference of
+# The near predicate is the baseline's. Its panel integrals use the test-only fine-grid reference at the original
+# 12-point leaf order. This comparison includes GL×GL panels, whose corrections in 2e740d4 came from SCTL. The reference of
 # product_near_potential.jl's pot_vs_old ----
 
 ref_pottrg_far(far::SCTLFarField, interface, targets) = DB._pottrg_far(far, interface, targets)
@@ -232,11 +231,9 @@ function ref_gcq_potential_tensor(ev::GCQPotential, interface::DB.DielectricInte
     G(d) = 1 / (4π * sqrt(d[1]^2 + d[2]^2 + d[3]^2))
     tree = DB.NearestNeighbors.KDTree(Xt)
     rows = [Int[] for _ in panels]; cols = [Int[] for _ in panels]; vals = [T[] for _ in panels]
-    foreach(k -> (DB._tensor_near_tables(panels[k].ru); DB._tensor_near_tables(panels[k].rv)), gcq)
     DB._blas_single() do
     Threads.@threads :dynamic for k in gcq
         ps = panels[k]
-        ws = DB._TensorRowWS([ps])
         L = max(ps.Lu, ps.Lv)
         cc = ps.anchor .+ ps.o .+ (ps.Lu / 2) .* ps.eu .+ (ps.Lv / 2) .* ps.ev
         half_diag = hypot(ps.Lu, ps.Lv) / 2
@@ -248,7 +245,8 @@ function ref_gcq_potential_tensor(ev::GCQPotential, interface::DB.DielectricInte
             x = (Xt[1, t], Xt[2, t], Xt[3, t])
             xl = x .- ps.anchor
             DB.tensor_isfar(ps, xl; quad_tol = ev.quad_tol, η_gcq = ev.η_gcq, gcq_far = ev.gcq_far) && continue
-            row = DB.tensor_near_row(G, ps, xl; ws)
+            # A snapped target can be on the surface. Keep the reference's segment-local bounds distinct when halving.
+            row = _near_row_ref(G, ps, xl; η = 1.5, M = 12, maxdepth = 48)
             for (j, y) in enumerate(ps.points)
                 push!(rows[k], t); push!(cols[k], offs[k] + j)
                 push!(vals[k], x == y ? row[j] : row[j] - G(x .- y) * ps.weights[j])

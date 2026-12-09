@@ -77,6 +77,14 @@ _precompile_four_index(toml, far) =
         P = ps[findfirst(!is_gl_panel, ps)]
         gcq_curved_row(:dt, P, P.lpoints[1]; n = P.normals[1], on = (P.ru.x[1], P.rv.x[1]))
         gcq_curved_row(:sl, P, P.lpoints[1] .+ 0.05 .* P.normals[1])
+        # The typed flat map selects planar quadrature for the same CurvedPanel interface API.
+        z = (0.0, 0.0, 0.0)
+        q = BilinearQuad(z, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), z)
+        map = _BilinearMap(q, 0.0, 0.0, 1.0, 1.0, false, (0, 0, 0, 0), UInt(0))
+        gl = gl_tensor_rule(4)
+        flat = DielectricInterface([CurvedPanel(z, map, gl, gl)], [2.0], [1.0])
+        near_corrections(default_near_quadrature(flat), flat; kernel = :sl)
+        potential_operator(GCQPotential(far = :direct), flat, [0.3; 0.4; 0.05;;]) * ones(num_points(flat))
     end
     # the SCTL backends on small problems. libsctljl needs AVX-512 (built -march=native: an Illegal instruction
     # otherwise), so on other CPUs nothing of it is run at precompile time

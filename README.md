@@ -37,7 +37,7 @@ Pkg.add("DielectricBIE")
 ```
 
 For a portable SCTL build on x86-64 CPUs with AVX2, set `ENV["SCTL_JL_MARCH"] = "-march=x86-64-v3"` before
-`Pkg.build("SCTL")`. The default `-march=native` uses the build machine's instruction set.
+`Pkg.build("SCTL")`. A native (`-march=native`) build from an AVX-512 machine crashes with “Illegal instruction” on CPUs without AVX-512.
 
 ## Quickstart
 

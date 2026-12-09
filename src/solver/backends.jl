@@ -19,8 +19,8 @@ Available: [`SCTLFarField`](@ref) (the default; SCTL.jl's PVFMM), or a backend o
 implements `far_field_operator(far, interface)`, returning an object `F` with
 `apply_far!(Y, F, X)` (`Y = D^T_nodes X`, both `N × K`).
 
-The near corrections the package builds for `F` (`dielectric_operator` with [`GCQNearQuad`](@ref),
-[`PlanarProductNearQuad`](@ref) or [`SCTLNearCorrection`](@ref)) omit the node-rule term for exactly the pairs whose
+The near corrections that `dielectric_operator` builds for `F` with [`GCQNearQuad`](@ref) or
+[`SCTLNearCorrection`](@ref) omit the node-rule term for exactly the pairs whose
 node-rule term `F` omits, its pair decision `DielectricBIE.node_rule_policy(F)` (a near pair keeps its accurate
 quadrature value either way). By default that is the pairs at zero separation (`r² = 0`, `r²` the sum of the squared
 coordinate differences), including distinct nodes at the same position: what a direct sum that skips zero separation
@@ -382,7 +382,7 @@ the node-rule term of every other near pair (as [`dt_node_rule_block`](@ref), [`
 `near_corrections` of the built-in quadratures do), pairs with them safely. An evaluator of your own that skips other
 pairs declares it (see [`FarField`](@ref)), and a correction for it must skip the same pairs.
 
-The built-in quadratures (`GCQNearQuad`, `PlanarProductNearQuad`, `SCTLNearCorrection`) need none of this:
+The built-in quadratures (`GCQNearQuad` and `SCTLNearCorrection`) need none of this:
 `dielectric_operator` builds their far operator and their correction together, under one pair decision
 (`node_rule_policy`).
 """
@@ -416,7 +416,7 @@ end
 
 """
     GCQNearQuad(; quad_tol = 1e-12, η_gcq = 2.0, reuse = true, gcq_far = :max, admission = :tensor,
-                assume_flat = false, η_leaf = 1.0, max_depth = 120)
+                assume_flat = false, η_leaf = 1.0, max_depth = 120, verbose = false)
 
 Near corrections of GCQ interfaces, `TensorPanel` and `CurvedPanel` ones: DielectricBIE's product integration, in
 Julia, for every panel the one near builder takes (the GCQ edge and corner panels and the Gauss-Legendre ×
@@ -433,8 +433,7 @@ panels' corrections are SCTL's ([`sctl_gl_corrections`](@ref) at `quad_tol`).
   `max_depth` halvings. The node rule is subtracted under the far field's pair decision (`node_rule_policy`).
 - `CurvedPanel`s with `admission = :planar`: the same builder with the planar rule (a target within `η_gcq` × a
   panel's diameter of one of its nodes; a target in a panel's plane with a parallel normal gets a zero Dᵀ row), flat
-  panels only (polyhedron panels; any flat callable map with `assume_flat = true`): `PlanarProductNearQuad`'s
-  configuration.
+  panels only (polyhedron panels; a flat callable map with `assume_flat = true`).
 - `CurvedPanel`s (GCQ rule in u, the edge at u = 0): the rows of [`DielectricBIE.gcq_curved_row`](@ref) on the
   panel's exact map minus the node rule. A target is near a GCQ panel when it lies within `η_gcq` × L of one of its
   nodes, L the panel's larger mean chord (across u or across v; with `gcq_far = :direction` the one across u), and the
@@ -447,7 +446,7 @@ panels' corrections are SCTL's ([`sctl_gl_corrections`](@ref) at `quad_tol`).
   order, whose geometry is SCTL's interpolant of the map (see [`sctl_gl_corrections`](@ref)).
 
 `gcq_far` other than `:max` and `:direction`, `admission` other than `:tensor` and `:planar`, `quad_tol` or `η_gcq`
-not positive, `η_leaf` < 0 and `max_depth` < 0 are `ArgumentError`s.
+not positive, `η_leaf` < 0 and `max_depth` < 0 are `ArgumentError`s. `verbose` logs counts and timings from the builder.
 """
 struct GCQNearQuad <: NearQuadrature
     quad_tol::Float64
@@ -458,17 +457,21 @@ struct GCQNearQuad <: NearQuadrature
     assume_flat::Bool
     η_leaf::Float64
     max_depth::Int
+    verbose::Bool
 end
+
+GCQNearQuad(quad_tol, η_gcq, reuse, gcq_far, admission, assume_flat, η_leaf, max_depth) =
+    GCQNearQuad(quad_tol, η_gcq, reuse, gcq_far, admission, assume_flat, η_leaf, max_depth, false)
 
 function GCQNearQuad(; quad_tol::Real = 1e-12, η_gcq::Real = 2.0, reuse::Bool = true, gcq_far::Symbol = :max,
                      admission::Symbol = :tensor, assume_flat::Bool = false, η_leaf::Real = 1.0,
-                     max_depth::Integer = 120)
+                     max_depth::Integer = 120, verbose::Bool = false)
     _check_gcq_far(gcq_far); _check_admission(admission)
     quad_tol > 0 && η_gcq > 0 || throw(ArgumentError("GCQNearQuad: quad_tol and η_gcq must be positive"))
     η_leaf >= 0 || throw(ArgumentError("GCQNearQuad: η_leaf must be ≥ 0, got $η_leaf"))
     max_depth >= 0 || throw(ArgumentError("GCQNearQuad: max_depth must be ≥ 0, got $max_depth"))
     return GCQNearQuad(Float64(quad_tol), Float64(η_gcq), reuse, gcq_far, admission, assume_flat, Float64(η_leaf),
-                       Int(max_depth))
+                       Int(max_depth), verbose)
 end
 
 # GCQNearQuad's near correction of CurvedPanel interfaces under admission = :tensor: the curved engine (gcq_curved_row)
@@ -747,14 +750,18 @@ _near_quadrature(f::Function) = FunctionNearQuad(f)
 """
     default_near_quadrature(interface) -> NearQuadrature
 
-[`SCTLNearCorrection`](@ref)`()` for `FlatPanel` interfaces, [`GCQNearQuad`](@ref)`()` for `TensorPanel` and
-`CurvedPanel` ones: every panel's rows by product integration in Julia (on `CurvedPanel` interfaces under its default
-`admission = :tensor` the Gauss-Legendre × Gauss-Legendre panels' corrections are SCTL's, [`sctl_gl_corrections`](@ref)
-at `quad_tol = 1e-12`).
+[`SCTLNearCorrection`](@ref)`()` for `FlatPanel` interfaces. [`GCQNearQuad`](@ref)`()` for `TensorPanel` interfaces
+and for `CurvedPanel` interfaces with a curved map. A `CurvedPanel` interface with all maps from the planar mesher
+uses `GCQNearQuad(admission = :planar, η_gcq = 1.5, max_depth = 80)`.
 """
 default_near_quadrature(::DielectricInterface{<:FlatPanel}) = SCTLNearCorrection()
 default_near_quadrature(::DielectricInterface{<:TensorPanel}) = GCQNearQuad()
-default_near_quadrature(::DielectricInterface{<:CurvedPanel}) = GCQNearQuad()
+default_near_quadrature(itf::DielectricInterface{<:CurvedPanel}) =
+    _has_planar_maps(itf) ? GCQNearQuad(admission = :planar, η_gcq = 1.5, max_depth = 80) : GCQNearQuad()
+
+# The mesher represents its flat maps as data. A general callable map requires explicit planar admission.
+_has_planar_maps(itf::DielectricInterface{<:CurvedPanel}) = all(P -> P.lmap isa _BilinearMap, itf.panels)
+_has_planar_maps(::DielectricInterface) = false
 
 """
     default_far_field() -> FarField
@@ -879,7 +886,8 @@ function potential_operator end
 
 """
     GCQPotential(; quad_tol = 1e-12, η_gcq = 2.0, gcq_far = :max, far = SCTLFarField(tol = 1e-12), scope = :all,
-                 admission = :tensor, assume_flat = false)
+                 admission = :auto, assume_flat = false, η_leaf = 1.0, max_depth = 120,
+                 reuse = false, verbose = false)
 
 Single-layer potential for `TensorPanel` and `CurvedPanel` (GCQ) interfaces, off and on the surface, accurate near
 edges and corners: the node rule over all nodes by the far field `far` ([`SCTLFarField`](@ref), or `:direct`, the
@@ -894,6 +902,9 @@ direct node sum), plus near corrections, (accurate row) − (node rule), built t
   (`potential_tensor`'s); `:none`: no target is moved (the planar probes). Under every scope a target on a node owns
   every node at that coordinate (several panels, or nodes of one panel that round to one coordinate: each panel's row
   once, every coincident term skipped).
+- With `admission = :auto`, a `CurvedPanel` interface whose maps all come from the planar mesher uses `:planar`.
+  Other interfaces use `:tensor`. An explicit admission selects that rule. In the builder, `η_leaf` and `max_depth`
+  set the traversal's leaf distance and depth cap. `reuse` enables sharing rows at owned nodes and `verbose` logs the build.
 - `TensorPanel`s (`admission = :tensor`) and flat `CurvedPanel`s (polyhedron panels; any flat callable map with
   `assume_flat = true`) under `admission = :planar`: the one near builder (`DielectricBIE.near_potential_blocks`), the
   near traversal's rows for every (panel, target) pair that `DielectricBIE.gcq_near` calls near at `quad_tol` (`η_gcq`,
@@ -934,22 +945,50 @@ struct GCQPotential{F} <: PotentialEvaluator
     scope::Symbol
     admission::Symbol
     assume_flat::Bool
+    η_leaf::Float64
+    max_depth::Int
+    reuse::Bool
+    verbose::Bool
 end
 
+GCQPotential(quad_tol, η_gcq, gcq_far, far, scope, admission, assume_flat) =
+    GCQPotential(quad_tol, η_gcq, gcq_far, far, scope, admission, assume_flat, 1.0, 120, false, false)
+
 function GCQPotential(; quad_tol::Real = 1e-12, η_gcq::Real = 2.0, gcq_far::Symbol = :max,
-                      far = SCTLFarField(tol = 1e-12), scope::Symbol = :all, admission::Symbol = :tensor,
-                      assume_flat::Bool = false)
-    _check_gcq_far(gcq_far); _check_admission(admission)
+                      far = SCTLFarField(tol = 1e-12), scope::Symbol = :all, admission::Symbol = :auto,
+                      assume_flat::Bool = false, η_leaf::Real = 1.0, max_depth::Integer = 120,
+                      reuse::Bool = false, verbose::Bool = false)
+    _check_gcq_far(gcq_far)
+    admission === :auto || _check_admission(admission)
     quad_tol > 0 && η_gcq > 0 || throw(ArgumentError("GCQPotential: quad_tol and η_gcq must be positive"))
+    η_leaf >= 0 || throw(ArgumentError("GCQPotential: η_leaf must be ≥ 0, got $η_leaf"))
+    max_depth >= 0 || throw(ArgumentError("GCQPotential: max_depth must be ≥ 0, got $max_depth"))
     scope in (:all, :gl, :none) || throw(ArgumentError("GCQPotential: scope must be :all, :gl or :none, got :$scope"))
     far isa FarField || far === :direct ||
         throw(ArgumentError("GCQPotential: far must be a FarField or :direct, got $(repr(far))"))
-    return GCQPotential(Float64(quad_tol), Float64(η_gcq), gcq_far, far, scope, admission, assume_flat)
+    return GCQPotential(Float64(quad_tol), Float64(η_gcq), gcq_far, far, scope, admission, assume_flat,
+                        Float64(η_leaf), Int(max_depth), reuse, verbose)
 end
 
 _default_potential(interface::DielectricInterface, tol::Real) =
     any(p -> p isa TensorPanel, interface.panels) ? GCQPotential(quad_tol = tol, far = SCTLFarField(tol = tol)) :
                                                   SCTLPotential(tol = tol)
+
+# Σ_j c_j / (4π |t - x_j|) at every target t (threaded over targets), without the node a target lies on
+function _pn_direct_slp(X::Matrix{Float64}, c::Vector{Float64}, T::Matrix{Float64})
+    x1, x2, x3 = X[1, :], X[2, :], X[3, :]
+    u = zeros(size(T, 2))
+    Threads.@threads :dynamic for t in axes(T, 2)
+        t1, t2, t3 = T[1, t], T[2, t], T[3, t]
+        acc = 0.0
+        @inbounds @simd for j in eachindex(c)
+            r2 = (t1 - x1[j])^2 + (t2 - x2[j])^2 + (t3 - x3[j])^2
+            acc += ifelse(r2 > 0, c[j] / sqrt(r2), 0.0)
+        end
+        u[t] = acc / (4π)
+    end
+    return u
+end
 
 # The planar builder supplies a close radius when PVFMM needs help with source–target distances. A source needs
 # direct summation if any target in that radius differs from its coordinates. Coincidences contribute zero.
@@ -1030,17 +1069,51 @@ end
 # TensorPanels, and CurvedPanels under the planar admission; CurvedPanels under admission = :tensor are the curved
 # engine's (until Task 5.3)
 _on_builder(ev::GCQPotential, itf::DielectricInterface{<:TensorPanel}) = true
-_on_builder(ev::GCQPotential, itf::DielectricInterface) = ev.admission === :planar
+_on_builder(ev::GCQPotential, itf::DielectricInterface) = _potential_admission(ev, itf) === :planar
+
+_potential_admission(ev::GCQPotential, itf::DielectricInterface) =
+    ev.admission === :auto ? (_has_planar_maps(itf) ? :planar : :tensor) : ev.admission
 
 function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:TensorPanel}, targets::AbstractMatrix)
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
-    return _builder_potential_operator(interface, targets; cf = _near_config(ev), scope = ev.scope, far = ev.far)
+    return _builder_potential_operator(interface, targets; cf = _near_config(ev, interface), scope = ev.scope, far = ev.far)
+end
+
+# Forwarding adapters over _snap_targets (solver/near_blocks.jl) for the caller not yet on the one builder (the curved
+# GCQPotential, admission = :tensor), deleted with it (Task 5.3). The targets (3 × Nt) moved onto the nodes of the
+# panels `gl` they lie on to rounding: see _snap_targets. `node(k, j)`, when given: the coordinates a
+# target on node j of panel k is given (that owner's element-local copy), else the stored node. `hit` (a vector of
+# (k, j), one per target), when given, records the node each target was moved onto (its first owner, the lowest
+# (panel, node) at its coordinate); `hbox` is _snap_hbox(panels, targets), computed by the caller when it passes it. The
+# same as 2e740d4's but where snap balls overlap: there the nearest node, not the last in `gl` order.
+function _snap_to_gl_nodes(panels, gl, targets::AbstractMatrix; node = nothing, hit = nothing, hbox = nothing)
+    hb = hbox === nothing ? _snap_hbox(panels, targets) : hbox
+    Xs, owners = _snap_targets(panels, :all, targets; eligible = gl, node, hbox = hb)
+    node === nothing || (Xs = _owner_elem_coords(Xs, owners))
+    if hit !== nothing
+        for (t, ow) in enumerate(owners)
+            isempty(ow) || (hit[t] = (ow[1].panel, ow[1].node))
+        end
+    end
+    return Xs
+end
+
+# The curved engine's snap radius's floor: 2^-48 × the largest coordinate extent of the panels' nodes and the targets
+# (3 × Nt), 2e740d4's (set for a far sum with a cutoff, none since Task 5.2; the engine keeps it until it is deleted,
+# Task 5.3, and its users then take the mesh's floor, _snap_floor)
+function _snap_hbox(panels, targets::AbstractMatrix)
+    size(targets, 2) == 0 && return 0.0
+    lo = vec(minimum(targets; dims = 2)); hi = vec(maximum(targets; dims = 2))
+    for P in panels, y in P.points
+        lo .= min.(lo, y); hi .= max.(hi, y)
+    end
+    return 2.0^-48 * maximum(hi .- lo)
 end
 
 function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:CurvedPanel}, targets::AbstractMatrix)
     size(targets, 1) == 3 || throw(DimensionMismatch("targets must be 3 × Nt"))
     _on_builder(ev, interface) &&
-        return _builder_potential_operator(interface, targets; cf = _near_config(ev), scope = ev.scope, far = ev.far)
+        return _builder_potential_operator(interface, targets; cf = _near_config(ev, interface), scope = ev.scope, far = ev.far)
     ev.scope === :all ||
         throw(ArgumentError("GCQPotential on CurvedPanels under admission = :tensor (the curved rows): scope = :all " *
                             "only, got scope = :$(ev.scope)"))

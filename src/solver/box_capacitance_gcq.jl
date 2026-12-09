@@ -98,14 +98,13 @@ powers (`edge_gcq_rule` at `tol`, `qmax`). σ is constant on the node orbits of 
 so the system is `symmetric_dense_operator` (one row per orbit; `quad_tol`, `η_gcq`) solved by LU.
 
 Two estimates of C are returned:
-- `C`: the Thomson energy Q² / (4π ∫σ Sσ), Sσ at one node per orbit (`potential_tensor` on the
-  surface). The energy is stationary at the equilibrium density, so its error is second order in the
+- `C`: the Thomson energy Q² / (4π ∫σ Sσ), Sσ at one node per orbit (the directly summed GCQ potential on the surface). The energy is stationary at the equilibrium density, so its error is second order in the
   error of σ: the default mesh (N ≈ 150k for a cube, ~25 s on 8 threads) gives the unit cube's C to
   ~5e-15, and runs with `n_quad ≥ 12`, `nlev ≥ 8` agree to about 2.3e-15 (n_quad 16 against 12 at nlev 8).
 - `C_point`: Q / (4π U(x)) at the interior `targets` (first order in the error of σ; ~2.2e-12 here).
 
-Sσ at a node is its panel's self row ([`potential_tensor`](@ref): the Duffy rectangle in the node's cell plus the
-traversal of the rest), on the Gauss-Legendre panels as on the GCQ ones.
+For each node's own panel, the potential uses a Duffy rectangle in the node's cell and the traversal of its
+complement, on both Gauss-Legendre and GCQ panels.
 
 Returns `(; C, C_point, Q, σ, interface, orbit, reps)`, with `Q = wᵀσ` the discrete total charge.
 """
@@ -126,7 +125,8 @@ function box_capacitance_gcq(Lx::Real, Ly::Real, Lz::Real; nlev::Int = 8, n_quad
     X = reduce(vcat, [p.points for p in itf.panels])
     # Sσ at one node per orbit and U at the interior targets, in one call (one set of near lists)
     no = length(reps)
-    Uall = potential_tensor(itf, σ, vcat(X[reps], collect(targets)); quad_tol = 1e-16)
+    ev = GCQPotential(quad_tol = 1e-16, far = :direct, scope = :gl, admission = :tensor)
+    Uall = _direct_gcq_potential(ev, itf, vcat(X[reps], collect(targets)), σ)
     E = sum(W[o] * s[o] * Uall[o] for o in eachindex(reps))    # ∫σ Sσ
     U = Uall[no+1:end]
     return (; C = Q^2 / (4π * E), C_point = Q ./ (4π .* U), Q, σ, interface = itf, orbit, reps)

@@ -80,9 +80,9 @@ sp_rel(X, R) = maximum(maximum(abs.(X[t, :] .- R[t, :])) / sum(abs, R[t, :]) for
     end
     @test PlanarProductNearQuad(η_leaf = 0.0, max_depth = 0).max_depth == 0
     q = PlanarProductNearQuad()
-    @test (q.η, q.η_leaf, q.max_depth, q.symmetry, q.verbose) == (1.5, 1.0, 80, true, false)
+    @test (q.η_gcq, q.η_leaf, q.max_depth, q.reuse, q.verbose) == (1.5, 1.0, 80, true, false)
     q = PlanarProductNearQuad(η = 2, η_leaf = 3, max_depth = 30, symmetry = false, verbose = true)
-    @test (q.η, q.η_leaf, q.max_depth, q.symmetry, q.verbose) == (2.0, 3.0, 30, false, true)
+    @test (q.η_gcq, q.η_leaf, q.max_depth, q.reuse, q.verbose) == (2.0, 3.0, 30, false, true)
     # max_depth and η_leaf reach the traversal: the potential of a density of the span 1e-9 over the corner panel's
     # interior (its only panel) against the reference row: the defaults reach it, a cap of 4 halvings does not, nor
     # leaves admitted at one circumradius (η_leaf = 0: 3.9e-9; at 1.1 circumradii 16 points still reach 1e-13)

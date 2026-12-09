@@ -1,9 +1,5 @@
-# Product integration of a rule's segments: the tables (`_TensorNearTables`) that map point values on a leaf to the
-# rule's node basis, and the one-direction leaf maps and splits that the quadtree walks of the engines share. They
-# live here, not in laplace3d_tensor_near.jl, so that every engine depends on this one file.
+# Product-integration maps from the near traversal's leaf points to the panel's node basis.
 
-const TENSOR_NEAR_M = 12
-const TENSOR_NEAR_GL = gausslegendre(TENSOR_NEAR_M)      # (the old engines' leaves; the near tables carry their own, `pgl`)
 # The points of the near traversal's leaf in a direction that is a part of one segment, or a whole segment of fewer
 # nodes, with the segment's Lagrange basis of degree nz - 1: max(NEAR_PART_M, ⌈(nz + 18) / 2⌉) (owner decision
 # 2026-12-06 on limitation L2, the floor 16; ruling R-z, above it the order whose exponent below is at least 19). A leaf
@@ -149,7 +145,7 @@ function _tensor_lagrange_mat(z, bw, t)
     return L
 end
 
-# Tables of a rule for tensor_near_row, in its node basis (columns of P): for every segment k, `seg[k]` (nb × nz) maps
+# Tables of a rule in its node basis (columns of P): for every segment k, `seg[k]` (nb × nz) maps
 # values at the segment's fine nodes, times their weights, to the basis; `pk[k]` = P[rows of k, :]'. For a rule whose
 # fine segments tile [0, 1] from 0 (a GCQ rule, dyadic or not), `clu[k]` (nb × Q) maps values at the Q Gauss-Legendre
 # points `cx[k]` of [0, sb_k] (segments 1..k) to the basis: clu[k][j, q] = ∫_0^{sb_k} ℓ_q(s) s^pw v_j(s) ds, with ℓ_q
@@ -165,7 +161,6 @@ struct _TensorNearTables
     pk::Vector{Matrix{Float64}}
     clu::Vector{Matrix{Float64}}
     cx::Vector{Vector{Float64}}
-    gj::Tuple{Vector{Float64}, Vector{Float64}}     # TENSOR_NEAR_M-point Gauss-Jacobi for x^pw (the old engines' leaves)
     pgl::Tuple{Vector{Float64}, Vector{Float64}}    # the leaf order's Gauss-Legendre on [-1, 1] (_near_part_map!), its
     pgj::Tuple{Vector{Float64}, Vector{Float64}}    # Gauss-Jacobi for x^pw (pgl for pw = 0): _near_part_order(nz) points
     fx::Vector{Vector{Float64}}                     # the segments' fine nodes on [0, 1]
@@ -211,13 +206,12 @@ function _tensor_near_tables_build(r::TensorRule1D)
     np = _near_part_order(nz)                          # the leaf order of a part of one segment
     pgl = gausslegendre(np); mgl = gausslegendre(nz + Q)
     zq, wq = gausslegendre(Q); bq = gl_barycentric_weights(zq, wq)
-    gj = r.pw == 0 ? gausslegendre(TENSOR_NEAR_M) : map(copy, _gauss_jacobi(TENSOR_NEAR_M, r.pw))   # (copies of the
-    pgj = r.pw == 0 ? pgl : map(copy, _gauss_jacobi(np, r.pw))                                     # cached rules)
+    pgj = r.pw == 0 ? pgl : map(copy, _gauss_jacobi(np, r.pw))
     mgj = r.pw == 0 ? mgl : map(copy, _gauss_jacobi(nz + Q, r.pw))
     k0 = findfirst(sg -> sg[1] == 0, r.segs)
     wx, wseg = r.pw == 0 || k0 === nothing ? (Float64[], zeros(nb, 0)) : _weighted_segment_map(r, k0, pgj, pgl, pk[k0])
     fx = [r.fx[:, k] for k in 1:ns]
-    tb = _TensorNearTables(seg, pk, Matrix{Float64}[], Vector{Float64}[], gj, pgl, pgj, fx, zq, bq, mgl, mgj, wx, wseg)
+    tb = _TensorNearTables(seg, pk, Matrix{Float64}[], Vector{Float64}[], pgl, pgj, fx, zq, bq, mgl, mgj, wx, wseg)
     _has_clusters(r) || return tb
     # the clusters [0, s_k]: each the moment builder's map, from the tables without them (it reads none)
     clu = Matrix{Float64}[]; cx = Vector{Float64}[]
@@ -227,54 +221,8 @@ function _tensor_near_tables_build(r::TensorRule1D)
         pts, _ = _moment_map!(G, r, tb, 0.0, 0.0, r.segs[k][2], ws)
         push!(cx, collect(pts)); push!(clu, G)
     end
-    return _TensorNearTables(seg, pk, clu, cx, gj, pgl, pgj, fx, zq, bq, mgl, mgj, wx, wseg)
+    return _TensorNearTables(seg, pk, clu, cx, pgl, pgj, fx, zq, bq, mgl, mgj, wx, wseg)
 end
 
-# one direction of a quadtree node of tensor_near_row: the cluster of segments 1..k (seg = -k, the interval
-# [0, sb_k]) or the part [c + a, c + b] of segment k (seg = k); a, b offsets from the target's projection c.
-# Returns the leaf's points (offsets from c: pts .- sh), its map G (nb × npoints) from point values to the basis,
-# and the factor of G
-function _tensor_leaf_map!(ws, r::TensorRule1D, tb::_TensorNearTables, L, kseg, c, a, b)
-    nb = size(tb.pk[1], 1)
-    kseg < 0 && return tb.cx[-kseg], c, view(tb.clu[-kseg], 1:nb, :), L
-    sa, sb = r.segs[kseg]
-    nz = length(r.z0)
-    a == sa - c && b == sb - c && nz >= TENSOR_NEAR_M && return tb.fx[kseg], c, view(tb.seg[kseg], 1:nb, :), L
-    # TENSOR_NEAR_M points on the leaf, the segment's Lagrange basis at them times the weights
-    off, wts, Bf, Gf = ws
-    B = view(Bf, 1:nz, :); G = view(Gf, 1:nb, :)
-    if r.pw != 0 && a == -c
-        zj, wj = tb.gj
-        sc = ((c + b) / 2)^(r.pw + 1) * L
-        @inbounds for q in 1:TENSOR_NEAR_M
-            off[q] = a + (b - a) * (1 + zj[q]) / 2; wts[q] = sc * wj[q]
-        end
-    else
-        zm, wm = TENSOR_NEAR_GL
-        @inbounds for q in 1:TENSOR_NEAR_M
-            off[q] = a + (b - a) * (1 + zm[q]) / 2
-            wts[q] = (b - a) / 2 * wm[q] * L * (r.pw == 0 ? 1.0 : (c + off[q])^r.pw)
-        end
-    end
-    @inbounds for q in 1:TENSOR_NEAR_M
-        t = 2 * ((c + off[q]) - sa) / (sb - sa) - 1
-        sm = _barycentric!(view(B, :, q), r.z0, r.bw, t)
-        @inbounds for i in 1:nz
-            B[i, q] *= wts[q] / sm
-        end
-    end
-    mul!(G, tb.pk[kseg], B)
-    return off, 0.0, G, 1.0
-end
-
-# children of one direction of a node: a cluster splits into the cluster one segment shorter and its last segment,
-# a part of a segment into halves
-function _tensor_dir_split(r::TensorRule1D, kseg, c, a, b)
-    if kseg < 0
-        k = -kseg
-        sa, sb = r.segs[k]
-        return ((k - 1 == 1 ? 1 : -(k - 1), -c, sa - c), (k, sa - c, sb - c))
-    end
-    m = (a + b) / 2
-    return ((kseg, a, m), (kseg, m, b))
-end
+# Dᵀ kernel in the target frame, in the sign convention of the normal derivative of G.
+_tensor_dnG(nx, d) = -(nx[1] * d[1] + nx[2] * d[2] + nx[3] * d[3]) / (4π * sqrt(d[1]^2 + d[2]^2 + d[3]^2)^3)

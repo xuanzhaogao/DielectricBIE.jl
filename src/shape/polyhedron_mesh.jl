@@ -99,7 +99,7 @@ end
 Mesh the patches of `polyhedron_patches` (the file header). `integers = false` leaves the integer powers out of the
 GCQ rules' families (`edge_gcq_rule`). `edge = :gl` puts Gauss-Legendre on the edge panels
 too (an h-graded reference, with `nlev` levels toward the vertices only: use it with care). `corner = :gcq` gives
-the corner panels the GCQ rule in both directions (`n_corner` is then unused; needs `PlanarProductNearQuad`).
+the corner panels the GCQ rule in both directions (`n_corner` is then unused; uses `GCQNearQuad` with planar admission).
 `ninterp` is the GCQ rules' interpolation points per fine segment (`edge_gcq_rule`; the nodes are unchanged);
 `grid_tol` (default `:auto`: `tol`, the fine grid resolves the family to `tol`, study 73; `density_tol / 10` with
 `density_tol`; `nothing` the bare dyadic grid, `edge_gcq_rule`) and `density_tol` set the component-resolved training

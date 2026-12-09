@@ -90,7 +90,7 @@ function BlockCorrection(C::SparseMatrixCSC{T}, cols::Vector{UnitRange{Int}}; ch
     return _block_correction(m, n, rows, cols, blocks; chunk)
 end
 
-# A correction that is already blocks (the builders that assemble per-panel blocks directly, as PlanarProductNearQuad
+# A correction that is already blocks (the builders that assemble per-panel blocks directly, as GCQNearQuad
 # does for dielectric_operator) is kept as it is.
 BlockCorrection(B::BlockCorrection, ::DielectricInterface; chunk::Integer = 256) = B
 

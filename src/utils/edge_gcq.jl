@@ -283,7 +283,7 @@ Family accuracy (studies 67, 73):
   halvings do not suffice). The bare dyadic grid leaves up to 7.5e-5 on an octahedron edge's 840-component family, and
   its weighted inner product then misjudges weak singular directions. `grid_tol = tol` is `polyhedron_mesh`'s default
   (the whole construction in Float64; study 73: the PEC capacitance of the cube to ~3e-15 at tol 1e-12, with
-  `PlanarProductNearQuad`); the other meshes keep the bare grid (their tests were tuned on it).
+  `GCQNearQuad` with planar admission); the other meshes keep the bare grid (their tests were tuned on it).
 - `density_tol` (`grid = :graded`; sets `grid_tol = density_tol / 10` unless given): instead of the singular-value
   rank at `tol`, the smallest rank r (from it up to `rank_max`, default 16 more, and at most the numerical rank
   σ_r > 10 eps σ_1) such that, within the selected-node range, the rule's own evaluator (`ninterp`-point Lagrange per

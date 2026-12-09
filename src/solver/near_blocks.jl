@@ -276,8 +276,7 @@ _node_normal(P, i::Int) = P.normal
 What the builder reads of a near quadrature: the admission (:tensor: gcq_near's tensor rule on TensorPanels,
 _gcq_curved_radius on CurvedPanels; :planar: η × the panel's diameter), quad_tol, η (η_gcq, or the planar η),
 gcq_far, reuse, assume_flat (a flat CurvedPanel with a callable map is taken as affine, probed as _pn_geom does), the
-traversal's η_leaf and max_depth, and verbose. `GCQNearQuad` gives its fields; `PlanarProductNearQuad` the planar
-configuration (admission :planar, reuse = symmetry, assume_flat), Task 6.1's wrapper translation.
+traversal's η_leaf and max_depth, and verbose.
 """
 struct _NearConfig
     admission::Symbol
@@ -291,18 +290,12 @@ struct _NearConfig
     verbose::Bool
 end
 _near_config(q::GCQNearQuad) =
-    _NearConfig(q.admission, q.quad_tol, q.η_gcq, q.gcq_far, q.reuse, q.assume_flat, q.η_leaf, q.max_depth, false)
-_near_config(q::PlanarProductNearQuad) =
-    _NearConfig(:planar, 1e-12, q.η, :max, q.symmetry, true, q.η_leaf, q.max_depth, q.verbose)
+    _NearConfig(q.admission, q.quad_tol, q.η_gcq, q.gcq_far, q.reuse, q.assume_flat, q.η_leaf, q.max_depth, q.verbose)
 _near_config(c::_NearConfig) = c
-# GCQPotential: its fields, no reuse (every row of arbitrary targets computed, as the potentials always did), the
-# traversal's parameters GCQNearQuad's defaults (η_leaf, max_depth: read from them, not copied)
-_near_config(q::GCQPotential) =
-    _with(_near_config(GCQNearQuad()); admission = q.admission, quad_tol = q.quad_tol, η = q.η_gcq, gcq_far = q.gcq_far,
-          reuse = false, assume_flat = q.assume_flat)
-# a configuration with the given fields replaced, the others kept
-_with(c::_NearConfig; kw...) = _NearConfig((get(kw, f, getfield(c, f)) for f in fieldnames(_NearConfig))...)
-_with_reuse(c::_NearConfig, reuse::Bool) = _with(c; reuse)
+_near_config(q::GCQPotential, itf::DielectricInterface) =
+    _NearConfig(_potential_admission(q, itf), q.quad_tol, q.η_gcq, q.gcq_far, q.reuse, q.assume_flat, q.η_leaf,
+                q.max_depth, q.verbose)
+_near_config(q, ::DielectricInterface) = _near_config(q)
 
 # ---- geometry and selection ----
 
@@ -580,8 +573,7 @@ tsl[k] (sorted columns of X) and its block (tsl[k] × the panel's nodes) = exact
 decision of the far sum the blocks pair with, `node_rule_policy`); the panels not in `sources` empty. `kernel` :dt
 (Dᵀ at targets with the normals Nrm, on panel nodes: every target needs an owner) or :sl (the single layer, Nrm
 `nothing`); `owners[t]` the panel nodes target t lies on (_node_owners for a square build: the nodes; _snap_targets'
-for potentials: their local_x in the anchor frame is all the builder reads). `q` a `GCQNearQuad`,
-`PlanarProductNearQuad` or `GCQPotential` (or its _NearConfig). Single layer: a target without owners that lies on a
+for potentials: their local_x in the anchor frame is all the builder reads). `q` a `GCQNearQuad` or a _NearConfig. Single layer: a target without owners that lies on a
 TensorPanel to rounding (its height above the panel's plane within `hbox`: for potentials the mesh's rounding floor,
 _snap_floor; 0 by default) is placed on it (_place_points!), any other keeps its height [R-mm].
 `node_rule = false`: the blocks are the exact rows alone (potential_tensor's direct replacement sum). `batch`: the
@@ -601,7 +593,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
                             q, policy::_NodeRulePolicy, t_targets::Float64 = 0.0, hbox::Real = 0.0,
                             node_rule::Bool = true, batch::Int = NEAR_BATCH,
                             contract::Union{Nothing, AbstractVector{<:Real}} = nothing)
-    cf = _near_config(q)
+    cf = _near_config(q, itf)
     _check_admission(cf.admission); _check_gcq_far(cf.gcq_far)
     kernel in (:dt, :sl) || throw(ArgumentError("near builder: kernel must be :dt or :sl, got :$kernel"))
     ps = itf.panels; np = length(ps)
@@ -810,9 +802,13 @@ end
 # the near correction of `kernel` at the nodes as one CSC matrix (the near-correction APIs: every block entry stored)
 function _near_csc(q, itf::DielectricInterface, kernel::Symbol; policy::_NodeRulePolicy,
                    sources::AbstractVector{<:Integer} = eachindex(itf.panels))
-    tsl, blocks, _ = _node_blocks(q, itf, kernel; policy, sources)
+    return first(_near_csc_stats(q, itf, kernel; policy, sources))
+end
+
+function _near_csc_stats(q, itf::DielectricInterface, kernel::Symbol; policy::_NodeRulePolicy, sources)
+    tsl, blocks, stats = _node_blocks(q, itf, kernel; policy, sources)
     n = num_points(itf)
-    return _blocks_to_csc(n, n, tsl, panel_column_ranges(itf), blocks; keep_zeros = true)
+    return _blocks_to_csc(n, n, tsl, panel_column_ranges(itf), blocks; keep_zeros = true), stats
 end
 
 # the blocks of a square build: the nodes as the targets, each its own owner, gathered first (their time counted in the
@@ -837,10 +833,10 @@ function _builder_dt_parts(far::FarField, q, itf::DielectricInterface)
 end
 
 """
-    near_corrections(q::GCQNearQuad, interface, sources = eachindex(interface.panels); policy = nothing)
+    near_corrections(q::GCQNearQuad, interface, sources = eachindex(interface.panels); kernel = :dt, policy = nothing)
 
-The near correction of Dᵀ at the nodes as an `N × N` sparse matrix, nonzero only in the columns of the panels
-`sources` (positional; repeats ignored; full dimensions): the one builder (`_near_panel_blocks`) for `TensorPanel`
+The near correction of Dᵀ (`kernel = :dt`) or the single layer (`kernel = :sl`) at the nodes as an `N × N`
+sparse matrix, nonzero only in the columns of the panels `sources` (positional; repeats ignored; full dimensions): the one builder (`_near_panel_blocks`) for `TensorPanel`
 interfaces and for `CurvedPanel` ones under `admission = :planar`, every block entry stored (`_blocks_to_csc`). The
 node rule is subtracted under `policy`, by default that of `default_far_field()` on the nodes
 (`node_rule_policy(default_far_field(), X)`: rcut = 0, the coincident pairs only): the far
@@ -849,10 +845,14 @@ sum this correction is meant for. `CurvedPanel` interfaces under `admission = :t
 """
 function near_corrections(q::GCQNearQuad, interface::DielectricInterface,
                           sources::AbstractVector{<:Integer} = eachindex(interface.panels);
-                          policy::Union{Nothing, _NodeRulePolicy} = nothing)
+                          kernel::Symbol = :dt, policy::Union{Nothing, _NodeRulePolicy} = nothing)
+    kernel in (:dt, :sl) || throw(ArgumentError("near_corrections: kernel must be :dt or :sl, got :$kernel"))
     pol = policy === nothing ? node_rule_policy(default_far_field(), first(_node_coords(interface))) : policy
-    _on_builder(q, interface) || return _gcq_curved_near_corrections(q, interface, sources; policy = pol)
-    return _near_csc(q, interface, :dt; policy = pol, sources)
+    if _on_builder(q, interface)
+        return _near_csc(q, interface, kernel; policy = pol, sources)
+    end
+    kernel === :dt || throw(ArgumentError("near_corrections: for curved single-layer evaluation, use GCQPotential"))
+    return _gcq_curved_near_corrections(q, interface, sources; policy = pol)
 end
 
 # dielectric_operator's parts: the builder's (matched far, BlockCorrection), or for the curved branch the same far
@@ -896,7 +896,7 @@ end
 # chunk. The snapping's floor, also the on-surface tolerance (R-mm), is the mesh's (_snap_floor): a target's coordinate,
 # its owners and its rows depend on it and the mesh alone, not on the other targets [Codex P4 1(a)].
 _near_potential(itf::DielectricInterface, X::AbstractMatrix, q::GCQPotential; kw...) =
-    _near_potential(itf, X; cf = _near_config(q), scope = q.scope, far = q.far, kw...)
+    _near_potential(itf, X; cf = _near_config(q, itf), scope = q.scope, far = q.far, kw...)
 
 function _near_potential(itf::DielectricInterface, X::AbstractMatrix; cf::_NearConfig, scope::Symbol, far,
                          node_rule::Bool = true, batch::Int = NEAR_BATCH,
@@ -924,4 +924,12 @@ function _builder_potential_operator(itf::DielectricInterface, X::AbstractMatrix
     C = _block_correction(nt, n, p.tsl, panel_column_ranges(itf), p.blocks; rowwise = true)
     F = p.F
     return _serial_map(σ -> F * σ .+ C * σ, nt, n)
+end
+
+# The study gate harness times the legacy planar builder boundary.
+function _pn_corrections(q::GCQNearQuad, itf::DielectricInterface, kernel::Symbol; blocks::Bool = false)
+    kernel in (:dt, :slp) || throw(ArgumentError("kernel must be :dt or :slp"))
+    k = kernel === :dt ? :dt : :sl
+    policy = _NodeRulePolicy(0.0)
+    return blocks ? first(_near_block_correction(q, itf, k; policy)) : near_corrections(q, itf; kernel = k, policy)
 end

@@ -2,6 +2,7 @@ using DielectricBIE
 import DielectricBIE as BI
 using LinearAlgebra, SparseArrays, Random
 using Test
+include("../kernel/near_reference.jl")
 
 @testset "dielectric box3d with GCQ edge panels" begin
     ε = 10.0
@@ -68,10 +69,9 @@ end
     end
 end
 
-@testset "GL TensorPanel columns against tensor_near_row" begin
-    # the GL columns (node rule plus GCQNearQuad's correction: the traversal) against tensor_near_row's product
-    # integration (the old box walk, independent of the traversal): the 8 closest near targets off each GL panel's
-    # plane (Dᵀ vanishes in it), with n_quad = 4 and 5. The error is relative to the row's largest entry.
+@testset "GL TensorPanel columns against the independent fine-grid reference" begin
+    # The 8 closest near targets off each GL panel's plane, with n_quad = 4 and 5.
+    # The error is relative to the row's largest entry.
     for (nq, bound) in ((4, 1e-14),     # 5.8e-16 measured (SCTL's columns: 1.8e-15; the bound was 1e-12)
                         (5, 1e-14))     # 1.3e-15 (SCTL's proxies of order 8: 1.0e-14)
         itf = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 1, n_quad = nq,
@@ -88,7 +88,8 @@ end
                         unique(rowvals(C[:, cols[k]])))
             for t in sort(ts; by = dist)[1:min(8, length(ts))]
                 nx = (Nrm[1, t], Nrm[2, t], Nrm[3, t])
-                ref = -BI.tensor_near_row(d -> BI._tensor_dnG(nx, d), P, (X[1, t], X[2, t], X[3, t]) .- P.anchor)
+                xl = (X[1, t], X[2, t], X[3, t]) .- P.anchor
+                ref = -_near_row_ref(d -> BI._tensor_dnG(nx, d), P, xl; η = 6, M = 24)
                 row = dt_node_rule_block(itf, k, [t])[1, :] .+ Vector(C[t, cols[k]])
                 err = max(err, maximum(abs, row .- ref) / maximum(abs, ref)); rows += 1
             end

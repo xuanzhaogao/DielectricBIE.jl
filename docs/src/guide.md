@@ -515,9 +515,10 @@ F, vol = orient_outward(V, F)                                 # closed and consi
 patches, quads = polyhedron_patches(V, F; eps_in = 2.0)
 itf, rules, powers = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 2, n_quad = 8, tol = 1e-8,
                                      corner = :gcq)
-A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = PlanarProductNearQuad())
+A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12))
 σ, st = solve_dielectric_box3d_gcq(A, rhs_dielectric_box3d(itf, PointSource((0.1, 0.2, 0.15), 1.0), 2.0), itf)
-u = planar_slp_potential(itf, σ, T)                           # Sσ at the targets T (3 × m), near the surface too
+ev = GCQPotential(admission = :planar, far = :direct, scope = :none, η_gcq = 1.5, max_depth = 80)
+u = potential_operator(ev, itf, T) * σ                       # Sσ at the targets T (3 × m)
 ```
 
 **The default pipeline (study 73).** All in Float64:
@@ -525,7 +526,7 @@ u = planar_slp_potential(itf, σ, T)                           # Sσ at the targ
    grid until every component of the family is interpolated to `tol`, then takes the singular-value rank, the
    pivoted-QR nodes, the weights and the Float64 map P from the node values to the fine grid. (`edge_gcq_rule` alone,
    and the box and curved meshes, keep the bare dyadic grid.)
-2. Near rows (`PlanarProductNearQuad()`): P maps the node values to the fine grid, every fine cell carries its local
+2. Near rows (the planar configuration of `GCQNearQuad`): P maps the node values to the fine grid, every fine cell carries its local
    polynomial, and the near traversal integrates that basis against the kernel: clusters of the cells at an edge and
    intervals across cells by a moment builder (the kernel interpolated at 18 points, the basis's moments exact),
    parts of one cell by max(16, ⌈(n + 18)/2⌉) Gauss points (n the cell's interpolation points).
@@ -537,15 +538,16 @@ came to −2.7e-15 of the reference at n_quad = 12, nlev = 12 (study 73, with th
 octahedron conv(±e_i) to C = 0.72048161272881. The floor is set by n_quad (2.9e-12, 3e-14, ≤ 3e-15 at 8, 10, 12),
 not by the edge rules or the self rows (`dielectric_edge_singularity/results/polyhedra3d/73_pec_capacitance_simple`).
 
-**Near quadrature.** `PlanarProductNearQuad` computes the near corrections of flat panels by
-product integration, so it also handles GCQ in both directions.
+**Near quadrature.** `default_near_quadrature(itf)` selects the planar configuration of `GCQNearQuad` for a
+polyhedron mesh. It uses product integration and supports GCQ in both directions. For a flat panel described by a
+callable map, pass `admission = :planar, assume_flat = true` to verify the map and use the planar rule.
 - Dᵀ vanishes for targets in a panel's plane, so on-surface rows need no singular quadrature.
 - A target off the plane gets the exact row of the panel's interpolation space, by adaptive
   refinement over clusters of the GCQ segments and parts of segments.
 - Separations come from parameter differences of the panel's bilinear map, and a node beside an
   edge is placed by its own panel's parameters, so its distance from the edge is exact however
   small (nodes come within ~1e-7 of the panel size of a GCQ edge).
-- Rows are shared between congruent pairs (`symmetry = true`): pairs whose inputs are equal bit for bit in a
+- Rows are shared between congruent pairs (`reuse = true`): pairs whose inputs are equal bit for bit in a
   canonical frame (a signed permutation of the axes), or rotated pairs at least 1e-2 panel diameters apart whose
   inputs agree to rounding, whose traversals provably take the same leaves (the representative's walk records how
   far each of its decisions was from its threshold), and whose computed rows a rigorous bound keeps within 1e-12 of
@@ -558,30 +560,35 @@ the row against independent references). A box is a leaf for the targets `η_lea
 `max_depth` halvings deep). An endpoint cluster [0, s_k] of a GCQ direction and an interval across fine cells take
 the moment builder; a part of one cell takes max(16, ⌈(n + 18)/2⌉) Gauss points, n the cell's interpolation points
 (Gauss–Jacobi for the weight s^p at the edge), with the cell's Lagrange basis (12 points left up to ~1e-11 of a
-cardinal row of a 12-node Gauss–Legendre cell at the admission distance). The alternatives of earlier versions (the GCQ rule scaled to [0, s_k], Duffy regions across cells, the peel split) are retired:
-`PlanarProductNearQuad(endpoint_rule = ..., self = ..., split = ..., duffy = ...)` throws an `ArgumentError`. Studies
-56 and 57 measured the scaled rule against the moment rule: on resolved densities the two agreed to the GCQ tolerance,
-on cardinal rows the scaled rule erred by up to ~1e-5.
+cardinal row of a 12-node Gauss–Legendre cell at the admission distance).
 
-`planar_slp_potential` evaluates the single-layer potential with the same product rows near the
-panels. Its node sum is exact (direct summation by default; `far = :fmm`: SCTL's FMM at `fmm_tol`), as the near
-correction subtracts the node terms exactly, so that targets at a distance δ ≪ the node spacing keep their accuracy.
+**Migrating planar calls.** Use `GCQNearQuad(admission = :planar, assume_flat = true, η_gcq = η,
+reuse = symmetry, η_leaf = η_leaf, max_depth = max_depth, verbose = verbose)` in place of
+`PlanarProductNearQuad`. Its defaults were `η = 1.5`, `η_leaf = 1.0`, `max_depth = 80` and `symmetry = true`.
+The retired `endpoint_rule`, `self`, `split` and `duffy` keywords raise an `ArgumentError` that describes the builder’s quadrature rule.
 
-**On the surface.** `planar_slp_nodes(itf, σ)` is `u = Sσ` at the interface's own nodes. It is
-the node sum without the coincident node plus the near correction `planar_slp_corrections(itf) * σ`:
+Replace `planar_slp_corrections(itf; q)` with `near_corrections(q, itf; kernel = :sl)` at the interface nodes.
+For `planar_slp_potential`, use `potential_operator(ev, itf, T) * σ` with `GCQPotential(admission = :planar,
+scope = :none)`. Choose `far = :direct` for the old default or `far = SCTLFarField(tol = fmm_tol)` for the old
+`far = :fmm`. The deprecated wrapper still honors `chunk` as a batch bound of at most 64 targets.
+
+**On the surface.** For `planar_slp_nodes`, evaluate `GCQPotential` at the interface's nodes with `scope = :all`.
+The operator combines the node sum and the near correction.
+
 ```julia
-u = planar_slp_nodes(itf, σ)
-E = dot(BI.all_weights(itf) .* σ, u)                            # ∫σ Sσ, e.g. C = Q² / (4π E) (Thomson)
+X, _ = BI._node_coords(itf)
+ev = GCQPotential(admission = :planar, scope = :all, far = :direct, η_gcq = 1.5, max_depth = 80, reuse = true)
+u = potential_operator(ev, itf, X) * σ
+E = dot(BI.all_weights(itf) .* σ, u)                          # ∫σ Sσ for the Thomson energy
 ```
 A node's own panel is integrated by one sinh-mapped Duffy rule over a rectangle in the node's own fine cell (the
 cell's shorter side whole, along the longer an interval as long, centred on the node), where the density is one
 polynomial, and by the traversal elsewhere with that rectangle left out: exact for every density of the span. A node
 in the weighted segment at a GCQ edge has no self row (no rule's node lies there).
 
-`planar_slp_potential` also takes on-surface targets that are not nodes (inside a panel, on a side two panels share,
-at a vertex): the target is placed on each nearby panel by its projection, and the boxes around it are halved
-`max_depth` times (2^-80 of the panel by default, whose integrable 1/r adds ~2^-80 of the potential). On a GCQ edge
-the density's factor s^p keeps ~(2^-80)^(1 + p) of the integral below the last box. A target that falls on a leaf's
+The planar `GCQPotential` accepts on-surface targets inside a panel, along a shared side or at a vertex. The
+traversal places the target on each nearby panel by its projection and halves the boxes around it up to
+`max_depth` times. At depth 80 the remaining tail with a GCQ edge factor s^p scales as (2^-80)^(1 + p). A target that falls on a leaf's
 quadrature point is an error, not a skipped term.
 
 On the small stellated dodecahedron (ε = 2, all 90 edges at 116.57°/243.43°), GCQ × GCQ corners
@@ -677,8 +684,8 @@ campaign's eval phase. They are computed by a [`PotentialEvaluator`](@ref) throu
   off and on the surface. On `TensorPanel` interfaces, both batch helpers default to
   `GCQPotential(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))`. It evaluates the node rule by SCTL's
   PVFMM (default) or the direct sum (`far = :direct`) under the same pair decision as its near corrections.
-  On `TensorPanel`s and on polyhedron panels with `admission = :planar`, both the single layer and Dᵀ use the
-  planar builder's rows (a target
+  The default `admission = :auto` selects the planar builder for `TensorPanel`s and for polyhedron meshes.
+  Both the single layer and Dᵀ use the planar builder's rows (a target
   on a node gets the Duffy self row of its panel, and a target elsewhere on a `TensorPanel` gets the Duffy row at
   its foot). In the curved path, [`DielectricBIE.gcq_curved_row`](@ref) evaluates targets on a panel at their
   parameters (and SCTL's corrections for their GL×GL panels). [`potential_tensor`](@ref) is the `TensorPanel`
@@ -694,7 +701,7 @@ using DielectricBIE
 screening = (; screen_boxes = boxes, screen_epses = epses, screen_eps_out = eps_out)
 Φ = evaluate_batch_potential(interface, Σ, sources, targets; screening..., lhs_tol = 1e-8, volume_tol = 1e-8)
 V = four_index_matrix(interface, sources, Σ; screening..., lhs_tol = 1e-8, volume_tol = 1e-8,
-                      potential = SCTLPotential(tol = 1e-10)) # FlatPanel example
+                      potential = SCTLPotential(tol = 1e-10)) # For FlatPanel interfaces
 ```
 
 A campaign's eval phase uses `SCTLPotential(tol = lhs_tol)` (see [`campaign_potential`](@ref)).

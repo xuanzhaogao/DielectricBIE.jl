@@ -89,7 +89,7 @@ pp_okey(ow) = [(o.panel, o.node) for o in ow]
 @testset "pot_config: GCQPotential's fields; near_potential_blocks in the order of a matched build" begin
     ev = GCQPotential()
     @test (ev.quad_tol, ev.η_gcq, ev.gcq_far, ev.scope, ev.admission, ev.assume_flat) ==
-          (1e-12, 2.0, :max, :all, :tensor, false)
+          (1e-12, 2.0, :max, :all, :auto, false)
     @test !hasfield(GCQPotential, :gl) && !hasfield(GCQNearQuad, :gl)     # one GL×GL route: the product one
     @test ev.far isa SCTLFarField && ev.far.tol == 1e-12
     @test GCQPotential(far = :direct).far === :direct
@@ -131,8 +131,10 @@ pp_okey(ow) = [(o.panel, o.node) for o in ow]
     # near_potential_blocks, the builder's near part, refuses them rather than give other rows than the operator uses
     oct = pp_octahedron(nlev = 0, n_quad = 4, tol = 1e-8)
     To = reshape([0.2, 0.3, 1.1], 3, 1)
-    @test_throws "curved engine" DB.near_potential_blocks(oct, To; q = GCQPotential())
-    @test size(DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :planar))[1]) == (3, 1)
+    @test_throws "curved engine" DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :tensor))
+    planar = DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :planar))
+    @test size(planar[1]) == (3, 1)
+    @test DB.near_potential_blocks(oct, To; q = GCQPotential()) == planar
 end
 
 @testset "pot_owner_frames: an owner's anchor-frame coordinates and its element copy are two fields" begin
@@ -757,7 +759,7 @@ end
     @test_throws ArgumentError planar_slp_potential(itf, σ, T; chunk = 0)
     q = PlanarProductNearQuad()
     ev = GCQPotential(far = :direct, scope = :none, admission = :planar, assume_flat = true)
-    cf = DB._NearConfig(:planar, 1e-12, q.η, :max, false, true, q.η_leaf, q.max_depth, false)
+    cf = DB._NearConfig(:planar, 1e-12, q.η_gcq, :max, false, true, q.η_leaf, q.max_depth, false)
     p = DB._near_potential(itf, T, ev; cf)
     # (the materialized blocks contracted as the potentials contract them, each row alone: the wrapper streams its rows,
     # pot_stream, to the same bits)
@@ -838,7 +840,8 @@ end
 @testset "pot_vs_old: the baseline's GCQPotential and potential_tensor (reported, not asserted [R4-7])" begin
     # 500 off-surface probes (nodes moved along their normals by 10^(-6 … 0) × 0.05 of the box) and 200 snapped targets
     # (nodes ± 1e-15 of the box), on a box with GCQ edges and corners and GL(4) panels: the new values against a
-    # test-local copy of 2e740d4's TensorPanel GCQPotential (tensor_near_row's rows, SCTL's far field) and against
+    # test-local approximation of 2e740d4's TensorPanel GCQPotential (independent fine-grid rows, SCTL's far field)
+    # and against
     # potential_tensor's (its direct replacement sum); the differences carry the old engine's quadrature error and L1
     itf = pp_box(4)
     X, Nn = DB._interface_targets_normals(itf); X = Matrix{Float64}(X); Nn = Matrix{Float64}(Nn)
@@ -857,7 +860,7 @@ end
         rep["$(name)_vs_old_gcqpotential"] = maximum(abs, new .- old) / maximum(abs, old)
         rep["$(name)_potential_tensor_vs_new"] = maximum(abs, pt .- new) / maximum(abs, new)
     end
-    @info "pot_vs_old: max |new - old| / max |old| (2e740d4's TensorPanel GCQPotential, test-local copy)" rep
+    @info "pot_vs_old: max |new - old| / max |old| (2e740d4's TensorPanel GCQPotential, test-local approximation)" rep
 end
 
 # ---- absorbed from gcq_batched_potential.jl ----

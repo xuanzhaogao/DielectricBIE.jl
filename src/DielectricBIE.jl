@@ -144,7 +144,6 @@ include("kernel/product_near.jl")   # product-integration tables and leaf maps o
 include("kernel/near_geometry.jl")  # panel geometry and targets of the near traversal
 include("kernel/near_walk.jl")      # the near traversal: origin, box, target and workspace types and the walk
 include("kernel/near_leaf.jl")      # the weighted moment builder and the leaf contraction of a walk
-include("kernel/laplace3d_tensor_near.jl")
 include("kernel/curved_geometry_ops.jl")
 include("kernel/duffy.jl")
 include("kernel/near_self.jl")      # self rows: the owned-cell Duffy rectangle and the near traversal of its complement
@@ -176,7 +175,6 @@ include("utils/xsf_reader.jl")
 # # solvers
 include("solver/backends.jl") # operator backends: far field x near quadrature
 include("solver/product_near.jl") # the near builder's pairs: guarded reuse of rows (above kernel/product_near.jl)
-include("solver/planar_near.jl") # product-integration near quadrature for flat CurvedPanels
 include("solver/near_blocks.jl") # the one near builder: per-panel blocks of every near build, its entry points
 include("solver/sctl_near.jl")   # SCTL's near quadrature of GL×GL panels (SCTLNearCorrection, SCTLPotential, ...)
 include("solver/dielectric_box2d.jl")
