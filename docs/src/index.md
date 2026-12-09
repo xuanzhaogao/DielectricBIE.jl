@@ -36,7 +36,7 @@ conductors. They will be released from `main` once complete.
   every edge gets the rule of its own junction.
 - Total-charge constraints per body (Gauss's law) that keep high-contrast and conductor
   solves accurate (`solve_dielectric_boxes_gcq`).
-- Direct and FMM-accelerated linear operators (with near-field correction) for iterative solves.
+- Direct and SCTL/PVFMM-accelerated linear operators for iterative solves, with GCQ near-field correction.
 - Volume charge sources, plus a reusable precomputed spectral field (`PrecomputedVolumeField`)
   for fast repeated potential/gradient evaluation and right-hand-side assembly.
 - Many-right-hand-side (block) solves and four-index Coulomb integrals.
@@ -51,19 +51,23 @@ The public API is exported, so `using DielectricBIE` brings it into scope direct
 
 DielectricBIE.jl requires Julia 1.10 or later.
 
-To install the development version, first develop and build the unregistered SCTL.jl fork, then install
-DielectricBIE from its repository. SCTL supplies the far field and the Gauss–Legendre element rows of the curved
-engine. The registered DielectricBIE 0.1.0 release predates the SCTL dependency.
+On `dev`, SCTL.jl is an unregistered hard dependency. It supplies the far field and the Gauss–Legendre
+element rows of the curved engine. Develop and build SCTL.jl first, then install DielectricBIE from its
+repository. The registered DielectricBIE 0.1.0 release predates the SCTL dependency.
 
 ```julia
 using Pkg
-Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")   # Pkg.add(url) fails on its git submodules
-Pkg.build("SCTL")                                             # compiles the C++ shim (a few minutes)
+Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")
+Pkg.build("SCTL")
 Pkg.add(url = "https://github.com/xuanzhaogao/DielectricBIE.jl", rev = "dev")
 ```
 
-SCTL's C++ shim is built with `-march=native`: the package runs on AVX-512 CPUs (a build there fails with "Illegal
-instruction" elsewhere). For a portable build set `ENV["SCTL_JL_MARCH"] = "-march=x86-64-v3"` before `Pkg.build`.
+`Pkg.build("SCTL")` compiles the C++ shim with `-march=native` by default. Running that build on a CPU
+without the instruction set it was built for causes an illegal-instruction crash. For a portable build,
+set `ENV["SCTL_JL_MARCH"]` before building, for example to `"-march=x86-64-v3"` for x86-64-v3 CPUs.
+
+SCTL's native library is being packaged as `sctl_capi_jll`. Once SCTL uses the prebuilt library, installation
+will no longer require local native compilation. [JuliaPackaging/Yggdrasil#16037](https://github.com/JuliaPackaging/Yggdrasil/pull/16037)
 
 For local development, clone the repository, then add SCTL.jl and the package to an environment as in
 [Development](development.md).

@@ -9,9 +9,10 @@ file-backed pipeline driven from a TOML campaign description. It groups pair den
 into batches that share one boundary operator, solves each batch, then evaluates and
 contracts every pair against a shared target set.
 
-The box mesh uses Gauss–Legendre tensor panels. The solve uses `GCQNearQuad` and eval uses `GCQPotential`.
-Both use SCTL's far field and take their operator tolerance from `[solve] lhs_tol`. An optional `[backend]` table
-can specify `far = "sctl"`. Remove the former `near` and `potential` keys when migrating an existing TOML file.
+The batch pipeline meshes boxes with `TensorPanel`s using `:gl` (Gauss–Legendre) rules. The solve uses
+`GCQNearQuad` and eval uses `GCQPotential`. Both use `SCTLFarField` and take their operator tolerance from
+`[solve] lhs_tol`. An optional `[backend]` table accepts `far = "sctl"`. The parser rejects the former
+`near` and `potential` keys with an `ArgumentError`. Delete those keys when migrating an existing TOML file.
 
 ## Pipeline
 
@@ -32,13 +33,13 @@ restartable: re-running a phase skips already-completed batches, and a killed jo
 recovered simply by rerunning the phase. `pending_batches(c, :prepare | :solve | :eval)` reports
 what is left to do.
 
-Solved batch files (`batches/batch_*.jls`) written before the `FlatPanel` removal (format version 1)
-must be re-solved or read with a checkout from before that change.
+Solved batch files (`batches/batch_*.jls`) use format version 2. The reader rejects legacy
+format version 1 files from the `FlatPanel` era with an `ArgumentError`. Rerun the solve
+phase to regenerate them, or use the version that wrote them to read them.
 
 Finished `V/V_*.jls` blocks and `V_full.tsv` tables remain readable.
 
-Only the density assembly in `prepare` costs much (about 13 s per 46-pair batch of the Sec. 5.3 campaign), so run
-`prepare` with as many threads as the node has cores (`julia -t <cores>`).
+Density assembly in `prepare` runs in parallel across batches. Set the Julia thread count with `julia -t <cores>`.
 
 ## Campaign TOML
 
@@ -78,10 +79,10 @@ n_centers_per_batch = 1
 far_pad_steps = 2.0
 ```
 
-The pipeline uses the boxes, their permittivities and the exterior permittivity in `[dielectrics]` to screen
-volume sources during solve and evaluation. Calls to the lower-level `evaluate_batch_potential`,
+Screening requires explicit boxes. The pipeline passes the boxes, their permittivities and the exterior
+permittivity from `[dielectrics]` during solve and evaluation. Calls to the lower-level `evaluate_batch_potential`,
 `four_index_matrix` or `solve_dielectric_box3d_block` require `screen_boxes` and `screen_epses`.
-The exterior permittivity `screen_eps_out` defaults to 1. Implicit screening from interface bounds has been removed.
+The exterior permittivity `screen_eps_out` defaults to 1.
 
 ## Running serially
 
@@ -204,10 +205,10 @@ Requirements and tolerances:
     1.2e-7. `:surface` and `:halfspace` agree to 1.9e-6 at h = 0.133. TKM on the screened samples is off by 2e-2 to
     6e-2 at every h.
 - The tolerances default to the campaign's `[solve]` values. Further keywords: `nlev`, `quad_tol`, `edge_tol`, `tau`,
-  `fg_tol`, `refine_targets`, `target_skin`, `cut_rhs`, `cut_order`, `cut_κ`, `cut_L0`, `cut_tol`, and `far = :sctl`
-  (the one far field: `:fmm3d`, FMM3D, was removed and is an `ArgumentError`).
+  `fg_tol`, `refine_targets`, `target_skin`, `cut_rhs`, `cut_order`, `cut_κ`, `cut_L0`, `cut_tol`, and `far = :sctl`.
 
-For the Sec. 5.3 campaign (198 graphene orbitals, 2623 pairs, Si|SiO₂ substrate), the comparison is:
+Before the near-quadrature change in PR #41, the Sec. 5.3 campaign (198 graphene orbitals, 2623 pairs,
+Si|SiO₂ substrate) gave the following timings.
 
 | run | resources | wall time | cost |
 |---|---|---|---|
@@ -216,9 +217,9 @@ For the Sec. 5.3 campaign (198 graphene orbitals, 2623 pairs, Si|SiO₂ substrat
 
 The results agree with the batch pipeline to 1e-6 for the same pair densities.
 
-The solves go through block GMRES, `gmres_block` right-hand sides at a time (default 32; one batched FMM per
-iteration, [`solve_dielectric_box3d_gcq_block`](@ref)). On a 3 × 3 blob lattice this takes 21 solves from 42.6 s to
-14.6 s with V unchanged to 2e-11; `gmres_block = 1` solves one at a time.
+The solves go through block GMRES, `gmres_block` right-hand sides at a time (default 32).
+SCTL evaluates the densities on one shared octree per iteration. Set `gmres_block = 1` to solve one
+right-hand side at a time. See [`solve_dielectric_box3d_gcq_block`](@ref).
 
 `tau` sets the number of solves. Every pair density with a significant charge needs about one: on n × n lattices of
 asymmetric blobs the exact layer part has numerical rank n² (the number of orbitals) at 1e-6 of ‖V‖, and the
@@ -264,5 +265,5 @@ done
 wait
 ```
 
-Keep `OMP_NUM_THREADS` at or below the cores of one socket: with SCTL's FMM, more OpenMP threads than that made the
-solves about 3× slower on two-socket genoa nodes. Across nodes, use a shared directory for `sync`.
+Keep `OMP_NUM_THREADS` at or below the number of cores assigned to each process. Across nodes, use a
+shared directory for `sync`.

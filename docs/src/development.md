@@ -1,7 +1,8 @@
 # Development
 
-The package depends on SCTL.jl, which is not registered: an environment that holds the package needs SCTL.jl added
-first (`Pkg.develop(url = "https://github.com/xuanzhaogao/SCTL.jl")`), and `Pkg.test()` does not work.
+SCTL.jl is an unregistered hard dependency. Use a shared environment for the tests because
+`Pkg.test()` cannot resolve SCTL from a registry. See [Installation](index.md#Installation) for
+the C++ build and the `SCTL_JL_MARCH` setting.
 
 ## Tests
 
@@ -23,13 +24,13 @@ julia --project=@sctl -e 'using Pkg; Pkg.develop(url = "https://github.com/xuanz
 | Default | Both level variables unset | Runs the standard suite, including larger meshes, convergence, and cross-process determinism tests. |
 | Full | `BI_RUN_FULL_TESTS=1` | Adds the box geometry, 3D dense solver, and serial and distributed campaign pipeline tests. |
 
-Run the full suite before merging on Genoa or another AVX-512 or AVX2 host with an SCTL build for that CPU.
+Run the full suite before merging, using an SCTL build compatible with the test host.
 `BI_RUN_FULL_TESTS=1` takes precedence over `BI_TEST_LEVEL`.
 
 ```sh
-BI_TEST_LEVEL=quick OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 TKM3D_FINUFFT_NTHREADS=2 \
+BI_RUN_FULL_TESTS=0 BI_TEST_LEVEL=quick OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 TKM3D_FINUFFT_NTHREADS=2 \
     julia --project=@sctl -t 2 test/runtests.jl
-OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
+env -u BI_TEST_LEVEL -u BI_RUN_FULL_TESTS OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
 BI_RUN_FULL_TESTS=1 OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
 ```
 
@@ -41,7 +42,13 @@ julia --project=docs -e 'using Pkg; Pkg.develop(url = "https://github.com/xuanzh
 julia --project=docs docs/make.jl
 ```
 
-The built site is written to `docs/build/`.
+The build runs the doctests and writes the site to `docs/build/`. To run only the doctests:
+
+```sh
+julia --project=docs -e 'using DielectricBIE, Documenter;
+    DocMeta.setdocmeta!(DielectricBIE, :DocTestSetup, :(using DielectricBIE); recursive = true);
+    doctest(DielectricBIE)'
+```
 
 ## Branches
 
