@@ -309,14 +309,13 @@ sigma, stats = Krylov.gmres(A, rhs; rtol = 1e-8)
 SCTL's far field has three runtime considerations.
 
 - **Accuracy.** With 40,000 or more nodes SCTL's far field is PVFMM, whose gradients lose about 1.5 digits.
-  So `SCTLFarField(tol = t)` runs PVFMM with two extra digits. PVFMM reaches about 1e-11 at best. Below 40,000 nodes the far field is an exact direct
-  sum.
+  So `SCTLFarField(tol = t)` runs PVFMM with two extra digits. PVFMM reaches about 1e-11 at best.
+  Below 40,000 nodes the far field is an exact direct sum.
 - **Precomputation.** The first use for a given number of digits precomputes PVFMM's translation operators
   and caches them (see `SCTL.fmm_cache_dir()`). This takes seconds for these Laplace kernels. Before starting
   many parallel jobs, run one small solve first.
 - **Threads.** SCTL uses OpenMP (`OMP_NUM_THREADS`). While SCTL runs, Julia's BLAS is limited to one thread.
-  Krylov's vector operations are also faster with `BLAS.set_num_threads(1)` on many cores. On 96 cores the
-  SCTL solve of the 288,256-node box took 0.6 s that way, against 7.3 s with 96 BLAS threads.
+  Krylov's vector operations are also faster with `BLAS.set_num_threads(1)` on many cores.
 
 ### Batch mode
 
@@ -382,6 +381,23 @@ uses one SCTL element. The element interpolates the panel map at an equal rule o
 directions (4, 8, 12, 16 or 20). Targets at the element's nodes receive its Duffy self rows.
 The meshers split these panels to aspect ratio at most [`GL_MAX_ASPECT`](@ref), and
 [`check_gl_aspect`](@ref) reports any panel above that limit.
+
+### Removed APIs
+
+```@raw html
+<ul>
+<li>Box meshers such as <code>single_dielectric_box3d</code> and <code>multi_dielectric_box3d</code>
+produce <code>TensorPanel</code>s with <code>:gl</code> rules in place of <code>Flat&#80;anel</code>s.</li>
+<li><code>GCQNearQuad</code> replaces <code>SCTL&#78;earCorrection</code> and <code>SCTL&#78;earQuad</code>.
+<code>GCQPotential</code> replaces <code>SCTL&#80;otential</code>.</li>
+<li>Use the shared near builder through <code>near_corrections(q, itf, sources)</code> in place of
+<code>sctl&#95;gl_corrections</code> and <code>potential_operator(ev, itf, targets)</code> in place of
+<code>sctl&#95;gl_potential_corrections</code>. Use <code>DielectricBIE.gcq_near</code> for pair admission
+in place of <code>sctl&#95;near_list</code>.</li>
+<li>The 2D functions, including <code>laplace&#50;d_*</code>, the <code>*box&#50;d*</code> solvers and
+meshers, and <code>viz&#95;2d</code>, were removed without replacements.</li>
+</ul>
+```
 
 ## Flat-faced polyhedra
 

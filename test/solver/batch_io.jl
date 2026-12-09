@@ -42,12 +42,25 @@ using Test
 end
 
 # Written on 0.1.0 before the panel type was removed.
-@testset "pre-0.2 solved batch" begin
+@testset "legacy solved batch" begin
     fixture = joinpath(@__DIR__, "..", "fixtures", "batch_v1_pre_0_2.hex")
+    hex = join(split(read(fixture, String)))
     mktempdir() do dir
         path = joinpath(dir, "batch_0007.jls")
-        write(path, hex2bytes(join(split(read(fixture, String)))))
-        @test_throws "DielectricBIE 0.2.0" load_batch_result(path)
+        write(path, hex2bytes(hex))
+        @test_throws "read it with a DielectricBIE 0.1.x checkout" load_batch_result(path)
         @test !is_complete_batch(path)
+
+        # Rename the missing type without changing the serialized symbol's length.
+        other = replace(hex, bytes2hex(codeunits("Flat" * "Panel")) => bytes2hex(codeunits("OtherType")))
+        @test other != hex
+        write(path, hex2bytes(other))
+        err = try
+            load_batch_result(path)
+            nothing
+        catch err
+            err
+        end
+        @test err isa ArgumentError && occursin("`OtherType`", err.msg) && !occursin(r"legacy box panel|0\.1\.x", err.msg)
     end
 end

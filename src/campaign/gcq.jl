@@ -346,10 +346,10 @@ The four-index matrix of campaign `c` on one GCQ interface (see the file header)
   quadrature (a tensor product of 1D rules, `_cutcell_interval`); the RHS at the nodes near it depends on `cut_rhs`:
   - `:auto` (default): the half-space formula (`_gcq_halfspace_dz`) for a class cut by one horizontal face with the
     nodes near it on horizontal faces, the surface corrections otherwise;
-  - `:surface`: the surface corrections for every cut class (`gcq_surface.jl`: double and single layers of ψ and its
-    Hessian on SCTL Gauss-Legendre elements of `cut_order`² nodes on the interface rectangles, at most
-    `cut_κ (d + cut_L0)` in size at distance d from the cut densities (`cut_L0` = 8 grid steps by default), SCTL's near
-    quadrature at `cut_tol`);
+  - `:surface`: the surface corrections for every cut class (`gcq_surface.jl`). The double and single layers of ψ
+    and its Hessian use Gauss–Legendre TensorPanels of `cut_order`² nodes on the interface rectangles, of size at
+    most `cut_κ (d + cut_L0)` at distance d from the cut densities (`cut_L0` defaults to 8 grid steps).
+    SCTL evaluates the node rule, and the product builder computes the `:dl` and `:sl` corrections at `cut_tol`.
   - `:halfspace`: the half-space formula, an error where it does not apply.
   See `gcq_cut.jl` and `gcq_surface.jl`.
 - `field_derivs`: how the TKM field of each shape gives the potential, gradient and Hessian at the nodes and the

@@ -141,9 +141,8 @@ end
 
 @testset "pot_sctl_owner_order: each element its own copy of a shared node, whatever the owners' order" begin
     # Two GL(4) × GL(4) TensorPanels over one square, with the same stored nodes but their maps split differently
-    # between anchor and local origin. Their GL×GL rows are the product route's (pot_owner_frames: the owners' order
-    # does not matter); SCTL's GL routine, whose elements each needed their own copy of a shared node, refuses a
-    # TensorPanel interface. The public potentials at the shared nodes are finite.
+    # between anchor and local origin. The product builder handles their shared nodes, and the public potentials
+    # there are finite. The element-local GL hook applies only to CurvedPanel interfaces.
     g = DB.gl_tensor_rule(4)
     A = TensorPanel((0.0, 0.0, 1.0), (0.3, 0.1, 0.7), (0.013, 0.027, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 0.5, 0.4, g, g,
                     :gl, 1)
@@ -157,7 +156,6 @@ end
     σ = [cos(3y[1]) + y[2] for P in (A, B) for y in P.points]
     u = potential_operator(GCQPotential(far = :direct), itf, T) * σ
     @test all(isfinite, u)
-
 end
 
 @testset "pot_sctl_owner_order_polyhedron: the same on flat CurvedPanels (an octahedron's GL panel and a re-split twin)" begin

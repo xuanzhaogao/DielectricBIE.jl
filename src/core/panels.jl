@@ -7,6 +7,7 @@ struct PanelPointInfo{T, D}
     idx::Int
 end
 
+# An interface consists of TensorPanels or CurvedPanels. Each panel's normal points from eps_in to eps_out.
 struct DielectricInterface{P <: AbstractPanel, T}
     panels::Vector{P}
     eps_in::Vector{T}

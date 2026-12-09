@@ -5,7 +5,7 @@
 [![Build Status](https://github.com/xuanzhaogao/DielectricBIE.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/xuanzhaogao/DielectricBIE.jl/actions/workflows/CI.yml?query=branch%3Amain)
 [![Coverage](https://codecov.io/gh/xuanzhaogao/DielectricBIE.jl/branch/main/graph/badge.svg)](https://codecov.io/gh/xuanzhaogao/DielectricBIE.jl)
 
-DielectricBIE.jl solves Laplace problems with dielectric interfaces in 2D and 3D using
+DielectricBIE.jl solves Laplace problems with three-dimensional dielectric interfaces using
 boundary integral equations. It provides single- and double-layer operators, panel-based
 quadrature with adaptive refinement, FMM acceleration with near-field correction, volume
 charge sources, many-right-hand-side (block) solves, and a batched four-index integral
@@ -56,7 +56,7 @@ sigma = solve_lu(lhs, rhs)
 
 The [documentation](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/) covers:
 
-- [Getting started](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/) — 2D and 3D quickstarts.
+- [Getting started](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/) — 3D quickstart.
 - [User guide](https://xuanzhaogao.github.io/DielectricBIE.jl/dev/guide/) — FMM-accelerated solves,
   GCQ edge panels, several bodies, high contrast and perfect conductors, volume sources and
   precomputed fields, many right-hand sides, four-index integrals, visualization.

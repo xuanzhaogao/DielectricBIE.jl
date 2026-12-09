@@ -41,17 +41,21 @@ end
     load_batch_result(path) -> BatchResult
 
 Deserialize and validate (format version, internal shape consistency). Throws on any
-problem. Solved batches containing the panel type retired in DielectricBIE 0.2.0
-must be re-solved or evaluated with the version that wrote them.
+problem. Solved batches containing the legacy box panel type from DielectricBIE 0.1.x
+must be re-solved or read with a 0.1.x checkout.
 """
 function load_batch_result(path::AbstractString)
     br = try
         open(deserialize, path)
     catch err
         err isa UndefVarError || rethrow()
-        throw(ArgumentError("$path: solved batch references unavailable serialized name `$(err.var)`. " *
-                            "DielectricBIE 0.2.0 removed the legacy box panel type. " *
-                            "Re-run the solve phase or evaluate the batch with the version that wrote it."))
+        message = "$path: solved batch references unavailable serialized name `$(err.var)`."
+        if err.var === Symbol("Flat", "Panel")
+            throw(ArgumentError("$message This package cannot read solved batches written by DielectricBIE 0.1.x " *
+                                "versions that used that panel type. Re-run the solve phase or read it with a " *
+                                "DielectricBIE 0.1.x checkout."))
+        end
+        throw(ArgumentError("$message Re-run the solve phase or read it with the version that wrote it."))
     end
     br isa BatchResult || error("$path: not a BatchResult")
     br.version == BATCH_FORMAT_VERSION ||

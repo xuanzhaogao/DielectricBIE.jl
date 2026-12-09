@@ -19,6 +19,74 @@ function dt_operator(itf, Cm::AbstractMatrix)
     return x -> BI.apply_far!(zeros(length(x), 1), F, reshape(x, :, 1))[:, 1] .+ C * x
 end
 nodes_of(itf) = reduce(vcat, [p.points for p in itf.panels])
+@testset "Curved GL: snapped own nodes get SCTL's Duffy self rows" begin
+    sphere = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 4.0, 4.0, 1.0))
+    panels = curved_gcq_mesh(sphere; n_quad = 8, m = 2).interface.panels
+    P = first(filter(p -> is_gl_panel(p) && p.flip, panels))
+    @test !(P.lmap isa BI._BilinearMap)
+    el = QuadElemList(8, 1) do _, u, v
+        collect(P.anchor .+ curved_lpoint(P, u, v))
+    end
+    quad = ElemQuadrature(Laplace3D_FxdU())
+    Xe, Ne, self = try
+        nodes, normals = node_coord(el)
+        rows = self_matrices(quad, el; tol = 1e-12, trg_normal_dot_prod = true)[:, :, 1]
+        nodes, normals, rows
+    finally
+        close(quad)
+        close(el)
+    end
+
+    # The far rule keeps this displaced stored node. Only the element-local copy gets a Duffy row.
+    diam = BI._gl_diam(P)
+    P.points[1] = Tuple(Xe[:, 1] .+ (4e-14 * diam) .* Ne[:, 1])
+    itf = DielectricInterface([P], [4.0], [1.0])
+    X, Nrm = BI._interface_targets_normals(itf)
+    @test 0 < norm(X[:, 1] - Xe[:, 1]) < 1e-13 * diam
+    @test dot(Ne[:, 1], Nrm[:, 1]) < 0
+    targets = collect(axes(X, 2))
+    tsl, blocks = BI._curved_gl_near_blocks(itf, [1], :dt, X, Nrm, BI._node_owners(itf);
+                                          tol = 1e-12, policy = BI._NodeRulePolicy(0.0))
+    @test only(tsl) == targets
+    # SCTL returns -Dᵀ with the element's normal. The flipped panel reverses that sign.
+    ref = self .- dt_node_rule_block(itf, 1, targets)
+    @test only(blocks) == ref
+end
+
+@testset "Curved GL: argument errors" begin
+    function check_error(itf, k, kernel, message)
+        X, Nrm = BI._interface_targets_normals(itf)
+        err = try
+            BI._curved_gl_near_blocks(itf, [k], kernel, X, kernel === :sl ? nothing : Nrm, BI._node_owners(itf);
+                                     tol = 1e-10, policy = BI._NodeRulePolicy(0.0))
+            nothing
+        catch err
+            err
+        end
+        @test err isa ArgumentError && occursin(message, err.msg)
+    end
+
+    graded = BI._precompile_sphere_mesh().interface
+    gcq = findfirst(!is_gl_panel, graded.panels)
+    sphere = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 4.0, 4.0, 1.0))
+    order6 = curved_gcq_mesh(sphere; n_quad = 6, m = 1).interface
+    P = curved_gcq_mesh(sphere; n_quad = 8, m = 2).interface.panels[1]
+    r = P.ru
+    shifted = TensorRule1D(r.x .+ 1e-7, r.w, r.segs, r.z0, r.wz, r.P, 0.0)
+    panel_interface(ru, rv) = DielectricInterface(
+        [CurvedPanel(P.anchor, P.lmap, ru, rv; flip = P.flip, dmap = P.dmap)], [4.0], [1.0])
+    uneven = panel_interface(r, BI.gl_tensor_rule(4))
+    moved = panel_interface(shifted, shifted)
+
+    for kernel in (:dt, :sl)
+        check_error(graded, gcq, kernel, "has a GCQ rule")
+        check_error(order6, 1, kernel, "6 × 6 nodes")
+        check_error(uneven, 1, kernel, "8 × 4 nodes")
+        check_error(moved, 1, kernel, "not those of SCTL's order-8 element")
+    end
+    check_error(order6, 1, :d, "kernel must be :dt or :sl")
+end
+
 # the lens (θ1 = θ2 = π/3, singular rim) with its corrections at tol = 1e-12: built once, used by the Gauss-identity
 # test, the source-column test and the solves (the most expensive object here: the GCQ edge panels' own-node rows)
 sctl_curved_lens_cache = Dict{Symbol, Any}()
