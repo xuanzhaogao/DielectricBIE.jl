@@ -108,16 +108,19 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     mktempdir() do dir
         base = read(joinpath(@__DIR__, "..", "fixtures", "system_small.toml"), String)
         cfg(extra) = (f = joinpath(dir, "c.toml"); write(f, base * extra); load_campaign(f))
-        @test BI.campaign_backend(cfg("")) == (nothing, nothing)
-        far, near = BI.campaign_backend(cfg("\n[backend]\nfar = \"sctl\"\nnear = \"sctl\"\n"))
-        @test far isa SCTLFarField && near isa SCTLNearQuad
-        # (SCTL's far field by default)
-        @test BI.campaign_backend(cfg("\n[backend]\nnear = \"sctl\"\n")) == (nothing, SCTLNearQuad())
-        @test_throws ArgumentError BI.campaign_backend(cfg("\n[backend]\nfar = \"fmm3d\"\n"))   # removed
-        @test_throws ErrorException BI.campaign_backend(cfg("\n[backend]\nfar = \"fmm2d\"\n"))
-        @test BI.campaign_potential(cfg("")) isa SCTLPotential          # the default (also for "hcubature")
-        @test BI.campaign_potential(cfg("\n[backend]\npotential = \"sctl\"\n")) isa SCTLPotential
-        @test_throws ErrorException BI.campaign_potential(cfg("\n[backend]\npotential = \"fmm\"\n"))
+        c = cfg("")
+        tol = c.solve["lhs_tol"]
+        far, near = BI.campaign_backend(c)
+        @test far == SCTLFarField(tol = tol)
+        @test near == GCQNearQuad(quad_tol = tol)
+        @test BI.campaign_backend(cfg("\n[backend]\nfar = \"sctl\"\n")) == (far, near)
+        @test_throws ArgumentError cfg("\n[backend]\nnear = \"sctl\"\n")
+        @test_throws ArgumentError cfg("\n[backend]\npotential = \"sctl\"\n")
+        @test_throws ArgumentError cfg("\n[backend]\npotential = \"fmm\"\n")
+        @test_throws ArgumentError cfg("\n[backend]\nfar = \"fmm3d\"\n")
+        @test_throws ArgumentError cfg("\n[backend]\nfar = \"fmm2d\"\n")
+        ev = BI.campaign_potential(c)
+        @test ev isa GCQPotential && ev.quad_tol == tol && ev.far == far
     end
 
     # all of SCTL: its whole operator (BoundaryIntegralOp, quadrature at tol / 100) against its near correction as a
@@ -227,7 +230,7 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     @test size(Σ1) == size(Σ0) == (BI.num_points(bitf), 2)
     @test relerr(Σ1, Σ0) < 1e-8
     @test relerr(Σ2, Σ0) < 1e-6
-    # ... and the potential at the sources' grid points: the default evaluator is SCTLPotential(tol = lhs_tol)
+    # On this FlatPanel fixture, the default potential evaluator is SCTLPotential(tol = lhs_tol).
     # (range_factor is accepted and ignored), and V contracts that potential
     Ps_b = potential_operator(SCTLPotential(tol = 1e-10), bitf, pos)
     Φd = BI.evaluate_batch_potential(bitf, Σ0, vss, pos; screening..., lhs_tol = 1e-10, volume_tol = 1e-8, range_factor = 3.0)
@@ -276,6 +279,6 @@ end
     mktempdir() do dir
         base = read(joinpath(@__DIR__, "..", "fixtures", "system_small.toml"), String)
         f = joinpath(dir, "c.toml"); write(f, base * "\n[backend]\nfar = \"fmm3d\"\n")
-        @test_throws "FMM3D was removed" BI.campaign_backend(load_campaign(f))
+        @test_throws "FMM3D was removed" load_campaign(f)
     end
 end
