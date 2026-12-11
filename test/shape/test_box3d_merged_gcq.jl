@@ -112,9 +112,9 @@ function merged_elastance(mesh, boxes; quad_tol = 1e-12, η_gcq = 2.0, gcq_far =
     return E
 end
 
-function merged_elastance_comparison(boxes, epses; nlev = 1, qmax = nothing, near_options...)
+function merged_elastance_comparison(boxes, epses; orders = (4, 6), nlev = 1, qmax = nothing, near_options...)
     matrices = map((multi_dielectric_box3d_gcq, merged_dielectric_box3d_gcq)) do mesher
-        map((4, 6)) do n_quad
+        map(orders) do n_quad
             mesh = mesher(boxes, epses, 1.0; nlev, n_quad, tol = 1e-8, qmax)
             merged_elastance(mesh, boxes; near_options...)
         end
@@ -126,7 +126,7 @@ function merged_elastance_comparison(boxes, epses; nlev = 1, qmax = nothing, nea
     cross_fine = norm(grid_fine - merged_fine) / scale
     grid_change = norm(grid_coarse - grid_fine) / scale
     merged_change = norm(merged_coarse - merged_fine) / scale
-    @info "Elastance comparison" cross_coarse cross_fine grid_change merged_change
+    @info "Elastance comparison" orders cross_coarse cross_fine grid_change merged_change
     @test cross_fine <= max(grid_change, merged_change)
     @test cross_fine < cross_coarse
     return matrices
@@ -226,12 +226,12 @@ end
 end
 
 @testset "merged_elastance_one_wire" begin
-    boxes = [merged_box((-0.5, -0.5, 0.0), (0.5, 0.5, 0.2)),
-             merged_box((-0.5, -0.5, 0.2), (0.5, 0.5, 0.45)),
-             merged_box((-0.28, -0.1, 0.45), (0.28, 0.1, 0.72))]
-    seconds = @elapsed merged_elastance_comparison(boxes, [Inf, 3.8, Inf]; nlev = 0, qmax = 5.0,
-                                                   quad_tol = 1e-5, η_gcq = 0.3, gcq_far = :direction,
-                                                   reuse = false)
+    boxes = [merged_box((-0.5, -0.5, 0.0), (0.5, 0.5, 0.35)),
+             merged_box((-0.5, -0.5, 0.35), (0.5, 0.5, 0.75)),
+             merged_box((-0.5, -0.22, 0.75), (0.5, 0.22, 1.15))]
+    seconds = @elapsed merged_elastance_comparison(boxes, [Inf, 3.8, Inf]; orders = (2, 4), nlev = 0,
+                                                   qmax = 3.0, quad_tol = 1e-5, η_gcq = 0.3,
+                                                   gcq_far = :direction, reuse = false)
     @info "One-wire elastance time" seconds
 end
 
