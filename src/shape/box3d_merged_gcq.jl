@@ -2,12 +2,12 @@
 # same ordered material pair. A sweep boundary only persists where it changes the local rectangular
 # decomposition. T-junctions between the rectangles are allowed.
 #
-# After vertex grading, require both sides of a panel to be at most grade times its Euclidean distance
-# to the nearest disjoint feature. Features are rectangles on other planes and physical junction
-# edges and vertices in the panel's plane. A feature meeting the closed panel supplies its own edge
-# or vertex resolution and is excluded from the distance test. This resolves short length scales
-# near other interfaces and the variation along an edge near its ends, independently of the input
-# box cuts. GL × GL panels also obey the shared aspect limit.
+# After vertex grading, require the longest side to be at most grade times the Euclidean distance
+# to the nearest junction segment or true vertex whose closure is disjoint from the panel.
+# Features on every plane contribute to this test, so it resolves density variation around
+# nearby junctions. A nearby smooth sheet's interior can have a short normal separation and
+# smooth tangential density. The near quadrature resolves that interaction without a mesh cut.
+# Features meeting the closed panel are excluded. GL × GL panels also obey the shared aspect limit.
 
 const _MergedCell = NTuple{3, Int}
 const _MergedBounds = NTuple{3, UnitRange{Int}}
@@ -204,36 +204,6 @@ function _merged_face_cuts(f, e, t, edges)
     return sort!(unique!(v))
 end
 
-# The angular solution on a nonzero dielectric arc has a Dirichlet end at Inf
-# and a Neumann end at zero. The homogeneous continuation in a zero sector
-# has Dirichlet ends (both endpoint traces are prescribed by its neighbours).
-function _merged_zero_powers(angs, es, gmax)
-    γ = Float64[]
-    for k in eachindex(es)
-        if iszero(es[k])
-            append!(γ, (n * pi / angs[k] for n in 1:floor(Int, gmax * angs[k] / pi)))
-        end
-        (iszero(es[k]) || isinf(es[k])) || continue
-        arc = Int[]
-        j = mod1(k + 1, length(es))
-        while isfinite(es[j]) && !iszero(es[j])
-            push!(arc, j)
-            j = mod1(j + 1, length(es))
-        end
-        isempty(arc) && continue
-        function det(g)
-            u, flux = iszero(es[k]) ? (1.0, 0.0) : (0.0, 1.0)
-            for i in arc
-                s, c = sincos(g * angs[i])
-                u, flux = c * u + (s / es[i]) * flux, -es[i] * s * u + c * flux
-            end
-            return iszero(es[j]) ? flux : u
-        end
-        append!(γ, _chebyshev_roots(det, range(1e-3, Float64(gmax); length = 200_000)))
-    end
-    return sort!(γ) .- 1
-end
-
 function _merged_edge_rule!(rules, q; tol, qmax, gmax, integers)
     k0 = findfirst(k -> q[k] != q[mod1(k - 1, 4)], 1:4)
     sectors = Tuple{Int, Float64}[]
@@ -251,7 +221,7 @@ function _merged_edge_rule!(rules, q; tol, qmax, gmax, integers)
     return get!(rules, key) do
         angs = [s[1] * (pi / 2) for s in sectors]
         es = last.(sectors)
-        pw = any(iszero, es) ? _merged_zero_powers(angs, es, gmax) : _junction_density_powers(angs, es; gmax)
+        pw = _junction_density_powers(angs, es; gmax)
         gcq_tensor_rule(edge_gcq_rule(pw; tol, qmax, integers))
     end
 end
@@ -261,25 +231,16 @@ struct _MergedFeature
     hi::_MergedPoint
 end
 
-function _merged_plane_features(grid, ax, p, planes, edges, vertices)
+function _merged_features(grid, edges, vertices)
     features = _MergedFeature[]
-    for ((other, x), faces) in planes
-        (other, x) == (ax, p) && continue
-        for f in faces
-            push!(features, _MergedFeature(_merged_coord(grid, f.lo), _merged_coord(grid, f.hi)))
-        end
-    end
     for ((e, i, j), segs) in edges
-        e == ax && continue
         a, b = _merged_axes(e)
-        (a == ax ? i : j) == p || continue
         for s in segs
             point(t) = ntuple(k -> grid[k][k == e ? t : k == a ? i : j], 3)
             push!(features, _MergedFeature(point(s.lo), point(s.hi)))
         end
     end
     for v in vertices
-        v[ax] == p || continue
         x = _merged_coord(grid, v)
         push!(features, _MergedFeature(x, x))
     end
@@ -298,12 +259,8 @@ function _merged_refine!(out, normal, anchor, u, v, o, Lu, Lv, ru, rv, gl, fid, 
             d = max.(lo .- fhi, flo .- hi, 0.0)
             dist2 = sum(abs2, d)
             slack^2 < dist2 < limit2 || continue
-            pieces = max(pieces, 2)
-            # When the projection covers the panel, every child sees the same separation.
-            # Equal cuts avoid overshooting a thin layer's spacing by nearly a factor of two.
-            if all(k -> d[k] > slack || (flo[k] <= lo[k] + slack && hi[k] <= fhi[k] + slack), 1:3)
-                pieces = max(pieces, ceil(Int, long / (grade * sqrt(dist2)) * (1 - 1e-12)))
-            end
+            pieces = 2
+            break
         end
     end
     if pieces > 1
@@ -394,10 +351,11 @@ Mesh nonoverlapping axis-aligned boxes as a `MultiBoxGCQ`, using merged rectangl
 material pair on each plane. Quadrature, RHS refinement and target refinement keywords have the
 same meanings as in [`multi_dielectric_box3d_gcq`](@ref).
 
-After corner refinement, bisect panels until both sides are at most `grade` times the distance
-to the nearest disjoint rectangle on another plane or junction edge or vertex on the same plane.
-Features meeting the closed panel are excluded from the distance test. Set `grade = Inf` to
-skip proximity refinement. Gauss–Legendre panels also obey `GL_MAX_ASPECT`.
+After corner refinement, bisect panels until the longest side is at most `grade` times the
+distance to the nearest junction segment or true vertex disjoint from the closed panel.
+The distance test includes junctions on every plane. The near quadrature handles interactions
+across gaps between smooth sheets. Set `grade = Inf` to skip proximity refinement.
+Gauss–Legendre panels also obey `GL_MAX_ASPECT`.
 """
 function merged_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVector{<:Real}, eps_out::Real = 1.0;
                                      nlev::Union{Integer, Function} = 2, n_quad = 8, tol::Real = 1e-10,
@@ -434,11 +392,9 @@ function merged_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVecto
     rule(q) = get!(() -> _merged_edge_rule!(rules, q; tol, qmax, gmax, integers), quartets, q)
 
     pending = Tuple{Int, _MergedPair, _MergedPanelGroup}[]
-    plane_features = Dict{Int, Vector{_MergedFeature}}()
+    features = isfinite(grade) ? _merged_features(grid, edges, vertices) : _MergedFeature[]
     refine_again = rhs !== nothing || rhs_batch !== nothing || targets !== nothing
     for (ax, p) in sort!(collect(keys(planes)))
-        features = isfinite(grade) ? _merged_plane_features(grid, ax, p, planes, edges, vertices) : _MergedFeature[]
-        refine_again && (plane_features[3 * (p - 1) + ax] = features)
         for f in planes[(ax, p)]
             groups = _merged_panels(f, ax, grid, edges, vertices, features, rule, glk, nlev, grade, slack)
             bi, bo = minmax(f.boxes...)
@@ -468,7 +424,7 @@ function merged_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVecto
             for q in ps
                 ru, rv = is_gcq(q.ru) ? q.ru : nothing, is_gcq(q.rv) ? q.rv : nothing
                 _merged_refine!(cpanels[c], q.normal, q.anchor, q.eu, q.ev, q.o, q.Lu, q.Lv, ru, rv, gl, q.plane,
-                                plane_features[q.plane], grade, slack)
+                                features, grade, slack)
             end
         else
             append!(cpanels[c], refine_again ? _split_gl_aspect(ps) : ps)
