@@ -5,10 +5,13 @@ import DielectricBIE as DB
 
 # two boxes of different sizes, touching (a shared face meshed once), offset: no symmetry between them; GL×GL, edge
 # and corner panels, and nodes of a GCQ rule near every edge
-pnb_boxes(; nlev = 0, n_quad = 3, tol = 1e-3, box_mesher = multi_dielectric_box3d_gcq) =
-    box_mesher([(center = (0.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0),
-                                (center = (0.95, 0.13, 0.07), Lx = 0.9, Ly = 0.8, Lz = 0.75)], [4.0, 2.0], 1.0;
-                               nlev, n_quad, tol).interface
+function pnb_boxes(; nlev = 0, n_quad = 3, tol = 1e-3, box_mesher = multi_dielectric_box3d_gcq)
+    # Keep the full sparse references small. The merged grading tests exercise proximity refinement.
+    kw = box_mesher === merged_dielectric_box3d_gcq ? (; grade = Inf) : (;)
+    boxes = [(center = (0.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0),
+             (center = (0.95, 0.13, 0.07), Lx = 0.9, Ly = 0.8, Lz = 0.75)]
+    return box_mesher(boxes, [4.0, 2.0], 1.0; nlev, n_quad, tol, kw...).interface
+end
 
 # the regular octahedron's polyhedron mesh (tilted faces, _BilinearMap panels)
 function pnb_octahedron(; nlev = 1, n_quad = 5, tol = 1e-6)
