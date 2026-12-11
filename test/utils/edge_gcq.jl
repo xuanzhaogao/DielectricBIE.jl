@@ -142,3 +142,28 @@ end
     rd = edge_gcq_rule(Inf, 1.0; tol = 1e-8, density_tol = 1e-8)
     @test BI.gcq_certificate(rd)["grid_tol"] == 1e-9
 end
+
+@testset "zero-permittivity sector powers" begin
+    # At a flat wall the two dielectrics reflect in the wall. Both the interior
+    # Neumann arc and the exterior Dirichlet arc have integer powers.
+    angles = [π, π / 2, π / 2]
+    epses = [0.0, 2.6, 5.0]
+    powers = junction_powers(angles, epses; gmax = 5.9)
+    @test powers ≈ 1:5 atol = 1e-10
+    @test junction_powers([angles[2:3]; angles[1]], [epses[2:3]; 0.0]; gmax = 5.9) ≈ powers
+    @test junction_powers(angles, epses; gmax = 5.9, method = :grid) ≈ powers
+    rule = edge_gcq_rule(powers .- 1; tol = 1e-10)
+    @test abs(rule.pw) < 1e-10
+    @test edge_gcq_family_error(rule) < 1e-9
+
+    # A convex right-angle Neumann corner is smooth inside. Its exterior
+    # reentrant Dirichlet arc contributes γ = 2k/3 to the layer density.
+    @test junction_powers([π / 2, 3π / 2], [2.6, 0.0]; gmax = 3.9) ≈ (2 / 3) .* (1:5)
+    # A dielectric quadrant between a PEC and a zero-flux wall has mixed
+    # conditions, with odd interior powers and even exterior powers here.
+    @test junction_powers([π / 2, π / 2, π], [3.9, 0.0, Inf]; gmax = 5.9) ≈ 1:5
+    # A dielectric seam inside an arc with mixed conditions changes its
+    # lowest power: cos²(γπ/2) - (ε₁/ε₂)sin²(γπ/2) vanishes.
+    mixed = junction_powers(fill(π / 2, 4), [0.0, 2.6, 5.0, Inf]; gmax = 3.9)
+    @test first(mixed) ≈ (2 / π) * atan(sqrt(5.0 / 2.6)) atol = 1e-10
+end
