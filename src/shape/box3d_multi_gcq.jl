@@ -33,13 +33,14 @@
 """
     MultiBoxGCQ
 
-GCQ mesh of several boxes from `multi_dielectric_box3d_gcq`:
+GCQ mesh of several boxes from either box mesher:
 - `interface` : the `DielectricInterface` (every interface rectangle meshed once)
 - `bodies`    : node range of each cluster (boxes joined by shared faces)
 - `clusters`  : box indices of each cluster
 - `epses, eps_out` : box permittivities and the exterior one
-- `grid, cellbox`  : grid coordinates per axis and the box index of each cell (0 = exterior)
-- `panel_boxes` : per panel, the box on its `eps_in` side and on its `eps_out` side (0 = exterior)
+- `grid, cellbox`  : snapped coordinates per axis and either the dense cell-to-box map (0 = exterior)
+  or three occupied cell index ranges per input box
+- `panel_boxes` : per panel, representative box on its `eps_in` and `eps_out` sides (0 = exterior)
 - `conductors`  : box indices of each conductor (perfectly conducting boxes joined by faces or edges)
 """
 struct MultiBoxGCQ{I <: DielectricInterface}
@@ -49,7 +50,7 @@ struct MultiBoxGCQ{I <: DielectricInterface}
     epses::Vector{Float64}
     eps_out::Float64
     grid::NTuple{3, Vector{Float64}}
-    cellbox::Array{Int, 3}
+    cellbox::Union{Array{Int, 3}, Vector{NTuple{3, UnitRange{Int}}}}
     panel_boxes::Vector{NTuple{2, Int}}
     conductors::Vector{Vector{Int}}
 end
@@ -301,11 +302,16 @@ function multi_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVector
     return MultiBoxGCQ(interface, bodies, clusters, epses, eps_out, grid, cellbox, reduce(vcat, cboxes), conductors)
 end
 
+_multibox_cell(cells::Array{Int, 3}, I) = checkbounds(Bool, cells, I...) ? cells[I...] : 0
+function _multibox_cell(ranges::Vector{NTuple{3, UnitRange{Int}}}, I)
+    b = findfirst(r -> all(k -> I[k] in r[k], 1:3), ranges)
+    return something(b, 0)
+end
+
 # box index of the cell containing x (0 = exterior); error if x lies on an interface
 function _multibox_locate(m::MultiBoxGCQ, x; rtol = 1e-10)
     h = rtol * maximum(g[end] - g[1] for g in m.grid)
-    ncell = size(m.cellbox)
-    boxof(I) = all(1 <= I[k] <= ncell[k] for k in 1:3) ? m.cellbox[I...] : 0
+    boxof(I) = _multibox_cell(m.cellbox, I)
     matof(I) = (b = boxof(I); b == 0 ? m.eps_out : m.epses[b])
     # cells whose closure contains x: on a grid plane, the cells on both sides of it
     cand = ntuple(3) do k

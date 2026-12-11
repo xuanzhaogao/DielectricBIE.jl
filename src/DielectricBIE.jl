@@ -48,7 +48,7 @@ export laplace3d_DT_tensor_corrections, tensor_near_row, potential_tensor
 export single_dielectric_box3d, multi_dielectric_box3d
 export single_dielectric_box3d_rhs_adaptive, multi_dielectric_box3d_rhs_adaptive
 export single_dielectric_box3d_rhs_adaptive_varquad
-export single_dielectric_box3d_gcq, multi_dielectric_box3d_gcq, MultiBoxGCQ
+export single_dielectric_box3d_gcq, multi_dielectric_box3d_gcq, merged_dielectric_box3d_gcq, MultiBoxGCQ
 export SurfacePatch, CurvedGeometry, CurveJunction, junction_angles, patch_frame, curved_gcq_mesh, CurvedMesh
 export read_obj, orient_outward, polyhedron_patches, polyhedron_quad_rects, polyhedron_mesh
 
@@ -146,6 +146,7 @@ include("shape/box3d_rhs_adaptive.jl") # RHS-adaptive builders
 include("shape/box3d_multi.jl") # multi-box builders
 include("shape/box3d_gcq.jl") # single box with GCQ edge panels
 include("shape/box3d_multi_gcq.jl") # several boxes with GCQ edge panels, shared faces meshed once
+include("shape/box3d_merged_gcq.jl")
 include("shape/curved_geometry.jl")  # parametric patches, shared curves, junctions
 include("shape/curved_gcq_mesh.jl")  # CurvedPanel meshes graded toward edges
 include("shape/polyhedron_mesh.jl")  # flat-faced polyhedra from OBJ triangles, graded toward vertices

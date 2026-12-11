@@ -5,8 +5,8 @@ import DielectricBIE as DB
 
 # two boxes of different sizes, touching (a shared face meshed once), offset: no symmetry between them; GL×GL, edge
 # and corner panels, and nodes of a GCQ rule near every edge
-pnb_boxes(; nlev = 0, n_quad = 3, tol = 1e-3) =
-    multi_dielectric_box3d_gcq([(center = (0.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0),
+pnb_boxes(; nlev = 0, n_quad = 3, tol = 1e-3, box_mesher = multi_dielectric_box3d_gcq) =
+    box_mesher([(center = (0.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0),
                                 (center = (0.95, 0.13, 0.07), Lx = 0.9, Ly = 0.8, Lz = 0.75)], [4.0, 2.0], 1.0;
                                nlev, n_quad, tol).interface
 
