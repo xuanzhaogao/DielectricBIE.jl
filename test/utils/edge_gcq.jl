@@ -167,3 +167,12 @@ end
     mixed = junction_powers(fill(π / 2, 4), [0.0, 2.6, 5.0, Inf]; gmax = 3.9)
     @test first(mixed) ≈ (2 / π) * atan(sqrt(5.0 / 2.6)) atol = 1e-10
 end
+
+@testset "zero-flux wall layer junction resolves logarithms" begin
+    boxes = [(; center = (0.5, 0.5, z), Lx = 1.0, Ly = 1.0, Lz = 0.5) for z in (0.25, 0.75)]
+    mesh = multi_dielectric_box3d_gcq(boxes, [2.6, 5.0], 0.0; nlev = 0, n_quad = 4, tol = 1e-10)
+    rules = [abs(panel.eu[3]) == 1 ? panel.ru : panel.rv for panel in mesh.interface.panels
+             if panel.normal == (-1.0, 0.0, 0.0) && panel.anchor[3] == 0.5]
+    @test length(rules) == 4
+    @test all(r -> abs(dot(r.w, log.(r.x)) + 1) < 1e-8, rules)
+end

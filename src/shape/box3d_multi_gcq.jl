@@ -88,7 +88,8 @@ permittivities `epses` (`Inf` = perfect conductor) in a medium `eps_out`, meshed
 `TensorPanel`s. Boxes may share faces (meshed once, as ε_A | ε_B interfaces), edges or vertices,
 but not overlap. Every edge gets the weighted GCQ rule of its own junction
 (`edge_gcq_rule(junction_powers(...) .- 1; tol, qmax, integers)`, powers up to `gmax`); equal junctions
-share one rule. `nlev`, `n_quad`, `rhs`, `rhs_atol` and `max_depth` are as in
+share one rule. Junctions on flat zero-permittivity walls use `universal_gcq_rule` to resolve the exterior
+logarithmic terms in the single-layer density. `nlev`, `n_quad`, `rhs`, `rhs_atol` and `max_depth` are as in
 `single_dielectric_box3d_gcq`; quadrants are refined toward true vertices only. `nlev` may also be a function
 `(vertex, a1, a2) -> levels` of a true vertex (a 3-tuple) and the sides of one of its quadrants, called once per
 quadrant: a per-vertex grading, e.g. to a common corner-panel size `h`, `ceil(Int, log2(max(a1, a2) / h))`. `rhs_batch(points, normals)`
@@ -208,7 +209,16 @@ function multi_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVector
             sec = [(round(angs[j], digits = 12), es[j]) for j in 1:n]
             key = minimum(vcat([circshift(sec, j) for j in 0:n-1], [circshift(reverse(sec), j) for j in 0:n-1]))
             get!(rules, key) do
-                gcq_tensor_rule(edge_gcq_rule(_junction_density_powers(angs, es; gmax); tol, qmax, integers))
+                powers = _junction_density_powers(angs, es; gmax)
+                flat_zero_wall = n > 2 && any(j -> iszero(es[j]) && angs[j] ≈ pi, eachindex(es))
+                rule = if flat_zero_wall
+                    # The interior reflects smoothly at the wall. Across the junction its wall trace can
+                    # have a kink, whose exterior Dirichlet extension has a logarithmic normal derivative.
+                    universal_gcq_rule(min(0.0, minimum(powers)); qmax = something(qmax, gmax), tol, integers)
+                else
+                    edge_gcq_rule(powers; tol, qmax, integers)
+                end
+                gcq_tensor_rule(rule)
             end
         end
     end
