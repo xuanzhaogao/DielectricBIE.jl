@@ -40,9 +40,19 @@ _frame_from_tangents(Xu, Xv, flip) = begin
     (Tuple(Xu), Tuple(Xv), Tuple((flip ? -c : c) ./ J), J)
 end
 
-_curved_frame(lmap, flip, u, v) =
-    _frame_from_tangents(ForwardDiff.derivative(t -> collect(lmap(t, v)), u),
-                         ForwardDiff.derivative(t -> collect(lmap(u, t)), v), flip)
+# Use ForwardDiff's scalar seed and extraction on the three chart coordinates.
+# This keeps a chart derivative in tuples even when differentiating its tangents.
+@inline function _map_derivative(f::F, x::R) where {F, R <: Real}
+    T = typeof(ForwardDiff.Tag(f, R))
+    x1, x2, x3 = f(ForwardDiff.Dual{T}(x, one(x)))
+    return (ForwardDiff.extract_derivative(T, x1), ForwardDiff.extract_derivative(T, x2),
+            ForwardDiff.extract_derivative(T, x3))
+end
+
+_map_tangents(lmap::F, u, v) where {F} =
+    (_map_derivative(t -> lmap(t, v), u), _map_derivative(t -> lmap(u, t), v))
+
+_curved_frame(lmap, flip, u, v) = _frame_from_tangents(_map_tangents(lmap, u, v)..., flip)
 
 _curved_frame(lmap, dmap, flip, u, v) =
     dmap === nothing ? _curved_frame(lmap, flip, u, v) : _frame_from_tangents(dmap(u, v)..., flip)

@@ -15,15 +15,6 @@
 
 const _OFFSET_GL = gausslegendre(16)
 
-# d/dx f(x) for f returning three numbers (a patch map along a line), as a 3-tuple: ForwardDiff.derivative's own tag
-# and seed, without collecting f(x) into an array (the panels' lmap and dmap allocate nothing and are type-stable)
-@inline function _map_derivative(f::F, x::R) where {F, R <: Real}
-    T = typeof(ForwardDiff.Tag(f, R))
-    y = f(ForwardDiff.Dual{T}(x, one(x)))
-    return (ForwardDiff.extract_derivative(T, y[1]), ForwardDiff.extract_derivative(T, y[2]),
-            ForwardDiff.extract_derivative(T, y[3]))
-end
-
 # map(b) - map(a) along the straight parameter segment a -> b, as ∫ d/ds map(a + s (b - a)) ds
 function _segment_offset(f::F, a, b) where F
     t, w = _OFFSET_GL

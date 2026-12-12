@@ -24,3 +24,20 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
     @test isapprox(u, 0.4; atol = 1e-10) && isapprox(v, 0.6; atol = 1e-10)
     @test isapprox(dist, 1e-3; rtol = 1e-8)
 end
+
+@noinline function curved_tangent_checksum(P, u, v)
+    yu, yv = BI._tangents(P, u, v)
+    return yu[3] + yv[3]
+end
+
+function curved_tangent_bytes(P)
+    curved_tangent_checksum(P, 0.3, 0.4)
+    return @allocated curved_tangent_checksum(P, 0.3, 0.4)
+end
+
+@testset "Inferred curved tangents without a supplied differential" begin
+    r = BI.gl_tensor_rule(4)
+    p = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, u^2 + v^2), r, r)
+    @test BI._tangents(p, 0.3, 0.4) == ((1.0, 0.0, 0.6), (0.0, 1.0, 0.8))
+    @test curved_tangent_bytes(p) == 0
+end

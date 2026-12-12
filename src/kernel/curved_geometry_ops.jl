@@ -50,7 +50,7 @@ function _tangents(P, u, v)
     return _tangents_at(P, u + _pole_offset(u), v + _pole_offset(v))
 end
 _pole_offset(x) = x < 0.5 ? 2.0^-40 : -2.0^-40
-_tangents_at(P, u, v) = P.dmap === nothing ? curved_frame(P, u, v)[1:2] : P.dmap(u, v)
+_tangents_at(P, u, v) = P.dmap === nothing ? _map_tangents(P.lmap, u, v) : P.dmap(u, v)
 
 # the parameters (u, v) of the point of panel P closest to x (panel frame), and the distance: Gauss-Newton from the
 # nearest node, clamped to the parameter square (stopped where a map is singular, e.g. a polar chart's pole at a corner)
