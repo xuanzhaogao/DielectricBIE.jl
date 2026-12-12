@@ -1,5 +1,5 @@
 using FastGaussQuadrature: gausslegendre
-using LinearAlgebra: norm
+using LinearAlgebra: norm, normalize
 
 const _SurrogateTestBIE = DielectricBIE
 
@@ -151,4 +151,98 @@ end
         largest = max(largest, sum(abs, row .- oracle)/sum(abs, oracle))
     end
     @test largest <= 1e-12
+end
+
+include("curved_surrogate_reference.jl")
+
+@testset "Curved surrogate review charts" begin
+    DB = _SurrogateTestBIE
+    for name in (:skew, :small_sphere, :torus, :cylinder2, :cylinder4)
+        orders = name in (:skew, :cylinder2, :cylinder4) ? (8,12,16,20) : (8,12,16)
+        for p in orders
+            kind = Val(name)
+            P = _review_panel(DB, kind, p)
+            g = DB._fit_curved_surrogate(P)
+            @test g !== nothing
+            g === nothing && continue
+            S = DB._curved_gl_self_stencils(P, g)
+            W = DB._CurvedGLSelfWorkspace(S)
+            row = zeros(p^2)
+            for j in (1, p, p^2-p+1, p^2, (p÷2)*p+1)
+                ref = _review_reference(kind, P, j, 32)
+                for (kernel, exact) in zip((Val(:sl), Val(:dt)), ref)
+                    DB._curved_gl_self_row!(row, S, W, j, kernel)
+                    @test sum(abs, row .- exact) <= 1e-12 * sum(abs, exact)
+                end
+            end
+        end
+    end
+    for name in (:skew, :small_sphere, :torus)
+        P = _review_panel(DB, Val(name), 8)
+        g = DB._fit_curved_surrogate(P)
+        c = (1e-12, 0.3)
+        a, v = big.(c)
+        Δ = (1e-12, 0.7e-12)
+        w = (0.0, 0.0, 0.0)
+        yu, yv = P.dmap(a, v)
+        nh = normalize(collect(DB._cross3(yu, yv)))
+        n = Tuple(Float64.(nh))
+        exact = P.lmap((big.(c) .+ big.(Δ))...) .- P.lmap(a,v)
+        linear = yu .* big(Δ[1]) .+ yv .* big(Δ[2])
+        _, nd = DB._curved_surrogate_target_step(g, c, Δ, w, n, Val(true))
+        @test nd ≈ -dot(n, exact .- linear) rtol = 1e-12
+    end
+end
+
+@testset "Curved GL sphere orientations and workspace" begin
+    DB = _SurrogateTestBIE
+    for p in (4,8,12,16), flip in (false,true)
+        P = _review_panel(DB, Val(:sphere), p; flip)
+        g = DB._fit_curved_surrogate(P)
+        S = DB._curved_gl_self_stencils(P, g)
+        W = DB._CurvedGLSelfWorkspace(S)
+        sl, dt = zeros(p^2), zeros(p^2)
+        for j in eachindex(P.points)
+            DB._curved_gl_self_row!(sl, S, W, j, Val(:sl))
+            DB._curved_gl_self_row!(dt, S, W, j, Val(:dt))
+            factor = copysign(0.5, dot(P.normals[j], P.points[j]))
+            @test sum(abs, dt .- factor.*sl) <= 1e-12 * sum(abs, dt)
+        end
+    end
+    P = _surrogate_test_panel(8, 0.25)
+    cheap = DB._CurvedGLSelfWorkspace(DB._curved_gl_self_stencils(P, DB._fit_curved_surrogate(P)))
+    Q = _review_panel(DB, Val(:sphere), 8)
+    S = DB._curved_gl_self_stencils(Q, DB._fit_curved_surrogate(Q))
+    @test_throws DimensionMismatch DB._curved_gl_self_row!(zeros(64), S, cheap, 1, Val(:dt))
+end
+
+@testset "Curved surrogate Float64 chart fallback" begin
+    DB = _SurrogateTestBIE
+    for kind in (Val(:cylinder4), Val(:sphere), Val(:small_sphere))
+        P = _review_panel(DB, kind, 8; float_only = true)
+        g = DB._fit_curved_surrogate(P)
+        @test g !== nothing
+        if g !== nothing
+            for c in ((0.01, 0.8), (0.437, 0.291))
+                y = _review_map(kind,big.(c)...) .- _review_map(kind,big(0),big(0))
+                @test norm(DB._curved_surrogate_value(g,c) .- y) <= 1e-15*g.diameter
+            end
+        end
+    end
+    function float_map(u, v)
+        if !(u isa Float64)
+            throw(TypeError(:float_map, "", Float64, u))
+        end
+        return (u, v, u*v/4)
+    end
+    dmap(u, v) = ((1.0,0.0,v/4), (0.0,1.0,u/4))
+    rule = DB.gl_tensor_rule(8)
+    P = CurvedPanel((0.0,0.0,0.0), float_map, rule, rule; dmap)
+    @test DB._fit_curved_surrogate(P) !== nothing
+    function invalid_boundary(u, v)
+        iszero(u) && throw(TypeError(:invalid_boundary, "", Float64, nothing))
+        return (u,v,u*v/4)
+    end
+    P = CurvedPanel((0.0,0.0,0.0), invalid_boundary, rule, rule; dmap)
+    @test DB._fit_curved_surrogate(P) === nothing
 end

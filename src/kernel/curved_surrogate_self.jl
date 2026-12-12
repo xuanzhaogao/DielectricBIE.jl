@@ -58,6 +58,7 @@ struct _CurvedGLSelfStencils
     angular::Matrix{_CurvedGLSelfTriangle}
     slices::NTuple{2, _CurvedGLSelfSlices}
     normals::Vector{NTuple{3, Float64}}
+    max_angular::Int
 end
 
 function _curved_gl_self_slices(C, Cb, nodes, radial)
@@ -92,11 +93,11 @@ end
 function _CurvedGLSelfWorkspace(s::_CurvedGLSelfStencils)
     p = size(s.radial.across, 1)
     m = maximum(t -> size(t.y, 1), s.slices)
-    return _CurvedGLSelfWorkspace(similar(s.angular[1, 1].weights), zeros(p), zeros(p),
+    return _CurvedGLSelfWorkspace(zeros(s.max_angular), zeros(p), zeros(p),
                                   zeros(_CurvedCoeff, m + 2), zeros(m + 2))
 end
 
-function _curved_gl_self_angular(rule, z, w, alpha0, beta_step, ya, yb)
+function _curved_gl_self_angular(rule, rules, angular_order, alpha0, beta_step, ya, yb)
     # A line in the target's tangent plane spans the edge. Cluster
     # angular samples near the closest point of this line segment.
     center = clamp(alpha0 - beta_step * _dot3(ya, yb) / _dot3(ya, ya), 0.0, 1.0)
@@ -104,6 +105,14 @@ function _curved_gl_self_angular(rule, z, w, alpha0, beta_step, ya, yb)
     scale = _norm3(closest) / _norm3(ya)
     isfinite(scale) && scale > 0 || throw(ArgumentError("singular chart metric at a GL self node"))
     lo, hi = asinh(-center / scale), asinh((1 - center) / scale)
+    # Dᵀ still has complex poles after the sinh change of variables.
+    # Increase the order when the transformed interval is long.
+    order = isnothing(angular_order) ? max(_CURVED_GL_SELF_ANGULAR_ORDER, ceil(Int, 7(hi-lo) + 12)) : angular_order
+    z, w = get!(rules, order) do
+        z, w = gausslegendre(order)
+        pad = mod(-order, _CURVED_SELF_LANES)
+        return append!(z, fill(z[1], pad)), append!(w, zeros(pad))
+    end
     half = (hi - lo) / 2
     t = @. lo + (1 + z) * half
     a = @. center + scale * sinh(t)
@@ -127,17 +136,18 @@ const _CURVED_GL_SELF_RADIAL_PADDING = 16
 const _CURVED_GL_SELF_ANGULAR_ORDER = 56
 
 """
-    _curved_gl_self_stencils(panel, g; radial_order=p+16, angular_order=56)
+    _curved_gl_self_stencils(panel, g; radial_order=p+16, angular_order=nothing)
 
 Precompute density interpolation and quadrature for own-node GL self rows.
 The radial tables depend only on the GL rule and radial order. The angular
-tables also use the fitted chart metric at each target. Pass a shared
+tables also use the fitted chart metric at each target. The default angular
+order increases with the transformed interval length. Pass a shared
 `_curved_gl_self_radial(p, radial_order)` as the third positional argument
 to reuse the density-only tables across panels.
 """
 function _curved_gl_self_stencils(panel::CurvedPanel, g::_CurvedSurrogate;
                                  radial_order::Int = length(panel.ru.x) + _CURVED_GL_SELF_RADIAL_PADDING,
-                                 angular_order::Int = _CURVED_GL_SELF_ANGULAR_ORDER)
+                                 angular_order::Union{Nothing,Int} = nothing)
     radial = _curved_gl_self_radial(length(panel.ru.x), radial_order)
     return _curved_gl_self_stencils(panel, g, radial; angular_order)
 end
@@ -146,28 +156,25 @@ const _CURVED_SELF_LANES = 8
 const _CurvedSelfLane = SVector{_CURVED_SELF_LANES, Float64}
 
 function _curved_gl_self_stencils(panel::CurvedPanel, g::_CurvedSurrogate, radial::_CurvedGLSelfRadial;
-                                 angular_order::Int = _CURVED_GL_SELF_ANGULAR_ORDER)
+                                 angular_order::Union{Nothing,Int} = nothing)
     p = length(panel.ru.x)
     is_gl_panel(panel) && panel.ru.pw == panel.rv.pw == 0 &&
         isone(panel.ru.P) && isone(panel.rv.P) && panel.ru.x == panel.rv.x == radial.density_nodes ||
         throw(ArgumentError("the Duffy stencils require the same Gauss–Legendre rule in both directions"))
-    angular_order > 0 || throw(ArgumentError("angular_order must be positive"))
+    isnothing(angular_order) || angular_order > 0 || throw(ArgumentError("angular_order must be positive"))
     angular = Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
-    z, w = gausslegendre(angular_order)
-    padding = mod(-angular_order, _CURVED_SELF_LANES)
-    append!(z, fill(z[1], padding))
-    append!(w, zeros(padding))
+    rules = Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}()
     for (i, u) in enumerate(panel.ru.x), (j, v) in enumerate(panel.rv.x)
         node = (i - 1)*p + j
         yu, yv = _curved_surrogate_tangents(g, (u, v))
-        angular[1, node] = _curved_gl_self_angular(panel.ru, z, w, u, -v, yu, yv)
-        angular[2, node] = _curved_gl_self_angular(panel.rv, z, w, v, -u, yv, yu)
-        angular[3, node] = _curved_gl_self_angular(panel.ru, z, w, u, 1 - v, yu, yv)
-        angular[4, node] = _curved_gl_self_angular(panel.rv, z, w, v, 1 - u, yv, yu)
+        angular[1, node] = _curved_gl_self_angular(panel.ru, rules, angular_order, u, -v, yu, yv)
+        angular[2, node] = _curved_gl_self_angular(panel.rv, rules, angular_order, v, -u, yv, yu)
+        angular[3, node] = _curved_gl_self_angular(panel.ru, rules, angular_order, u, 1 - v, yu, yv)
+        angular[4, node] = _curved_gl_self_angular(panel.rv, rules, angular_order, v, 1 - u, yv, yu)
     end
     slices = (_curved_gl_self_slices(permutedims(g.coeffs), permutedims(g.cv), panel.ru.x, radial),
               _curved_gl_self_slices(g.coeffs, g.cu, panel.ru.x, radial))
-    return _CurvedGLSelfStencils(radial, angular, slices, panel.normals)
+    return _CurvedGLSelfStencils(radial, angular, slices, panel.normals, maximum(t -> length(t.weights), angular))
 end
 
 # Synthetic division by (x - c) in the Chebyshev basis. The constant
@@ -267,7 +274,7 @@ end
         end
         for j in 1:p
             acc = 0.0
-            @simd for k in eachindex(work.kernel)
+            @simd for k in eachindex(tri.weights)
                 acc += work.kernel[k] * tri.basis[k, j]
             end
             work.edge[j] = acc
@@ -302,6 +309,11 @@ function _curved_gl_self_row!(row, s::_CurvedGLSelfStencils, work::_CurvedGLSelf
     x = s.radial.density_nodes
     p = length(x)
     length(row) == p^2 || throw(DimensionMismatch("a curved GL self row must have p² entries"))
+    m = max(size(s.slices[1].y,1), size(s.slices[2].y,1))
+    length(work.edge) == length(work.along) == p && length(work.kernel) >= s.max_angular &&
+        length(work.first) >= m+1 && length(work.normal_second) >= m ||
+        throw(DimensionMismatch("workspace is too small for the curved GL self stencils"))
+    checkbounds(s.normals, node)
     i, j = cld(node, p), mod1(node, p)
     c = (x[i], x[j])
     n = s.normals[node]

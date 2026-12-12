@@ -101,11 +101,14 @@ end
 
 # Sample in higher precision when the chart supports it. Differentiating
 # degree-k interpolation data amplifies sample roundoff by up to O(k²).
+_surrogate_chart_error(err) =
+    err isa Union{MethodError, TypeError, DomainError, InexactError, ArgumentError, DimensionMismatch}
+
 function _surrogate_sample_type(p)
     probe = try
         p.lmap(BigFloat(0.375), BigFloat(0.625))
     catch err
-        err isa MethodError || rethrow()
+        _surrogate_chart_error(err) || rethrow()
         return Float64
     end
     return any(x -> x isa BigFloat, probe) ? BigFloat : Float64
@@ -159,15 +162,84 @@ function _surrogate_validation(p, ::Type{R}) where R
             for u in coordinates for v in coordinates for uv in ((u, v),)]
 end
 
-function _surrogate_resolved(g, validation, geom_tol)
+function _surrogate_resolved(g, validation, geom_tol; sample_atol = 0.0)
     tangent_tol = max(16geom_tol, 32eps(Float64))
     for (uv, value, tangents) in validation
-        _norm3(_curved_surrogate_value(g, uv) .- value) <= geom_tol * g.diameter || return false
+        _norm3(_curved_surrogate_value(g, uv) .- value) <= geom_tol * g.diameter + sample_atol || return false
         for (t, exact) in zip(_curved_surrogate_tangents(g, uv), tangents)
             _norm3(t .- exact) <= tangent_tol * _norm3(exact) || return false
         end
     end
     return true
+end
+
+# Indefinite Chebyshev integration in the first panel coordinate, with
+# the integration constant set to give zero at u = 0.
+function _surrogate_integrate_u(C)
+    m, n = size(C)
+    D = zeros(eltype(C), m + 1, n)
+    for j in 1:n
+        D[2,j] = 0.5C[1,j]
+        if m > 1
+            D[3,j] = C[2,j]/8
+        end
+        for k in 2:m-1
+            c = C[k+1,j]
+            D[k+2,j] += c/(4(k+1))
+            D[k,j] -= c/(4(k-1))
+        end
+        D[1,j] = -_surrogate_cheb_column(D, -1.0, j)
+    end
+    return D
+end
+
+# Position-only Float64 interpolation magnifies sample noise when taking
+# derivatives. For charts restricted to Float64 use the supplied tangent
+# data to reconstruct a coherent position polynomial by integration.
+function _fit_surrogate_from_tangents(p, geom_tol, max_degree)
+    validation = _surrogate_validation(p, Float64)
+    n = min(8, max_degree)
+    o = _CurvedCoeff(p.lmap(0.0, 0.0))
+    a = _CurvedCoeff(p.lmap(1.0, 0.0))
+    b = _CurvedCoeff(p.lmap(0.0, 1.0))
+    c = _CurvedCoeff(p.lmap(1.0, 1.0))
+    diam = maximum(_norm3(x-y) for x in (o,a,b,c) for y in (o,a,b,c))
+    isfinite(diam) && diam > 0 || return nothing
+    while true
+        x = [sinpi(i/(2n))^2 for i in 0:n]
+        tangents = [_tangents(p,u,v) for u in x, v in x]
+        U, V = map(t -> _CurvedCoeff(t[1]), tangents), map(t -> _CurvedCoeff(t[2]), tangents)
+        all(t -> all(isfinite, t), U) && all(t -> all(isfinite, t), V) || return nothing
+        A = _surrogate_integrate_u(_surrogate_coefficients(U))
+        B = permutedims(_surrogate_integrate_u(permutedims(_surrogate_coefficients(V))))
+        C = zeros(_CurvedCoeff, n+2, n+2)
+        # Recover mixed modes along the more oscillatory axis. Dividing
+        # by its degree avoids amplifying noise across the other axis.
+        for j in 1:n+2, i in 1:n+2
+            if i > 1 && i >= j && j <= n+1
+                C[i,j] = A[i,j]
+            elseif j > 1 && i <= n+1
+                C[i,j] = B[i,j]
+            end
+        end
+        C[1,1] = o - _surrogate_cheb_value(C, -1.0, -1.0)
+        mass = map(_norm3, C)
+        tol = geom_tol*diam/4
+        u = _surrogate_degree(vec(sum(mass; dims=2)), n+1, tol)
+        v = _surrogate_degree(vec(sum(mass; dims=1)), n+1, tol)
+        if max(u,v) < n
+            # Use the available derivative-bearing modes when their
+            # contribution is above the sample's rounding floor.
+            u, v = min(u+4,n), min(v+4,n)
+            g = _CurvedSurrogate(p, diam, C[1:u+1,1:v+1])
+            # A Float64-only chart may form its offset by subtracting
+            # the rounded anchor. Account for that sample uncertainty.
+            sample_atol = 2eps(Float64)*_norm3(p.anchor)
+            _surrogate_resolved(g, validation, geom_tol; sample_atol) && return g
+        end
+        n == max_degree && return nothing
+        n = min(2n, max_degree)
+    end
 end
 
 """
@@ -181,8 +253,14 @@ The tail and sample checks are empirical for general callable charts.
 function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degree::Int = 48)
     isfinite(geom_tol) && geom_tol > 0 || throw(ArgumentError("geom_tol must be finite and positive"))
     max_degree >= 2 || throw(ArgumentError("max_degree must be at least 2"))
-    R = _surrogate_sample_type(p)
-    return _fit_curved_surrogate(p, R, Float64(geom_tol), max_degree)
+    try
+        R = _surrogate_sample_type(p)
+        return R === Float64 ? _fit_surrogate_from_tangents(p, geom_tol, max_degree) :
+                               _fit_curved_surrogate(p, R, Float64(geom_tol), max_degree)
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        return nothing
+    end
 end
 
 function _fit_curved_surrogate(p, ::Type{R}, geom_tol, max_degree) where R
@@ -200,14 +278,14 @@ function _fit_curved_surrogate(p, ::Type{R}, geom_tol, max_degree) where R
         umass, vmass = vec(sum(mass; dims = 2)), vec(sum(mass; dims = 1))
         tol = geom_tol * diam / 4
         u, v = _surrogate_degree(umass, n, tol), _surrogate_degree(vmass, n, tol)
-        if u < n && v < n
-            # Keep small derivative-bearing coefficients if the shortest
-            # position-resolved truncation fails the tangent check.
-            for (du, dv) in ((0, 0), (2, 0), (0, 2), (2, 2), (4, 0), (0, 4), (4, 2), (2, 4), (4, 4))
-                gu, gv = min(u + du, n - 1), min(v + dv, n - 1)
-                g = _CurvedSurrogate(p, diam, C[1:gu+1, 1:gv+1])
-                _surrogate_resolved(g, validation, geom_tol) && return g
-            end
+        # Chebyshev second derivatives amplify the position tail by
+        # O(k⁴). Retain four more modes in each non-polynomial direction.
+        noise = 64eps(R)*diam
+        u += any(>(noise), view(umass, u+2:n+1)) ? 4 : 0
+        v += any(>(noise), view(vmass, v+2:n+1)) ? 4 : 0
+        if u <= n && v <= n
+            g = _CurvedSurrogate(p, diam, C[1:u+1, 1:v+1])
+            _surrogate_resolved(g, validation, geom_tol) && return g
         end
         n == max_degree && return nothing
         n = min(2n, max_degree)
