@@ -133,6 +133,7 @@ include("kernel/near_geometry.jl")  # panel geometry and targets of the near tra
 include("kernel/near_walk.jl")      # the near traversal: origin, box, target and workspace types and the walk
 include("kernel/near_leaf.jl")      # the weighted moment builder and the leaf contraction of a walk
 include("kernel/curved_geometry_ops.jl")
+include("kernel/curved_surrogate.jl")
 include("kernel/duffy.jl")
 include("kernel/near_self.jl")      # self rows: the owned-cell Duffy rectangle and the near traversal of its complement
 include("kernel/gcq_curved_near.jl")

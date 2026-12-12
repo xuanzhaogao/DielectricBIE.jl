@@ -61,6 +61,7 @@ using Test
     include("kernel/laplace3d.jl")
     include("kernel/curved_geometry_ops.jl")
     include("kernel/curved_target_placement.jl")
+    include("kernel/curved_surrogate.jl")
     include("kernel/duffy.jl")
     # Curved near-row tests sweep parameters against numerical references.
     if !quick
@@ -82,6 +83,7 @@ using Test
     include("solver/product_near_snap.jl")
     include("solver/near_builder_curved.jl")
     include("solver/curved_gl_admission.jl")
+    include("solver/curved_surrogate_builder.jl")
     # Independent planar reference rows include difficult contact cases.
     if !quick
         include("solver/planar_near_rows.jl")

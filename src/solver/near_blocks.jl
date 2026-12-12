@@ -693,11 +693,30 @@ struct _ExactCurvedNear <: NearQuadrature
     quad::GCQNearQuad
 end
 
+struct _SurrogateCurvedNear <: NearQuadrature
+    quad::GCQNearQuad
+    bernstein::Bool
+end
+_SurrogateCurvedNear(q::GCQNearQuad; bernstein::Bool = true) =
+    _SurrogateCurvedNear(q, bernstein)
+_uses_bernstein(q::_SurrogateCurvedNear) = q.bernstein
+_strict_curved_walk(::_SurrogateCurvedNear) = true
+
 struct _ExactCurvedPotential{F} <: PotentialEvaluator
     quad::GCQPotential{F}
 end
 
-_near_config(q::Union{_ExactCurvedNear, _BernsteinCurvedNear}, itf::DielectricInterface) = _near_config(q.quad, itf)
+const _PrivateCurvedNear = Union{_ExactCurvedNear, _BernsteinCurvedNear, _SurrogateCurvedNear}
+_near_config(q::_PrivateCurvedNear, itf::DielectricInterface) = _near_config(q.quad, itf)
+
+function _fit_builder_surrogate(g::_CurvedGeom, q::_SurrogateCurvedNear)
+    is_gl_panel(g.P) || return g
+    s = _fit_curved_surrogate(g.P)
+    return s === nothing ? g : _CurvedGeom(g.P, g.diam, g.η, g.strict, s)
+end
+_fit_builder_surrogate(g::_AffineGeom, ::_SurrogateCurvedNear) = g
+_has_surrogate(g::_CurvedGeom) = g.surrogate !== nothing
+_has_surrogate(g::_AffineGeom) = false
 
 # ---- the builder ----
 
@@ -743,7 +762,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     unowned_dt = kernel === :dt && any(isempty, owners)
     if kernel === :dt
         (Nrm === nothing || size(Nrm) != size(X)) && throw(DimensionMismatch("near builder: Dᵀ needs a normal per target"))
-        unowned_dt && !(q isa Union{_ExactCurvedNear, _BernsteinCurvedNear}) &&
+        unowned_dt && !(q isa _PrivateCurvedNear) &&
             throw(ArgumentError("near builder: every Dᵀ target must have a panel node owner"))
         Nrm = Matrix{Float64}(Nrm)
     end
@@ -771,6 +790,14 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     _tforeach_checked(1:np) do k
         g = _builder_geom(ps[k], cf)
         gs[k] = g isa _CurvedGeom && _strict_curved_walk(q) ? _CurvedGeom(g.P, g.diam, g.η, true) : g
+    end
+    t_fit = 0.0
+    if q isa _SurrogateCurvedNear
+        tfit = time()
+        _tforeach_checked(prod) do k
+            gs[k] = _fit_builder_surrogate(gs[k], q)
+        end
+        t_fit = time() - tfit
     end
     unowned_dt && any(k -> !(gs[k] isa _CurvedGeom), prod) &&
         throw(ArgumentError("near builder: Dᵀ targets without owners require curved source charts"))
@@ -861,6 +888,18 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
              entries = sum(k -> length(tsl[k]) * num_points(ps[k]), eachindex(ps); init = 0),
              t_lists = t_lists, t_keys = t_keys, t_rows = t_rows, t_assembly = t_asm,
              t_total = time() - tstart + t_targets)
+    if q isa _SurrogateCurvedNear
+        fitted = filter(k -> _has_surrogate(gs[k]), prod)
+        stencil_rows = sum(eachindex(Ts); init = 0) do i
+            k = prod[i]; T = Ts[i]
+            _supports_curved_stencils(gs[k]) || return 0
+            count(t -> T.cell[t] != (0, 0) && _gl_self_node(ps[k], T, t) != 0, eachindex(T.cell))
+        end
+        stats = merge(stats, (; t_fit, surrogate_panels = length(fitted),
+            surrogate_rows = sum(k -> length(tsl[k]), fitted; init = 0),
+            surrogate_bytes = sum(k -> Base.summarysize(gs[k].surrogate), fitted; init = 0),
+            stencil_rows))
+    end
     # (the planar quadrature's log keys, which the study harness reads: near_rows, in_plane, distinct, ...)
     cf.verbose && @info "near builder" kernel near_rows = nrows in_plane = nzero distinct = pc.computed exact = pc.exact gated = pc.gated uncertified = pc.uncertified keys = pc.keys entries = stats.entries t_lists t_keys t_rows t_assembly = t_asm t_total = stats.t_total
     return tsl, contract === nothing ? blocks : vals, stats
@@ -995,7 +1034,7 @@ node rule is subtracted under `policy`, by default that of `default_far_field()`
 sum this correction is meant for. `CurvedPanel` interfaces under `admission = :tensor`: the curved engine
 (`gcq_curved_row`) and SCTL's GL×GL blocks, the node rule subtracted under the same `policy`.
 """
-function near_corrections(q::Union{GCQNearQuad, _ExactCurvedNear, _BernsteinCurvedNear}, interface::DielectricInterface,
+function near_corrections(q::Union{GCQNearQuad, _PrivateCurvedNear}, interface::DielectricInterface,
                           sources::AbstractVector{<:Integer} = eachindex(interface.panels);
                           kernel::Symbol = :dt, policy::Union{Nothing, _NodeRulePolicy} = nothing)
     kernel in (:dt, :sl) || throw(ArgumentError("near_corrections: kernel must be :dt or :sl, got :$kernel"))
@@ -1009,7 +1048,7 @@ end
 
 # dielectric_operator's parts: the builder's (matched far, BlockCorrection), or for the curved branch the same far
 # operator and its policy with the curved engine's CSC
-function _dt_parts(far::FarField, near::Union{GCQNearQuad, _ExactCurvedNear, _BernsteinCurvedNear}, interface::DielectricInterface)
+function _dt_parts(far::FarField, near::Union{GCQNearQuad, _PrivateCurvedNear}, interface::DielectricInterface)
     (!(near isa GCQNearQuad) || _on_builder(near, interface)) &&
         return _builder_dt_parts(far, near, interface)[1:2]
     F = _matched_far(far, interface)

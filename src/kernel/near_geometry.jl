@@ -19,13 +19,15 @@ end
 # operations (curved_geometry_ops.jl). `diam` is its corners' largest distance (_curved_diam), the scale of the curved
 # rows' cutoffs (GCQ_CURVED_*); `η` the curved admission factor (GCQ_CURVED_ETA; gcq_curved_row's η), which takes the
 # place of the walk's (1 + 2 η_leaf) on this geometry (near_walk.jl)
-struct _CurvedGeom{P <: CurvedPanel}
+struct _CurvedGeom{P <: CurvedPanel, S}
     P::P
     diam::Float64
     η::Float64
     strict::Bool
+    surrogate::S
 end
-_CurvedGeom(P::CurvedPanel, diam::Float64, η::Float64) = _CurvedGeom(P, diam, η, false)
+_CurvedGeom(P::CurvedPanel, diam::Float64, η::Float64, strict::Bool = false) =
+    _CurvedGeom(P, diam, η, strict, nothing)
 _CurvedGeom(P::CurvedPanel; η::Real = GCQ_CURVED_ETA, strict::Bool = false) =
     _CurvedGeom(P, _curved_diam(P, 0.0, 1.0, 0.0, 1.0), Float64(η), strict)
 
@@ -44,9 +46,27 @@ _point(g::_AffineGeom, u, v) = g.o .+ u .* g.a .+ v .* g.b .+ (u * v) .* g.c
 
 # the same three of a curved panel: the step from the tangents' path integral (_curved_step), |y_u × y_v| from the
 # tangents, the point from its map
-_step(g::_CurvedGeom, u, v, du, dv) = _curved_step(g.P, (u, v), (du, dv))
-_jac(g::_CurvedGeom, u, v) = (t = _tangents(g.P, u, v); _norm3(_cross3(t[1], t[2])))
-_point(g::_CurvedGeom, u, v) = curved_lpoint(g.P, u, v)
+@inline _geom_tangents(g::_CurvedGeom, u, v) = g.surrogate === nothing ? _tangents(g.P, u, v) :
+    _curved_surrogate_tangents(g.surrogate, (u, v))
+@inline function _step(g::_CurvedGeom, u, v, du, dv)
+    du == 0 && dv == 0 && return (0.0, 0.0, 0.0)
+    g.surrogate === nothing && return _curved_step(g.P, (u, v), (du, dv))
+    return first(_curved_surrogate_step(g.surrogate, (u, v), (du, dv)))
+end
+@inline _jac(g::_CurvedGeom, u, v) = (t = _geom_tangents(g, u, v); _norm3(_cross3(t[1], t[2])))
+@inline _point(g::_CurvedGeom, u, v) = g.surrogate === nothing ? curved_lpoint(g.P, u, v) :
+    _curved_surrogate_value(g.surrogate, (u, v))
+
+@inline function _geom_step_nd(g::_CurvedGeom, c, Δ, n)
+    g.surrogate === nothing && return _curved_step_nd(g.P, c, Δ, n)
+    d, nd = _curved_surrogate_target_step(g.surrogate, c, Δ, (0.0, 0.0, 0.0), n, Val(true))
+    return .-d, -nd
+end
+
+@inline function _geom_nd_hess(g::_CurvedGeom, c, Δ, n)
+    g.surrogate === nothing && return _curved_nd_hess(g.P, c, Δ, n)
+    return last(_geom_step_nd(g, c, Δ, n))
+end
 
 _corner_diam(f) = maximum(norm(f(u1, v1) .- f(u2, v2)) for (u1, v1) in ((0, 0), (1, 0), (0, 1), (1, 1)),
                                                           (u2, v2) in ((0, 0), (1, 0), (0, 1), (1, 1)))

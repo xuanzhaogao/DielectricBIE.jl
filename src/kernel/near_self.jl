@@ -125,7 +125,7 @@ end
 # |y_u| / |y_v| at the target, centred on it and clipped to v-cell l
 function _self_rect(g::_CurvedGeom, ru::TensorRule1D, rv::TensorRule1D, k::Int, l::Int, u0::Float64, v0::Float64)
     (sa, sb), (ta, tb) = ru.segs[k], rv.segs[l]
-    yu, yv = _tangents(g.P, u0, v0)
+    yu, yv = _geom_tangents(g, u0, v0)
     G = (_dot3(yu, yu), _dot3(yu, yv), _dot3(yv, yv))
     Δv = (sb - sa) * sqrt(G[1] / G[3])
     return (sa, sb, max(ta, v0 - Δv / 2), min(tb, v0 + Δv / 2)), G
@@ -216,7 +216,7 @@ _self_j0(g::_CurvedGeom) = NaN
 @inline _self_kval(::Val{:sl}, g, u0::Float64, v0::Float64, du::Float64, dv::Float64, w::Float64, n) =
     w * _jac(g, u0 + du, v0 + dv) / (4π * _norm3(_step(g, u0, v0, du, dv)))
 @inline function _self_kval(::Val{:dt}, g::_CurvedGeom, u0::Float64, v0::Float64, du::Float64, dv::Float64, w::Float64, n)
-    s, nd = _curved_step_nd(g.P, (u0, v0), (du, dv), n); r2 = _dot3(s, s)
+    s, nd = _geom_step_nd(g, (u0, v0), (du, dv), n); r2 = _dot3(s, s)
     return w * _jac(g, u0 + du, v0 + dv) * -nd / (4π * r2 * sqrt(r2))
 end
 

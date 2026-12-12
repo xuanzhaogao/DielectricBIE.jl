@@ -1093,6 +1093,11 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         cell = Ts[k].cell
         own = [t for t in sel[k] if cell[t] != (0, 0)]
         rest = [t for t in sel[k] if cell[t] == (0, 0)]
+        if !isempty(own) && _supports_curved_stencils(gs[k])
+            node_rows = [t for t in own if _gl_self_node(ps[k], Ts[k], t) != 0]
+            isempty(node_rows) || push!(items, (k, node_rows, true))
+            filter!(t -> _gl_self_node(ps[k], Ts[k], t) == 0, own)
+        end
         foreach(c -> push!(items, (k, collect(c), true)), Iterators.partition(own, SELF_BATCH))
         foreach(c -> push!(items, (k, collect(c), false)), Iterators.partition(rest, batch))
     end
@@ -1115,6 +1120,49 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
     return nothing
 end
 
+# A panel's own-node rows share transient stencils. Arbitrary surface feet
+# and unequal or weighted tensor rules use the normal Duffy traversal.
+_supports_curved_stencils(g) = false
+function _supports_curved_stencils(g::_CurvedGeom)
+    P = g.P
+    return g.surrogate !== nothing && is_gl_panel(P) && P.ru.pw == P.rv.pw == 0 &&
+           P.ru.x == P.rv.x && isone(P.ru.P) && isone(P.rv.P)
+end
+
+function _gl_self_node(P, T, t)
+    u, v = T.ur[t], T.vr[t]
+    i = searchsortedfirst(P.ru.x, u); j = searchsortedfirst(P.rv.x, v)
+    i <= length(P.ru.x) && j <= length(P.rv.x) && P.ru.x[i] == u && P.rv.x[j] == v || return 0
+    return (i - 1) * length(P.rv.x) + j
+end
+
+function _surrogate_gl_self!(R, g, T, kernel)
+    _supports_curved_stencils(g) || return false
+    P = g.P
+    nodes = [_gl_self_node(P, T, t) for t in eachindex(T.ur)]
+    any(iszero, nodes) && return false
+    stencils = _curved_gl_self_stencils(P, g.surrogate)
+    ws = _CurvedGLSelfWorkspace(stencils)
+    p = length(P.ru.x)
+    row = Vector{Float64}(undef, p^2)
+    if kernel === :dt
+        _curved_check_normals(g, T, collect(eachindex(T.ur)))
+    end
+    for (t, node) in enumerate(nodes)
+        _curved_gl_self_row!(row, stencils, ws, node, kernel === :dt ? Val(:dt) : Val(:sl))
+        scale = 1.0
+        if kernel === :dt
+            n = _near_nrm(T.nrm, t)
+            n₀ = P.normals[node]
+            n == n₀ || (scale = _dot3(n, n₀) / _dot3(n₀, n₀))
+        end
+        for i in 1:p, j in 1:p
+            R[i, t, j] = scale * row[(i - 1) * p + j]
+        end
+    end
+    return true
+end
+
 # One batch of _near_pair_rows! (behind this function barrier the panel's, geometry's and targets' types are concrete):
 # the targets ix of T0, moved to the canonical frame gc (unless nothing), their rows into the task's buffer, then sink!;
 # with record vectors (gap, nleaf, scale), the targets' gaps (the walk's), leaf counts and scales (_rep_scale) at ix
@@ -1128,7 +1176,8 @@ function _pair_batch!(sink!::F, P, g0, gc, perm::Vector{UInt8}, T0::_NearTargets
     fill!(R, 0.0)
     g = gc === nothing ? g0 : gc
     if own
-        _self_rows!(R, g, P.ru, P.rv, T, ws; kern = kernel == :dt ? Val(:dt) : Val(:sl), η_leaf, max_depth, panel = k)
+        _surrogate_gl_self!(R, g, T, kernel) ||
+            _self_rows!(R, g, P.ru, P.rv, T, ws; kern = kernel == :dt ? Val(:dt) : Val(:sl), η_leaf, max_depth, panel = k)
     else
         rec = record === nothing ? nothing : _LeafRecord(length(ix))
         _near_rows!(R, g, P.ru, P.rv, T, ws, kernel === :dl ? Val(:dl) : kernel == :dt ? Val(:dt) : Val(:sl); η_leaf, max_depth, panel = k, rec)

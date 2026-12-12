@@ -1,0 +1,117 @@
+# Reconstruct the position series from derivative samples. Integration
+# suppresses high-frequency sample noise and keeps the position, tangents,
+# and divided differences tied to the same polynomial.
+@inline function _surrogate_fit_tangents(p, u, v)
+    if p.dmap === nothing
+        return _map_derivative(t -> p.lmap(t,v), u), _map_derivative(t -> p.lmap(u,t), v)
+    end
+    return p.dmap(u,v)
+end
+
+function _surrogate_fit_hessian(p, u, v)
+    tangents = t -> begin
+        a, b = _surrogate_fit_tangents(p,t[1],t[2])
+        SVector(a...,b...)
+    end
+    D = ForwardDiff.jacobian(tangents, SVector(u,v))
+    uu = _CurvedCoeff(D[1,1],D[2,1],D[3,1])
+    uv = _CurvedCoeff((D[4,1]+D[1,2])/2,(D[5,1]+D[2,2])/2,(D[6,1]+D[3,2])/2)
+    vv = _CurvedCoeff(D[4,2],D[5,2],D[6,2])
+    return uu, uv, vv
+end
+
+function _surrogate_roots_coefficients!(A)
+    n = size(A,2)
+    FFTW.r2r!(A, FFTW.REDFT10, (2,3))
+    # The advanced samples are arranged in increasing panel coordinate.
+    # REDFT10 returns twice each cosine sum, with the opposite parity
+    # convention and a doubled constant coefficient.
+    floors = ntuple(k -> 3eps(Float64)*maximum(abs, view(A,k,:,:)), 3)
+    return [_CurvedCoeff(ntuple(k -> abs(A[k,i,j]) <= floors[k] ? 0.0 :
+                                  A[k,i,j] * (isodd(i+j) ? -1.0 : 1.0) /
+                                  (n*n*(i==1 ? 2 : 1)*(j==1 ? 2 : 1)), 3))
+            for i in 1:n, j in 1:n]
+end
+
+_surrogate_integrate_v(C) = permutedims(_surrogate_integrate_u(permutedims(C)))
+
+_surrogate_roots(n) = [sinpi((2i-1)/(4n))^2 for i in 1:n]
+
+function _surrogate_hessian_coefficients(p, n)
+    # Even-order roots avoid panel endpoints and coordinate midpoints,
+    # where some charts give undefined AD derivatives at an isolated pole.
+    x = _surrogate_roots(n)
+    Huu, Huv, Hvv = (Array{Float64}(undef,3,n,n) for _ in 1:3)
+    for j in 1:n, i in 1:n
+        d = _surrogate_fit_hessian(p,x[i],x[j])
+        for k in 1:3
+            Huu[k,i,j], Huv[k,i,j], Hvv[k,i,j] = d[1][k], d[2][k], d[3][k]
+        end
+    end
+    all(isfinite,Huu) && all(isfinite,Huv) && all(isfinite,Hvv) || return nothing
+    U = _surrogate_integrate_u(_surrogate_integrate_u(_surrogate_roots_coefficients!(Huu)))
+    V = _surrogate_integrate_v(_surrogate_integrate_v(_surrogate_roots_coefficients!(Hvv)))
+    # Only the T₁×T₁ coefficient needs the mixed derivative. Its integration
+    # constants are independent of at least one coordinate.
+    M = _surrogate_integrate_u(_surrogate_integrate_v(_surrogate_roots_coefficients!(Huv)))
+    C = zeros(_CurvedCoeff,n+2,n+2)
+    for j in 1:n+2, i in 1:n+2
+        if i >= 3 && i >= j && j <= n
+            C[i,j] = U[i,j]
+        elseif j >= 3 && i <= n
+            C[i,j] = V[i,j]
+        end
+    end
+    C[2,2] = M[2,2]
+    uv = (0.4375,0.5625)
+    x0, y0 = _surrogate_coordinate.(uv)
+    yu, yv = map(_CurvedCoeff,_surrogate_fit_tangents(p,uv...))
+    C[2,1] = (yu - _surrogate_cheb_value(_surrogate_cheb_derivative(C),x0,y0))/2
+    C[1,2] = (yv - _surrogate_cheb_value(_surrogate_v_derivative(C),x0,y0))/2
+    return C
+end
+
+function _surrogate_hessian_resolved(g, checks, scale, geom_tol)
+    tol = max(96eps(Float64), 256geom_tol)
+    for (uv, exact) in checks
+        d = _curved_surrogate_derivatives(g,uv)
+        n = _cross3(d.yu,d.yv)
+        normal_scale = _norm3(n)
+        normal_scale > 0 || return false
+        for (actual, ref, s) in zip((d.yuu,d.yuv,d.yvv),exact,scale)
+            abs(_dot3(n,actual .- ref)) <= tol*s*normal_scale || return false
+        end
+    end
+    return true
+end
+
+function _fit_surrogate_from_hessian(p, geom_tol, max_degree)
+    o = _CurvedCoeff(p.lmap(0.0,0.0))
+    corners = (o, _CurvedCoeff(p.lmap(1.0,0.0)), _CurvedCoeff(p.lmap(0.0,1.0)), _CurvedCoeff(p.lmap(1.0,1.0)))
+    diam = maximum(_norm3(a-b) for a in corners, b in corners)
+    isfinite(diam) && diam > 0 || return nothing
+    positions = _surrogate_validation(p,Float64)
+    # Check the high-curvature region near edges and a few interior points.
+    points = ((0.0011,0.0027), (0.0013,0.9984), (0.9972,0.9981),
+              (0.9973,0.0019), (0.2491,0.8827), (0.6129,0.5431), (0.8117,0.2497))
+    checks = [(uv,_surrogate_fit_hessian(p,uv...)) for uv in points]
+    scale = ntuple(k -> max(1e-3diam,maximum(x -> _norm3(x[2][k]), checks)), 3)
+    sample_atol = 2eps(Float64)*_norm3(p.anchor)
+    n = min(8,max_degree)
+    while true
+        C = _surrogate_hessian_coefficients(p,n)
+        if C !== nothing
+            C[1,1] = o - _surrogate_cheb_value(C,-1.0,-1.0)
+            m = min(max_degree+1,size(C,1))
+            # The derivative transforms already removed their sample noise.
+            # Exact affine and polynomial charts retain their active modes.
+            u = findlast(i -> any(!iszero,view(C,i,1:m)),1:m)
+            v = findlast(j -> any(!iszero,view(C,1:m,j)),1:m)
+            g = _CurvedSurrogate(p,diam,C[1:something(u,1),1:something(v,1)])
+            _surrogate_resolved(g,positions,geom_tol; sample_atol) &&
+                _surrogate_hessian_resolved(g,checks,scale,geom_tol) && return g
+        end
+        n == max_degree && return nothing
+        n = min(n+8,max_degree)
+    end
+end

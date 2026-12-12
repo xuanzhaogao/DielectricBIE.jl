@@ -179,6 +179,13 @@ _NearTargets(ur, vr, w, nrm) = _NearTargets(ur, vr, w, nrm, fill((0, 0), length(
 # (ℓ), the Duffy triangles' blocks of the two directions (Bu: nz_u × 4 nρ, Bv: nz_v × 4 nρ) and the products (M: nz_u ×
 # nz_v, PM: nb_u × nz_v; the last in A2). All grow to the largest need and are reused. And the task's store of leaf maps
 # (maps, its cap in floats mapcap, and mapstat: floats held, hits, misses, times emptied; near_leaf.jl).
+mutable struct _CurvedRootWS
+    coefficients::Union{Nothing, Matrix{SVector{3, Float64}}}
+    positions::Vector{SVector{3, Float64}}
+    jacobians::Vector{Float64}
+end
+_CurvedRootWS() = _CurvedRootWS(nothing, SVector{3, Float64}[], Float64[])
+
 struct _NearWS
     pool::Vector{Vector{Int}}
     u::_NearDirWS
@@ -192,6 +199,8 @@ struct _NearWS
     Bv::Vector{Float64}
     M::Vector{Float64}
     PM::Vector{Float64}
+    geom_columns::Vector{SVector{3, Float64}}
+    curved_root::_CurvedRootWS
     maps::Dict{Tuple{UInt, Int, Float64, Float64}, Tuple{Vector{Matrix{Float64}}, Vector{Float64}, Matrix{Float64}}}
     mapcap::Int
     mapstat::Vector{Int}
@@ -200,7 +209,7 @@ end
 _NearWS(; map_cache::Integer = NEAR_MAP_CACHE) = map_cache < 0 ?
     throw(ArgumentError("_NearWS: map_cache is a number of floats, ≥ 0 (0: no leaf-map store), got $map_cache")) :
     _NearWS(Vector{Int}[], _NearDirWS(), _NearDirWS(), Float64[], Float64[], Float64[], Float64[], Float64[], Float64[],
-            Float64[], Float64[], Float64[],
+            Float64[], Float64[], Float64[], SVector{3, Float64}[], _CurvedRootWS(),
             Dict{Tuple{UInt, Int, Float64, Float64}, Tuple{Vector{Matrix{Float64}}, Vector{Float64}, Matrix{Float64}}}(),
             Int(map_cache), zeros(Int, 4))
 _near_take!(ws::_NearWS) = isempty(ws.pool) ? Int[] : pop!(ws.pool)
@@ -329,8 +338,8 @@ function _curved_shape(g::_CurvedGeom, b::_NearBox, T::_NearTargets, t::Int)
     ur = T.ur[t]; vr = T.vr[t]
     pu = clamp(0.0, _foot_diff(b.ou, b.ua, ur), _foot_diff(b.ou, b.ub, ur))      # p̂, offsets from the foot
     pv = clamp(0.0, _foot_diff(b.ov, b.va, vr), _foot_diff(b.ov, b.vb, vr))
-    yu, yv = _tangents(P, ur + pu, vr + pv)
-    s = _curved_step(P, (ur, vr), (pu, pv))
+    yu, yv = _geom_tangents(g, ur + pu, vr + pv)
+    s = _step(g, ur, vr, pu, pv)
     d = _norm3((T.w[1, t] - s[1], T.w[2, t] - s[2], T.w[3, t] - s[3]))
     return _CurvedShape(d, (b.ub - b.ua) * _norm3(yu), (b.vb - b.va) * _norm3(yv),
                         _whole_edge_seg(P.ru, b.ku, b.ou, b.ua, b.ub), _whole_edge_seg(P.rv, b.kv, b.ov, b.va, b.vb))
