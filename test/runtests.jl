@@ -84,6 +84,7 @@ using Test
     include("solver/near_builder_curved.jl")
     include("solver/curved_gl_admission.jl")
     include("solver/curved_surrogate_builder.jl")
+    include("solver/curved_surrogate_gcq.jl")
     # Independent planar reference rows include difficult contact cases.
     if !quick
         include("solver/planar_near_rows.jl")

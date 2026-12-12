@@ -695,10 +695,11 @@ end
 
 struct _SurrogateCurvedNear <: NearQuadrature
     quad::GCQNearQuad
+    gcq::Bool
     bernstein::Bool
 end
-_SurrogateCurvedNear(q::GCQNearQuad; bernstein::Bool = true) =
-    _SurrogateCurvedNear(q, bernstein)
+_SurrogateCurvedNear(q::GCQNearQuad; gcq::Bool = false, bernstein::Bool = true) =
+    _SurrogateCurvedNear(q, gcq, bernstein)
 _uses_bernstein(q::_SurrogateCurvedNear) = q.bernstein
 _strict_curved_walk(::_SurrogateCurvedNear) = true
 
@@ -710,7 +711,7 @@ const _PrivateCurvedNear = Union{_ExactCurvedNear, _BernsteinCurvedNear, _Surrog
 _near_config(q::_PrivateCurvedNear, itf::DielectricInterface) = _near_config(q.quad, itf)
 
 function _fit_builder_surrogate(g::_CurvedGeom, q::_SurrogateCurvedNear)
-    is_gl_panel(g.P) || return g
+    (is_gl_panel(g.P) || q.gcq) || return g
     s = _fit_curved_surrogate(g.P)
     return s === nothing ? g : _CurvedGeom(g.P, g.diam, g.η, g.strict, s)
 end
