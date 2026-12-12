@@ -373,13 +373,18 @@ end
 # Test contacts only in a panel-sized neighborhood of the node cloud. Include
 # the center and edge midpoints so that an interior bulge can reach beyond the
 # corner diameter without losing an on-surface row.
-function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,
+function _panel_list(ps, P::CurvedPanel, k::Int, sel::Union{_CurvedNearSel, _CurvedBernsteinSel}, (c, R), tree,
+                     X::Matrix{Float64}, Nrm, owners,
                      kernel::Symbol, cf::_NearConfig, g::_CurvedGeom, hb::Float64, unowned = any(isempty, owners))
+    legacy = sel isa _CurvedBernsteinSel ? sel.legacy : sel
     cand = sort!(inrange(tree, collect(c), R))
-    ts = filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
-    unowned || return ts, falses(length(ts))
+    ts = filter(t -> @inbounds(_isnear(legacy, (X[1, t], X[2, t], X[3, t]))), cand)
     cl = c .- P.anchor
-    reach = R - sel.R
+    if sel isa _CurvedBernsteinSel
+        filter!(t -> _owns(owners[t], k) || _bernstein_keep(P, sel, cl, g.diam, _target_local(ps, P, X, owners[t], t)), ts)
+    end
+    unowned || return ts, falses(length(ts))
+    reach = R - legacy.R
     for u in (0.0, 0.5, 1.0), v in (0.0, 0.5, 1.0)
         reach = max(reach, _norm3(curved_lpoint(P, u, v) .- cl))
     end
@@ -692,7 +697,7 @@ struct _ExactCurvedPotential{F} <: PotentialEvaluator
     quad::GCQPotential{F}
 end
 
-_near_config(q::_ExactCurvedNear, itf::DielectricInterface) = _near_config(q.quad, itf)
+_near_config(q::Union{_ExactCurvedNear, _BernsteinCurvedNear}, itf::DielectricInterface) = _near_config(q.quad, itf)
 
 # ---- the builder ----
 
@@ -738,7 +743,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     unowned_dt = kernel === :dt && any(isempty, owners)
     if kernel === :dt
         (Nrm === nothing || size(Nrm) != size(X)) && throw(DimensionMismatch("near builder: Dᵀ needs a normal per target"))
-        unowned_dt && !(q isa _ExactCurvedNear) &&
+        unowned_dt && !(q isa Union{_ExactCurvedNear, _BernsteinCurvedNear}) &&
             throw(ArgumentError("near builder: every Dᵀ target must have a panel node owner"))
         Nrm = Matrix{Float64}(Nrm)
     end
@@ -764,7 +769,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     t1 = time()
     gs = Vector{Union{_AffineGeom, _CurvedGeom}}(undef, np)
     _tforeach_checked(1:np) do k
-        gs[k] = _builder_geom(ps[k], cf)
+        g = _builder_geom(ps[k], cf)
+        gs[k] = g isa _CurvedGeom && _strict_curved_walk(q) ? _CurvedGeom(g.P, g.diam, g.η, true) : g
     end
     unowned_dt && any(k -> !(gs[k] isa _CurvedGeom), prod) &&
         throw(ArgumentError("near builder: Dᵀ targets without owners require curved source charts"))
@@ -774,6 +780,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     sels = Vector{Any}(undef, np); encl = Vector{Tuple{NTuple{3, Float64}, Float64}}(undef, np)
     _tforeach_checked(prod) do k
         sels[k], encl[k] = _builder_sel(ps[k], cf)
+        if _uses_bernstein(q) && iszero(policy.rcut) && gs[k] isa _CurvedGeom && is_gl_panel(ps[k])
+            sels[k] = _curved_bernstein_selector(ps[k], sels[k], cf.quad_tol)
+        end
     end
     # the lists and the placed targets of each product panel, the largest enclosure first; hb the mesh's rounding floor
     # (the analytic zero rows' certificate)
@@ -986,12 +995,12 @@ node rule is subtracted under `policy`, by default that of `default_far_field()`
 sum this correction is meant for. `CurvedPanel` interfaces under `admission = :tensor`: the curved engine
 (`gcq_curved_row`) and SCTL's GL×GL blocks, the node rule subtracted under the same `policy`.
 """
-function near_corrections(q::Union{GCQNearQuad, _ExactCurvedNear}, interface::DielectricInterface,
+function near_corrections(q::Union{GCQNearQuad, _ExactCurvedNear, _BernsteinCurvedNear}, interface::DielectricInterface,
                           sources::AbstractVector{<:Integer} = eachindex(interface.panels);
                           kernel::Symbol = :dt, policy::Union{Nothing, _NodeRulePolicy} = nothing)
     kernel in (:dt, :sl) || throw(ArgumentError("near_corrections: kernel must be :dt or :sl, got :$kernel"))
     pol = policy === nothing ? node_rule_policy(default_far_field(), first(_node_coords(interface))) : policy
-    if q isa _ExactCurvedNear || _on_builder(q, interface)
+    if !(q isa GCQNearQuad) || _on_builder(q, interface)
         return _near_csc(q, interface, kernel; policy = pol, sources)
     end
     kernel === :dt || throw(ArgumentError("near_corrections: for curved single-layer evaluation, use GCQPotential"))
@@ -1000,8 +1009,8 @@ end
 
 # dielectric_operator's parts: the builder's (matched far, BlockCorrection), or for the curved branch the same far
 # operator and its policy with the curved engine's CSC
-function _dt_parts(far::FarField, near::Union{GCQNearQuad, _ExactCurvedNear}, interface::DielectricInterface)
-    (near isa _ExactCurvedNear || _on_builder(near, interface)) &&
+function _dt_parts(far::FarField, near::Union{GCQNearQuad, _ExactCurvedNear, _BernsteinCurvedNear}, interface::DielectricInterface)
+    (!(near isa GCQNearQuad) || _on_builder(near, interface)) &&
         return _builder_dt_parts(far, near, interface)[1:2]
     F = _matched_far(far, interface)
     return F, _gcq_curved_near_corrections(near, interface, eachindex(interface.panels); policy = node_rule_policy(F))

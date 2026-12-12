@@ -512,8 +512,11 @@ function _near_admit!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{Int}
     sh = _box_shape(g, b, T)
     far = _near_take!(ws); near = _near_take!(ws)
     cap = b.depth >= max_depth; rec = !isempty(T.gap); off = cap || b.ref != 0        # (the record: see the header)
+    strict_cap = cap && g isa _CurvedGeom && g.strict
     for t in rest
-        q = cap ? Inf : _admit_gap(g, b, T, t, sh, fac)
+        q = cap && !strict_cap ? Inf : _admit_gap(g, b, T, t, sh, fac)
+        strict_cap && !(q >= 0) &&
+            throw(ArgumentError("curved near traversal: depth cap $max_depth reached before admitting target $t"))
         rec && (T.gap[t] = off ? -Inf : min(T.gap[t], abs(q)))
         q >= 0 ? push!(far, t) : push!(near, t)
     end

@@ -23,8 +23,11 @@ struct _CurvedGeom{P <: CurvedPanel}
     P::P
     diam::Float64
     η::Float64
+    strict::Bool
 end
-_CurvedGeom(P::CurvedPanel; η::Real = GCQ_CURVED_ETA) = _CurvedGeom(P, _curved_diam(P, 0.0, 1.0, 0.0, 1.0), Float64(η))
+_CurvedGeom(P::CurvedPanel, diam::Float64, η::Float64) = _CurvedGeom(P, diam, η, false)
+_CurvedGeom(P::CurvedPanel; η::Real = GCQ_CURVED_ETA, strict::Bool = false) =
+    _CurvedGeom(P, _curved_diam(P, 0.0, 1.0, 0.0, 1.0), Float64(η), strict)
 
 # y(u + du, v + dv) - y(u, v), formed from the differences so that a small step near the edge keeps its relative precision
 _step(g::_AffineGeom, u, v, du, dv) = du .* g.a .+ dv .* g.b .+ (u * dv + v * du + du * dv) .* g.c
