@@ -1,7 +1,7 @@
 # Cached tensor quadrature on one source panel. Rules and quadrature geometry
 # live for the panel; the target buffers can be reused across batches.
 
-struct _CurvedGLBatchRule
+struct _CurvedBatchRule
     points::Matrix{Float64}
     jac::Vector{Float64}
     u::Matrix{Float64}
@@ -19,7 +19,7 @@ mutable struct _CurvedGLBatchBox
     axes::NTuple{3,_CurvedCoeff}
     extent::_CurvedCoeff
     scale::Float64
-    rule::Union{Nothing,_CurvedGLBatchRule}
+    rule::Union{Nothing,_CurvedBatchRule}
 end
 
 struct _CurvedGLNearCache
@@ -27,8 +27,8 @@ struct _CurvedGLNearCache
     origin::_CurvedCoeff
     work::_CurvedGLNearWorkspace
     root::_CurvedGLBatchBox
-    smooth::_CurvedGLBatchRule
-    fine::_CurvedGLBatchRule
+    smooth::_CurvedBatchRule
+    fine::_CurvedBatchRule
     limits::NTuple{2,Float64}
     box_limits::Vector{Float64}
     hessian::NTuple{3,Float64}
@@ -99,17 +99,14 @@ function _curved_gl_batch_axis(rule, z, w, a, b)
     return x, basis
 end
 
-function _curved_gl_batch_rule(g, ru, rv, z, w, box)
-    u0, u1, v0, v1 = box.bounds
-    u, bu = _curved_gl_batch_axis(ru,z,w,u0,u1)
-    v, bv = _curved_gl_batch_axis(rv,z,w,v0,v1)
-    q = length(z)
-    points = Matrix{Float64}(undef,q^2,3)
-    jac = Vector{Float64}(undef,q^2)
+function _curved_batch_geometry(g, u, v)
+    q = length(v)
+    points = Matrix{Float64}(undef,length(u)*q,3)
+    jac = Vector{Float64}(undef,size(points,1))
     coeffs = (g.coeffs,g.cu,g.cv)
     slices = map(C -> Vector{_CurvedCoeff}(undef,size(C,2)),coeffs)
     vy = _surrogate_coordinate.(v)
-    @inbounds for i in 1:q
+    @inbounds for i in eachindex(u)
         ux = _surrogate_coordinate(u[i])
         for (slice,C) in zip(slices,coeffs), j in eachindex(slice)
             slice[j] = _surrogate_cheb_column(C,ux,j)
@@ -121,7 +118,15 @@ function _curved_gl_batch_rule(g, ru, rv, z, w, box)
             jac[l] = _norm3(_cross3(yu,yv))/(4π)
         end
     end
-    return _CurvedGLBatchRule(points,jac,bu,bv)
+    return points,jac
+end
+
+function _curved_gl_batch_rule(g, ru, rv, z, w, box)
+    u0, u1, v0, v1 = box.bounds
+    u, bu = _curved_gl_batch_axis(ru,z,w,u0,u1)
+    v, bv = _curved_gl_batch_axis(rv,z,w,v0,v1)
+    points, jac = _curved_batch_geometry(g,u,v)
+    return _CurvedBatchRule(points,jac,bu,bv)
 end
 
 _curved_gl_batch_scratch(p, q, batch) = _CurvedGLBatchScratch(zeros(q,q*batch),zeros(p,q*batch))
