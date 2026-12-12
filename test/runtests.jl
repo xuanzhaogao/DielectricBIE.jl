@@ -79,6 +79,7 @@ using Test
         include("solver/product_near_build.jl")       # includes the same cutoff regression
     end
     include("solver/product_near_snap.jl")
+    include("solver/near_builder_curved.jl")
     # Independent planar reference rows include difficult contact cases.
     if !quick
         include("solver/planar_near_rows.jl")

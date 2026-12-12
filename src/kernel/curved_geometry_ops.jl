@@ -37,7 +37,20 @@ _dot3(a, b) = a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
 _cross3(a, b) = (a[2] * b[3] - a[3] * b[2], a[3] * b[1] - a[1] * b[3], a[1] * b[2] - a[2] * b[1])
 _norm3(a) = sqrt(_dot3(a, a))
 
-_tangents(P, u, v) = P.dmap === nothing ? curved_frame(P, u, v)[1:2] : P.dmap(u, v)
+# The tangents y_u, y_v of panel P at (u, v): P.dmap's, or by dual numbers of lmap. A chart singular at an isolated
+# point (a polar chart's pole, where the map is smooth but its tangents by dual numbers are NaN: hypot at 0 in
+# lens_patches' top charts) gives them at a point 2^-40 beside it, toward the square's centre: the tangents are
+# continuous there, so a point of the traversal that falls on it (an odd leaf rule's midpoint, a dyadic box corner as
+# a box's point nearest the foot) moves only its own term, by ~1e-12 of it. NaN tangents there made NaN rows (the
+# midpoint of a 17-point leaf rule) and NaN box sides, never admitted, split toward the pole to the depth cap
+# (near_builder_curved.jl, curved_chart_pole)
+function _tangents(P, u, v)
+    t = _tangents_at(P, u, v)
+    all(isfinite, t[1]) && all(isfinite, t[2]) && return t
+    return _tangents_at(P, u + _pole_offset(u), v + _pole_offset(v))
+end
+_pole_offset(x) = x < 0.5 ? 2.0^-40 : -2.0^-40
+_tangents_at(P, u, v) = P.dmap === nothing ? curved_frame(P, u, v)[1:2] : P.dmap(u, v)
 
 # the parameters (u, v) of the point of panel P closest to x (panel frame), and the distance: Gauss-Newton from the
 # nearest node, clamped to the parameter square (stopped where a map is singular, e.g. a polar chart's pole at a corner)
@@ -104,7 +117,12 @@ function _curved_nd_hess(P, c::NTuple{2, Float64}, Δ::NTuple{2, Float64}, n)
     s = 0.0
     for q in eachindex(t)
         σ = (1 + t[q]) / 2
-        s += w[q] / 2 * (1 - σ) * _curved_nd2(P, c, Δ, n, σ)
+        nd = _curved_nd2(P, c, Δ, n, σ)
+        if !isfinite(nd)
+            shift = (_pole_offset(c[1] + σ * Δ[1]), _pole_offset(c[2] + σ * Δ[2]))
+            nd = _curved_nd2(P, c .+ shift, Δ, n, σ)
+        end
+        s += w[q] / 2 * (1 - σ) * nd
     end
     return s
 end
@@ -116,8 +134,11 @@ end
 # ForwardDiff.derivative makes it: a dmap that differentiates the patch map itself nests its own tags inside ours, and
 # ForwardDiff orders tags by the count they get when first compiled, so ours must be compiled with P's type, before
 # those (a tag of _curved_step_nd alone was compiled into the package image by the precompile workload, its count fixed
-# there, and a fresh session's first nested tag then got a smaller count: "Cannot determine ordering of Dual tags")
-function _curved_step_nd(P, c::NTuple{2, Float64}, Δ::NTuple{2, Float64}, n)
+# there, and a fresh session's first nested tag then got a smaller count: "Cannot determine ordering of Dual tags").
+# The normal is plain Float64 and the values and partials are taken with our tag (ForwardDiff.value/partials(Tg, ·)):
+# a dual of another tag in them is a MethodError or ForwardDiff's DualMismatchError, never a silent zero or another
+# perturbation's derivative (Task 5.1 review)
+function _curved_step_nd(P, c::NTuple{2, Float64}, Δ::NTuple{2, Float64}, n::NTuple{3, Float64})
     P.dmap === nothing && return _curved_step(P, c, Δ), _curved_nd_hess(P, c, Δ, n)
     du, dv = Δ
     s1 = s2 = s3 = s = 0.0
@@ -128,11 +149,20 @@ function _curved_step_nd(P, c::NTuple{2, Float64}, Δ::NTuple{2, Float64}, n)
     Tg = typeof(ForwardDiff.Tag(tangents, Float64))
     for q in eachindex(t)
         σ = (1 + t[q]) / 2
-        yu, yv = tangents(ForwardDiff.Dual{Tg}(σ, 1.0))
+        seed = ForwardDiff.Dual{Tg}(σ, 1.0)
+        yu, yv = tangents(seed)
+        nd = ForwardDiff.partials(Tg, _dot3(n, yu) * du + _dot3(n, yv) * dv, 1)
+        if !isfinite(nd)
+            # Apply the same pole recovery to a path sample, preserving its AD seed.
+            u = c[1] + seed * du + _pole_offset(c[1] + σ * du)
+            v = c[2] + seed * dv + _pole_offset(c[2] + σ * dv)
+            yu, yv = P.dmap(u, v)
+            nd = ForwardDiff.partials(Tg, _dot3(n, yu) * du + _dot3(n, yv) * dv, 1)
+        end
         g1 = yu[1] * du + yv[1] * dv; g2 = yu[2] * du + yv[2] * dv; g3 = yu[3] * du + yv[3] * dv
         wq = w[q] / 2
-        s1 += wq * ForwardDiff.value(g1); s2 += wq * ForwardDiff.value(g2); s3 += wq * ForwardDiff.value(g3)
-        s += wq * (1 - σ) * ForwardDiff.partials(_dot3(n, yu) * du + _dot3(n, yv) * dv, 1)
+        s1 += wq * ForwardDiff.value(Tg, g1); s2 += wq * ForwardDiff.value(Tg, g2); s3 += wq * ForwardDiff.value(Tg, g3)
+        s += wq * (1 - σ) * nd
     end
     return (s1, s2, s3), s
 end

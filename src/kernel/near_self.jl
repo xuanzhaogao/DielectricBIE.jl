@@ -32,6 +32,12 @@
 
 const SELF_BATCH = 64       # targets per walk of a panel's self rows (their kernel buffers, the walk's lists)
 
+# A curved Duffy rectangle uses a single smooth v segment.
+_gcq_check_vrule(P::CurvedPanel, who::AbstractString) =
+    length(P.rv.segs) == 1 && P.rv.pw == 0 ||
+    throw(ArgumentError("$who: a CurvedPanel's GCQ rule must be in u, its rule in v of one unweighted segment (GCQ " *
+                        "rules in v are not supported)"))
+
 """
     _self_seg(r, x, weighted, dir) -> k
 

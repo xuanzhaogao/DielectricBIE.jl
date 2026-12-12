@@ -323,7 +323,7 @@ _owns(ow::Vector{_Owner}, k::Int) = any(o -> o.panel == k, ow)
 # certified zero row only if its node terms vanish too. Otherwise keep the row so it cancels the far sum's
 # rounded node terms [Codex P3 item 2, R-rr].
 function _panel_list(ps, P::TensorPanel, _, _, (c, R), tree, X::Matrix{Float64}, Nrm, owners, kernel::Symbol,
-                     cf::_NearConfig, _, hb::Float64)
+                     cf::_NearConfig, _, hb::Float64, _ = nothing)
     cand = sort!(inrange(tree, collect(c), R))
     if kernel === :dl
         near = (t, xl) -> _gcq_isnear(P, xl; quad_tol = cf.quad_tol, η_gcq = cf.η, gcq_far = cf.gcq_far)
@@ -370,12 +370,27 @@ function _dt_node_terms_zero(P, ax::Int, X::Matrix{Float64}, Nrm::Matrix{Float64
     return true
 end
 
-# a curved panel: the candidates near it by the admission's rule, its own nodes among them (within its radius of a
-# node); no analytic zero row (a curved panel's own and coplanar Dᵀ rows are not zero)
+# A curve may bulge beyond both its node cloud and its corners. Test unowned
+# candidate misses against the chart so that an on-surface target gets its self row.
 function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,
-                     kernel::Symbol, cf::_NearConfig, g::_CurvedGeom, _)
+                     kernel::Symbol, cf::_NearConfig, g::_CurvedGeom, hb::Float64, unowned = findall(isempty, owners))
     cand = sort!(inrange(tree, collect(c), R))
     ts = filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
+    on = Int[]
+    for t in unowned
+        insorted(t, ts) && continue
+        x = _target_local(ps, P, X, owners[t], t)
+        _norm3(_near_point(P, g, x)[3]) <= hb && push!(on, t)
+    end
+    # A node of a neighbouring panel may also sit on this panel's seam.
+    if kernel === :sl && sel.R < g.diam
+        for t in inrange(tree, collect(c), R - sel.R + g.diam + hb)
+            (isempty(owners[t]) || insorted(t, ts)) && continue
+            x = _target_local(ps, P, X, owners[t], t)
+            _norm3(_near_point(P, g, x)[3]) <= hb && push!(on, t)
+        end
+    end
+    isempty(on) || sort!(append!(ts, on))
     return ts, falses(length(ts))
 end
 # A flat CurvedPanel's targets in its plane, certified (Codex P3 item 2, rulings R-jj, R-nn): the height above the plane
@@ -385,7 +400,7 @@ end
 # parallel normal. A target a resolved gap above hb keeps its product row wherever the mesh lies (the old test, at
 # 1e-13 × (diam + |anchor|), took a pair 1e-6 apart at x = 1e8 for coplanar)
 function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,
-                     kernel::Symbol, cf::_NearConfig, g::_AffineGeom, hb::Float64)
+                     kernel::Symbol, cf::_NearConfig, g::_AffineGeom, hb::Float64, _ = nothing)
     cand = sort!(inrange(tree, collect(c), R))
     ts = filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
     kernel === :dl && return _dl_panel_list((t, xl) -> true, ps, P, g.o, ts, X, owners, hb)
@@ -432,7 +447,7 @@ The targets ts (columns of X, their owners) of source panel k placed on it (gs: 
 curved): a target that P owns at its node's parameters (w = 0), in its owned cell for the single layer and, on a
 curved panel, for Dᵀ (_self_cell: an ArgumentError in the weighted edge segment of a polyhedron or curved panel's GCQ
 rule); one on another panel's node through the side they share (_near_target; by its closest point on a curved
-panel); any other point by its foot (_near_point), on a TensorPanel in a single-layer build
+panel); any other point by its foot (_near_point), on a TensorPanel or a curved panel in a single-layer build
 (`hon` ≥ 0, the on-surface tolerance) at its foot on the panel when it lies on it (_place_points!). The normals
 Nrm[:, ts] for Dᵀ. The targets go by runs of one owner panel through _place!, a function barrier: the panels of a
 polyhedron mesh differ in their closures' types, so a vector of them is abstract, and placing each target through it
@@ -450,9 +465,9 @@ function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm
             b += 1
         end
         if ka == 0
-            _place_points!(ur, vr, W, cell, a:b, P, g, X, ts, kernel === :sl ? hon : -1.0)
+            _place_points!(ur, vr, W, cell, a:b, P, g, X, ts, kernel === :dl ? -1.0 : hon)
         else
-            _place!(ur, vr, W, cell, a:b, P, g, ps[ka], gs[ka], ka == k, kernel === :sl, ts, owners, k)
+            _place!(ur, vr, W, cell, a:b, P, g, ps[ka], gs[ka], ka == k, kernel === :sl, ts, owners, k, hon)
         end
         a = b + 1
     end
@@ -469,8 +484,9 @@ _placing_owner(ow::Vector{_Owner}, k::Int) = (i = findfirst(o -> o.panel == k, o
 # (P === Pt): a target of P's own node at its parameters, in its cell for the single layer and on a curved panel for
 # Dᵀ (an affine panel's own Dᵀ rows are zero: its nodes are no Dᵀ targets of it, the lists' analytic zero rows)
 function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, cell::Vector{NTuple{2, Int}},
-                 rr::UnitRange{Int}, P, g, Pt, gt, own::Bool, sl::Bool, ts::Vector{Int}, owners, k::Int)
+                 rr::UnitRange{Int}, P, g, Pt, gt, own::Bool, sl::Bool, ts::Vector{Int}, owners, k::Int, hon::Float64)
     at = Pt.anchor .- P.anchor
+    own && g isa _CurvedGeom && _gcq_check_vrule(P, "near builder")
     @inbounds for r in rr
         o = _placing_owner(owners[ts[r]], k)
         if own
@@ -480,7 +496,12 @@ function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, c
             ur[r], vr[r] = o.u, o.v
             cell[r] = _self_cell(P, o.u, o.v)
         else
-            ur[r], vr[r], w = _near_target(P, g, Pt, gt, at, o.u, o.v, at .+ o.local_x)
+            u, v, w = _near_target(P, g, Pt, gt, at, o.u, o.v, at .+ o.local_x)
+            if sl && g isa _CurvedGeom && hon >= 0 && _norm3(w) <= hon
+                u, v, cell[r] = _curved_surface_cell(P, u, v, hon, ts[r])
+                w = (0.0, 0.0, 0.0)
+            end
+            ur[r], vr[r] = u, v
             W[1, r], W[2, r], W[3, r] = w
         end
     end
@@ -496,6 +517,44 @@ function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P, g, X::Matrix{Flo
         W[1, r], W[2, r], W[3, r] = w
     end
     return nothing
+end
+
+# A target within the mesh floor lies on the chart. Off-surface targets retain
+# their resolved displacement, which matters near an edge with weight u^pw.
+function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P::CurvedPanel, g::_CurvedGeom, X::Matrix{Float64},
+                        ts::Vector{Int}, hon::Float64)
+    @inbounds for r in rr
+        t = ts[r]
+        u, v, w = _near_point(P, g, (X[1, t] - P.anchor[1], X[2, t] - P.anchor[2], X[3, t] - P.anchor[3]))
+        if hon >= 0 && _norm3(w) <= hon
+            u, v, cell[r] = _curved_surface_cell(P, u, v, hon, t)
+            w = (0.0, 0.0, 0.0)
+        end
+        ur[r], vr[r] = u, v
+        W[1, r], W[2, r], W[3, r] = w
+    end
+    return nothing
+end
+
+# Round a seam foot to its side within the same physical floor. A near-zero
+# width at the side creates a needle Duffy triangle.
+function _curved_surface_cell(P, u, v, hon, t)
+    _gcq_check_vrule(P, "curved self row")
+    yu, yv = _tangents(P, u, v)
+    u = _snap_foot(P.ru, u, hon / _norm3(yu))
+    v = _snap_foot(P.rv, v, hon / _norm3(yv))
+    cell = try
+        _self_cell(P, u, v)
+    catch e
+        e isa ArgumentError || rethrow()
+        throw(ArgumentError("curved self row: target $t at ($u, $v): " * e.msg))
+    end
+    return u, v, cell
+end
+
+function _snap_foot(r::TensorRule1D, x::Real, tol::Real)
+    x <= tol && r.pw == 0 && return 0.0
+    return x >= 1 - tol ? 1.0 : x
 end
 
 # On a TensorPanel in a single-layer build (hon ≥ 0), a target on the panel: its projection inside [0, 1]² and its
@@ -568,6 +627,17 @@ function _put_rows!(B::AbstractMatrix{Float64}, rows::AbstractVector{Int}, ix::A
     return B
 end
 
+# Per-call selections for studies and tests of the exact curved builder.
+struct _ExactCurvedNear <: NearQuadrature
+    quad::GCQNearQuad
+end
+
+struct _ExactCurvedPotential{F} <: PotentialEvaluator
+    quad::GCQPotential{F}
+end
+
+_near_config(q::_ExactCurvedNear, itf::DielectricInterface) = _near_config(q.quad, itf)
+
 # ---- the builder ----
 
 """
@@ -577,12 +647,14 @@ end
 The one near builder [R3-7]: for every panel k of `sources` (indices; repeats and order ignored) its near targets
 tsl[k] (sorted columns of X) and its block (tsl[k] × the panel's nodes) = exact row - node rule under `policy` (the
 decision of the far sum the blocks pair with, `node_rule_policy`); the panels not in `sources` empty. `kernel` :dt
-(Dᵀ at panel nodes with target normals `Nrm` and an owner for each target), `:sl` (single layer), or `:dl`
+(Dᵀ with target normals `Nrm`), `:sl` (single layer), or `:dl`
 (source-normal double layer on affine panels). Both `:sl` and `:dl` take arbitrary targets with `Nrm = nothing`.
 `owners[t]` holds the panel nodes target t lies on, from _node_owners at the nodes or _snap_targets for potentials.
-The builder uses their local_x in the anchor frame. `q` is a `GCQNearQuad`, a `GCQPotential` or a resolved
-`_NearConfig`. For the single layer, a target without owners that lies on a TensorPanel to rounding (its height above the panel's plane within `hbox`: for potentials the mesh's rounding floor,
-_snap_floor; 0 by default) is placed on it (_place_points!), any other keeps its height [R-mm].
+The builder uses their local_x in the anchor frame. Dᵀ normally takes targets at owned nodes.
+`_ExactCurvedNear` accepts unowned targets with normals against curved source charts.
+`q` can also be a `GCQNearQuad`, a `GCQPotential` or a resolved `_NearConfig`. For the single layer, a
+target within `hbox` of a TensorPanel or curved chart is placed on the surface (_place_points!).
+`hbox` defaults to zero here and is set to the mesh rounding floor by the potential builder.
 `node_rule = false`: the blocks are the exact rows alone (potential_tensor's direct replacement sum). `batch`: the
 most targets of a panel's walk (≤ NEAR_BATCH; the rows do not depend on it). `contract = σ` (the one-shot potentials:
 the single layer without reuse): no block is kept, each batch
@@ -607,11 +679,11 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     X = Matrix{Float64}(X); m = size(X, 2)
     size(X, 1) == 3 || throw(DimensionMismatch("near builder: the targets must be 3 × m, got $(size(X))"))
     length(owners) == m || throw(DimensionMismatch("near builder: $(length(owners)) owner lists for $m targets"))
+    unowned_dt = kernel === :dt && any(isempty, owners)
     if kernel === :dt
         (Nrm === nothing || size(Nrm) != size(X)) && throw(DimensionMismatch("near builder: Dᵀ needs a normal per target"))
-        any(isempty, owners) &&
-            throw(ArgumentError("near builder: Dᵀ rows at targets that lie on no panel node (Task 4.x); every Dᵀ " *
-                                "target must have an owner"))
+        unowned_dt && !(q isa _ExactCurvedNear) &&
+            throw(ArgumentError("near builder: every Dᵀ target must have a panel node owner"))
         Nrm = Matrix{Float64}(Nrm)
     end
     srcs = sort!(unique(Int.(collect(sources))))
@@ -638,6 +710,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     _tforeach_checked(1:np) do k
         gs[k] = _builder_geom(ps[k], cf)
     end
+    unowned_dt && any(k -> !(gs[k] isa _CurvedGeom), prod) &&
+        throw(ArgumentError("near builder: Dᵀ targets without owners require curved source charts"))
     if kernel === :dl && any(k -> !(gs[k] isa _AffineGeom), prod)
         throw(ArgumentError("near builder: :dl needs affine source panels"))
     end
@@ -648,7 +722,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     # the lists and the placed targets of each product panel, the largest enclosure first; hb the mesh's rounding floor
     # (the analytic zero rows' certificate)
     zero = Vector{BitVector}(undef, np)
-    hb = kernel in (:dt, :dl) ? _snap_floor(ps) : 0.0
+    hb = kernel in (:dt, :dl) ? _snap_floor(ps) : Float64(hbox)
+    hon = kernel === :sl || unowned_dt ? hb : -1.0
+    unowned = hon >= 0 ? findall(isempty, owners) : Int[]
     TT = kernel in (:dt, :dl) ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
     Ts = Vector{TT}(undef, length(prod))
     if m == 0                                                   # (no targets: empty lists, no KD tree)
@@ -660,9 +736,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         tree = KDTree(X)
         _tforeach_checked(sortperm([encl[k][2] for k in prod]; rev = true)) do i
             k = prod[i]
-            ts, z = _panel_list(ps, ps[k], k, sels[k], encl[k], tree, X, Nrm, owners, kernel, cf, gs[k], hb)
+            ts, z = _panel_list(ps, ps[k], k, sels[k], encl[k], tree, X, Nrm, owners, kernel, cf, gs[k], hb, unowned)
             tsl[k] = ts; zero[k] = z
-            Ts[i] = _panel_targets(ps, gs, k, ts[.!z], X, Nrm, owners, kernel; hon = Float64(hbox))
+            Ts[i] = _panel_targets(ps, gs, k, ts[.!z], X, Nrm, owners, kernel; hon)
         end
     end
     t_lists = time() - t1 + t_targets                           # (with the caller's gathering of the targets)
@@ -853,12 +929,12 @@ node rule is subtracted under `policy`, by default that of `default_far_field()`
 sum this correction is meant for. `CurvedPanel` interfaces under `admission = :tensor`: the curved engine
 (`gcq_curved_row`) and SCTL's GL×GL blocks, the node rule subtracted under the same `policy`.
 """
-function near_corrections(q::GCQNearQuad, interface::DielectricInterface,
+function near_corrections(q::Union{GCQNearQuad, _ExactCurvedNear}, interface::DielectricInterface,
                           sources::AbstractVector{<:Integer} = eachindex(interface.panels);
                           kernel::Symbol = :dt, policy::Union{Nothing, _NodeRulePolicy} = nothing)
     kernel in (:dt, :sl) || throw(ArgumentError("near_corrections: kernel must be :dt or :sl, got :$kernel"))
     pol = policy === nothing ? node_rule_policy(default_far_field(), first(_node_coords(interface))) : policy
-    if _on_builder(q, interface)
+    if q isa _ExactCurvedNear || _on_builder(q, interface)
         return _near_csc(q, interface, kernel; policy = pol, sources)
     end
     kernel === :dt || throw(ArgumentError("near_corrections: for curved single-layer evaluation, use GCQPotential"))
@@ -867,8 +943,9 @@ end
 
 # dielectric_operator's parts: the builder's (matched far, BlockCorrection), or for the curved branch the same far
 # operator and its policy with the curved engine's CSC
-function _dt_parts(far::FarField, near::GCQNearQuad, interface::DielectricInterface)
-    _on_builder(near, interface) && return _builder_dt_parts(far, near, interface)[1:2]
+function _dt_parts(far::FarField, near::Union{GCQNearQuad, _ExactCurvedNear}, interface::DielectricInterface)
+    (near isa _ExactCurvedNear || _on_builder(near, interface)) &&
+        return _builder_dt_parts(far, near, interface)[1:2]
     F = _matched_far(far, interface)
     return F, _gcq_curved_near_corrections(near, interface, eachindex(interface.panels); policy = node_rule_policy(F))
 end
@@ -890,12 +967,14 @@ Duffy rectangle in its fine cell, one row per panel at the parameters of its low
 panel its near row with the coincident pairs skipped; a target on a TensorPanel but on no node, the panel's row at its
 foot (_place_points!).
 """
-function near_potential_blocks(itf::DielectricInterface, X::AbstractMatrix; q::GCQPotential)
-    _on_builder(q, itf) ||
+function near_potential_blocks(itf::DielectricInterface, X::AbstractMatrix;
+                               q::Union{GCQPotential, _ExactCurvedPotential})
+    if q isa GCQPotential && !_on_builder(q, itf)
         throw(ArgumentError("near_potential_blocks: GCQPotential's potential of CurvedPanels under admission = :tensor " *
                             "is the curved engine's (gcq_curved_row; potential_operator routes it there), not the one " *
                             "builder's: pass admission = :planar for flat panels"))
-    p = _near_potential(itf, X, q)
+    end
+    p = _near_potential(itf, X, q isa _ExactCurvedPotential ? q.quad : q)
     return p.Xs, p.owners, p.tsl, p.blocks
 end
 
@@ -922,6 +1001,12 @@ function _near_potential(itf::DielectricInterface, X::AbstractMatrix; cf::_NearC
                                          t_targets, contract)
     return contract === nothing ? (; F, policy, Xs, owners, tsl, blocks = out, stats) :
                                   (; F, policy, Xs, owners, tsl, vals = out, stats)
+end
+
+function potential_operator(ev::_ExactCurvedPotential, itf::DielectricInterface, targets::AbstractMatrix)
+    q = ev.quad
+    return _builder_potential_operator(itf, targets; cf = _near_config(q, itf), scope = q.scope,
+                                       far = q.far, summation = q.summation)
 end
 
 # Reuse the stored near rows across applications. Contract each row in node order, as the streamed wrappers do.
