@@ -109,24 +109,27 @@ function _curved_gl_self_angular(rule, rules, angular_order, alpha0, beta_step, 
     # Increase the order when the transformed interval is long.
     order = isnothing(angular_order) ? max(_CURVED_GL_SELF_ANGULAR_ORDER, ceil(Int, 7(hi-lo) + 12)) : angular_order
     z, w = get!(rules, order) do
-        z, w = gausslegendre(order)
+        abscissae, weights = gausslegendre(order)
         pad = mod(-order, _CURVED_SELF_LANES)
-        return append!(z, fill(z[1], pad)), append!(w, zeros(pad))
+        return append!(abscissae, fill(abscissae[1], pad)), append!(weights, zeros(pad))
     end
     half = (hi - lo) / 2
-    t = @. lo + (1 + z) * half
-    a = @. center + scale * sinh(t)
-    weight = @. abs(beta_step) * scale * half * w * cosh(t)
+    weight_scale = abs(beta_step) * scale * half
     p = length(rule.x)
+    angular, weight = similar(z), similar(w)
     basis = Matrix{Float64}(undef, length(z), p)
-    L = zeros(p)
-    for i in eachindex(a)
-        s = _barycentric!(L, rule.x, rule.bw, a[i])
+    L = Vector{Float64}(undef, p)
+    @inbounds for i in eachindex(z)
+        t = lo + (1 + z[i]) * half
+        a = center + scale * sinh(t)
+        angular[i] = a - alpha0
+        weight[i] = weight_scale * w[i] * cosh(t)
+        s = _barycentric!(L, rule.x, rule.bw, a)
         for j in 1:p
             basis[i, j] = L[j] / s
         end
     end
-    return _CurvedGLSelfTriangle(a .- alpha0, weight, basis)
+    return _CurvedGLSelfTriangle(angular, weight, basis)
 end
 
 # With p+8 radial points, whole-panel rays on the sphere and lens top
