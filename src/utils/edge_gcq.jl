@@ -20,6 +20,11 @@ Potential powers γ ∈ (0, gmax] at a 2D junction of sectors with openings
 `theta_ODE_det`, a double root (the determinant touching zero, e.g. γ = 2m at a
 right-angle corner) returned once. The density powers are `γ .- 1`.
 
+If a sector has zero permittivity, each adjacent positive-permittivity arc
+has a Neumann endpoint there. The zero-permittivity arcs contribute their
+Dirichlet powers because the layer density also contains the exterior
+normal derivative.
+
 Both methods polish the roots on the cells of the grid of `ngrid` equispaced powers
 in [1e-3, gmax]: a sign change of det on a cell is bisected, and a local minimum of
 |det| without one is a double root or two simple roots inside one cell, told apart by
@@ -51,10 +56,68 @@ const JUNCTION_POWERS_CACHE = Dict{Tuple{Vector{Float64}, Vector{Float64}, Float
 const JUNCTION_POWERS_LOCK = ReentrantLock()
 
 function _junction_powers(angles, eps, gmax, method, ngrid)
-    f = ThetaODEDet(angles[1:end-1], eps)      # theta_ODE_det(angles[1:end-1], eps, ·) without allocations
     gs = range(1e-3, gmax, length = ngrid)
+    any(iszero, eps) && return _zero_sector_powers(angles, eps, gs, method)
+    f = ThetaODEDet(angles[1:end-1], eps)      # theta_ODE_det(angles[1:end-1], eps, ·) without allocations
     method === :grid && return _grid_roots(f, gs)
     return _chebyshev_roots(f, gs)
+end
+
+function _arc_powers(angle, gmax, mixed)
+    step = pi / angle
+    offset = mixed ? 0.5 : 0.0
+    return [(k - offset) * step for k in 1:floor(Int, gmax / step + offset)]
+end
+
+function _zero_sector_powers(angles, eps, gs, method)
+    n = length(eps)
+    start = findfirst(i -> !iszero(eps[i]) && iszero(eps[mod1(i - 1, n)]), 1:n)
+    start === nothing && return Float64[]
+    a, e = circshift(angles, 1 - start), circshift(eps, 1 - start)
+    roots = Float64[]
+    i = 1
+    while i <= n
+        if isinf(e[i])
+            i += 1
+            continue
+        end
+        j = i + 1
+        if iszero(e[i])
+            while j <= n && iszero(e[j])
+                j += 1
+            end
+            append!(roots, _arc_powers(sum(a[i:j-1]), last(gs), false))
+        else
+            while j <= n && isfinite(e[j]) && !iszero(e[j])
+                j += 1
+            end
+            left_neumann = iszero(e[mod1(i - 1, n)])
+            right_neumann = iszero(e[mod1(j, n)])
+            arc = i:j-1
+            if length(arc) == 1
+                append!(roots, _arc_powers(a[i], last(gs), left_neumann != right_neumann))
+            else
+                opening = a[arc]
+                permittivity = e[arc] ./ maximum(e[arc])
+                function end_value(g)
+                    # The state (u, ε u′/γ) is continuous across the whole positive arc.
+                    u, flux = left_neumann ? (1.0, 0.0) : (0.0, 1.0)
+                    for (angle, eps) in zip(opening, permittivity)
+                        s, c = sincos(g * angle)
+                        u, flux = c * u + (s / eps) * flux, c * flux - (eps * s) * u
+                    end
+                    return right_neumann ? flux : u
+                end
+                append!(roots, method === :grid ? _grid_roots(end_value, gs) : _chebyshev_roots(end_value, gs))
+            end
+        end
+        i = j
+    end
+    distinct = Float64[]
+    for g in sort!(roots)
+        (isempty(distinct) || g - last(distinct) > 1e-10) && push!(distinct, g)
+    end
+    return distinct
 end
 
 # Chebyshev proxy rootfinding (Boyd 2013) for f on the grid gs. f = theta_ODE_det is entire in γ, with frequencies at
