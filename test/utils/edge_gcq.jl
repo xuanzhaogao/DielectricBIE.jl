@@ -170,9 +170,30 @@ end
 
 @testset "zero-flux wall layer junction resolves logarithms" begin
     boxes = [(; center = (0.5, 0.5, z), Lx = 1.0, Ly = 1.0, Lz = 0.5) for z in (0.25, 0.75)]
-    mesh = multi_dielectric_box3d_gcq(boxes, [2.6, 5.0], 0.0; nlev = 0, n_quad = 4, tol = 1e-10)
-    rules = [abs(panel.eu[3]) == 1 ? panel.ru : panel.rv for panel in mesh.interface.panels
-             if panel.normal == (-1.0, 0.0, 0.0) && panel.anchor[3] == 0.5]
-    @test length(rules) == 4
-    @test all(r -> abs(dot(r.w, log.(r.x)) + 1) < 1e-8, rules)
+    opts = (; nlev = 0, n_quad = 4, tol = 1e-10)
+    grid = multi_dielectric_box3d_gcq(boxes, [2.6, 5.0], 0.0; opts...)
+    merged = merged_dielectric_box3d_gcq(boxes, [2.6, 5.0], 0.0; opts..., grade = Inf)
+    for mesh in (grid, merged)
+        rules = [abs(panel.eu[3]) == 1 ? panel.ru : panel.rv for panel in mesh.interface.panels
+                 if panel.normal == (-1.0, 0.0, 0.0) && panel.anchor[3] == 0.5]
+        @test length(rules) == 4
+        @test all(r -> abs(dot(r.w, log.(r.x)) + 1) < 1e-8, rules)
+        @test all(p -> all(isfinite, p.weights), mesh.interface.panels)
+        @test source_permittivity(mesh, (2.0, 0.5, 0.5)) == 0.0
+    end
+    function junction_rules(mesh)
+        rules = Set()
+        for p in mesh.interface.panels
+            a = p.anchor .+ p.o
+            for (rule, edge) in ((p.ru, p.Lv .* p.ev), (p.rv, p.Lu .* p.eu))
+                BI.is_gcq(rule) || continue
+                b = a .+ edge
+                powers = BI.gcq_global_interp(rule).q
+                push!(rules, (minmax(a, b), rule.pw, Tuple(powers), length(rule.x), Tuple(rule.x), Tuple(rule.w)))
+            end
+        end
+        return rules
+    end
+    @test !isempty(junction_rules(grid))
+    @test junction_rules(merged) == junction_rules(grid)
 end

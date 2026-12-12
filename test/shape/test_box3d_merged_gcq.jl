@@ -168,19 +168,8 @@ end
         end
         box = [contact[1][1]]
         opts = (; n_quad = 3, tol = 1e-4)
-        # Both meshers take their zero-sector powers from the same shared helper. The
-        # zero-sector fix is integrated independently of this mesher.
-        grid = try
-            multi_dielectric_box3d_gcq(box, [2.6], 0.0; opts...)
-        catch err
-            err isa MethodError && err.f === Colon() || rethrow()
-            @test_throws typeof(err) merged_dielectric_box3d_gcq(box, [2.6], 0.0; opts...)
-            nothing
-        end
-        if grid !== nothing
-            merged = merged_dielectric_box3d_gcq(box, [2.6], 0.0; opts...)
-            @test source_permittivity(merged, (2.0, 0.5, 0.5)) == 0.0
-        end
+        merged = merged_dielectric_box3d_gcq(box, [2.6], 0.0; opts...)
+        @test source_permittivity(merged, (2.0, 0.5, 0.5)) == 0.0
     end
 end
 
@@ -212,8 +201,38 @@ end
         at_edge(p) = min((p.anchor .+ p.o)[1], (p.anchor .+ p.o .+ p.Lu .* p.eu .+ p.Lv .* p.ev)[1]) == 0.0
         near_edge = filter(at_edge, top(m))
         @test !isempty(near_edge)
-        @test all(p -> max(p.Lu, p.Lv) <= 0.125 * grade, near_edge)
+        @test all(p -> abs(p.eu[1]) * p.Lu + abs(p.ev[1]) * p.Lv <= 0.125 * grade, near_edge)
         @test all(p -> !DielectricBIE.is_gl_panel(p) || DielectricBIE.panel_aspect(p) <= 4.0, top(m))
+    end
+end
+
+@testset "merged_graded_along_junctions" begin
+    # An interior sidewall strip, with the ends of the layer lines well beyond the panel.
+    feature(lo, hi) = DielectricBIE._MergedFeature(lo, hi)
+    line(z) = feature((0.0, -1.0, z), (0.0, 1.0, z))
+    gl = gl_tensor_rule(3)
+    function strip(features; grade = 1.0, swap = false)
+        panels = TensorPanel{Float64}[]
+        o, u, v = (0.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+        Lu, Lv = 0.125, 0.0625
+        swap && ((u, v, Lu, Lv) = (v, u, Lv, Lu))
+        DielectricBIE._merged_refine!(panels, (-1.0, 0.0, 0.0), o, u, v, o, Lu, Lv,
+                                      nothing, nothing, gl, 1, features, grade, 16eps())
+        return panels
+    end
+    # The 40 nm gap to the third layer line limits the cross-strip side only.
+    lines = [line(0.0), line(0.0625), line(0.1025)]
+    @test length(strip(lines; grade = Inf)) == 1
+    for swap in (false, true)
+        ps = strip(lines; swap)
+        @test length(ps) == 2
+        @test all(p -> (swap ? p.Lv : p.Lu) == 0.125, ps)
+        @test all(p -> (swap ? p.Lu : p.Lv) == 0.03125, ps)
+    end
+    # A line ending opposite the strip, and the same junction endpoint alone, limit both sides.
+    tip = (0.04, 0.0625, 0.03125)
+    for f in (feature(tip, (1.0, tip[2], tip[3])), feature(tip, tip))
+        @test all(p -> max(p.Lu, p.Lv) <= 0.0625, strip([f]))
     end
 end
 

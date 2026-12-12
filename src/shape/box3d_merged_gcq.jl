@@ -2,12 +2,11 @@
 # same ordered material pair. A sweep boundary only persists where it changes the local rectangular
 # decomposition. T-junctions between the rectangles are allowed.
 #
-# After vertex grading, require the longest side to be at most grade times the Euclidean distance
-# to the nearest junction segment or true vertex whose closure is disjoint from the panel.
-# Features on every plane contribute to this test, so it resolves density variation around
-# nearby junctions. A nearby smooth sheet's interior can have a short normal separation and
-# smooth tangential density. The near quadrature resolves that interaction without a mesh cut.
-# Features meeting the closed panel are excluded. GL × GL panels also obey the shared aspect limit.
+# After vertex grading, a disjoint junction segment limits the side across the segment to grade
+# times its Euclidean distance from the panel. A segment normal to the panel, a junction endpoint
+# or a true vertex limits both sides. The density can vary rapidly across a nearby line while
+# staying smooth along it. Only junction features enter the test, on any plane. Near quadrature
+# resolves close smooth sheets. GL × GL panels also obey the shared aspect limit.
 
 const _MergedCell = NTuple{3, Int}
 const _MergedBounds = NTuple{3, UnitRange{Int}}
@@ -204,32 +203,13 @@ function _merged_face_cuts(f, e, t, edges)
     return sort!(unique!(v))
 end
 
-function _merged_edge_rule!(rules, q; tol, qmax, gmax, integers)
-    k0 = findfirst(k -> q[k] != q[mod1(k - 1, 4)], 1:4)
-    sectors = Tuple{Int, Float64}[]
-    for j in 0:3
-        e = q[mod1(k0 + j, 4)]
-        if !isempty(sectors) && last(sectors)[2] == e
-            sectors[end] = (last(sectors)[1] + 1, e)
-        else
-            push!(sectors, (1, e))
-        end
-    end
-    n = length(sectors)
-    key = minimum(Tuple(s[mod1(k + d * j, n)] for j in 0:n-1)
-                  for k in 1:n for (s, d) in ((sectors, 1), (sectors, -1)))
-    return get!(rules, key) do
-        angs = [s[1] * (pi / 2) for s in sectors]
-        es = last.(sectors)
-        pw = _junction_density_powers(angs, es; gmax)
-        gcq_tensor_rule(edge_gcq_rule(pw; tol, qmax, integers))
-    end
-end
-
 struct _MergedFeature
     lo::_MergedPoint
     hi::_MergedPoint
+    axis::Int             # zero for an endpoint or vertex
 end
+
+_MergedFeature(lo, hi) = _MergedFeature(lo, hi, something(findfirst(k -> lo[k] != hi[k], 1:3), 0))
 
 function _merged_features(grid, edges, vertices)
     features = _MergedFeature[]
@@ -240,7 +220,7 @@ function _merged_features(grid, edges, vertices)
             push!(features, _MergedFeature(point(s.lo), point(s.hi)))
         end
     end
-    for v in vertices
+    for v in vertices       # includes both ends of every junction segment
         x = _merged_coord(grid, v)
         push!(features, _MergedFeature(x, x))
     end
@@ -250,23 +230,35 @@ end
 function _merged_refine!(out, normal, anchor, u, v, o, Lu, Lv, ru, rv, gl, fid, features, grade, slack)
     short, long = minmax(Lu, Lv)
     pieces = ru === nothing && rv === nothing ? _gl_pieces(long / short) : 1
+    split_u = Lu >= Lv
     if pieces == 1 && isfinite(grade)
         corner = o .+ Lu .* u .+ Lv .* v
         lo, hi = min.(o, corner), max.(o, corner)
-        limit2 = (long / grade)^2 * (1 - 1e-12)
+        uaxis = findfirst(!iszero, u)::Int
+        vaxis = findfirst(!iszero, v)::Int
+        ulimit2 = (Lu / grade)^2 * (1 - 1e-12)
+        vlimit2 = (Lv / grade)^2 * (1 - 1e-12)
+        slack2 = slack^2
+        utoo_long = vtoo_long = false
         for f in features
             flo, fhi = f.lo .- anchor, f.hi .- anchor
             d = max.(lo .- fhi, flo .- hi, 0.0)
             dist2 = sum(abs2, d)
-            slack^2 < dist2 < limit2 || continue
+            dist2 > slack2 || continue
+            utoo_long |= f.axis != uaxis && dist2 < ulimit2
+            vtoo_long |= f.axis != vaxis && dist2 < vlimit2
+            # If both sides need refinement, the longer side goes first.
+            (split_u ? utoo_long : vtoo_long) && break
+        end
+        if utoo_long || vtoo_long
+            split_u = utoo_long && (!vtoo_long || split_u)
             pieces = 2
-            break
         end
     end
     if pieces > 1
-        h = long / pieces
+        h = (split_u ? Lu : Lv) / pieces
         for i in 0:pieces-1
-            if Lu >= Lv
+            if split_u
                 _merged_refine!(out, normal, anchor, u, v, o .+ (i * h) .* u, h, Lv,
                                 i == 0 ? ru : nothing, rv, gl, fid, features, grade, slack)
             else
@@ -351,10 +343,12 @@ Mesh nonoverlapping axis-aligned boxes as a `MultiBoxGCQ`, using merged rectangl
 material pair on each plane. Quadrature, RHS refinement and target refinement keywords have the
 same meanings as in [`multi_dielectric_box3d_gcq`](@ref).
 
-After corner refinement, bisect panels until the longest side is at most `grade` times the
-distance to the nearest junction segment or true vertex disjoint from the closed panel.
-The distance test includes junctions on every plane. The near quadrature handles interactions
-across gaps between smooth sheets. Set `grade = Inf` to skip proximity refinement.
+After corner refinement, bisect any constrained side whose length exceeds `grade` times the
+distance from the closed panel to a disjoint junction feature. A segment parallel to a panel
+side constrains only the other side, to resolve density variation across that junction. A segment
+normal to the panel, an endpoint or a true vertex constrains both sides. Junctions on every plane
+contribute. The near quadrature handles interactions across gaps between smooth sheets. Set
+`grade = Inf` to skip proximity refinement.
 Gauss–Legendre panels also obey `GL_MAX_ASPECT`.
 """
 function merged_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVector{<:Real}, eps_out::Real = 1.0;
@@ -389,7 +383,7 @@ function merged_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVecto
     glk(k) = (n = n_quad isa Integer ? n_quad : n_quad(k); get!(() -> gl_tensor_rule(n), glcache, n))
     rules = Dict{Tuple, TensorRule1D}()
     quartets = Dict{NTuple{4, Float64}, TensorRule1D}()
-    rule(q) = get!(() -> _merged_edge_rule!(rules, q; tol, qmax, gmax, integers), quartets, q)
+    rule(q) = get!(() -> _box_junction_rule!(rules, q; tol, qmax, gmax, integers), quartets, q)
 
     pending = Tuple{Int, _MergedPair, _MergedPanelGroup}[]
     features = isfinite(grade) ? _merged_features(grid, edges, vertices) : _MergedFeature[]

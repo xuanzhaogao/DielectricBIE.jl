@@ -79,6 +79,39 @@ function _junction_density_powers(angs, es; gmax)
     return sort(γ) .- 1
 end
 
+# Merge consecutive equal quadrants and evaluate each junction in a canonical sector order.
+function _box_junction_rule!(rules, q; tol, qmax, gmax, integers)
+    k0 = findfirst(k -> q[k] != q[mod1(k - 1, 4)], 1:4)
+    k0 === nothing && return nothing
+    sectors = Tuple{Int, Float64}[]
+    for j in 0:3
+        e = q[mod1(k0 + j, 4)]
+        if !isempty(sectors) && last(sectors)[2] == e
+            sectors[end] = (last(sectors)[1] + 1, e)
+        else
+            push!(sectors, (1, e))
+        end
+    end
+    n = length(sectors)
+    n == 2 && sectors[1][1] == 2 && return nothing       # straight interface
+    key = minimum(Tuple(sectors[mod1(k + d * j, n)] for j in 0:n-1)
+                  for k in 1:n for d in (1, -1))
+    return get!(rules, key) do
+        angs = [s[1] * (pi / 2) for s in key]
+        es = [s[2] for s in key]
+        powers = _junction_density_powers(angs, es; gmax)
+        flat_zero_wall = n > 2 && any(s -> s[1] == 2 && iszero(s[2]), key)
+        rule = if flat_zero_wall
+            # The interior reflects smoothly at the wall. Across the junction its wall trace can
+            # have a kink, whose exterior Dirichlet extension has a logarithmic normal derivative.
+            universal_gcq_rule(min(0.0, minimum(powers)); qmax = something(qmax, gmax), tol, integers)
+        else
+            edge_gcq_rule(powers; tol, qmax, integers)
+        end
+        gcq_tensor_rule(rule)
+    end
+end
+
 """
     multi_dielectric_box3d_gcq(boxes, epses, eps_out = 1.0; nlev = 2, n_quad = 8, tol = 1e-10,
                                qmax = nothing, gmax = 20.0, rhs = nothing, rhs_batch = nothing,
@@ -186,7 +219,7 @@ function multi_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVector
     # GCQ rules: one per distinct junction (sectors up to rotation and reflection)
     glcache = Dict{Int, TensorRule1D}()
     glk(k) = (n = n_quad isa Integer ? n_quad : n_quad(k); get!(() -> gl_tensor_rule(n), glcache, n))
-    rules = Dict{Any, TensorRule1D}()
+    rules = Dict{Tuple, TensorRule1D}()
     edgecache = Dict{Tuple{Int, NTuple{3, Int}}, Union{Nothing, TensorRule1D}}()
     # rule across the grid edge along axis e from grid vertex V to V + unit(e); nothing if smooth
     function edgerule(e, V)
@@ -194,33 +227,10 @@ function multi_dielectric_box3d_gcq(boxes::AbstractVector, epses::AbstractVector
             a, b = mod1(e + 1, 3), mod1(e + 2, 3)
             c0 = ntuple(i -> i == e ? V[e] : V[i] - 1, 3)                 # cell at (-a, -b)
             # quadrants counter-clockwise in the (a, b) plane, from (+a, +b)
-            q = [mat(shift(shift(c0, a, da), b, db)) for (da, db) in ((1, 1), (0, 1), (0, 0), (1, 0))]
-            k0 = findfirst(k -> q[k] != q[mod1(k - 1, 4)], 1:4)
-            k0 === nothing && return nothing
-            angs = Float64[]; es = Float64[]
-            for x in circshift(q, 1 - k0)
-                if !isempty(es) && es[end] == x
-                    angs[end] += pi / 2
-                else
-                    push!(angs, pi / 2); push!(es, x)
-                end
+            q = map(((1, 1), (0, 1), (0, 0), (1, 0))) do (da, db)
+                mat(shift(shift(c0, a, da), b, db))
             end
-            length(es) == 2 && angs[1] ≈ pi && return nothing            # straight interface
-            n = length(es)
-            sec = [(round(angs[j], digits = 12), es[j]) for j in 1:n]
-            key = minimum(vcat([circshift(sec, j) for j in 0:n-1], [circshift(reverse(sec), j) for j in 0:n-1]))
-            get!(rules, key) do
-                powers = _junction_density_powers(angs, es; gmax)
-                flat_zero_wall = n > 2 && any(j -> iszero(es[j]) && angs[j] ≈ pi, eachindex(es))
-                rule = if flat_zero_wall
-                    # The interior reflects smoothly at the wall. Across the junction its wall trace can
-                    # have a kink, whose exterior Dirichlet extension has a logarithmic normal derivative.
-                    universal_gcq_rule(min(0.0, minimum(powers)); qmax = something(qmax, gmax), tol, integers)
-                else
-                    edge_gcq_rule(powers; tol, qmax, integers)
-                end
-                gcq_tensor_rule(rule)
-            end
+            return _box_junction_rule!(rules, q; tol, qmax, gmax, integers)
         end
     end
     # a grid vertex is a true vertex unless the cells around it are invariant along some axis
