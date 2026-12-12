@@ -246,3 +246,5 @@ end
     P = CurvedPanel((0.0,0.0,0.0), invalid_boundary, rule, rule; dmap)
     @test DB._fit_curved_surrogate(P) === nothing
 end
+
+include("curved_surrogate_fit.jl")

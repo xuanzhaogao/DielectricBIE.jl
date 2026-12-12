@@ -243,17 +243,22 @@ function _fit_surrogate_from_tangents(p, geom_tol, max_degree)
 end
 
 """
-    _fit_curved_surrogate(panel; geom_tol=1e-15, max_degree=48)
+    _fit_curved_surrogate(panel; geom_tol=1e-15, max_degree=48, method=:hessian)
 
-Fit the local chart on nested Chebyshev–Lobatto grids, selecting the two
-degrees separately from the coefficient tails. Test position and tangents
+Sample the Float64 curvature on increasing Chebyshev grids, reconstruct a
+position polynomial, and check position, tangents and normal curvature
 at fresh abscissae. Return `nothing` for a chart unresolved at the cap.
-The tail and sample checks are empirical for general callable charts.
+The sample checks are empirical for general callable charts.
+Use `method=:reference` to compare with the high-precision position fit.
 """
-function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degree::Int = 48)
+function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degree::Int = 48,
+                               method::Symbol = :hessian)
     isfinite(geom_tol) && geom_tol > 0 || throw(ArgumentError("geom_tol must be finite and positive"))
     max_degree >= 2 || throw(ArgumentError("max_degree must be at least 2"))
+    method in (:reference, :hessian, :tangents) || throw(ArgumentError("unknown surrogate fit method"))
     try
+        method === :hessian && return _fit_surrogate_from_hessian(p,geom_tol,max_degree)
+        method === :tangents && return _fit_surrogate_from_tangents(p,geom_tol,max_degree)
         R = _surrogate_sample_type(p)
         return R === Float64 ? _fit_surrogate_from_tangents(p, geom_tol, max_degree) :
                                _fit_curved_surrogate(p, R, Float64(geom_tol), max_degree)
@@ -341,4 +346,5 @@ function _curved_surrogate_target_step(g::_CurvedSurrogate, c, Δ, w, n, ::Val{T
     return d, nd
 end
 
+include("curved_surrogate_fit.jl")
 include("curved_surrogate_self.jl")
