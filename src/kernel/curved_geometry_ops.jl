@@ -73,14 +73,19 @@ function _curved_closest(P, x)
 end
 
 # A point x (P's anchor frame) as a target of the curved panel P: its closest point (u*, v*) of P (the foot), its
-# distance, and w = x - y(u*, v*) formed from P's node y_i nearest x, (x - y_i) + (y_i - y(u*, v*)), the second from
-# the tangents (_curved_diff): never a difference of x and a position near it, so that w keeps its relative precision
-# however near x lies to P
+# distance, and w = x - y(u*, v*). Integrate the tangents from a nearby reference point to the foot. For a GL foot
+# within the radius of the first node about an exact chart anchor, start at the anchor to avoid the rounding in that
+# node's chart evaluation. Else use the nearest node, whose local position is especially useful at a graded edge.
 function _curved_target(P, x::NTuple{3, Float64})
     nv = length(P.rv.x)
     i = argmin(k -> sum(abs2, x .- P.lpoints[k]), eachindex(P.lpoints))
     us, vs, dist = _curved_closest(P, x)
-    w = (x .- P.lpoints[i]) .+ _curved_diff(P, (us, vs), (P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]))
+    ui, vi = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
+    if i == 1 && is_gl_panel(P) && us^2 + vs^2 <= ui^2 + vi^2 && all(iszero, curved_lpoint(P, 0.0, 0.0))
+        w = x .- _curved_step(P, (0.0, 0.0), (us, vs))
+    else
+        w = (x .- P.lpoints[i]) .+ _curved_diff(P, (us, vs), (ui, vi))
+    end
     return us, vs, dist, w
 end
 

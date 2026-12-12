@@ -75,7 +75,7 @@ end
     end
 end
 
-@testset "Curved normal displacement checks its ForwardDiff tag" begin
+@testset "Curved normal displacement accepts a Float64 normal" begin
     P = _cb_panel(4)
     c, Δ = (0.37, 0.61), (0.001, 0.002)
     normal = BI.curved_frame(P, c...)[3]
@@ -165,6 +165,61 @@ end
     @test p.tsl == [[1]]
     @test p.stats.self_rows == 1
     @test all(isfinite, p.blocks[1])
+    B = reshape(p.blocks[1], 4, 4)
+    @test norm(B - reverse(B; dims = 1), 1) <= 1e-12 * norm(B, 1)
+    @test norm(B - reverse(B; dims = 2), 1) <= 1e-12 * norm(B, 1)
+end
+
+@testset "Far unowned targets bypass curved closest-point placement" begin
+    calls = Ref(0)
+    r = BI.gl_tensor_rule(4)
+    P = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, (u^2 + v^2) / 8), r, r;
+                    dmap = (u, v) -> (calls[] += 1; ((1, 0, u / 4), (0, 1, v / 4))))
+    itf = _cb_interface([P])
+    far = hcat(([100.0 + j, 3.0, 1.0] for j in 1:64)...)
+    x = reshape(collect(P.lmap(0.5, 0.5)), 3, 1)
+    q = GCQPotential(far = :direct)
+    calls[] = 0
+    @test BI._near_potential(itf, far, q; node_rule = false).tsl == [Int[]]
+    @test calls[] == 0
+    alone = BI._near_potential(itf, x, q; node_rule = false)
+    batch = BI._near_potential(itf, hcat(x, far), q; node_rule = false)
+    @test batch.tsl == alone.tsl == [[1]]
+    @test batch.blocks == alone.blocks
+end
+
+@testset "Unowned Dᵀ contacts use the normal at the placed foot" begin
+    r = BI.gl_tensor_rule(4)
+    lmap(u, v) = (u, v, (u^2 + v^2) / 2)
+    dmap(u, v) = ((one(u), zero(u), u), (zero(v), one(v), v))
+    q = BI._ExactCurvedNear(GCQNearQuad(reuse = false))
+    policy = BI._NodeRulePolicy(0.0)
+    rows(itf, x, n) = BI._near_panel_blocks(itf, :dt, reshape(collect(x), 3, 1),
+        reshape(collect(n), 3, 1), [BI._Owner[]]; q, policy, node_rule = false)
+    reference = nothing
+    for shift in (0.0, 10.0, 100.0, 1000.0)
+        P = CurvedPanel((shift, shift, shift), lmap, r, r; dmap)
+        itf = _cb_interface([P])
+        u, v = 0.1, 0.1
+        X = P.anchor .+ lmap(u, v)
+        n = BI.curved_frame(P, u, v)[3]
+        ts, B, st = rows(itf, X, n)
+        @test ts == [[1]] && st.self_rows == 1
+        reference === nothing && (reference = B[1])
+        @test norm(B[1] - reference, 1) <= 1e-12 * norm(reference, 1)
+        @test_throws ArgumentError rows(itf, X, (1.0, 0.0, 0.0))
+    end
+
+    # Two reflected quadratic graphs have the same cardinal rows on the crease.
+    P = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, u / 2 + v^2 / 4), r, r)
+    Q = CurvedPanel(P.anchor, (u, v) -> (-u, v, u / 2 + v^2 / 4), r, r; flip = true)
+    itf = _cb_interface([P, Q])
+    x = P.lmap(0.0, 0.43)
+    n = BI.curved_frame(P, 0.0, 0.43)[3]
+    ts, B, st = rows(itf, x, n)
+    @test ts == [[1], [1]] && st.self_rows == 2
+    @test norm(B[1] - B[2], 1) <= 1e-12 * norm(B[1], 1)
+    @test_throws ArgumentError rows(itf, x, (0.0, 1.0, 0.0))
 end
 
 @testset "Curved seam targets and the self-rule domain" begin
@@ -202,6 +257,25 @@ end
     u = rule.segs[1][2] / 2
     x = reshape(collect(BI.curved_lpoint(W, u, 0.43)), 3, 1)
     @test_throws "weighted edge segment" BI._near_potential(weighted, x, GCQPotential(far = :direct))
+
+    # The public coordinates round to a point on the weighted segment, while
+    # the other panel's owner-local map carries a resolved positive height.
+    shift = (1000.0, 1000.0, 1000.0)
+    W = CurvedPanel(shift, P.lmap, rule, P.rv; kind = :edge, dmap = P.dmap)
+    u0, v0 = rule.segs[1][2] / 2, P.rv.x[2]
+    point = P.lmap(u0, v0)
+    h = 1e-14
+    other(u, v) = point .+ (u - P.ru.x[2], v - v0, h)
+    R = CurvedPanel(shift, other, P.ru, P.rv)
+    j = length(R.rv.x) + 2
+    @test R.points[j] == shift .+ point
+    ow = [[BI._owner_of(R, 2, j, length(R.rv.x))]]
+    Xr = reshape(collect(R.points[j]), 3, 1)
+    ts, B, st = BI._near_panel_blocks(_cb_interface([W, R]), :sl, Xr, nothing, ow;
+        sources = [1], q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = BI._snap_floor([W, R]))
+    @test ts[1] == [1] && st.self_rows == 0
+    @test all(isfinite, B[1])
+
     V = CurvedPanel(P.anchor, P.lmap, P.ru, rule; kind = :edge, dmap = P.dmap)
     bad_v = _cb_interface([V])
     @test_throws "GCQ rules in v" near_corrections(BI._ExactCurvedNear(GCQNearQuad()), bad_v)

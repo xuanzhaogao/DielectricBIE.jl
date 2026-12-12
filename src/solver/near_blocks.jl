@@ -370,25 +370,24 @@ function _dt_node_terms_zero(P, ax::Int, X::Matrix{Float64}, Nrm::Matrix{Float64
     return true
 end
 
-# A curve may bulge beyond both its node cloud and its corners. Test unowned
-# candidate misses against the chart so that an on-surface target gets its self row.
+# Test contacts only in a panel-sized neighborhood of the node cloud. Include
+# the center and edge midpoints so that an interior bulge can reach beyond the
+# corner diameter without losing an on-surface row.
 function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,
-                     kernel::Symbol, cf::_NearConfig, g::_CurvedGeom, hb::Float64, unowned = findall(isempty, owners))
+                     kernel::Symbol, cf::_NearConfig, g::_CurvedGeom, hb::Float64, unowned = any(isempty, owners))
     cand = sort!(inrange(tree, collect(c), R))
     ts = filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
+    unowned || return ts, falses(length(ts))
+    cl = c .- P.anchor
+    reach = R - sel.R
+    for u in (0.0, 0.5, 1.0), v in (0.0, 0.5, 1.0)
+        reach = max(reach, _norm3(curved_lpoint(P, u, v) .- cl))
+    end
     on = Int[]
-    for t in unowned
-        insorted(t, ts) && continue
+    for t in inrange(tree, collect(c), reach + g.diam + hb)
+        (!isempty(owners[t]) || insorted(t, ts)) && continue
         x = _target_local(ps, P, X, owners[t], t)
         _norm3(_near_point(P, g, x)[3]) <= hb && push!(on, t)
-    end
-    # A node of a neighbouring panel may also sit on this panel's seam.
-    if kernel === :sl && sel.R < g.diam
-        for t in inrange(tree, collect(c), R - sel.R + g.diam + hb)
-            (isempty(owners[t]) || insorted(t, ts)) && continue
-            x = _target_local(ps, P, X, owners[t], t)
-            _norm3(_near_point(P, g, x)[3]) <= hb && push!(on, t)
-        end
     end
     isempty(on) || sort!(append!(ts, on))
     return ts, falses(length(ts))
@@ -467,7 +466,7 @@ function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm
         if ka == 0
             _place_points!(ur, vr, W, cell, a:b, P, g, X, ts, kernel === :dl ? -1.0 : hon)
         else
-            _place!(ur, vr, W, cell, a:b, P, g, ps[ka], gs[ka], ka == k, kernel === :sl, ts, owners, k, hon)
+            _place!(ur, vr, W, cell, a:b, P, g, ps[ka], gs[ka], ka == k, kernel === :sl, ts, owners, k)
         end
         a = b + 1
     end
@@ -484,7 +483,7 @@ _placing_owner(ow::Vector{_Owner}, k::Int) = (i = findfirst(o -> o.panel == k, o
 # (P === Pt): a target of P's own node at its parameters, in its cell for the single layer and on a curved panel for
 # Dᵀ (an affine panel's own Dᵀ rows are zero: its nodes are no Dᵀ targets of it, the lists' analytic zero rows)
 function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, cell::Vector{NTuple{2, Int}},
-                 rr::UnitRange{Int}, P, g, Pt, gt, own::Bool, sl::Bool, ts::Vector{Int}, owners, k::Int, hon::Float64)
+                 rr::UnitRange{Int}, P, g, Pt, gt, own::Bool, sl::Bool, ts::Vector{Int}, owners, k::Int)
     at = Pt.anchor .- P.anchor
     own && g isa _CurvedGeom && _gcq_check_vrule(P, "near builder")
     @inbounds for r in rr
@@ -496,14 +495,71 @@ function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, c
             ur[r], vr[r] = o.u, o.v
             cell[r] = _self_cell(P, o.u, o.v)
         else
-            u, v, w = _near_target(P, g, Pt, gt, at, o.u, o.v, at .+ o.local_x)
-            if sl && g isa _CurvedGeom && hon >= 0 && _norm3(w) <= hon
-                u, v, cell[r] = _curved_surface_cell(P, u, v, hon, ts[r])
-                w = (0.0, 0.0, 0.0)
-            end
-            ur[r], vr[r] = u, v
+            # Only this panel's owners define its owned self rows. Another
+            # panel's node can have a small resolved gap at a weighted edge.
+            ur[r], vr[r], w = _near_target(P, g, Pt, gt, at, o.u, o.v, at .+ o.local_x)
             W[1, r], W[2, r], W[3, r] = w
         end
+    end
+    return nothing
+end
+
+# Validate contact normals against the curvature over the rounding floor.
+# The quadratic form of the second fundamental form bounds the normal change
+# per unit physical distance. det(JᵀJ) / tr(JᵀJ) bounds σmin(J)² from below.
+function _contact_normal(P, u, v, n, hb, t)
+    yu, yv = _tangents(P, u, v)
+    a = _cross3(yu, yv)
+    area = _norm3(a)
+    scale = _norm3(n)
+    isfinite(scale) && scale > 0 && isfinite(area) && area > 0 ||
+        throw(ArgumentError("near builder: invalid normal or chart tangents for Dᵀ target $t at ($u, $v)"))
+    ν = a ./ area
+    P.flip && (ν = .-ν)
+    orientation = _dot3(n, ν) < 0 ? Int8(-1) : Int8(1)
+    tilt = _norm3(n ./ scale .- orientation .* ν)
+    rounding = 64eps(Float64)
+    if tilt > rounding && hb > 0
+        c = (u, v)
+        h11 = _curved_nd2(P, c, (1.0, 0.0), ν, 0.0)
+        h22 = _curved_nd2(P, c, (0.0, 1.0), ν, 0.0)
+        h12 = (_curved_nd2(P, c, (1.0, 1.0), ν, 0.0) - h11 - h22) / 2
+        κ = sqrt(h11^2 + h22^2 + 2h12^2) * (sum(abs2, yu) + sum(abs2, yv)) / area^2
+        # A seam parameter can be rounded once more when selecting its cell.
+        isfinite(κ) && (rounding += 2hb * κ)
+    end
+    return scale .* ν, tilt <= rounding ? orientation : Int8(0)
+end
+
+# A smooth contact uses its placed foot normal for the source row. At a crease
+# the input normal must identify a participating side. Its sign selects the
+# one-sided normal trace on each incident source. Node-rule subtraction still
+# uses the input normals, matching the far sum at the original coordinates.
+function _place_contact_normals!(Ts, ps, prod, tsl, rpos, owners, hb)
+    seam_sign = zeros(Int8, length(owners))
+    unmatched = Tuple{Int, Int, Int, NTuple{3, Float64}}[]
+    for (i, k) in enumerate(prod)
+        T = Ts[i]
+        for r in eachindex(T.ur)
+            t = tsl[k][rpos[i][r]]
+            (T.cell[r] == (0, 0) || !isempty(owners[t])) && continue
+            u, v = T.ur[r], T.vr[r]
+            n, sign = _contact_normal(ps[k], u, v, _near_nrm(T.nrm, r), hb, t)
+            seam = u == 0 || u == 1 || v == 0 || v == 1
+            if sign != 0
+                T.nrm[:, r] .= sign .* n
+                seam && seam_sign[t] == 0 && (seam_sign[t] = sign)
+            elseif seam
+                push!(unmatched, (i, r, t, n))
+            else
+                throw(ArgumentError("near builder: Dᵀ target $t normal disagrees with its chart at ($u, $v)"))
+            end
+        end
+    end
+    for (i, r, t, n) in unmatched
+        sign = seam_sign[t]
+        sign != 0 || throw(ArgumentError("near builder: Dᵀ target $t normal disagrees with all incident chart normals"))
+        Ts[i].nrm[:, r] .= sign .* n
     end
     return nothing
 end
@@ -724,7 +780,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     zero = Vector{BitVector}(undef, np)
     hb = kernel in (:dt, :dl) ? _snap_floor(ps) : Float64(hbox)
     hon = kernel === :sl || unowned_dt ? hb : -1.0
-    unowned = hon >= 0 ? findall(isempty, owners) : Int[]
+    unowned = hon >= 0 && any(isempty, owners)
     TT = kernel in (:dt, :dl) ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
     Ts = Vector{TT}(undef, length(prod))
     if m == 0                                                   # (no targets: empty lists, no KD tree)
@@ -741,6 +797,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             Ts[i] = _panel_targets(ps, gs, k, ts[.!z], X, Nrm, owners, kernel; hon)
         end
     end
+    rpos = [findall(.!zero[k]) for k in prod]                   # (block row of each pair, indexed by work item)
+    unowned_dt && _place_contact_normals!(Ts, ps, prod, tsl, rpos, owners, hb)
     t_lists = time() - t1 + t_targets                           # (with the caller's gathering of the targets)
     # the reuse plan
     t2 = time()
@@ -758,7 +816,6 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             vals[k] = Vector{Float64}(undef, length(tsl[k]))
         end
     end
-    rpos = [findall(.!zero[k]) for k in prod]                   # the block row of each pair
     # BLAS at one thread while the rows run on Julia's tasks: several tasks calling a threaded BLAS at once oversubscribe
     # the cores, and the leaf maps' products (mul!) are then the same whatever BLAS thread count the caller set
     if plan !== nothing
