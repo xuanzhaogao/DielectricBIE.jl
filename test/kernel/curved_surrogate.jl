@@ -248,3 +248,5 @@ end
 end
 
 include("curved_surrogate_fit.jl")
+
+include("curved_surrogate_near.jl")
