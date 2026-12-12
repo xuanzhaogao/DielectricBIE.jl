@@ -90,12 +90,26 @@ struct _CurvedGLSelfWorkspace
     normal_second::Vector{Float64}
 end
 
+struct _CurvedGLSelfJacobianSlices
+    coeffs::Matrix{Float64}
+    degree::Vector{Int}
+end
+
 function _CurvedGLSelfWorkspace(s::_CurvedGLSelfStencils)
     p = size(s.radial.across, 1)
     m = maximum(t -> size(t.y, 1), s.slices)
     return _CurvedGLSelfWorkspace(zeros(s.max_angular), zeros(p), zeros(p),
                                   zeros(_CurvedCoeff, m + 2), zeros(m + 2))
 end
+
+struct _CurvedGLSelfAngularEstimate end
+
+_curved_gl_self_angular_order(order::Int, p, span) = order
+_curved_gl_self_angular_order(::Nothing, p, span) = max(_CURVED_GL_SELF_ANGULAR_ORDER, ceil(Int, 7span + 12))
+# The sinh coordinate places the affine denominator's poles a distance
+# π/2 from the real axis. Reserve extra Gauss points for the cardinal.
+_curved_gl_self_angular_order(::_CurvedGLSelfAngularEstimate, p, span) =
+    max(2p, ceil(Int, 37/(2asinh(π/span))) + p÷2)
 
 function _curved_gl_self_angular(rule, rules, angular_order, alpha0, beta_step, ya, yb)
     # A line in the target's tangent plane spans the edge. Cluster
@@ -107,7 +121,8 @@ function _curved_gl_self_angular(rule, rules, angular_order, alpha0, beta_step, 
     lo, hi = asinh(-center / scale), asinh((1 - center) / scale)
     # Dᵀ still has complex poles after the sinh change of variables.
     # Increase the order when the transformed interval is long.
-    order = isnothing(angular_order) ? max(_CURVED_GL_SELF_ANGULAR_ORDER, ceil(Int, 7(hi-lo) + 12)) : angular_order
+    p = length(rule.x)
+    order = _curved_gl_self_angular_order(angular_order, p, hi-lo)
     z, w = get!(rules, order) do
         abscissae, weights = gausslegendre(order)
         pad = mod(-order, _CURVED_SELF_LANES)
@@ -115,7 +130,6 @@ function _curved_gl_self_angular(rule, rules, angular_order, alpha0, beta_step, 
     end
     half = (hi - lo) / 2
     weight_scale = abs(beta_step) * scale * half
-    p = length(rule.x)
     angular, weight = similar(z), similar(w)
     basis = Matrix{Float64}(undef, length(z), p)
     L = Vector{Float64}(undef, p)
@@ -159,12 +173,12 @@ const _CURVED_SELF_LANES = 8
 const _CurvedSelfLane = SVector{_CURVED_SELF_LANES, Float64}
 
 function _curved_gl_self_stencils(panel::CurvedPanel, g::_CurvedSurrogate, radial::_CurvedGLSelfRadial;
-                                 angular_order::Union{Nothing,Int} = nothing)
+                                 angular_order::Union{Nothing,Int,_CurvedGLSelfAngularEstimate} = nothing)
     p = length(panel.ru.x)
     is_gl_panel(panel) && panel.ru.pw == panel.rv.pw == 0 &&
         isone(panel.ru.P) && isone(panel.rv.P) && panel.ru.x == panel.rv.x == radial.density_nodes ||
         throw(ArgumentError("the Duffy stencils require the same Gauss–Legendre rule in both directions"))
-    isnothing(angular_order) || angular_order > 0 || throw(ArgumentError("angular_order must be positive"))
+    angular_order isa Int && angular_order <= 0 && throw(ArgumentError("angular_order must be positive"))
     angular = Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
     rules = Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}()
     for (i, u) in enumerate(panel.ru.x), (j, v) in enumerate(panel.rv.x)
@@ -236,7 +250,7 @@ end
     return (b .* w .- c .* v, c .* u .- a .* w, a .* v .- b .* u)
 end
 
-@inline function _curved_gl_self_triangle!(row, s, work, n, c, ia, ib, tri, side, ::Val{Swap}, ::Val{K}) where {Swap, K}
+@inline function _curved_gl_self_triangle!(row, s, work, n, c, ia, ib, tri, side, ::Val{Swap}, ::Val{K}, jacobian) where {Swap, K}
     radial = s.radial
     p = length(work.along)
     nr = length(radial.nodes)
@@ -246,6 +260,7 @@ end
     @inbounds for q in eachindex(radial.nodes)
         r = radial.nodes[q]
         kslice = q + nr*((ib - 1) + p*(side - 1))
+        jac_degree = jacobian === nothing ? 0 : jacobian.degree[kslice]
         step = _surrogate_cheb_column(slices.step, x0, kslice)
         _surrogate_quotient!(work.first, slices.y, m, kslice, x0)
         if K === :dt
@@ -259,10 +274,15 @@ end
             dq = _surrogate_cheb_lanes(work.first, max(1, m-1), 0, x)
             d = ntuple(i -> muladd.(2a, dq[i], step[i]), Val(3))
             r2 = _surrogate_lane_norm2(d)
-            ya = _surrogate_cheb_lanes(slices.ya, kslice, x)
-            yb = _surrogate_cheb_lanes(slices.yb, kslice, x)
             w = _CurvedSelfLane(ntuple(i -> tri.weights[k+i-1], Val(_CURVED_SELF_LANES)))
-            jac2 = _surrogate_lane_norm2(_surrogate_lane_cross(ya, yb))
+            jac2 = if jac_degree > 0
+                C = jacobian.coeffs
+                _surrogate_cheb_lanes(C, jac_degree, (kslice-1)*size(C,1), x)
+            else
+                ya = _surrogate_cheb_lanes(slices.ya, kslice, x)
+                yb = _surrogate_cheb_lanes(slices.yb, kslice, x)
+                _surrogate_lane_norm2(_surrogate_lane_cross(ya, yb))
+            end
             sl = @. w * radial.weights[q] * sqrt(jac2) / (4π * sqrt(r2))
             # The exact node normal annihilates the linear term. The
             # Duffy factor r cancels the 1/r in both kernels.
@@ -307,7 +327,7 @@ using the existing Laplace SL or Dᵀ sign convention. The caller owns the
 workspace and may share the stencils across threads.
 """
 function _curved_gl_self_row!(row, s::_CurvedGLSelfStencils, work::_CurvedGLSelfWorkspace,
-                              node::Int, kernel::Val{K}) where K
+                              node::Int, kernel::Val{K}, jacobians=nothing) where K
     K in (:sl, :dt) || throw(ArgumentError("kernel must be :sl or :dt"))
     x = s.radial.density_nodes
     p = length(x)
@@ -320,10 +340,11 @@ function _curved_gl_self_row!(row, s::_CurvedGLSelfStencils, work::_CurvedGLSelf
     i, j = cld(node, p), mod1(node, p)
     c = (x[i], x[j])
     n = s.normals[node]
+    jac_u, jac_v = jacobians === nothing ? (nothing,nothing) : jacobians
     fill!(row, 0.0)
     for side in 1:2
-        _curved_gl_self_triangle!(row, s, work, n, c, i, j, s.angular[2side-1, node], side, Val(false), kernel)
-        _curved_gl_self_triangle!(row, s, work, n, c, j, i, s.angular[2side, node], side, Val(true), kernel)
+        _curved_gl_self_triangle!(row, s, work, n, c, i, j, s.angular[2side-1, node], side, Val(false), kernel, jac_u)
+        _curved_gl_self_triangle!(row, s, work, n, c, j, i, s.angular[2side, node], side, Val(true), kernel, jac_v)
     end
     return row
 end
