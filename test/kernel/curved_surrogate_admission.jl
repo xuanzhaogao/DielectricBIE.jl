@@ -167,6 +167,18 @@ end
     @test sum(row) ≈ ref rtol=1e-12
 end
 
+@testset "GL ripple child keeps the directional error margin" begin
+    DB = DielectricBIE
+    panel = _review_arc_ripple(8,8.0,0.032482)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    bounds = (0.0,0.125,0.0,0.125)
+    box = DB._curved_gl_batch_box(g,cache.hessian,bounds,cache.gradient)
+    x = DB._CurvedCoeff(0.06498241972689131,0.0625,-0.1590663165056299)
+    d2 = DB._curved_gl_batch_distance2(box,x)
+    @test !DB._curved_gl_batch_child_admit!(cache,box,22,3,x,d2)
+end
+
 @testset "Higher anisotropic whole GL rule" begin
     DB = DielectricBIE
     panel = _review_panel(DB,Val(:rect4),12)

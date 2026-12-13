@@ -283,11 +283,13 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     box_measure_rule = box_order < verified_order ? _curved_gl_near_gauss01(box_order+10) : nothing
     box_measure_weights = box_measure_rule === nothing ? nothing :
         _curved_gl_box_measure_weights(size(g.coeffs),p,p,box_order)
-    box_logtol = -Float64(log(estimate_tol))
+    # The real-distance shortcut must retain the same error exponent as
+    # directional admission, even after the ripple resolves on a child.
+    box_logtol = max(whole_logtol,32.0)
     # The root box also integrates over the entire chart.
     box_limits = [_curved_gl_batch_box_limit(k == 0 ? whole_logtol+aspect_margin : box_logtol,p,box_order,k)
                   for k in 0:max_depth]
-    box_theta = [_curved_admission_gl_theta(k == 0 ? directional_logtol : max(whole_logtol,32.0),p,box_order,exp2(-k))
+    box_theta = [_curved_admission_gl_theta(k == 0 ? directional_logtol : box_logtol,p,box_order,exp2(-k))
                  for k in 0:max_depth]
     if min_box_depth == 0 && !_curved_admission_legacy_remainder(_curved_admission_ellipse(g.coeffs,box_theta[1]))
         box_limits[1] = Inf
@@ -300,7 +302,9 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     # Preserve accurate physical placement for close offsets. A distant
     # anchor target only needs to recover its foot if it reaches strips.
     min_gap = 0.02g.diameter
-    deepest = box_limits[end]*(ldexp(root.scale,-max_depth))^2
+    placement_logtol = max_depth == 0 ? whole_logtol+aspect_margin : -Float64(log(estimate_tol))
+    placement_cutoff = _curved_gl_batch_box_limit(placement_logtol,p,box_order,max_depth)
+    deepest = placement_cutoff*(ldexp(root.scale,-max_depth))^2
     box_place_limit2 = max_depth >= min_box_depth ? max(deepest,min_gap^2) : min_gap^2
     placement_limit2 = min(limits[2]*root.scale^2,box_place_limit2)
     box_workspace = _CurvedGLBoxWorkspace(g)
