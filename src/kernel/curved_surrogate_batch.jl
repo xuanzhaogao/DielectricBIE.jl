@@ -167,6 +167,8 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                box_order::Int=max(cld(length(panel.ru.x),2)+4,10),
                                estimate_tol::Real=1e-11, max_depth::Int=5, block_size::Int=64)
     p = length(panel.ru.x)
+    _curved_surrogate_has_collapsed_edge(g) &&
+        throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
     p <= smooth_order <= fine_order && 2box_order >= p ||
         throw(ArgumentError("cached quadrature orders must cover the density order"))
     0 < estimate_tol < 1 && 0 <= max_depth <= 8 && block_size > 0 ||
@@ -220,18 +222,12 @@ The remaining targets use the B2 foot.
 function _CurvedGLNearTarget(g::_CurvedSurrogate, cache::_CurvedGLNearCache, x,
                              n=(0.0,0.0,0.0); owner=nothing)
     g === cache.geometry || throw(ArgumentError("near cache belongs to a different surrogate"))
-    hi, lo = if owner === nothing
-        parts = _two_sum.(NTuple{3,Float64}(x), .-g.anchor)
-        map(first,parts), map(last,parts)
-    else
-        Q, j = owner
-        _side_point_dd(Q.anchor,Q.lpoints[j],-1.0,g.anchor)
-    end
+    hi, lo = _curved_gl_near_local_position(g,x,owner)
     w = (_CurvedCoeff(hi)-cache.origin)+_CurvedCoeff(lo)
     if _curved_gl_batch_distance2(cache.root,cache.origin+w) > cache.placement_limit2
-        return _CurvedGLNearTarget((0.0,0.0),Tuple(w),n)
+        return _CurvedGLNearTarget((0.0,0.0),Tuple(w),n;check_foot=false)
     end
-    return _CurvedGLNearTarget(g,x,n; owner)
+    return _curved_gl_near_physical_target(g,hi,lo,n)
 end
 
 @inline function _curved_gl_batch_values!(dest, points, x, n, ::Val{K}, jac=nothing) where K
@@ -298,8 +294,7 @@ function _curved_gl_batch_local!(row, cache, box, target, kernel)
         _CurvedGLNearTarget(c,target.w .- step,target.n)
     end
     all(iszero,t.w) && return :fallback
-    normal = t.normal_at_foot ? Val(true) : Val(false)
-    _curved_gl_near_strips!(row,cache.geometry,cache.work,t,kernel,normal,box.bounds)
+    _curved_gl_near_strips!(row,cache.geometry,cache.work,t,kernel,box.bounds)
     return :local
 end
 
@@ -339,8 +334,8 @@ end
 """
     _curved_gl_near_rows!(rows, g, cache, targets, Val(kernel); tiers=nothing)
 
-Write one raw cardinal row per column. A whole-panel estimate selects a
-two factored matrix products for smooth targets. Nearer targets share dyadic tile
+Write one raw cardinal row per column. The whole-panel rules use two
+factored matrix products for smooth targets. Nearer targets share dyadic tile
 rules, with stable strips inside unresolved tiles. An on-chart target uses
 the B2 Duffy row.
 """
@@ -358,7 +353,7 @@ function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogat
     ns = nf = 0
     @inbounds for j in eachindex(targets)
         t = targets[j]
-        kernel isa Val{:dt} && all(iszero,t.n) && throw(ArgumentError("curved near Dᵀ requires a target normal"))
+        _curved_gl_near_validate_target(g,t,kernel)
         base = t.c == (0.0,0.0) ? cache.origin : _CurvedCoeff(_curved_surrogate_value(g,t.c))
         x, n = base+_CurvedCoeff(t.w), _CurvedCoeff(t.n)
         distance2 = _curved_gl_batch_distance2(cache.root,x)

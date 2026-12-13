@@ -16,3 +16,60 @@
         end
     end
 end
+
+@testset "Float64-only surrogate tangent charts" begin
+    DB = _SurrogateTestBIE
+    kind = Val(:skew)
+    map64(u::Float64, v::Float64) = _review_map(kind, u, v)
+    tangents64(u::Float64, v::Float64) =
+        ((1.0, 0.0, 0.39cos(1.3u + 0.7v) + 0.2v^2),
+         (0.9, 0.5, 0.21cos(1.3u + 0.7v) + 0.4u*v))
+    converted_tangents(u, v) = tangents64(Float64(u), Float64(v))
+    rule = DB.gl_tensor_rule(8)
+    for dmap in (tangents64, converted_tangents)
+        P = CurvedPanel((0.0, 0.0, 0.0), map64, rule, rule; dmap)
+        g = DB._fit_curved_surrogate(P)
+        @test g !== nothing
+        g === nothing && continue
+        @test g.source_lpoints === P.lpoints
+        for c in ((0.001, 0.93), (0.19, 0.37), (0.98, 0.99))
+            y = _review_map(kind, big.(c)...)
+            @test norm(DB._curved_surrogate_value(g, c) .- y) <= 1e-15*g.diameter
+        end
+    end
+end
+
+@testset "Surrogate fit rejects a collapsed polar edge" begin
+    DB = _SurrogateTestBIE
+    polarcap(u, v) = (0.3u*cos(v), 0.3u*sin(v), sqrt(1 - 0.09u^2) - 1)
+    for p in (8, 12)
+        rule = DB.gl_tensor_rule(p)
+        P = CurvedPanel((0.0, 0.0, 0.0), polarcap, rule, rule)
+        for method in (:hessian, :tangents, :reference), geom_tol in (1e-15, 1e-14, 1e-12)
+            @test DB._fit_curved_surrogate(P; method, geom_tol) === nothing
+        end
+    end
+    # A regular closed edge has identical endpoints.
+    closed_edge(u, v) = (u, v*(1-v), v*(1-v)*(v-0.5))
+    rule = DB.gl_tensor_rule(8)
+    P = CurvedPanel((0.0, 0.0, 0.0), closed_edge, rule, rule)
+    g = DB._fit_curved_surrogate(P)
+    @test g !== nothing
+    if g !== nothing
+        @test !DB._curved_surrogate_has_collapsed_edge(g)
+    end
+end
+
+@testset "Surrogate fit handles chart errors at a corner" begin
+    DB = _SurrogateTestBIE
+    function error_at_corner(u, v)
+        iszero(u) && iszero(v) && error("chart undefined at the corner")
+        return (u, v, u*v)
+    end
+    dmap(u, v) = ((1.0, 0.0, v), (0.0, 1.0, u))
+    rule = DB.gl_tensor_rule(8)
+    P = CurvedPanel((0.0, 0.0, 0.0), error_at_corner, rule, rule; dmap)
+    for method in (:hessian, :tangents, :reference)
+        @test DB._fit_curved_surrogate(P; method) === nothing
+    end
+end
