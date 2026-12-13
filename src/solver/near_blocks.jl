@@ -403,6 +403,9 @@ function _panel_list(ps, P::CurvedPanel, k::Int, sel::Union{_CurvedNearSel, _Cur
                      X::Matrix{Float64}, Nrm, owners,
                      kernel::Symbol, cf::_NearConfig, g::_CurvedGeom, hb::Float64, unowned = any(isempty, owners))
     legacy = sel isa _CurvedBernsteinSel ? sel.legacy : sel
+    if isinf(legacy.R)
+        return collect(axes(X, 2)), falses(size(X, 2))
+    end
     cand = sort!(inrange(tree, collect(c), R))
     ts = filter(t -> @inbounds(_isnear(legacy, (X[1, t], X[2, t], X[3, t]))), cand)
     cl = c .- P.anchor
@@ -435,8 +438,12 @@ end
 # 1e-13 × (diam + |anchor|), took a pair 1e-6 apart at x = 1e8 for coplanar)
 function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,
                      kernel::Symbol, cf::_NearConfig, g::_AffineGeom, hb::Float64, _ = nothing)
-    cand = sort!(inrange(tree, collect(c), R))
-    ts = filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
+    ts = if isinf(sel.R)
+        collect(axes(X, 2))
+    else
+        cand = sort!(inrange(tree, collect(c), R))
+        filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
+    end
     kernel === :dl && return _dl_panel_list((t, xl) -> true, ps, P, g.o, ts, X, owners, hb)
     zero = falses(length(ts))
     kernel === :dt || return ts, zero
@@ -751,17 +758,75 @@ _GLCurvedNear(q::GCQNearQuad; bernstein::Bool = false) = _GLCurvedNear(q, bernst
 _uses_bernstein(q::_GLCurvedNear) = q.bernstein
 _strict_curved_walk(::_GLCurvedNear) = true
 
-struct _BatchCurvedNear <: NearQuadrature
+"""
+    _CurvedOmissionList(; gl = (), gcq = ())
+
+Opt in to a radius measured in corner diameters around the source nodes.
+Provide `order => radius` pairs from a calibrated node set. An unlisted
+order or an infinite radius keeps all targets for that source. GCQ × GL
+uses the tangential GL order, which sets the mesh order independently of
+the number of fine radial nodes per segment.
+"""
+struct _CurvedOmissionList{G <: Tuple, C <: Tuple}
+    gl::G
+    gcq::C
+end
+
+function _curved_omission_radii(radii)
+    orders = Set{Int}()
+    return map(Tuple(radii)) do entry
+        entry isa Pair || throw(ArgumentError("curved omission radii need order => radius pairs"))
+        order, radius = entry
+        order isa Integer && 0 < order <= typemax(Int) || throw(ArgumentError("invalid curved omission order"))
+        radius isa Real && radius >= 0 || throw(ArgumentError("invalid curved omission radius"))
+        order in orders && throw(ArgumentError("duplicate curved omission order $order"))
+        push!(orders, order)
+        Int(order) => Float64(radius)
+    end
+end
+
+_CurvedOmissionList(; gl = (), gcq = ()) =
+    _CurvedOmissionList(_curved_omission_radii(gl), _curved_omission_radii(gcq))
+
+function _curved_omission_radius(list::_CurvedOmissionList, P::CurvedPanel)
+    if is_gl_panel(P) && P.ru.pw == P.rv.pw == 0
+        order, radii = max(length(P.ru.x), length(P.rv.x)), list.gl
+    elseif is_gcq(P.ru) && !is_gcq(P.rv) && P.rv.pw == 0
+        order, radii = length(P.rv.x), list.gcq
+    else
+        return Inf
+    end
+    for (p, radius) in radii
+        p == order && return radius
+    end
+    return Inf
+end
+
+struct _BatchCurvedNear{L <: Union{Nothing, _CurvedOmissionList}} <: NearQuadrature
     quad::GCQNearQuad
     bernstein::Bool
     stream_rows::Int
+    list::L
 end
-function _BatchCurvedNear(q::GCQNearQuad; bernstein::Bool = false, stream_rows::Int = _CURVED_BATCH_STREAM_ROWS)
+function _BatchCurvedNear(q::GCQNearQuad; bernstein::Bool = false, stream_rows::Int = _CURVED_BATCH_STREAM_ROWS,
+                         list::Union{Nothing, _CurvedOmissionList} = nothing)
     stream_rows > 0 || throw(ArgumentError("curved batch stream size must be positive"))
-    return _BatchCurvedNear(q, bernstein, stream_rows)
+    bernstein && list !== nothing && throw(ArgumentError("curved omission radii and Bernstein lists require separate builds"))
+    return _BatchCurvedNear(q, bernstein, stream_rows, list)
 end
+_BatchCurvedNear(q::GCQNearQuad, bernstein::Bool, stream_rows::Int) =
+    _BatchCurvedNear(q; bernstein, stream_rows)
 _uses_bernstein(q::_BatchCurvedNear) = q.bernstein
 _strict_curved_walk(::_BatchCurvedNear) = true
+
+_builder_sel(P, c, g, q) = _builder_sel(P, c)
+function _builder_sel(P::CurvedPanel, c::_NearConfig, g, q::_BatchCurvedNear{<:_CurvedOmissionList})
+    diameter = g isa _CurvedGeom ? g.diam : _planar_diam(P)
+    cutoff = _curved_omission_radius(q.list, P)
+    radius = isinf(cutoff) ? Inf : cutoff * diameter
+    sel = _CurvedNearSel(P.points, radius, radius, false)
+    return sel, near_enclosure(sel)
+end
 
 struct _ExactCurvedPotential{F} <: PotentialEvaluator
     quad::GCQPotential{F}
@@ -813,7 +878,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
                             owners::AbstractVector{Vector{_Owner}}; sources::AbstractVector{<:Integer} = eachindex(itf.panels),
                             q, policy::_NodeRulePolicy, t_targets::Float64 = 0.0, hbox::Union{Nothing, Real} = nothing,
                             node_rule::Bool = true, batch::Int = NEAR_BATCH,
-                            contract::Union{Nothing, AbstractVector{<:Real}} = nothing)
+                            contract::Union{Nothing, AbstractVector{<:Real}} = nothing,
+                            listed_targets::Union{Nothing, AbstractVector{Vector{Int}}} = nothing)
     cf = _near_config(q, itf)
     _check_admission(cf.admission); _check_gcq_far(cf.gcq_far)
     kernel in (:dt, :sl, :dl) || throw(ArgumentError("near builder: kernel must be :dt, :sl or :dl, got :$kernel"))
@@ -869,9 +935,20 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     if kernel === :dl && any(k -> !(gs[k] isa _AffineGeom), prod)
         throw(ArgumentError("near builder: :dl needs affine source panels"))
     end
+    if listed_targets !== nothing
+        q isa _BatchCurvedNear && q.list === nothing && !q.bernstein && !unowned_targets &&
+            all(k -> gs[k] isa _CurvedGeom, prod) ||
+            throw(ArgumentError("frozen lists require owned targets and the curved batch builder"))
+        length(listed_targets) == np || throw(DimensionMismatch("frozen lists need one vector per source panel"))
+        for k in prod
+            rs = listed_targets[k]
+            isempty(rs) || (1 <= first(rs) && last(rs) <= m && issorted(rs; lt = <=)) ||
+                throw(ArgumentError("frozen target indices must increase in 1:$m for panel $k"))
+        end
+    end
     sels = Vector{Any}(undef, np); encl = Vector{Tuple{NTuple{3, Float64}, Float64}}(undef, np)
-    _tforeach_checked(prod) do k
-        sels[k], encl[k] = _builder_sel(ps[k], cf)
+    listed_targets === nothing && _tforeach_checked(prod) do k
+        sels[k], encl[k] = _builder_sel(ps[k], cf, gs[k], q)
         if _uses_bernstein(q) && iszero(policy.rcut) && gs[k] isa _CurvedGeom && is_gl_panel(ps[k])
             sels[k] = _curved_bernstein_selector(ps[k], sels[k], cf.quad_tol)
         end
@@ -890,10 +967,16 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             Ts[i] = _panel_targets(ps, gs, k, Int[], X, Nrm, owners, kernel)
         end
     else
-        tree = KDTree(X)
-        _tforeach_checked(sortperm([encl[k][2] for k in prod]; rev = true)) do i
+        tree = listed_targets === nothing ? KDTree(X) : nothing
+        priority = listed_targets === nothing ? [encl[k][2] for k in prod] : [length(listed_targets[k]) for k in prod]
+        _tforeach_checked(sortperm(priority; rev = true)) do i
             k = prod[i]
-            ts, z = _panel_list(ps, ps[k], k, sels[k], encl[k], tree, X, Nrm, owners, kernel, cf, gs[k], hb, unowned)
+            ts, z = if listed_targets === nothing
+                _panel_list(ps, ps[k], k, sels[k], encl[k], tree, X, Nrm, owners, kernel, cf, gs[k], hb, unowned)
+            else
+                rows = listed_targets[k]
+                copy(rows), falses(length(rows))
+            end
             tsl[k] = ts; zero[k] = z
             Ts[i] = _panel_targets(ps, gs, k, ts[.!z], X, Nrm, owners, kernel; hon)
         end
@@ -1059,8 +1142,8 @@ sparse matrix: half the memory, no copy): the near part of the operator path, fr
 BlockCorrection, without the far operator (the harness's timed boundary of G1 and G3). `policy` is the far sum's.
 """
 function _near_block_correction(q, itf::DielectricInterface, kernel::Symbol; policy::_NodeRulePolicy,
-                                sources::AbstractVector{<:Integer} = eachindex(itf.panels))
-    tsl, blocks, stats = _node_blocks(q, itf, kernel; policy, sources)
+                                sources::AbstractVector{<:Integer} = eachindex(itf.panels), listed_targets = nothing)
+    tsl, blocks, stats = _node_blocks(q, itf, kernel; policy, sources, listed_targets)
     t0 = time()
     n = num_points(itf)
     C = _block_correction(n, n, tsl, panel_column_ranges(itf), blocks)
@@ -1081,11 +1164,11 @@ end
 
 # the blocks of a square build: the nodes as the targets, each its own owner, gathered first (their time counted in the
 # lists)
-function _node_blocks(q, itf::DielectricInterface, kernel::Symbol; policy::_NodeRulePolicy, sources)
+function _node_blocks(q, itf::DielectricInterface, kernel::Symbol; policy::_NodeRulePolicy, sources, listed_targets = nothing)
     t0 = time()
     X, Nrm = _node_coords(itf); owners = _node_owners(itf)
     return _near_panel_blocks(itf, kernel, X, kernel === :dt ? Nrm : nothing, owners; sources, q, policy,
-                              t_targets = time() - t0)
+                              t_targets = time() - t0, listed_targets)
 end
 
 # The far operator a matched build adds its blocks to, built for the same nodes: the backend's own (every built-in far
