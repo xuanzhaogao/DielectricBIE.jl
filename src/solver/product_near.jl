@@ -1097,12 +1097,19 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
             if kind === :gl
                 own, ix = _curved_gl_stream_targets(ps[k], Ts[k], ix)
                 isempty(own) || push!(items, (k, own, true, :gl_self))
+            else
+                cell = Ts[k].cell
+                own = [t for t in ix if cell[t] != (0, 0)]
+                if !isempty(own)
+                    ix = [t for t in ix if cell[t] == (0, 0)]
+                    # Weighted self rows are much costlier than nearby box
+                    # rows. Bound their job size without rebuilding far caches
+                    # on equally small chunks of the much larger near stream.
+                    width = min(batch_state.stream_rows, 2 * SELF_BATCH)
+                    _push_curved_streams!(items, k, own, kind, true, width, batch_state)
+                end
             end
-            for ids in Iterators.partition(ix, batch_state.stream_rows)
-                push!(items, (k, collect(ids), false, kind))
-                batch_state.streams[k] += 1
-                batch_state.max_stream_rows[k] = max(batch_state.max_stream_rows[k], length(ids))
-            end
+            _push_curved_streams!(items, k, ix, kind, false, batch_state.stream_rows, batch_state)
             continue
         end
         # Reuse representatives are affine. Preserve their recorded walk
@@ -1130,6 +1137,7 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
     order = sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)])
     counts = gl_near ? zeros(Int, length(items)) : Int[]
     batch_counts = batch_state === nothing ? _CurvedBatchCounts[] : fill(_EMPTY_CURVED_BATCH, length(items))
+    radials = batch_state === nothing ? nothing : _curved_batch_self_radials(gs, items)
     nt = min(_tforeach_nthreads(), length(items))
     pool = Channel{Tuple{_NearWS, Vector{Float64}}}(nt)
     foreach(_ -> put!(pool, (_NearWS(), Float64[])), 1:nt)
@@ -1143,7 +1151,7 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
                                                              η_leaf, max_depth, batch)
             elseif kind === :gl_self
                 nodes = [_gl_self_node(ps[k], Ts[k], t) for t in ix]
-                _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, buf)
+                _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, buf, radials[k])
                 batch_counts[i] = _CurvedBatchCounts((length(ix), 0, 0, 0))
             elseif kind === :strip
                 counts[i] = _curved_gl_source_rows!(sink!, gs[k], Ts[k], k, ix, key, ws, buf; η_leaf, max_depth, batch)

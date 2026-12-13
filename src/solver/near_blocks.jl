@@ -495,7 +495,7 @@ polyhedron mesh differ in their closures' types, so a vector of them is abstract
 dispatched dynamically.
 """
 function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm, owners, kernel::Symbol;
-                        hon::Float64 = -1.0)
+                        hon::Float64 = -1.0, deferred_curved::Bool = false)
     nt = length(ts)
     ur = zeros(nt); vr = zeros(nt); W = zeros(3, nt); cell = fill((0, 0), nt)
     P = ps[k]; g = gs[k]
@@ -508,12 +508,13 @@ function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm
         if ka == 0
             _place_points!(ur, vr, W, cell, a:b, P, g, X, ts, kernel === :dl ? -1.0 : hon)
         else
-            _place!(ur, vr, W, cell, a:b, P, g, ps[ka], gs[ka], ka == k, kernel === :sl, ts, owners, k)
+            _place!(ur, vr, W, cell, a:b, P, g, ps[ka], gs[ka], ka == k, kernel === :sl, ts, owners, k,
+                    deferred_curved)
         end
         a = b + 1
     end
     normals = kernel === :dl ? repeat(collect(_dl_panel_normal(P)), 1, nt) : kernel === :dt ? Nrm[:, ts] : nothing
-    return _NearTargets(ur, vr, W, normals, cell, fill(_NO_EXCL, nt))
+    return _NearTargets(ur, vr, W, normals, cell, fill(_NO_EXCL, nt), Float64[], deferred_curved)
 end
 
 # the panel whose node places a target on panel k: k when k owns it (its self row), else its first owner's; 0 for none
@@ -525,7 +526,8 @@ _placing_owner(ow::Vector{_Owner}, k::Int) = (i = findfirst(o -> o.panel == k, o
 # (P === Pt): a target of P's own node at its parameters, in its cell for the single layer and on a curved panel for
 # Dᵀ (an affine panel's own Dᵀ rows are zero: its nodes are no Dᵀ targets of it, the lists' analytic zero rows)
 function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, cell::Vector{NTuple{2, Int}},
-                 rr::UnitRange{Int}, P, g, Pt, gt, own::Bool, sl::Bool, ts::Vector{Int}, owners, k::Int)
+                 rr::UnitRange{Int}, P, g, Pt, gt, own::Bool, sl::Bool, ts::Vector{Int}, owners, k::Int,
+                 deferred_curved::Bool = false)
     at = Pt.anchor .- P.anchor
     own && g isa _CurvedGeom && _gcq_check_vrule(P, "near builder")
     @inbounds for r in rr
@@ -536,6 +538,8 @@ function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, c
                                     "build (its row would be on the panel)"))
             ur[r], vr[r] = o.u, o.v
             cell[r] = _self_cell(P, o.u, o.v)
+        elseif deferred_curved
+            W[1, r], W[2, r], W[3, r] = at .+ o.local_x
         else
             # Only this panel's owners define its owned self rows. Another
             # panel's node can have a small resolved gap at a weighted edge.
@@ -978,7 +982,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
                 copy(rows), falses(length(rows))
             end
             tsl[k] = ts; zero[k] = z
-            Ts[i] = _panel_targets(ps, gs, k, ts[.!z], X, Nrm, owners, kernel; hon)
+            deferred_curved = q isa _BatchCurvedNear && !unowned_targets && _curved_batch_kind(gs[k]) in (:gl, :gcq)
+            Ts[i] = _panel_targets(ps, gs, k, any(z) ? ts[.!z] : ts, X, Nrm, owners, kernel; hon, deferred_curved)
         end
     end
     rpos = [findall(.!zero[k]) for k in prod]                   # (block row of each pair, indexed by work item)

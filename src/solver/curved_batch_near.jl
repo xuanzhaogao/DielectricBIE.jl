@@ -8,6 +8,14 @@ const _CurvedBatchCounts = NamedTuple{
     (:gl_near_rows, :gcq_near_rows, :unresolved_offset, :unplaced_foot), NTuple{4, Int}}
 const _EMPTY_CURVED_BATCH = _CurvedBatchCounts((0, 0, 0, 0))
 
+function _push_curved_streams!(items, k, indices, kind, own, width, state)
+    for ids in Iterators.partition(indices, width)
+        push!(items, (k, collect(ids), own, kind))
+        state.streams[k] += 1
+        state.max_stream_rows[k] = max(state.max_stream_rows[k], length(ids))
+    end
+end
+
 _curved_batch_kind(::_AffineGeom) = :noncurved
 function _curved_batch_kind(g::_CurvedGeom)
     s = g.surrogate
@@ -88,6 +96,34 @@ function _curved_batch_target(g, T, t, kernel::Val{K}) where K
     return target, status
 end
 
+_curved_batch_root_limit(cache::_CurvedGLNearCache) = cache.root, cache.placement_limit2
+function _curved_batch_root_limit(cache::_CurvedGCQNearCache)
+    root = cache.boxes[1]::_CurvedGLBatchBox
+    depth_scale = ldexp(cache.global_scale, -cache.max_depth)
+    return root, max(cache.cutoff2 * depth_scale^2, cache.min_gap^2)
+end
+
+function _curved_batch_target(g, cache, T, t, kernel::Val{K}) where K
+    if T.deferred_curved && T.cell[t] == (0, 0)
+        x = _curved_gl_offset(T, t)
+        root, limit2 = _curved_batch_root_limit(cache)
+        # The fitted enclosure bounds distance to every child. Keep the
+        # matched exact-chart offset in the close band, where a small normal
+        # perturbation can dominate a grazing Dᵀ row.
+        guard = max(0.05 * g.diam, 8eps(Float64) / 1e-12 * _norm3(g.P.anchor))
+        if _curved_gl_batch_distance2(root, _CurvedCoeff(x)) > max(limit2, guard^2)
+            n = K === :dt ? _near_nrm(T.nrm, t) : (0.0, 0.0, 0.0)
+            w = x .- Tuple(cache.origin)
+            return _CurvedGLNearTarget((0.0, 0.0), w, n; check_foot = false), _BATCH_PLACED
+        end
+        # Only this stream owns this row. Store its exact placement so a
+        # refusal after preparation enters the walk with the original foot.
+        T.ur[t], T.vr[t], w = _near_point(g.P, g, x)
+        T.w[1, t], T.w[2, t], T.w[3, t] = w
+    end
+    return _curved_batch_target(g, T, t, kernel)
+end
+
 _curved_batch_fill!(rows, s, cache::_CurvedGLNearCache, targets, kernel) =
     _curved_gl_near_rows!(rows, s, cache, targets, kernel)
 _curved_batch_fill!(rows, s, cache::_CurvedGCQNearCache, targets, kernel) =
@@ -107,7 +143,7 @@ function _curved_batch_nonself_rows!(sink!::F, g, cache, T, k, ix, kernel::Val{K
     for ids in Iterators.partition(ix, batch)
         empty!(targets); empty!(prepared); empty!(walk)
         for t in ids
-            target, status = _curved_batch_target(g, T, t, kernel)
+            target, status = _curved_batch_target(g, cache, T, t, kernel)
             if status !== _BATCH_PLACED
                 push!(walk, t)
                 unresolved_offset += status === _BATCH_UNRESOLVED_OFFSET
@@ -130,12 +166,27 @@ function _curved_batch_nonself_rows!(sink!::F, g, cache, T, k, ix, kernel::Val{K
     return nprepared, unresolved_offset, unplaced_foot
 end
 
-function _curved_batch_gl_self!(sink!::F, g, T, k, ix, nodes, kernel::Val{K}, buf) where {F, K}
+function _curved_batch_self_radials(gs, items)
+    tables = Dict{Tuple{Int, Int}, _CurvedGLSelfRadial}()
+    shared = Vector{Union{Nothing, _CurvedGLSelfRadial}}(nothing, length(gs))
+    for (k, _, _, kind) in items
+        kind === :gl_self || continue
+        g = gs[k]
+        p = length(g.P.ru.x)
+        order = _curved_gl_self_batch_radial_order(g.P, g.surrogate)
+        shared[k] = get!(tables, (p, order)) do
+            _curved_gl_self_radial(p, order)
+        end
+    end
+    return shared
+end
+
+function _curved_batch_gl_self!(sink!::F, g, T, k, ix, nodes, kernel::Val{K}, buf, radial = nothing) where {F, K}
     P, s = g.P, g.surrogate
     p = length(P.ru.x)
     K === :dt && _curved_check_normals(g, T, ix; who = "curved GL self batch")
     rows = Matrix{Float64}(undef, p^2, p^2)
-    cache = _curved_gl_self_batch_cache(P, s)
+    cache = radial === nothing ? _curved_gl_self_batch_cache(P, s) : _curved_gl_self_batch_cache(P, s, radial)
     _curved_gl_self_rows!(rows, cache, kernel)
     R = _near_buf(buf, p, length(ix), p)
     @inbounds for (b, t) in enumerate(ix)

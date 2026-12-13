@@ -168,8 +168,12 @@ struct _NearTargets{N <: Union{Nothing, Matrix{Float64}}}
     cell::Vector{NTuple{2, Int}}
     excl::Vector{NTuple{4, Float64}}
     gap::Vector{Float64}
+    # A batch-only target set initially stores the source-local point in w
+    # for off-chart nodes. The row task places it before any walk fallback.
+    deferred_curved::Bool
 end
 const _NO_EXCL = (NaN, NaN, NaN, NaN)
+_NearTargets(ur, vr, w, nrm, cell, excl, gap) = _NearTargets(ur, vr, w, nrm, cell, excl, gap, false)
 _NearTargets(ur, vr, w, nrm, cell, excl) = _NearTargets(ur, vr, w, nrm, cell, excl, Float64[])
 _NearTargets(ur, vr, w, nrm) = _NearTargets(ur, vr, w, nrm, fill((0, 0), length(ur)), fill(_NO_EXCL, length(ur)))
 

@@ -40,8 +40,9 @@ function _curved_gcq_restrict(g,bounds)
         error += tail
         n = k-1
     end
-    C = C[1:m,1:n]
-    geometry = _CurvedGCQSeries(C,_surrogate_cheb_derivative(C),_surrogate_v_derivative(C))
+    # Keep the coefficient matrix captured by loss concrete while trimming.
+    cropped = C[1:m,1:n]
+    geometry = _CurvedGCQSeries(cropped,_surrogate_cheb_derivative(cropped),_surrogate_v_derivative(cropped))
     return _CurvedGCQPatch(bounds,geometry,_curved_gcq_swap(geometry))
 end
 
