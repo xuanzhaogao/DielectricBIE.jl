@@ -30,6 +30,15 @@ mutable struct _CurvedGLHigherWhole
     rejected::Bool
 end
 
+struct _CurvedGLBoxBatch
+    targets::Vector{Tuple{Int,_CurvedCoeff,_CurvedCoeff}}
+    distance2::Matrix{Float64}
+    pending::Vector{Vector{Int}}
+    accepted::Vector{Int}
+    tiers::Vector{Symbol}
+    scratch::_CurvedGLBatchScratch
+end
+
 struct _CurvedGLNearCache
     geometry::_CurvedSurrogate
     origin::_CurvedCoeff
@@ -64,6 +73,8 @@ struct _CurvedGLNearCache
     values::Matrix{Float64}
     moment::Matrix{Float64}
     box_projection::Matrix{Float64}
+    group_boxes::Bool
+    box_batch::Base.RefValue{Union{Nothing,_CurvedGLBoxBatch}}
 end
 
 function _curved_gl_batch_box(g, hessian, bounds, gradient=(Inf,Inf))
@@ -245,7 +256,7 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                              max(cld(length(panel.ru.x),2)+4,10),
                                estimate_tol::Real=1e-11,
                                max_depth::Int=length(panel.ru.x) == 12 ? 8 : 5,
-                               block_size::Int=64)
+                               block_size::Int=64,group_boxes::Bool=length(panel.ru.x)==12)
     p = length(panel.ru.x)
     _curved_surrogate_has_collapsed_edge(g) &&
         throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
@@ -315,7 +326,8 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                               targets,_curved_gl_batch_scratch(p,smooth_order,block_size),
                               _curved_gl_batch_scratch(p,fine_order,block_size),
                               zeros(p,p,block_size),zeros(box_order,box_order),
-                              zeros(p,box_order),zeros(p,p))
+                              zeros(p,box_order),zeros(p,p),group_boxes,
+                              Ref{Union{Nothing,_CurvedGLBoxBatch}}(nothing))
 end
 
 @inline function _curved_gl_batch_root_tier(cache, d2)
@@ -554,6 +566,110 @@ function _curved_gl_batch_walk!(row, cache, box, index, depth, x, n, target, ker
     return tier
 end
 
+const _CURVED_GL_BOX_BLOCK = 32
+
+function _CurvedGLBoxBatch(cache)
+    block = _CURVED_GL_BOX_BLOCK
+    q = length(cache.box_nodes)
+    p = size(cache.box_projection,1)
+    depth = cache.max_depth
+    return _CurvedGLBoxBatch(sizehint!(Tuple{Int,_CurvedCoeff,_CurvedCoeff}[],block),
+        zeros(block,depth+2),[sizehint!(Int[],block) for _ in 1:depth+2],
+        sizehint!(Int[],block),fill(:boxes,block),_curved_gl_batch_scratch(p,q,block))
+end
+
+function _curved_gl_box_group_add!(rows,cache,work,rule,kernel)
+    ids = work.accepted
+    count = length(ids)
+    count == 0 && return nothing
+    if count < 3
+        @inbounds for i in ids
+            j,x,n = work.targets[i]
+            _curved_gl_batch_add!(view(rows,:,j),cache,rule,x,n,kernel)
+        end
+        return nothing
+    end
+    q = size(rule.u,1)
+    packed = vec(work.scratch.values)
+    @inbounds for (k,i) in enumerate(ids)
+        _,x,n = work.targets[i]
+        values = view(packed,(k-1)*q*q+1:k*q*q)
+        _curved_gl_batch_values!(values,rule.points,x,n,kernel,rule.jac)
+    end
+    moments = view(work.scratch.moment,:,1:q*count)
+    mul!(moments,transpose(rule.v),view(work.scratch.values,:,1:q*count))
+    projected = cache.box_projection
+    @inbounds for (k,i) in enumerate(ids)
+        j = first(work.targets[i])
+        mul!(projected,view(moments,:,(k-1)*q+1:k*q),rule.u)
+        @simd for h in eachindex(projected)
+            rows[h,j] += projected[h]
+        end
+    end
+    return nothing
+end
+
+function _curved_gl_box_group_walk!(rows,cache,work,box,index,depth,targets,kernel)
+    source = work.pending[depth+1]
+    pending = empty!(work.pending[depth+2])
+    accepted = empty!(work.accepted)
+    rule = box.rule
+    @inbounds for i in source
+        work.tiers[i] === :fallback && continue
+        j,x,_ = work.targets[i]
+        d2 = max(work.distance2[i,depth+1],_curved_gl_batch_distance2(box,x))
+        if depth >= cache.min_box_depth && !cache.rejected_boxes[index] &&
+           _curved_gl_batch_child_admit!(cache,box,index,depth,x,d2)
+            rule === nothing && (rule = _curved_gl_batch_prepare_box!(cache,box,index))
+            if rule !== nothing
+                push!(accepted,i)
+                continue
+            end
+        end
+        if depth == cache.max_depth
+            work.tiers[i] = _curved_gl_batch_local!(view(rows,:,j),cache,box,targets[j],kernel)
+        else
+            push!(pending,i)
+            work.distance2[i,depth+2] = d2
+        end
+    end
+    isempty(accepted) || _curved_gl_box_group_add!(rows,cache,work,rule,kernel)
+    isempty(pending) && return nothing
+    a,b,c,d = box.bounds
+    u,v = (a+b)/2,(c+d)/2
+    regions = ((a,u,c,v),(u,b,c,v),(a,u,v,d),(u,b,v,d))
+    for k in 1:4
+        i = 4(index-1)+k+1
+        child = cache.boxes[i]
+        if child === nothing
+            child = _curved_gl_batch_box(cache.geometry,cache.hessian,regions[k],cache.gradient)
+            cache.boxes[i] = child
+        end
+        _curved_gl_box_group_walk!(rows,cache,work,child,i,depth+1,targets,kernel)
+    end
+    return nothing
+end
+
+function _curved_gl_box_group_flush!(rows,cache,work,targets,kernel,tiers)
+    isempty(work.targets) && return nothing
+    list = empty!(work.pending[1])
+    for (i,(j,_,_)) in enumerate(work.targets)
+        push!(list,i)
+        work.distance2[i,1] = 0.0
+        work.tiers[i] = :boxes
+    end
+    _curved_gl_box_group_walk!(rows,cache,work,cache.root,1,0,targets,kernel)
+    for (i,(j,_,_)) in enumerate(work.targets)
+        tier = work.tiers[i]
+        if tier === :fallback
+            _curved_gl_near_row!(view(rows,:,j),cache.geometry,cache.work,targets[j],kernel)
+        end
+        tiers === nothing || (tiers[j] = tier)
+    end
+    empty!(work.targets)
+    return nothing
+end
+
 const _CURVED_GL_CLOSE_DEPTH = 5
 
 function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2)
@@ -597,6 +713,9 @@ function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogat
     end
     batch = size(cache.projection,3)
     ns = nf = 0
+    grouped = cache.group_boxes && length(targets) >= _CURVED_GL_BOX_BLOCK
+    box_batch = grouped ? cache.box_batch[] : nothing
+    box_batch === nothing || empty!(box_batch.targets)
     @inbounds for j in eachindex(targets)
         t = targets[j]
         _curved_gl_near_validate_target(g,t,kernel)
@@ -636,6 +755,16 @@ function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogat
                 use_window = can_window && !iszero(gap2) &&
                              (close_edge_dt || gap2 < (2e-3g.diameter)^2)
                 tier = use_window ? _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2) : :fallback
+            elseif grouped
+                if box_batch === nothing
+                    box_batch = _CurvedGLBoxBatch(cache)
+                    cache.box_batch[] = box_batch
+                end
+                push!(box_batch.targets,(j,x,n))
+                if length(box_batch.targets) == _CURVED_GL_BOX_BLOCK
+                    _curved_gl_box_group_flush!(rows,cache,box_batch,targets,kernel,tiers)
+                end
+                continue
             else
                 tier = _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2)
             end
@@ -645,5 +774,6 @@ function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogat
     end
     _curved_gl_batch_flush!(rows,cache,cache.smooth,cache.smooth_scratch,0,ns,kernel)
     _curved_gl_batch_flush!(rows,cache,cache.fine,cache.fine_scratch,batch,nf,kernel)
+    box_batch === nothing || _curved_gl_box_group_flush!(rows,cache,box_batch,targets,kernel,tiers)
     return rows
 end
