@@ -71,7 +71,8 @@ end
             for (i,kernel) in enumerate((Val(:sl),Val(:dt)))
                 DB._curved_gl_self_rows!(rows[i],cache,kernel)
             end
-            for j in (1,p,p^2-p+1,p^2)
+            targets = p == 8 && kind isa Val{:grep6} ? (1:p^2) : (1,p,p^2-p+1,p^2)
+            for j in targets
                 lo = _review_reference(kind,P,j,32)
                 hi = _review_reference(kind,P,j,44)
                 for i in eachindex(rows)

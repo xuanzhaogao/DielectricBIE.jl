@@ -82,42 +82,26 @@ function _curved_gl_self_batch_radial_order(panel, g)
     return p + min(max(degree_padding, variation_padding), _CURVED_GL_SELF_RADIAL_PADDING)
 end
 
-# The verification rows read slices at only the first and last GL nodes.
-# Keep their usual indices so the scalar row kernel and angular stencils
-# can be reused, without forming the interior probe slices.
-function _curved_gl_self_corner_slices(C, Cb, radial)
-    p, nr = length(radial.density_nodes), length(radial.nodes)
-    corners = (first(radial.density_nodes), last(radial.density_nodes))
-    slices = _curved_gl_self_slices(C, Cb, corners, radial)
-    function corner_columns(A)
-        m = size(A,1)
-        out = Matrix{eltype(A)}(undef,m,2p*nr)
-        stride = m*nr
-        for (i,j) in enumerate((0,p-1,p,2p-1))
-            copyto!(out,j*stride+1,A,(i-1)*stride+1,stride)
-        end
-        return out
-    end
-    return _CurvedGLSelfSlices(corner_columns(slices.y), corner_columns(slices.ya),
-                               corner_columns(slices.yb), corner_columns(slices.step),
-                               corner_columns(slices.mixed), corner_columns(slices.remainder))
-end
-
-function _curved_gl_self_batch_radial_resolved(g, stencils, work, full_order)
+function _curved_gl_self_batch_resolved(panel, g, stencils, work, full_order, angular)
     p, nr = length(stencils.radial.density_nodes), length(stencils.radial.nodes)
-    # With an affine chart the radial integrand is just a polynomial in
-    # the density bases. The minimum supported radial order integrates it.
-    (nr >= full_order || _curved_gl_self_batch_affine(g)) && return true
-    radial = _curved_gl_self_radial(p,min(nr+4,full_order))
-    slices = (_curved_gl_self_corner_slices(permutedims(g.coeffs),permutedims(g.cv),radial),
-              _curved_gl_self_corner_slices(g.coeffs,g.cu,radial))
-    probe = _CurvedGLSelfStencils(radial,stencils.angular,slices,stencils.normals,stencils.max_angular)
+    # On affine charts the supported radial orders integrate the
+    # polynomial density exactly. The reduced angular rule still needs
+    # a check, especially near corners on reparametrized curved charts.
+    refine_radial = nr < full_order && !_curved_gl_self_batch_affine(g)
+    !refine_radial && angular === nothing && return true
+    radial = refine_radial ? _curved_gl_self_radial(p,min(nr+4,full_order)) : stencils.radial
+    probe = _curved_gl_self_stencils(panel,g,radial)
+    probe_work = _CurvedGLSelfWorkspace(probe)
     row, ref = zeros(p^2), zeros(p^2)
-    for j in (1,p,p^2-p+1,p^2), kernel in (Val(:sl),Val(:dt))
-        _curved_gl_self_row!(row,stencils,work,j,kernel)
-        _curved_gl_self_row!(ref,probe,work,j,kernel)
-        error = sum(i -> abs(row[i]-ref[i]),eachindex(row))
-        error <= 5e-13sum(abs,ref) || return false
+    for i in 1:p, j in 1:p
+        (i in (1,p) || j in (1,p)) || continue
+        node = (i-1)*p+j
+        for kernel in (Val(:sl),Val(:dt))
+            _curved_gl_self_row!(row,stencils,work,node,kernel)
+            _curved_gl_self_row!(ref,probe,probe_work,node,kernel)
+            error = sum(k -> abs(row[k]-ref[k]),eachindex(row))
+            error <= 5e-13sum(abs,ref) || return false
+        end
     end
     return true
 end
@@ -195,8 +179,8 @@ end
 
 Cache radial and angular data and the Jacobian measure for a stream of
 own-node rows. The radial table can be shared by panels that select the
-same order. A corner refinement check can replace a reduced radial
-table with the full rule. Use one cache per concurrent caller.
+same order. A boundary refinement check can replace the reduced radial
+and angular rules. Use one cache per concurrent caller.
 """
 function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
                                      radial::_CurvedGLSelfRadial =
@@ -208,8 +192,8 @@ function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
     stencils = _curved_gl_self_stencils(panel,g,radial; angular_order=angular)
     work = _CurvedGLSelfWorkspace(stencils)
     full_order = p + _CURVED_GL_SELF_RADIAL_PADDING
-    if !_curved_gl_self_batch_radial_resolved(g,stencils,work,full_order)
-        radial = _curved_gl_self_radial(p,full_order)
+    if !_curved_gl_self_batch_resolved(panel,g,stencils,work,full_order,angular)
+        length(radial.nodes) < full_order && (radial = _curved_gl_self_radial(p,full_order))
         stencils = _curved_gl_self_stencils(panel,g,radial)
         work = _CurvedGLSelfWorkspace(stencils)
     end

@@ -169,6 +169,12 @@ end
            _curved_admission_outside(ellipse.directions[2],r)
 end
 
+@inline function _curved_admission_legacy_remainder(ellipse::_CurvedAdmissionEllipse)
+    # The flat distance cutoff allows 20% padding. Use the shortcut
+    # only if the complex chart remainder fits inside that allowance.
+    return all(d -> d.margin2 <= 1.2^2,ellipse.directions)
+end
+
 function _curved_admission_child!(boxes, workspace, g, box, index, theta)
     return get!(boxes,index) do
         C = _curved_gl_box_coefficients(workspace,g,box.bounds)

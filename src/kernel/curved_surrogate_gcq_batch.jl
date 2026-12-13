@@ -136,6 +136,18 @@ function _curved_gcq_admission_measure(g,P,box,rule,refs,candidate_v_order)
     return sum(abs,_curved_gl_batch_area(rule)-high) <= 2e-14sum(abs,high)
 end
 
+function _curved_gcq_self_order(panel,g,local_order)
+    length(panel.rv.x) == 12 || return local_order
+    # Skewed charts need more resolution in the weighted strips next
+    # to the graded corners. Keep the shorter rule on aligned charts.
+    for c in ((0.0,0.0),(0.0,0.5),(0.0,1.0),(0.5,0.5),(1.0,0.0),(1.0,1.0))
+        yu,yv = _curved_surrogate_tangents(g,c)
+        abs(_dot3(yu,yv)) > 0.125*_norm3(yu)*_norm3(yv) &&
+            return max(length(panel.ru.z0),24)
+    end
+    return max(length(panel.ru.z0),16)
+end
+
 """
     _curved_gcq_near_cache(panel, g; order, estimate_tol=4e-14, max_depth=5)
 
@@ -150,8 +162,7 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                                length(panel.rv.x)==12 ? 32 : 24),
                                 estimate_tol::Real=4e-14,max_depth::Int=5,
                                 local_order::Int=max(length(panel.ru.z0)+6,length(panel.rv.x)+6,18),
-                                self_order::Int=length(panel.rv.x)==12 ?
-                                    max(length(panel.ru.z0),16) : local_order,
+                                self_order::Int=_curved_gcq_self_order(panel,g,local_order),
                                 radial_order::Int=max(cld(length(panel.ru.z0)+length(panel.rv.x),2)+10,22),
                                 local_geometry::Bool=true,
                                 min_gap_ratio::Real=length(panel.rv.x)==12 ? 0.015 : 0.04)
