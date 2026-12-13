@@ -102,10 +102,12 @@ function _block_correction(m::Int, n::Int, rows::Vector{Vector{Int}}, cols::Vect
     np = length(cols)
     all(rs -> issorted(rs; lt = <=), rows) || throw(ArgumentError("_block_correction: the rows of a block must increase"))
     keep = findall(k -> !isempty(rows[k]), 1:np)
-    rows = rows[keep]; blocks = blocks[keep]; bcols = cols[keep]
-    off = cumsum([0; length.(rows)])
+    kept_rows = rows[keep]
+    kept_blocks = blocks[keep]
+    bcols = cols[keep]
+    off = cumsum([0; length.(kept_rows)])
     chk_blk = Int32[]; chk_lo = Int32[]; chk_hi = Int32[]
-    for (b, rs) in enumerate(rows), lo in 1:chunk:length(rs)
+    for (b, rs) in enumerate(kept_rows), lo in 1:chunk:length(rs)
         push!(chk_blk, b); push!(chk_lo, lo); push!(chk_hi, min(lo + chunk - 1, length(rs)))
     end
     # the buffer rows of each target row, in CSR order (block by block). The target rows are split among the threads,
@@ -115,21 +117,25 @@ function _block_correction(m::Int, n::Int, rows::Vector{Vector{Int}}, cols::Vect
     cnt = zeros(Int, m + 1)
     _tforeach(nr) do i
         lo, hi = bnd[i] + 1, bnd[i + 1]
-        for rs in rows, l in searchsortedfirst(rs, lo):searchsortedlast(rs, hi)
+        for rs in kept_rows, l in searchsortedfirst(rs, lo):searchsortedlast(rs, hi)
             cnt[rs[l] + 1] += 1
         end
     end
-    ptr = cumsum(cnt) .+ 1
+    ptr = cnt
+    ptr[1] = 1
+    @inbounds for r in 2:length(ptr)
+        ptr[r] += ptr[r - 1]
+    end
     src = Vector{Int}(undef, ptr[end] - 1)
     fill_at = ptr[1:m]
     _tforeach(nr) do i
         lo, hi = bnd[i] + 1, bnd[i + 1]
-        for (b, rs) in enumerate(rows), l in searchsortedfirst(rs, lo):searchsortedlast(rs, hi)
+        for (b, rs) in enumerate(kept_rows), l in searchsortedfirst(rs, lo):searchsortedlast(rs, hi)
             r = rs[l]
             src[fill_at[r]] = off[b] + l; fill_at[r] += 1
         end
     end
-    return BlockCorrection{T}(m, n, rows, bcols, blocks, chk_blk, chk_lo, chk_hi, off, ptr, src, rowwise,
+    return BlockCorrection{T}(m, n, kept_rows, bcols, kept_blocks, chk_blk, chk_lo, chk_hi, off, ptr, src, rowwise,
                               ReentrantLock(), Matrix{T}(undef, 0, 0))
 end
 

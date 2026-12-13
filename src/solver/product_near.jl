@@ -1140,19 +1140,19 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
     radials = batch_state === nothing ? nothing : _curved_batch_self_radials(gs, items)
     sources = batch_state === nothing ? nothing : _curved_batch_shared_sources(gs, items, batch_state.kinds)
     nt = min(_tforeach_nthreads(), length(items))
-    pool = Channel{Tuple{_NearWS, Vector{Float64}}}(nt)
-    foreach(_ -> put!(pool, (_NearWS(), Float64[])), 1:nt)
+    pool = Channel{Tuple{_NearWS, Vector{Float64}, _CurvedBatchWorkspace}}(nt)
+    foreach(_ -> put!(pool, (_NearWS(), Float64[], _CurvedBatchWorkspace())), 1:nt)
     _tforeach(order) do i
         k, ix, own, kind = items[i]
-        ws, buf = take!(pool)
+        ws, buf, work = take!(pool)
         try
             key = kernel === :dt ? Val(:dt) : Val(:sl)
             if kind === :gl || kind === :gcq
                 batch_counts[i] = _curved_batch_stream_rows!(sink!, gs[k], Ts[k], k, ix, kind, key, ws, buf,
-                                                             sources[k]; η_leaf, max_depth, batch)
+                                                             work, sources[k]; η_leaf, max_depth, batch)
             elseif kind === :gl_self
                 nodes = [_gl_self_node(ps[k], Ts[k], t) for t in ix]
-                _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, buf, radials[k])
+                _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, buf, work, radials[k])
                 batch_counts[i] = _CurvedBatchCounts((length(ix), 0, 0, 0))
             elseif kind === :strip
                 counts[i] = _curved_gl_source_rows!(sink!, gs[k], Ts[k], k, ix, key, ws, buf; η_leaf, max_depth, batch)
@@ -1162,7 +1162,7 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
                              rec ? (plan.gap[k], plan.nleaf[k], plan.scale[k]) : nothing; η_leaf, max_depth)
             end
         finally
-            put!(pool, (ws, buf))
+            put!(pool, (ws, buf, work))
         end
     end
     if batch_state !== nothing

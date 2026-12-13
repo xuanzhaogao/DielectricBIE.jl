@@ -1033,9 +1033,20 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     t_rows = time() - t3
     # assembly: the analytic zero rows, then the node rule subtracted under the policy (contract: done batch by batch)
     t4 = time()
-    contract === nothing && _tforeach(sortperm([length(blocks[k]) for k in prod]; rev = true)) do i
-        k = prod[i]
-        _assemble_block!(blocks[k], zero[k], ps[k], tsl[k], X, Nrm, kernel, policy, node_rule)
+    if contract === nothing
+        order = sortperm([length(blocks[k]) for k in prod]; rev = true)
+        nt = min(_tforeach_nthreads(), length(order))
+        buffers = Channel{Vector{Float64}}(nt)
+        foreach(_ -> put!(buffers, Float64[]), 1:nt)
+        _tforeach(order) do i
+            k = prod[i]
+            scratch = take!(buffers)
+            try
+                _assemble_block!(blocks[k], zero[k], ps[k], tsl[k], X, Nrm, kernel, policy, node_rule; scratch)
+            finally
+                put!(buffers, scratch)
+            end
+        end
     end
     t_asm = time() - t4
     nzero = sum(k -> count(zero[k]), prod; init = 0)
@@ -1103,7 +1114,8 @@ end
 # panel P's block: its analytic zero rows 0, then minus the node rule (unless `node_rule` is false: the exact rows; behind
 # this barrier P is concrete)
 function _assemble_block!(B::Matrix{Float64}, zero::BitVector, P, ts::Vector{Int}, X::Matrix{Float64}, Nrm,
-                          kernel::Symbol, policy::_NodeRulePolicy, node_rule::Bool = true)
+                          kernel::Symbol, policy::_NodeRulePolicy, node_rule::Bool = true;
+                          scratch::Vector{Float64} = Float64[])
     @inbounds for r in axes(B, 1)
         zero[r] || continue
         for c in axes(B, 2)
@@ -1114,9 +1126,9 @@ function _assemble_block!(B::Matrix{Float64}, zero::BitVector, P, ts::Vector{Int
     if kernel === :dl
         # The existing :d subtraction uses y - x. Reverse its normals to match Laplace3D_DxU.
         normals = [.-_node_normal(P, j) for j in eachindex(P.points)]
-        return _sub_node_rule!(B, P.points, P.weights, ts, X, nothing, :d, policy; normals)
+        return _sub_node_rule!(B, P.points, P.weights, ts, X, nothing, :d, policy; normals, scratch)
     end
-    return _sub_node_rule!(B, P.points, P.weights, ts, X, Nrm, kernel, policy)
+    return _sub_node_rule!(B, P.points, P.weights, ts, X, Nrm, kernel, policy; scratch)
 end
 
 # _tforeach for the builder's stages whose work checks its arguments (a panel's geometry, rule, a target's placement):

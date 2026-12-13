@@ -129,16 +129,24 @@ _curved_batch_fill!(rows, s, cache::_CurvedGLNearCache, targets, kernel) =
 _curved_batch_fill!(rows, s, cache::_CurvedGCQNearCache, targets, kernel) =
     _curved_gcq_near_rows!(rows, s, cache, targets, kernel)
 
-function _curved_batch_nonself_rows!(sink!::F, g::G, cache::C, T::Targets, k, ix, kernel::Val{K}, ws, buf;
-                                     η_leaf, max_depth, batch) where {F, G <: _CurvedGeom, C, Targets <: _NearTargets, K}
+struct _CurvedBatchWorkspace
+    rows::Vector{Float64}
+    targets::Vector{_CurvedGLNearTarget}
+    prepared::Vector{Int}
+    walk::Vector{Int}
+    perm::Vector{UInt8}
+end
+
+_CurvedBatchWorkspace() = _CurvedBatchWorkspace(Float64[], _CurvedGLNearTarget[], Int[], Int[], UInt8[])
+
+function _curved_batch_nonself_rows!(sink!::F, g::G, cache::C, T::Targets, k, ix, kernel::Val{K}, ws, buf,
+                                     work::_CurvedBatchWorkspace; η_leaf, max_depth, batch
+                                     ) where {F, G <: _CurvedGeom, C, Targets <: _NearTargets, K}
     P, s = g.P, g.surrogate
     nbu, nbv = size(P.ru.P, 2), size(P.rv.P, 2)
     nrow = min(batch, length(ix))
-    output = Matrix{Float64}(undef, nbu * nbv, nrow)
-    targets = sizehint!(_CurvedGLNearTarget[], nrow)
-    prepared = sizehint!(Int[], nrow)
-    walk = sizehint!(Int[], nrow)
-    perm = UInt8[]
+    output = _near_buf(work.rows, nbu * nbv, nrow)
+    (; targets, prepared, walk, perm) = work
     nprepared = unresolved_offset = unplaced_foot = 0
     for ids in Iterators.partition(ix, batch)
         empty!(targets); empty!(prepared); empty!(walk)
@@ -181,11 +189,12 @@ function _curved_batch_self_radials(gs, items)
     return shared
 end
 
-function _curved_batch_gl_self!(sink!::F, g, T, k, ix, nodes, kernel::Val{K}, buf, radial = nothing) where {F, K}
+function _curved_batch_gl_self!(sink!::F, g, T, k, ix, nodes, kernel::Val{K}, buf,
+                                work::_CurvedBatchWorkspace, radial = nothing) where {F, K}
     P, s = g.P, g.surrogate
     p = length(P.ru.x)
     K === :dt && _curved_check_normals(g, T, ix; who = "curved GL self batch")
-    rows = Matrix{Float64}(undef, p^2, p^2)
+    rows = _near_buf(work.rows, p^2, p^2)
     cache = radial === nothing ? _curved_gl_self_batch_cache(P, s) : _curved_gl_self_batch_cache(P, s, radial)
     _curved_gl_self_rows!(rows, cache, kernel)
     R = _near_buf(buf, p, length(ix), p)
@@ -224,11 +233,11 @@ _curved_batch_stream_cache(P, s, kind, source::_CurvedGLNearRules) = _curved_gl_
 _curved_batch_stream_cache(P, s, kind, source::_CurvedGCQRuleStore) =
     _curved_gcq_near_cache(P, s; rule_store = source)
 
-function _curved_batch_stream_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, kernel, ws, buf, source=nothing;
-                                    η_leaf, max_depth, batch) where F
+function _curved_batch_stream_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, kernel, ws, buf,
+                                    work::_CurvedBatchWorkspace, source=nothing; η_leaf, max_depth, batch) where F
     P, s = g.P, g.surrogate
     cache = _curved_batch_stream_cache(P, s, kind, source)
-    n, offset, foot = _curved_batch_nonself_rows!(sink!, g, cache, T, k, ix, kernel, ws, buf;
+    n, offset, foot = _curved_batch_nonself_rows!(sink!, g, cache, T, k, ix, kernel, ws, buf, work;
                                                   η_leaf, max_depth, batch)
     return _CurvedBatchCounts(kind === :gcq ? (0, n, offset, foot) : (n, 0, offset, foot))
 end
