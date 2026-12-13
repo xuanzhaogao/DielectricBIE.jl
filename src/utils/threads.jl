@@ -2,6 +2,12 @@
 # contiguous block of the iterations, so iterations of uneven cost (panels with many near targets, rows of edge
 # panels) leave most threads idle while a few finish their blocks; `:greedy` needs Julia 1.11.
 
+# Time the same build after serial compilation in a multithreaded process. The
+# override is local to the calling task and is restored even if its build fails.
+const _SERIAL_TFOREACH = gensym(:serial_tforeach)
+_with_serial_tforeach(f) = task_local_storage(f, _SERIAL_TFOREACH, true)
+_tforeach_nthreads() = get(task_local_storage(), _SERIAL_TFOREACH, false) === true ? 1 : Threads.nthreads()
+
 """
     _tforeach(f, order)
     _tforeach(f, n)
@@ -11,7 +17,7 @@
 """
 function _tforeach(f, order::AbstractVector{<:Integer})
     n = length(order)
-    nt = min(Threads.nthreads(), n)
+    nt = min(_tforeach_nthreads(), n)
     if nt <= 1
         foreach(f, order)
         return nothing

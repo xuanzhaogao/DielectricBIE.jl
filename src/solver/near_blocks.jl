@@ -754,8 +754,12 @@ _strict_curved_walk(::_GLCurvedNear) = true
 struct _BatchCurvedNear <: NearQuadrature
     quad::GCQNearQuad
     bernstein::Bool
+    stream_rows::Int
 end
-_BatchCurvedNear(q::GCQNearQuad; bernstein::Bool = false) = _BatchCurvedNear(q, bernstein)
+function _BatchCurvedNear(q::GCQNearQuad; bernstein::Bool = false, stream_rows::Int = _CURVED_BATCH_STREAM_ROWS)
+    stream_rows > 0 || throw(ArgumentError("curved batch stream size must be positive"))
+    return _BatchCurvedNear(q, bernstein, stream_rows)
+end
 _uses_bernstein(q::_BatchCurvedNear) = q.bernstein
 _strict_curved_walk(::_BatchCurvedNear) = true
 
@@ -819,7 +823,6 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     length(owners) == m || throw(DimensionMismatch("near builder: $(length(owners)) owner lists for $m targets"))
     unowned_targets = any(isempty, owners)
     unowned_dt = kernel === :dt && unowned_targets
-    defer_fit = q isa _BatchCurvedNear && !unowned_targets
     if kernel === :dt
         (Nrm === nothing || size(Nrm) != size(X)) && throw(DimensionMismatch("near builder: Dᵀ needs a normal per target"))
         unowned_dt && !(q isa _PrivateCurvedNear) &&
@@ -852,9 +855,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         gs[k] = g isa _CurvedGeom && _strict_curved_walk(q) ? _CurvedGeom(g.P, g.diam, g.η, true) : g
     end
     t_fit = 0.0
-    # Contact reach can use the fitted derivatives before unowned targets
-    # are placed. For node builds, the row work item owns the fit as well.
-    if q isa _FittedCurvedNear && !defer_fit
+    # Fit once per source. Its immutable coefficients also serve every
+    # scheduled stream of that source and the unowned contact search.
+    if q isa _FittedCurvedNear
         tfit = time()
         _tforeach_checked(prod) do k
             gs[k] = _fit_builder_surrogate(gs[k], q)
@@ -918,8 +921,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     # the cores, and the leaf maps' products (mul!) are then the same whatever BLAS thread count the caller set
     gl_near_rows = 0
     batch_state = if q isa _BatchCurvedNear
-        kinds = map(g -> defer_fit && g isa _CurvedGeom ? :deferred_fit : _curved_batch_kind(g), gsub)
-        (; kinds, selector = q, counts = fill(_EMPTY_CURVED_BATCH, length(prod)), fit_work = zeros(length(prod)))
+        kinds = map(_curved_batch_kind, gsub)
+        (; kinds, q.stream_rows, counts = fill(_EMPTY_CURVED_BATCH, length(prod)),
+           streams = zeros(Int, length(prod)), max_stream_rows = zeros(Int, length(prod)))
     else
         nothing
     end

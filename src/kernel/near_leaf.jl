@@ -649,11 +649,10 @@ function _near_leaf!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _Curved
 end
 
 # the normals of a curved panel's Dᵀ targets on it (w = 0) checked (_curved_check_normal)
-function _curved_check_normals(g::_CurvedGeom, T::_NearTargets, tix::Vector{Int}; who = nothing)
+function _curved_check_normals(g::_CurvedGeom, T::_NearTargets, tix::Vector{Int}; who = "near rows")
     for t in tix
         T.w[1, t] == 0 && T.w[2, t] == 0 && T.w[3, t] == 0 || continue
-        context = who === nothing ? "near rows (target $t on the panel)" : who
-        _curved_check_normal(g.P, (T.ur[t], T.vr[t]), _near_nrm(T.nrm, t), context)
+        _curved_check_normal(g.P, (T.ur[t], T.vr[t]), _near_nrm(T.nrm, t), who; target = t)
     end
     return nothing
 end
@@ -724,11 +723,11 @@ gated reuse's rounding and range bounds, solver/product_near.jl). On a curved pa
 on the panel (w = 0) must have the panel's normal there (_curved_check_normal: an ArgumentError otherwise); its
 admission factor is the geometry's η, not 1 + 2 η_leaf (near_walk.jl).
 """
-function _near_rows!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _CurvedGeom}, ru::TensorRule1D,
-                     rv::TensorRule1D, T::_NearTargets, ws::_NearWS, kern::F; tix::Vector{Int} = collect(eachindex(T.ur)),
+function _near_rows!(R::AbstractArray{Float64, 3}, g::G, ru::TensorRule1D,
+                     rv::TensorRule1D, T::Targets, ws::_NearWS, kern::F; tix::Vector{Int} = collect(eachindex(T.ur)),
                      roots::Vector{_NearBox} = _near_roots(g, ru, rv, tix), η_leaf::Real = 1.0, max_depth::Int = 120,
                      panel::Int = 0, rec::Union{Nothing, _LeafRecord} = nothing,
-                     admission::Union{Nothing, _RectAdmission} = nothing) where F
+                     admission::Union{Nothing, _RectAdmission} = nothing) where {F, G<:Union{_AffineGeom, _CurvedGeom}, Targets<:_NearTargets}
     size(R) == (size(ru.P, 2), length(T.ur), size(rv.P, 2)) ||
         throw(DimensionMismatch("_near_rows!: R must be $((size(ru.P, 2), length(T.ur), size(rv.P, 2))), got $(size(R))"))
     kern isa Val{:dt} && T.nrm === nothing && throw(ArgumentError("_near_rows!: Dᵀ rows need the targets' normals"))

@@ -1,5 +1,9 @@
 # One stream owns a source's mutable caches. The existing builder still
 # selects the lists, places the chart contacts and subtracts the node rule.
+# A stream reuses its quadrature cache across multiple output batches;
+# large panels get multiple independently scheduled streams.
+const _CURVED_BATCH_STREAM_ROWS = 8192
+
 const _CurvedBatchCounts = NamedTuple{
     (:gl_near_rows, :gcq_near_rows, :unresolved_offset, :unplaced_foot), NTuple{4, Int}}
 const _EMPTY_CURVED_BATCH = _CurvedBatchCounts((0, 0, 0, 0))
@@ -34,8 +38,8 @@ function _curved_batch_summary(state, plan)
         end
     end
     batch_walk = (; noncurved, unresolved_fit, collapsed_edge, unsupported_rule, unresolved_offset, unplaced_foot)
-    # Per-panel work, which overlaps across workers and sits inside t_rows.
-    return (; gl_near_rows = gl, gcq_near_rows = gcq, batch_walk, t_batch_fit_work = sum(state.fit_work))
+    return (; gl_near_rows = gl, gcq_near_rows = gcq, batch_walk,
+            batch_streams = sum(state.streams), batch_max_stream_rows = maximum(state.max_stream_rows; init = 0))
 end
 
 @enum _CurvedBatchPlacement::UInt8 begin
@@ -52,7 +56,7 @@ function _curved_batch_target(g, T, t, kernel::Val{K}) where K
     on_chart = T.cell[t] != (0, 0)
     if on_chart
         if K === :dt
-            _curved_check_normal(P, c, n, "curved batch rows")
+            _curved_check_normal(P, c, n, "curved batch rows"; target = t)
         end
         return _curved_gl_prepared_target(c, w, n, true), _BATCH_PLACED
     end
@@ -149,17 +153,17 @@ function _curved_batch_gl_self!(sink!::F, g, T, k, ix, nodes, kernel::Val{K}, bu
     return nothing
 end
 
-function _curved_batch_source_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, kernel, ws, buf;
+function _curved_batch_stream_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, kernel, ws, buf;
                                     η_leaf, max_depth, batch) where F
     P, s = g.P, g.surrogate
-    if kind === :gcq
-        cache = _curved_gcq_near_cache(P, s)
-        n, offset, foot = _curved_batch_nonself_rows!(sink!, g, cache, T, k, ix, kernel, ws, buf;
-                                                      η_leaf, max_depth, batch)
-        return _CurvedBatchCounts((0, n, offset, foot))
-    end
+    cache = kind === :gcq ? _curved_gcq_near_cache(P, s) : _curved_gl_near_cache(P, s)
+    n, offset, foot = _curved_batch_nonself_rows!(sink!, g, cache, T, k, ix, kernel, ws, buf;
+                                                  η_leaf, max_depth, batch)
+    return _CurvedBatchCounts(kind === :gcq ? (0, n, offset, foot) : (n, 0, offset, foot))
+end
 
-    own, nodes = Int[], Int[]
+function _curved_gl_stream_targets(P, T, ix)
+    own = Int[]
     rest = sizehint!(Int[], length(ix))
     for t in ix
         node = T.cell[t] == (0, 0) ? 0 : _gl_self_node(P, T, t)
@@ -168,29 +172,7 @@ function _curved_batch_source_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, ke
         else
             all(iszero, _curved_gl_offset(T, t)) || throw(ArgumentError("GL self node has a nonzero target offset"))
             push!(own, t)
-            push!(nodes, node)
         end
     end
-    isempty(own) || _curved_batch_gl_self!(sink!, g, T, k, own, nodes, kernel, buf)
-    isempty(rest) && return _CurvedBatchCounts((length(own), 0, 0, 0))
-    cache = _curved_gl_near_cache(P, s)
-    n, offset, foot = _curved_batch_nonself_rows!(sink!, g, cache, T, k, rest, kernel, ws, buf;
-                                                  η_leaf, max_depth, batch)
-    return _CurvedBatchCounts((n + length(own), 0, offset, foot))
-end
-
-# A deferred fit that the batch kernels cannot use finishes this source with
-# the same two kinds of walk batches as an unfitted panel.
-function _curved_batch_walk_source_rows!(sink!::F, g, T, k, ix, kernel, ws, buf;
-                                         η_leaf, max_depth, batch) where F
-    own = [t for t in ix if T.cell[t] != (0, 0)]
-    other = [t for t in ix if T.cell[t] == (0, 0)]
-    perm = UInt8[]
-    for (rows, width, self) in ((own, SELF_BATCH, true), (other, batch, false))
-        for ids in Iterators.partition(rows, width)
-            _pair_batch!(sink!, g.P, g, nothing, perm, T, k, collect(ids), self, kernel, ws, buf, nothing;
-                         η_leaf, max_depth)
-        end
-    end
-    return nothing
+    return own, rest
 end

@@ -51,7 +51,7 @@ import DielectricBIE as BI
                     itf, kernel, X[:, owned_indices], owned_normals, owners[owned_indices];
                     q = BI._BatchCurvedNear(q), policy, node_rule = false)
                 @test owned[1] ≈ actual[1][owned_indices, :] rtol = 1e-13
-                @test owned_stats.t_fit == 0 && owned_stats.t_batch_fit_work > 0
+                @test owned_stats.t_fit > 0
                 @test owned_stats.surrogate_panels == 1
             end
             weights = range(0.5, 1.5; length = length(P.points))
@@ -163,4 +163,47 @@ end
     cache = BI._curved_gcq_near_cache(P, s)
     @test cache.geometry === s
     @test size(cache.projected) == (32, 16)
+end
+
+@testset "Curved batch streams respect the target budget" begin
+    r = BI.gl_tensor_rule(4)
+    chart(u, v) = (u + 2v, v, zero(u))
+    tangents(u, v) = ((1.0, 0.0, 0.0), (2.0, 1.0, 0.0))
+    P = CurvedPanel((0.0, 0.0, 0.0), chart, r, r; dmap = tangents)
+    itf = DielectricInterface([P], [4.0], [1.0])
+    X = hcat(collect(P.points[5]), ([u, -1e-4, 1e-4] for u in range(0.25, 0.65; length = 7))...)
+    N = repeat([0.0, 0.0, 1.0], 1, size(X, 2))
+    owners = vcat([[BI._owner_of(P, 1, 5, 4)]], [BI._Owner[] for _ in 1:7])
+    q = GCQNearQuad(reuse = false)
+    policy = BI._NodeRulePolicy(0.0)
+    ready = applicable(BI._BatchCurvedNear, q, false, 3)
+    @test ready
+    if ready
+        sel = BI._BatchCurvedNear(q; stream_rows = 3)
+        ts, actual, stats = BI._near_panel_blocks(itf, :dt, X, N, owners;
+            q = sel, policy, node_rule = false)
+        ref_ts, expected, _ = BI._near_panel_blocks(itf, :dt, X, N, owners;
+            q = BI._ExactCurvedNear(q), policy, node_rule = false)
+        @test ts == ref_ts == [collect(1:8)]
+        @test stats.gl_near_rows == 8 && iszero(sum(values(stats.batch_walk)))
+        @test stats.batch_max_stream_rows == 3
+        @test stats.batch_streams == 3
+        @test all(sum(abs, actual[1][i, :] - expected[1][i, :]) <=
+            1e-12 * sum(abs, expected[1][i, :]) for i in 1:8)
+    end
+end
+
+@testset "Curved GL rows do not become reuse representatives" begin
+    r = BI.gl_tensor_rule(4)
+    affine = TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+                         (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 1.0, 1.0, r, r, :gl, 1)
+    curved = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, (u^2 + v^2) / 9), r, r)
+    panels = [affine, curved]
+    g = [BI._near_geom(P) for P in panels]
+    T = [BI._NearTargets([0.4, 0.4], [0.5, 0.5], [0.0 0.0; 0.0 0.0; 0.3 0.3], nothing)
+         for _ in panels]
+    plan = BI._reuse_plan(panels, g, T, :sl)
+    @test g[1] isa BI._AffineGeom && g[2] isa BI._CurvedGeom
+    @test plan.exact == 1 && plan.src[1][2] == (1, 1)
+    @test plan.src[2] == [(0, 0), (0, 0)] && isempty(plan.gap[2])
 end

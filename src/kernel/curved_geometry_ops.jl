@@ -54,9 +54,20 @@ _tangents_at(P, u, v) = P.dmap === nothing ? _map_tangents(P.lmap, u, v) : P.dma
 
 # the parameters (u, v) of the point of panel P closest to x (panel frame), and the distance: Gauss-Newton from the
 # nearest node, clamped to the parameter square (stopped where a map is singular, e.g. a polar chart's pole at a corner)
-_curved_nearest_node(P, x) = argmin(k -> sum(abs2, x .- P.lpoints[k]), eachindex(P.lpoints))
+function _curved_nearest_node(P::Panel, x::Point) where {Panel, Point}
+    indices = eachindex(P.lpoints)
+    idx = first(indices)
+    distance2 = sum(abs2, x .- P.lpoints[idx])
+    for k in Iterators.drop(indices, 1)
+        next = sum(abs2, x .- P.lpoints[k])
+        if isless(next, distance2)
+            idx, distance2 = k, next
+        end
+    end
+    return idx
+end
 
-function _curved_closest(P, x, i = _curved_nearest_node(P, x))
+function _curved_closest(P::Panel, x::Point, i = _curved_nearest_node(P, x)) where {Panel, Point}
     nv = length(P.rv.x)
     u, v = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     yu, yv = _tangents(P, u, v)
@@ -80,7 +91,7 @@ end
 # distance, and w = x - y(u*, v*). Integrate the tangents from a nearby reference point to the foot. For a GL foot
 # within the radius of the first node about an exact chart anchor, start at the anchor to avoid the rounding in that
 # node's chart evaluation. Else use the nearest node, whose local position is especially useful at a graded edge.
-function _curved_target(P, x::NTuple{3, Float64})
+function _curved_target(P::Panel, x::NTuple{3, Float64}) where Panel
     nv = length(P.rv.x)
     i = _curved_nearest_node(P, x)
     us, vs, dist = _curved_closest(P, x, i)
@@ -101,7 +112,7 @@ _curved_diff(P, a, b) = _curved_step(P, a, (b[1] - a[1], b[2] - a[2]))
 
 # y(a + Δ) - y(a), the same integral for the parameter step Δ as given (a quadrature point's offset from a reference
 # point, which (a + Δ) - a would round to the spacing of the numbers at a)
-function _curved_step(P, a, Δ)
+function _curved_step(P::Panel, a::Foot, Δ::Step) where {Panel, Foot, Step}
     du, dv = Δ
     s1 = s2 = s3 = 0.0
     (du == 0 && dv == 0) && return (s1, s2, s3)
@@ -191,9 +202,14 @@ end
 # The second-derivative n·(x - y) drops n·y'(0): a Dᵀ target on the panel at c must have its normal n there to
 # rounding (a tilt of 1e-13 moves the innermost lens Dᵀ self row by 1.6e-12 of max|row|). An ArgumentError (`who`
 # names the caller) when |n·y_u| or |n·y_v| exceeds 1e-14 × |n| |y_u| or |n| |y_v|
-function _curved_check_normal(P, c::NTuple{2, Float64}, n, who::AbstractString)
+function _curved_check_normal(P, c::NTuple{2, Float64}, n, who::AbstractString; target::Union{Nothing, Int} = nothing)
     yu, yv = _tangents(P, c[1], c[2])
     abs(_dot3(n, yu)) <= 1e-14 * _norm3(n) * _norm3(yu) && abs(_dot3(n, yv)) <= 1e-14 * _norm3(n) * _norm3(yv) ||
-        throw(ArgumentError("$who: n is not the normal of the panel at $c"))
+        _curved_normal_error(who, target, c)
     return nothing
+end
+
+@noinline function _curved_normal_error(who, target, c)
+    context = target === nothing ? who : "$who (target $target on the panel)"
+    throw(ArgumentError("$context: n is not the normal of the panel at $c"))
 end

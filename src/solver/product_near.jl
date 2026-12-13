@@ -1089,14 +1089,30 @@ end
 function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                         plan::_ReusePlan, sel::Vector{Vector{Int}}, kernel::Symbol, record::Bool; η_leaf,
                         max_depth, batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing) where F
-    source_stream = gl_near && kernel !== :dl
-    gl_sources = source_stream ? map(_supports_curved_stencils, gs) : falses(0)
-    counts = source_stream ? zeros(Int, length(ps)) : Int[]
-    items = Tuple{Int, Vector{Int}, Bool}[]                     # (panel, targets, owned)
+    items = Tuple{Int, Vector{Int}, Bool, Symbol}[]              # panel, target indices, own-node priority, route
     for k in eachindex(ps)
         kind = batch_state === nothing ? :walk : batch_state.kinds[k]
-        if (source_stream && gl_sources[k]) || kind === :gl || kind === :gcq || kind === :deferred_fit
-            isempty(sel[k]) || push!(items, (k, sel[k], false))
+        if kind === :gl || kind === :gcq
+            ix = sel[k]
+            if kind === :gl
+                own, ix = _curved_gl_stream_targets(ps[k], Ts[k], ix)
+                isempty(own) || push!(items, (k, own, true, :gl_self))
+            end
+            for ids in Iterators.partition(ix, batch_state.stream_rows)
+                push!(items, (k, collect(ids), false, kind))
+                batch_state.streams[k] += 1
+                batch_state.max_stream_rows[k] = max(batch_state.max_stream_rows[k], length(ids))
+            end
+            continue
+        end
+        # Reuse representatives are affine. Preserve their recorded walk
+        # even if a future reuse plan admits a curved representative.
+        if gl_near && kernel !== :dl && _supports_curved_stencils(gs[k]) && isempty(plan.gap[k])
+            own, rest = _curved_gl_stream_targets(ps[k], Ts[k], sel[k])
+            isempty(own) || push!(items, (k, own, true, :strip))
+            for ids in Iterators.partition(rest, _CURVED_BATCH_STREAM_ROWS)
+                push!(items, (k, collect(ids), false, :strip))
+            end
             continue
         end
         cell = Ts[k].cell
@@ -1104,41 +1120,33 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         rest = [t for t in sel[k] if cell[t] == (0, 0)]
         if !isempty(own) && _supports_curved_stencils(gs[k])
             node_rows = [t for t in own if _gl_self_node(ps[k], Ts[k], t) != 0]
-            isempty(node_rows) || push!(items, (k, node_rows, true))
+            isempty(node_rows) || push!(items, (k, node_rows, true, :walk))
             filter!(t -> _gl_self_node(ps[k], Ts[k], t) == 0, own)
         end
-        foreach(c -> push!(items, (k, collect(c), true)), Iterators.partition(own, SELF_BATCH))
-        foreach(c -> push!(items, (k, collect(c), false)), Iterators.partition(rest, batch))
+        foreach(c -> push!(items, (k, collect(c), true, :walk)), Iterators.partition(own, SELF_BATCH))
+        foreach(c -> push!(items, (k, collect(c), false, :walk)), Iterators.partition(rest, batch))
     end
     isempty(items) && return 0
     order = sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)])
-    nt = Threads.nthreads()
+    counts = gl_near ? zeros(Int, length(items)) : Int[]
+    batch_counts = batch_state === nothing ? _CurvedBatchCounts[] : fill(_EMPTY_CURVED_BATCH, length(items))
+    nt = min(_tforeach_nthreads(), length(items))
     pool = Channel{Tuple{_NearWS, Vector{Float64}}}(nt)
     foreach(_ -> put!(pool, (_NearWS(), Float64[])), 1:nt)
     _tforeach(order) do i
-        k, ix, own = items[i]
+        k, ix, own, kind = items[i]
         ws, buf = take!(pool)
         try
-            kind = batch_state === nothing ? :walk : batch_state.kinds[k]
-            deferred = kind === :deferred_fit
-            if deferred
-                fit_start = time_ns()
-                g = _fit_builder_surrogate(gs[k], batch_state.selector)
-                gs[k] = g
-                batch_state.fit_work[k] = 1e-9 * (time_ns() - fit_start)
-                kind = _curved_batch_kind(g)
-                batch_state.kinds[k] = kind
-            end
+            key = kernel === :dt ? Val(:dt) : Val(:sl)
             if kind === :gl || kind === :gcq
-                key = kernel === :dt ? Val(:dt) : Val(:sl)
-                batch_state.counts[k] = _curved_batch_source_rows!(sink!, gs[k], Ts[k], k, ix, kind, key, ws, buf;
-                                                                   η_leaf, max_depth, batch)
-            elseif deferred
-                _curved_batch_walk_source_rows!(sink!, gs[k], Ts[k], k, ix, kernel, ws, buf;
-                                                η_leaf, max_depth, batch)
-            elseif source_stream && gl_sources[k]
-                key = kernel === :dt ? Val(:dt) : Val(:sl)
-                counts[k] = _curved_gl_source_rows!(sink!, gs[k], Ts[k], k, ix, key, ws, buf; η_leaf, max_depth, batch)
+                batch_counts[i] = _curved_batch_stream_rows!(sink!, gs[k], Ts[k], k, ix, kind, key, ws, buf;
+                                                             η_leaf, max_depth, batch)
+            elseif kind === :gl_self
+                nodes = [_gl_self_node(ps[k], Ts[k], t) for t in ix]
+                _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, buf)
+                batch_counts[i] = _CurvedBatchCounts((length(ix), 0, 0, 0))
+            elseif kind === :strip
+                counts[i] = _curved_gl_source_rows!(sink!, gs[k], Ts[k], k, ix, key, ws, buf; η_leaf, max_depth, batch)
             else
                 rec = record && !own && !isempty(plan.gap[k])
                 _pair_batch!(sink!, ps[k], gs[k], plan.geom[k], plan.perm[k], Ts[k], k, ix, own, kernel, ws, buf,
@@ -1146,6 +1154,12 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
             end
         finally
             put!(pool, (ws, buf))
+        end
+    end
+    if batch_state !== nothing
+        for (i, c) in enumerate(batch_counts)
+            k = items[i][1]
+            batch_state.counts[k] = _CurvedBatchCounts(map(+, values(batch_state.counts[k]), values(c)))
         end
     end
     return sum(counts)
@@ -1202,39 +1216,31 @@ end
 
 @inline _curved_gl_offset(T, t) = (T.w[1, t], T.w[2, t], T.w[3, t])
 
-function _curved_gl_off_chart_walk(s, c, w)
-    gap = _norm3(w)
-    iszero(gap) && return false  # the prepared target will require a certificate
-    gap <= 64eps(Float64) * max(_norm3(s.anchor), s.diameter) && return true
-    # The exact-chart offset can be well resolved while its clamped foot
-    # misses the stricter projected-step check in the strip kernel.
-    _, shift = _curved_gl_near_projected_step(s, c, w)
-    return shift > _curved_gl_near_foot_tolerance(s, gap)
-end
-
-# One source owns the row workspace and the self stencils. Stream row batches to
-# the sink so the intermediate buffer is bounded by the regular walk's batch size.
+# The scalar GL study route uses the same certified placement as the
+# batch builder. Preserve the placed point while correcting a clamped foot.
 function _curved_gl_source_rows!(sink!::F, g::_CurvedGeom, T::_NearTargets, k, ix, kernel::Val{K}, ws, buf;
                                  η_leaf, max_depth, batch) where {F, K}
-    P = g.P
-    s = g.surrogate
-    own = Int[]
-    strips = Int[]
-    fallback = Int[]
+    P, s = g.P, g.surrogate
+    own, strips, fallback = Int[], Int[], Int[]
+    targets = sizehint!(_CurvedGLNearTarget[], length(ix))
     for t in ix
-        on_chart = T.cell[t] != (0, 0)
-        w = _curved_gl_offset(T, t)
-        if on_chart && _gl_self_node(P, T, t) != 0
-            all(iszero, w) || throw(ArgumentError("GL self node has a nonzero target offset"))
+        if T.cell[t] != (0, 0) && _gl_self_node(P, T, t) != 0
+            all(iszero, _curved_gl_offset(T, t)) || throw(ArgumentError("GL self node has a nonzero target offset"))
             push!(own, t)
-        elseif !on_chart && _curved_gl_off_chart_walk(s, (T.ur[t], T.vr[t]), w)
-            push!(fallback, t)
         else
-            push!(strips, t)
+            target, status = _curved_batch_target(g, T, t, kernel)
+            if status === _BATCH_PLACED
+                push!(strips, t)
+                push!(targets, target)
+            else
+                push!(fallback, t)
+            end
         end
     end
+
     perm = UInt8[]
-    isempty(own) || _pair_batch!(sink!, P, g, nothing, perm, T, k, own, true, K, ws, buf, nothing; η_leaf, max_depth)
+    isempty(own) || _pair_batch!(sink!, P, g, nothing, perm, T, k, own, true, K, ws, buf, nothing;
+                                 η_leaf, max_depth)
     for ids in Iterators.partition(fallback, batch)
         _pair_batch!(sink!, P, g, nothing, perm, T, k, collect(ids), false, K, ws, buf, nothing; η_leaf, max_depth)
     end
@@ -1243,18 +1249,11 @@ function _curved_gl_source_rows!(sink!::F, g::_CurvedGeom, T::_NearTargets, k, i
     work = _CurvedGLNearWorkspace(P; max_degree = degree)
     p = length(P.ru.x)
     row = Vector{Float64}(undef, p^2)
-    for ids in Iterators.partition(strips, batch)
+    for first_id in 1:batch:length(strips)
+        ids = view(strips, first_id:min(first_id + batch - 1, length(strips)))
         R = _near_buf(buf, p, length(ids), p)
-        for (b, t) in enumerate(ids)
-            c = (T.ur[t], T.vr[t])
-            w = _curved_gl_offset(T, t)
-            n = K === :dt ? _near_nrm(T.nrm, t) : (0.0, 0.0, 0.0)
-            on_chart = T.cell[t] != (0, 0)
-            target = _curved_gl_prepared_target(c, w, n, on_chart)
-            if K === :dt && on_chart
-                _curved_check_normal(P, c, n, "GL near rows (target $t on the panel)")
-            end
-            _curved_gl_near_row!(row, s, work, target, kernel)
+        for b in eachindex(ids)
+            _curved_gl_near_row!(row, s, work, targets[first_id + b - 1], kernel)
             @inbounds for i in 1:p, j in 1:p
                 R[i, b, j] = row[(i - 1) * p + j]
             end

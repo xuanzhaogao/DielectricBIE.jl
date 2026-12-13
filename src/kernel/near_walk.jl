@@ -426,6 +426,19 @@ end
 _split_gap(g::_AffineGeom, sh::_BoxShape) = min(abs(sh.lv - 2 * sh.lu), abs(sh.lu - 2 * sh.lv))
 _split_gap(g, sh) = -Inf
 
+# Specialize recursive calls on the concrete traversal state, including its
+# leaf callback and curved map. Only the box and target list change per call.
+struct _NearWalker{F, G, T, A}
+    leaf!::F
+    g::G
+    ru::TensorRule1D
+    rv::TensorRule1D
+    targets::T
+    ws::_NearWS
+    fac::A
+    max_depth::Int
+end
+
 """
     _near_walk!(leaf!, geom, ru, rv, T, ws, tix, roots; η_leaf = 1, max_depth = 120)
 
@@ -451,12 +464,13 @@ function _near_walk!(leaf!::F, g, ru::TensorRule1D, rv::TensorRule1D, T::_NearTa
                      tix::Vector{Int}, roots::Vector{_NearBox}; η_leaf::Real = 1.0, max_depth::Int = 120,
                      admission::Union{Nothing, _RectAdmission} = nothing) where F
     fac = something(admission, 1 + 2 * Float64(η_leaf))
+    walk = _NearWalker(leaf!, g, ru, rv, T, ws, fac, max_depth)
     for b in roots
         if b.ref == 0
-            isempty(tix) || _near_box!(leaf!, g, ru, rv, T, ws, b, tix, fac, max_depth)
+            isempty(tix) || _near_box!(walk, b, tix)
         else
             one = _near_take!(ws); push!(one, b.ref)
-            _near_box!(leaf!, g, ru, rv, T, ws, b, one, fac, max_depth)
+            _near_box!(walk, b, one)
             _near_give!(ws, one)
         end
     end
@@ -465,19 +479,20 @@ end
 
 # one box for the targets tix: exclusions first (dropped, or held: split for their target), then, for the others, the
 # hand-off of a box too narrow in an absolute direction, or admission and splitting
-function _near_box!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, tix::Vector{Int}, fac, max_depth::Int) where F
+function _near_box!(walk::_NearWalker, b::_NearBox, tix::Vector{Int})
+    T, ws = walk.targets, walk.ws
     rest = _near_take!(ws); held = _near_take!(ws)
     for t in tix
         s = _excl_state(b, T.excl[t])
         s == 0 ? push!(rest, t) : s == 2 && push!(held, t)
     end
-    isempty(held) || _near_held!(leaf!, g, ru, rv, T, ws, b, held, fac, max_depth)
+    isempty(held) || _near_held!(walk, b, held)
     if !isempty(rest)
         nu = _narrow(b.ou, b.ua, b.ub); nv = _narrow(b.ov, b.va, b.vb)
         if nu || nv
-            _near_handoff!(leaf!, g, ru, rv, T, ws, b, rest, nu, nv, fac, max_depth)
+            _near_handoff!(walk, b, rest, nu, nv)
         else
-            _near_admit!(leaf!, g, ru, rv, T, ws, b, rest, fac, max_depth)
+            _near_admit!(walk, b, rest)
         end
     end
     _near_give!(ws, rest); _near_give!(ws, held)
@@ -487,8 +502,8 @@ end
 # A box narrow in an absolute direction: each target continues alone with the box rebased there. A narrow interval
 # (across a segment end, only where a rule's segments are not dyadic) is first cut at that end, so that relative
 # directions are parts of one segment.
-function _near_handoff!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{Int}, nu::Bool, nv::Bool,
-                        fac, max_depth::Int) where F
+function _near_handoff!(walk::_NearWalker, b::_NearBox, rest::Vector{Int}, nu::Bool, nv::Bool)
+    (; ru, rv, ws) = walk
     if nu && b.ku == 0 || nv && b.kv == 0
         cu = nu && b.ku == 0
         r, a, bb = cu ? (ru, b.ua, b.ub) : (rv, b.va, b.vb)
@@ -496,14 +511,14 @@ function _near_handoff!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{In
         for (k, x, y) in (_near_piece(r, a, s), _near_piece(r, s, bb))
             c = cu ? _NearBox(k, x, y, b.kv, b.va, b.vb, b.ou, b.ov, b.depth, b.ref) :
                      _NearBox(b.ku, b.ua, b.ub, k, x, y, b.ou, b.ov, b.depth, b.ref)
-            _near_box!(leaf!, g, ru, rv, T, ws, c, rest, fac, max_depth)
+            _near_box!(walk, c, rest)
         end
         return nothing
     end
     one = _near_take!(ws)
     for t in rest
         empty!(one); push!(one, t)
-        _near_box!(leaf!, g, ru, rv, T, ws, _rebase_box(b, t, nu, nv), one, fac, max_depth)
+        _near_box!(walk, _rebase_box(b, t, nu, nv), one)
     end
     _near_give!(ws, one)
     return nothing
@@ -517,7 +532,9 @@ _split_dirs(g, b, T, t, sh, fac::Float64) = _split_dirs(g, b, T, t, sh)
 
 # admission (leaf! for the far targets) and the split of the box for the near ones, grouped by their split directions
 # (one group on an affine panel)
-function _near_admit!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{Int}, fac, max_depth::Int) where F
+function _near_admit!(walk::_NearWalker, b::_NearBox, rest::Vector{Int})
+    (; leaf!, g, ws, fac, max_depth) = walk
+    T = walk.targets
     sh = _box_shape(g, b, T)
     far = _near_take!(ws); near = _near_take!(ws)
     cap = b.depth >= max_depth; rec = !isempty(T.gap); off = cap || b.ref != 0        # (the record: see the header)
@@ -531,13 +548,15 @@ function _near_admit!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{Int}
     end
     if rec && !isempty(near)
         m = _split_gap(g, sh)
-        foreach(t -> T.gap[t] = min(T.gap[t], m), near)
+        for t in near
+            T.gap[t] = min(T.gap[t], m)
+        end
     end
     isempty(far) || leaf!(b, far)
     if !isempty(near) && !_split_per_target(g, fac)
         su, sv = _split_dirs(g, b, T, near[1], sh, fac)
         su || sv || (su = sv = true)                                # (a geometry that chooses neither: both)
-        _near_split!(leaf!, g, ru, rv, T, ws, b, near, su, sv, fac, max_depth)
+        _near_split!(walk, b, near, su, sv)
     elseif !isempty(near)
         grp = _near_take!(ws)
         for (su, sv) in ((true, true), (true, false), (false, true))
@@ -546,7 +565,7 @@ function _near_admit!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{Int}
                 d = _split_dirs(g, b, T, t, sh, fac)
                 (d == (su, sv) || (su, sv) == (true, true) && d == (false, false)) && push!(grp, t)
             end
-            isempty(grp) || _near_split!(leaf!, g, ru, rv, T, ws, b, grp, su, sv, fac, max_depth)
+            isempty(grp) || _near_split!(walk, b, grp, su, sv)
         end
         _near_give!(ws, grp)
     end
@@ -557,8 +576,8 @@ end
 # The children of the box in the chosen directions that can split in its representation. When none can, those
 # directions are rebased (again, in a relative box) and each target continues alone; a box that cannot change at all
 # (each chosen direction [0, the smallest subnormal], ~1074 halvings deep) is admitted.
-function _near_split!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, grp::Vector{Int}, su::Bool, sv::Bool,
-                      fac, max_depth::Int) where F
+function _near_split!(walk::_NearWalker, b::_NearBox, grp::Vector{Int}, su::Bool, sv::Bool)
+    (; leaf!, ru, rv, ws) = walk
     cu = su && _can_split(b.ku, b.ua, b.ub); cv = sv && _can_split(b.kv, b.va, b.vb)
     if !cu && !cv
         one = _near_take!(ws)
@@ -566,7 +585,7 @@ function _near_split!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, grp::Vector{Int},
             empty!(one); push!(one, t)
             bt = _rebase_box(b, t, su, sv)
             bt == _NearBox(b.ku, b.ua, b.ub, b.kv, b.va, b.vb, b.ou, b.ov, b.depth, t) ? leaf!(b, one) :
-                _near_box!(leaf!, g, ru, rv, T, ws, bt, one, fac, max_depth)
+                _near_box!(walk, bt, one)
         end
         _near_give!(ws, one)
         return nothing
@@ -575,7 +594,7 @@ function _near_split!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, grp::Vector{Int},
     v1, v2, hv = cv ? _near_dir_split(rv, b.kv, b.va, b.vb) : ((b.kv, b.va, b.vb), (b.kv, b.va, b.vb), false)
     depth = b.depth + (hu || hv)
     for (k1, a1, b1) in (cu ? (u1, u2) : (u1,)), (k2, a2, b2) in (cv ? (v1, v2) : (v1,))
-        _near_box!(leaf!, g, ru, rv, T, ws, _NearBox(k1, a1, b1, k2, a2, b2, b.ou, b.ov, depth, b.ref), grp, fac, max_depth)
+        _near_box!(walk, _NearBox(k1, a1, b1, k2, a2, b2, b.ou, b.ov, depth, b.ref), grp)
     end
     return nothing
 end
@@ -587,7 +606,9 @@ end
 # 2.7× the old curved rows' leaves of whole segments; with the halves, the parts of a cluster away from e stay whole),
 # and the rest per target, in the physically longer direction that extends past its rectangle e: halved while
 # longer than twice e's extent there, then cut at e's sides (a quadtree ring around e, its pieces apart from e or inside)
-function _near_held!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, held::Vector{Int}, fac, max_depth::Int) where F
+function _near_held!(walk::_NearWalker, b::_NearBox, held::Vector{Int})
+    (; g, ru, rv, ws) = walk
+    T = walk.targets
     if b.ku < 0 || b.kv < 0
         sh = _box_shape(g, b, T)
         hu = b.ku >= 0 && _can_split(b.ku, b.ua, b.ub) && sh.lu > sh.lv / 2
@@ -596,8 +617,7 @@ function _near_held!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, held::Vector{Int},
         vs = b.kv < 0 ? _near_peel(rv, b.kv) : hv ? _near_dir_split(rv, b.kv, b.va, b.vb)[1:2] : ((b.kv, b.va, b.vb),)
         depth = b.depth + (hu || hv)
         for (k1, a1, b1) in us, (k2, a2, b2) in vs
-            _near_box!(leaf!, g, ru, rv, T, ws, _NearBox(k1, a1, b1, k2, a2, b2, b.ou, b.ov, depth, b.ref), held, fac,
-                       max_depth)
+            _near_box!(walk, _NearBox(k1, a1, b1, k2, a2, b2, b.ou, b.ov, depth, b.ref), held)
         end
         return nothing
     end
@@ -612,15 +632,15 @@ function _near_held!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, held::Vector{Int},
         if bb - a > 2 * (hi - lo)
             p1, p2, _ = _near_dir_split(r, k, a, bb)
             for p in (p1, p2)
-                _near_held_child!(leaf!, g, ru, rv, T, ws, b, split_u, p, b.depth + 1, one, fac, max_depth)
+                _near_held_child!(walk, b, split_u, p, b.depth + 1, one)
             end
         else
             x0 = a
             for x in (lo, hi, bb)
                 a < x < bb || x == bb || continue
                 x > x0 || continue
-                _near_held_child!(leaf!, g, ru, rv, T, ws, b, split_u, k == 0 ? _near_piece(r, x0, x) : (k, x0, x),
-                                  b.depth, one, fac, max_depth)
+                _near_held_child!(walk, b, split_u, k == 0 ? _near_piece(r, x0, x) : (k, x0, x),
+                                  b.depth, one)
                 x0 = x
             end
         end
@@ -629,10 +649,10 @@ function _near_held!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, held::Vector{Int},
     return nothing
 end
 
-_near_held_child!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, split_u::Bool, p, depth::Int, tix, fac, max_depth) where F =
-    _near_box!(leaf!, g, ru, rv, T, ws,
+_near_held_child!(walk::_NearWalker, b::_NearBox, split_u::Bool, p, depth::Int, tix) =
+    _near_box!(walk,
                split_u ? _NearBox(p[1], p[2], p[3], b.kv, b.va, b.vb, b.ou, b.ov, depth, b.ref) :
-                         _NearBox(b.ku, b.ua, b.ub, p[1], p[2], p[3], b.ou, b.ov, depth, b.ref), tix, fac, max_depth)
+                         _NearBox(b.ku, b.ua, b.ub, p[1], p[2], p[3], b.ou, b.ov, depth, b.ref), tix)
 
 """
     _near_sep(geom, box, T, t, fu, fv) -> NTuple{3, Float64}
