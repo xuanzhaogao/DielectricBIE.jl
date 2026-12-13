@@ -43,8 +43,10 @@ end
 # The smaller radial rule is calibrated on affine and spherical panels.
 # An isotropic second fundamental form with constant curvature identifies
 # the latter at five interior points without relying on a mesh label.
+_curved_gl_self_batch_affine(g) = max(size(g.coeffs)...) <= 2 && all(iszero,g.cuv)
+
 function _curved_gl_self_batch_regular(g)
-    max(size(g.coeffs)...) <= 2 && all(iszero,g.cuv) && return true
+    _curved_gl_self_batch_affine(g) && return true
     points = ((0.5,0.5), (0.25,0.25), (0.25,0.75), (0.75,0.25), (0.75,0.75))
     curvature = 0.0
     for (i, uv) in enumerate(points)
@@ -75,8 +77,49 @@ function _curved_gl_self_batch_radial_order(panel, g)
     variation = _curved_gl_self_batch_variation(g)
     _curved_gl_self_batch_adapt(p,g,variation) || return p + _CURVED_GL_SELF_RADIAL_PADDING
     d = max(size(g.coeffs)...)-1
-    padding = max(4, cld(d-13,2)+3) + (variation > 0.2)
-    return p + min(padding,_CURVED_GL_SELF_RADIAL_PADDING)
+    degree_padding = max(4, cld(d-13,2)+3) + (variation > 0.2)
+    variation_padding = variation > 0.6 ? 10 : variation > 0.4 ? 7 : 0
+    return p + min(max(degree_padding, variation_padding), _CURVED_GL_SELF_RADIAL_PADDING)
+end
+
+# The verification rows read slices at only the first and last GL nodes.
+# Keep their usual indices so the scalar row kernel and angular stencils
+# can be reused, without forming the interior probe slices.
+function _curved_gl_self_corner_slices(C, Cb, radial)
+    p, nr = length(radial.density_nodes), length(radial.nodes)
+    corners = (first(radial.density_nodes), last(radial.density_nodes))
+    slices = _curved_gl_self_slices(C, Cb, corners, radial)
+    function corner_columns(A)
+        m = size(A,1)
+        out = Matrix{eltype(A)}(undef,m,2p*nr)
+        stride = m*nr
+        for (i,j) in enumerate((0,p-1,p,2p-1))
+            copyto!(out,j*stride+1,A,(i-1)*stride+1,stride)
+        end
+        return out
+    end
+    return _CurvedGLSelfSlices(corner_columns(slices.y), corner_columns(slices.ya),
+                               corner_columns(slices.yb), corner_columns(slices.step),
+                               corner_columns(slices.mixed), corner_columns(slices.remainder))
+end
+
+function _curved_gl_self_batch_radial_resolved(g, stencils, work, full_order)
+    p, nr = length(stencils.radial.density_nodes), length(stencils.radial.nodes)
+    # With an affine chart the radial integrand is just a polynomial in
+    # the density bases. The minimum supported radial order integrates it.
+    (nr >= full_order || _curved_gl_self_batch_affine(g)) && return true
+    radial = _curved_gl_self_radial(p,min(nr+4,full_order))
+    slices = (_curved_gl_self_corner_slices(permutedims(g.coeffs),permutedims(g.cv),radial),
+              _curved_gl_self_corner_slices(g.coeffs,g.cu,radial))
+    probe = _CurvedGLSelfStencils(radial,stencils.angular,slices,stencils.normals,stencils.max_angular)
+    row, ref = zeros(p^2), zeros(p^2)
+    for j in (1,p,p^2-p+1,p^2), kernel in (Val(:sl),Val(:dt))
+        _curved_gl_self_row!(row,stencils,work,j,kernel)
+        _curved_gl_self_row!(ref,probe,work,j,kernel)
+        error = sum(i -> abs(row[i]-ref[i]),eachindex(row))
+        error <= 5e-13sum(abs,ref) || return false
+    end
+    return true
 end
 
 function _curved_gl_self_measure_coefficients(g)
@@ -152,7 +195,8 @@ end
 
 Cache radial and angular data and the Jacobian measure for a stream of
 own-node rows. The radial table can be shared by panels that select the
-same order. Use one cache per concurrent caller.
+same order. A corner refinement check can replace a reduced radial
+table with the full rule. Use one cache per concurrent caller.
 """
 function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
                                      radial::_CurvedGLSelfRadial =
@@ -162,6 +206,13 @@ function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
     variation = _curved_gl_self_batch_variation(g)
     angular = _curved_gl_self_batch_adapt(p,g,variation) ? _CurvedGLSelfAngularEstimate() : nothing
     stencils = _curved_gl_self_stencils(panel,g,radial; angular_order=angular)
+    work = _CurvedGLSelfWorkspace(stencils)
+    full_order = p + _CURVED_GL_SELF_RADIAL_PADDING
+    if !_curved_gl_self_batch_radial_resolved(g,stencils,work,full_order)
+        radial = _curved_gl_self_radial(p,full_order)
+        stencils = _curved_gl_self_stencils(panel,g,radial)
+        work = _CurvedGLSelfWorkspace(stencils)
+    end
     jacobians = if p >= 8 && max(size(g.coeffs)...) <= 20
         A, scale = _curved_gl_self_measure_coefficients(g)
         (_curved_gl_self_measure_slices(permutedims(A),scale,radial),
@@ -169,7 +220,7 @@ function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
     else
         nothing
     end
-    return _CurvedGLSelfBatchCache(stencils,_CurvedGLSelfWorkspace(stencils),jacobians)
+    return _CurvedGLSelfBatchCache(stencils,work,jacobians)
 end
 
 function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSelfBatchCache, kernel::Val)

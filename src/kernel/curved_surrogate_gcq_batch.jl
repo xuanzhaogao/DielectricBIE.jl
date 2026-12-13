@@ -106,6 +106,8 @@ end
 Cache tensor-product rules on one curved panel with a GCQ u rule and
 an unweighted GL v rule. The u quadrature respects fine segment boundaries
 and uses a Jacobi rule for any box that touches the weighted edge.
+Use one cache per concurrent row stream. Each stream updates its own
+lazy rules, local geometry and quadrature workspace.
 """
 function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                 order::Int=max(length(panel.ru.z0)+10,length(panel.rv.x)+12,

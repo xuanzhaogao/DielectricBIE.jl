@@ -271,9 +271,9 @@ end
 
 Sample the Float64 curvature on increasing Chebyshev grids, reconstruct a
 position polynomial, and check position, tangents and normal curvature
-at fresh abscissae. Retry with tangent samples if the Hessian chart
-evaluation throws a chart error. Return `nothing` for collapsed edges,
-unsupported chart evaluations, or an unresolved chart at the cap.
+at fresh abscissae. Retry with tangent samples if the Hessian fit remains
+unresolved or chart evaluation throws a chart error. Return `nothing` for
+collapsed edges, unsupported chart evaluations, or an unresolved chart at the cap.
 For Float64 position samples the empirical residual tolerance is
 `geom_tol * diameter + 2eps(Float64) * norm(panel.anchor)`, allowing for
 charts that form local values by subtracting a rounded anchor.
