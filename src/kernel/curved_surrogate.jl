@@ -425,7 +425,9 @@ the exact chart.
 For Float64 position samples the empirical residual tolerance is
 `geom_tol * diameter + 2eps(Float64) * norm(panel.anchor)`, allowing for
 charts that form local values by subtracting a rounded anchor.
-Use `method=:reference` to compare with the high-precision position fit.
+Use `method=:tangents` to fit from tangent samples only, retrying in
+higher precision when supported. Use `method=:reference` to compare with
+the high-precision position fit.
 """
 function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degree::Int = 64,
                                method::Symbol = :hessian)
@@ -437,10 +439,12 @@ function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degre
         if method === :hessian
             g = _fit_surrogate_hessian_or_tangents(p,geom_tol,max_degree)
             g !== nothing && return g
+        elseif method === :tangents
+            g = _fit_surrogate_from_tangents(p,geom_tol,max_degree)
+            g !== nothing && return g
         end
-        method === :tangents && return _fit_surrogate_from_tangents(p,geom_tol,max_degree)
         R = _surrogate_sample_type(p)
-        if method === :hessian && R !== Float64
+        if method !== :reference && R !== Float64
             g = try
                 _fit_surrogate_from_precise_tangents(p,geom_tol,max_degree,R)
             catch err
@@ -449,6 +453,7 @@ function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degre
             end
             g !== nothing && return g
         end
+        method === :tangents && return nothing
         R !== Float64 && return _fit_curved_surrogate(p,R,Float64(geom_tol),max_degree)
         return method === :reference ? _fit_surrogate_from_tangents(p,geom_tol,max_degree) : nothing
     catch err
@@ -490,12 +495,24 @@ function _fit_curved_surrogate(p, ::Type{R}, geom_tol, max_degree) where R
         u,v = max(u,du),max(v,dv)
         if u <= n && v <= n
             g = _CurvedSurrogate(p, diam, C[1:u+1, 1:v+1])
-            if _surrogate_resolved(g,validation,geom_tol) &&
-                    _surrogate_nodes_resolved(g,p,node_tangents,geom_tol;sample_atol)
-                _surrogate_needs_finer_grid(g,n,max_degree) || return g
-                refined = _surrogate_samples(p,R,n+8,F)
-                all(v -> all(isfinite,v),refined) || return nothing
-                _surrogate_finer_grid_agrees(g,_surrogate_coefficients(refined),geom_tol,0.0) && return g
+            if _surrogate_resolved(g,validation,geom_tol)
+                finer = _surrogate_needs_finer_grid(g,n,max_degree)
+                resolved = _surrogate_nodes_resolved(g,p,node_tangents,geom_tol;sample_atol)
+                if !resolved && min(u,v) < n
+                    # Trimming can change rounding in tangent evaluation near
+                    # nodes with small Jacobians. Retry with one more mode in
+                    # each available direction and require grid agreement.
+                    g = _CurvedSurrogate(p,diam,C[1:min(u+2,n+1),1:min(v+2,n+1)])
+                    finer = true
+                    resolved = _surrogate_resolved(g,validation,geom_tol) &&
+                        _surrogate_nodes_resolved(g,p,node_tangents,geom_tol;sample_atol)
+                end
+                if resolved
+                    finer || return g
+                    refined = _surrogate_samples(p,R,n+8,F)
+                    all(v -> all(isfinite,v),refined) || return nothing
+                    _surrogate_finer_grid_agrees(g,_surrogate_coefficients(refined),geom_tol,0.0) && return g
+                end
             end
         end
         n == max_degree && return nothing
