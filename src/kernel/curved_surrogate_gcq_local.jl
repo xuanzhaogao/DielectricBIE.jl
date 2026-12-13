@@ -497,14 +497,17 @@ function _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart)
     if work.local_geometry && max(size(g.coeffs)...) > 8
         a,b,c,d = bounds
         u0,v0 = target.t.c
-        width = max(b-a,d-c)
-        if width <= 0.125
-            ua,ub = max(0.0,a-width),min(1.0,b+width)
-            va,vb = max(0.0,c-width),min(1.0,d+width)
-            # A strip can stay local along one axis even if the target
-            # lies outside the other axis of the expanded tile.
-            local_u = ua <= u0 <= ub
-            local_v = va <= v0 <= vb
+        hu,hv = b-a,d-c
+        width = max(hu,hv)
+        compact = width <= 0.125
+        if compact || (on_chart && min(hu,hv) <= 0.125)
+            # An elongated tile can still use the series of its short
+            # axis when the actual target lies in that extended interval.
+            du,dv = compact ? (width,width) : (2hu,2hv)
+            ua,ub = max(0.0,a-du),min(1.0,b+du)
+            va,vb = max(0.0,c-dv),min(1.0,d+dv)
+            local_u = (compact || hu <= 0.125 && size(g.coeffs,1) > 8) && ua <= u0 <= ub
+            local_v = (compact || hv <= 0.125 && size(g.coeffs,2) > 8) && va <= v0 <= vb
             if local_u || local_v
                 u = local_u ? (ua,ub) : (0.0,1.0)
                 v = local_v ? (va,vb) : (0.0,1.0)

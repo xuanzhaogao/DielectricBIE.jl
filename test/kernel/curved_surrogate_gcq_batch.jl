@@ -431,3 +431,32 @@ end
         @test DB._curved_gcq_batch_get_rule!(cache,left,2).u === DB._curved_gcq_batch_get_rule!(cache,right,3).u
     end
 end
+
+@testset "GCQ strips restrict the short axis of elongated tiles" begin
+    z,w = gausslegendre(6)
+    u = vcat((1 .+ z)./4,(3 .+ z)./4)
+    power = -1/3
+    ru = DB.TensorRule1D(u,zeros(length(u)),[(0.,0.5),(0.5,1.)],z,w,
+                         Matrix(Diagonal(u.^(-power))),power)
+    rv = DB.gl_tensor_rule(12)
+    P = DB.CurvedPanel((0.,0.,0.),(s,t)->(s,t,0.15(2t-1)^11),ru,rv;kind=:edge)
+    g = DB._fit_curved_surrogate(P)
+    @test size(g.coeffs,2) > 8
+    cache = DB._curved_gcq_near_cache(P,g)
+    full = DB._curved_gcq_near_cache(P,g;local_geometry=false)
+    c = (0.25,0.28)
+    _,_,normal,_ = DB.curved_frame(P,c...)
+    t = DB._CurvedGLNearTarget(c,(0.,0.,0.),normal;normal_at_foot=true)
+    bounds = (0.,0.5,0.25,0.3125)
+    push!(cache.tail,bounds)
+    push!(full.tail,bounds)
+    for kernel in (Val(:sl),Val(:dt))
+        row = zeros(length(P.points))
+        expected = similar(row)
+        fill!(expected,0.0)
+        DB._curved_gcq_batch_local!(row,cache,t,kernel,true)
+        DB._curved_gcq_batch_local!(expected,full,t,kernel,true)
+        @test haskey(cache.self_work.patches,(0.,1.,0.125,0.4375))
+        @test sum(abs,row-expected) <= 1e-12sum(abs,expected)
+    end
+end
