@@ -232,3 +232,5 @@ end
         @test_throws DimensionMismatch DB._curved_gcq_near_rows!(view(rows,1:5,:),g,cache,targets,Val(:sl))
     end
 end
+
+include("curved_surrogate_gcq_self.jl")

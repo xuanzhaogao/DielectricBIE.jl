@@ -1,0 +1,60 @@
+using Test, LinearAlgebra
+using FastGaussQuadrature: gausslegendre
+import DielectricBIE as DB
+
+function gcq_cylinder_self_reference(c, order)
+    θ = π/2
+    z,w = gausslegendre(order)
+    sc = cbrt(c[1])
+    a,b = c[2],1-c[2]
+    sl = dt = 0.0
+    for bound in (0.0,1.0), k in 0:7, j in eachindex(z)
+        # u=s^3 removes the weight u^(-1/3). A sixth-power step in s
+        # regularizes the logarithmic singularity of the v integral at s=sc.
+        t = (k+(1+z[j])/2)/8
+        ds = (bound-sc)*t^6
+        s = sc+ds
+        u = s^3
+        du = ds*(s^2+s*sc+sc^2)
+        chord = 2abs(sin(θ*du/2))
+        weight = 9θ/(32π)*abs(bound-sc)*w[j]*t^5*s*(1+u+u^2)
+        sl += weight*(asinh(a/chord)+asinh(b/chord))
+        dt -= weight/2*(a/hypot(a,chord)+b/hypot(b,chord))
+    end
+    return sl,dt
+end
+
+@testset "Weighted GCQ self rows on a quarter cylinder" begin
+    z,w = gausslegendre(8)
+    segments = [(0.,0.0625),(0.0625,0.25),(0.25,0.5),(0.5,1.)]
+    u = reduce(vcat,[a .+ (b-a)/2 .* (1 .+ z) for (a,b) in segments])
+    ru = DB.TensorRule1D(u,zeros(length(u)),segments,z,w,Matrix(Diagonal(cbrt.(u))),-1/3)
+    rv = DB.gl_tensor_rule(12)
+    θ = π/2
+    chart(u,v) = (sin(θ*u),v,2sin(θ*u/2)^2)
+    tangents(u,v) = ((θ*cos(θ*u),0.0,θ*sin(θ*u)),(0.0,1.0,0.0))
+    P = DB.CurvedPanel((0.0,0.0,0.0),chart,ru,rv;kind=:edge,dmap=tangents)
+    g = DB._fit_curved_surrogate(P)
+    cache = DB._curved_gcq_near_cache(P,g)
+    ids = ((1,1),(7,8),(17,6),(32,12))
+    targets = map(collect(ids)) do (i,j)
+        c = (ru.x[i],rv.x[j])
+        n = P.normals[(i-1)*length(rv.x)+j]
+        DB._CurvedGLNearTarget(c,(0.0,0.0,0.0),n;normal_at_foot=true)
+    end
+    rows = zeros(length(P.points),length(targets))
+    density = repeat((1 .+ u .+ u.^2)./cbrt.(u);inner=length(rv.x))
+    refs = map(t -> gcq_cylinder_self_reference(t.c,80),targets)
+    for (i,t) in enumerate(targets)
+        coarse = gcq_cylinder_self_reference(t.c,48)
+        @test all(isapprox.(coarse,refs[i];rtol=2e-13))
+    end
+    tiers = fill(:unset,length(targets))
+    for (j,kernel) in enumerate((Val(:sl),Val(:dt)))
+        DB._curved_gcq_near_rows!(rows,g,cache,targets,kernel;tiers)
+        @test all(==(:self),tiers)
+        for i in eachindex(targets)
+            @test dot(view(rows,:,i),density) ≈ refs[i][j] rtol=1e-12
+        end
+    end
+end

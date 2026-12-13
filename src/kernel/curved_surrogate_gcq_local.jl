@@ -543,11 +543,15 @@ function _curved_gcq_local_box!(work,eval::_CurvedGCQEval,target,bounds,kernel,o
             end
             _curved_gcq_local_partition!(work,eval,target,(l,r),v,k,kernel,mapped)
         elseif on_chart && l <= 0 <= r && v[1] <= 0 <= v[2]
-            # The radial weight is smooth on the fan when u stays at
-            # least half the positive apex coordinate.
+            # Around a positive apex in the weighted edge segment,
+            # bound the radial step by half the distance to u=0 on both
+            # sides. An extended right ray puts the weight singularity
+            # close to r=0 even though the ray points away from the edge.
             left = work.ru.pw == 0 ? l : max(l,-u0/2)
+            right = work.ru.pw != 0 && iszero(sa) && u0 > 0 ? min(r,u0/2) : r
             l < left && _curved_gcq_local_partition!(work,eval,target,(l,left),v,k,kernel)
-            _curved_gcq_local_fan!(work,eval,target,(left,r),v,k,kernel)
+            _curved_gcq_local_fan!(work,eval,target,(left,right),v,k,kernel)
+            right < r && _curved_gcq_local_partition!(work,eval,target,(right,r),v,k,kernel)
         else
             _curved_gcq_local_partition!(work,eval,target,(l,r),v,k,kernel)
         end
