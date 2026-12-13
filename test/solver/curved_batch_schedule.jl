@@ -39,3 +39,29 @@ end
         @test reinterpret(UInt64, only(actual)) == reinterpret(UInt64, only(reference))
     end
 end
+using DielectricBIE, Test
+
+if !isdefined(@__MODULE__, :lens_patches)
+    include(joinpath(dirname(dirname(pathof(DielectricBIE))), "test", "shape", "lens_patches.jl"))
+end
+
+@testset "Weighted own nodes have a separate stream budget" begin
+    DB = DielectricBIE
+    lens = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
+    mesh = curved_gcq_mesh(lens; nlev = 0, n_quad = 12, tol = 1e-12)
+    panel = first(filter(!DB.is_gl_panel, mesh.interface.panels))
+    itf = DielectricInterface([panel], [4.0], [1.0])
+    q = DB._BatchCurvedNear(GCQNearQuad(reuse = false))
+    geometry = DB._fit_builder_surrogate(DB._builder_geom(panel, DB._near_config(q, itf)), q)
+    X = first(DB._node_coords(itf))
+    indices = collect(axes(X, 2))
+    targets = DB._panel_targets([panel], [geometry], 1, indices, X, nothing,
+                                DB._node_owners(itf), :sl; deferred_curved = true)
+    state = (; stream_rows = DB._CURVED_BATCH_STREAM_ROWS, streams = zeros(Int, 1),
+             max_stream_rows = zeros(Int, 1), max_stream_points = zeros(Int, 1))
+    plan = DB._curved_batch_source_plan(geometry, targets, indices, 1, :gcq, Val(:sl), state)
+    @test reduce(vcat, getindex.(plan.items, 2)) == indices
+    @test all(item -> item[3] && item[4] === :gcq, plan.items)
+    @test only(state.max_stream_rows) <= 128
+    @test only(state.max_stream_points) <= 12_000_000
+end

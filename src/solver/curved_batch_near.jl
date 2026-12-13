@@ -4,6 +4,7 @@
 const _CURVED_BATCH_STREAM_ROWS = 8192
 const _CURVED_GL_STREAM_POINTS = 12_000_000
 const _CURVED_GCQ_STREAM_POINTS = 24_000_000
+const _CURVED_GCQ_OWN_STREAM_POINTS = 12_000_000
 const _CurvedBatchItem = Tuple{Int, Vector{Int}, Bool, Symbol, Int}
 
 const _CurvedBatchCounts = NamedTuple{
@@ -290,8 +291,12 @@ function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state
     positions = _CurvedBatchPositions(length(T.cell))
     first_stream = length(items) + 1
     if kind === :gcq
-        _push_curved_streams!(items, k, own, kind, true, state.stream_rows, budget) do t
-            _curved_batch_record_target!(positions, g, cache, T, t, kernel, budget)
+        # Own targets spend more time per estimated point in the weighted
+        # local rules. Keep eager row storage bounded even for low orders.
+        own_budget = _CURVED_GCQ_OWN_STREAM_POINTS
+        own_width = min(state.stream_rows, 2 * SELF_BATCH)
+        _push_curved_streams!(items, k, own, kind, true, own_width, own_budget) do t
+            _curved_batch_record_target!(positions, g, cache, T, t, kernel, own_budget)
         end
     end
     _push_curved_streams!(items, k, near, kind, false, state.stream_rows, budget) do t
