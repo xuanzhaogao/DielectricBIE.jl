@@ -1089,36 +1089,30 @@ end
 function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                         plan::_ReusePlan, sel::Vector{Vector{Int}}, kernel::Symbol, record::Bool; η_leaf,
                         max_depth, batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing) where F
-    items = Tuple{Int, Vector{Int}, Bool, Symbol}[]              # panel, target indices, own-node priority, route
-    for k in eachindex(ps)
-        kind = batch_state === nothing ? :walk : batch_state.kinds[k]
-        if kind === :gl || kind === :gcq
-            ix = sel[k]
-            if kind === :gl
-                own, ix = _curved_gl_stream_targets(ps[k], Ts[k], ix)
-                isempty(own) || push!(items, (k, own, true, :gl_self))
-            else
-                cell = Ts[k].cell
-                own = [t for t in ix if cell[t] != (0, 0)]
-                if !isempty(own)
-                    ix = [t for t in ix if cell[t] == (0, 0)]
-                    # Weighted self rows are much costlier than nearby box
-                    # rows. Bound their job size without rebuilding far caches
-                    # on equally small chunks of the much larger near stream.
-                    width = min(batch_state.stream_rows, 2 * SELF_BATCH)
-                    _push_curved_streams!(items, k, own, kind, true, width, batch_state)
-                end
+    items = _CurvedBatchItem[]                                 # panel, target indices, own, route, predicted work
+    key = kernel === :dt ? Val(:dt) : Val(:sl)
+    plans = Vector{Union{Nothing, _CurvedBatchSourcePlan}}(nothing, length(ps))
+    if batch_state !== nothing
+        _tforeach_checked(eachindex(ps)) do k
+            kind = batch_state.kinds[k]
+            if (kind === :gl || kind === :gcq) && !isempty(sel[k])
+                plans[k] = _curved_batch_source_plan(gs[k], Ts[k], sel[k], k, kind, key, batch_state)
             end
-            _push_curved_streams!(items, k, ix, kind, false, batch_state.stream_rows, batch_state)
+        end
+    end
+    for k in eachindex(ps)
+        source = plans[k]
+        if source !== nothing
+            append!(items, source.items)
             continue
         end
         # Reuse representatives are affine. Preserve their recorded walk
         # even if a future reuse plan admits a curved representative.
         if gl_near && kernel !== :dl && _supports_curved_stencils(gs[k]) && isempty(plan.gap[k])
             own, rest = _curved_gl_stream_targets(ps[k], Ts[k], sel[k])
-            isempty(own) || push!(items, (k, own, true, :strip))
+            isempty(own) || push!(items, (k, own, true, :strip, 4096length(own)))
             for ids in Iterators.partition(rest, _CURVED_BATCH_STREAM_ROWS)
-                push!(items, (k, collect(ids), false, :strip))
+                push!(items, (k, collect(ids), false, :strip, 4096length(ids)))
             end
             continue
         end
@@ -1127,29 +1121,36 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         rest = [t for t in sel[k] if cell[t] == (0, 0)]
         if !isempty(own) && _supports_curved_stencils(gs[k])
             node_rows = [t for t in own if _gl_self_node(ps[k], Ts[k], t) != 0]
-            isempty(node_rows) || push!(items, (k, node_rows, true, :walk))
+            isempty(node_rows) || push!(items, (k, node_rows, true, :walk, 4096length(node_rows)))
             filter!(t -> _gl_self_node(ps[k], Ts[k], t) == 0, own)
         end
-        foreach(c -> push!(items, (k, collect(c), true, :walk)), Iterators.partition(own, SELF_BATCH))
-        foreach(c -> push!(items, (k, collect(c), false, :walk)), Iterators.partition(rest, batch))
+        foreach(c -> push!(items, (k, collect(c), true, :walk, 4096length(c))), Iterators.partition(own, SELF_BATCH))
+        foreach(c -> push!(items, (k, collect(c), false, :walk, 4096length(c))), Iterators.partition(rest, batch))
     end
     isempty(items) && return 0
-    order = sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)])
+    order = batch_state === nothing ? sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)]) :
+            sortperm([(-it[5], i) for (i, it) in enumerate(items)])
+    first_stream = zeros(Int, length(ps))
+    for i in order
+        k, _, _, kind, _ = items[i]
+        if (kind === :gl || kind === :gcq) && first_stream[k] == 0
+            first_stream[k] = i
+        end
+    end
     counts = gl_near ? zeros(Int, length(items)) : Int[]
     batch_counts = batch_state === nothing ? _CurvedBatchCounts[] : fill(_EMPTY_CURVED_BATCH, length(items))
     radials = batch_state === nothing ? nothing : _curved_batch_self_radials(gs, items)
-    sources = batch_state === nothing ? nothing : _curved_batch_shared_sources(gs, items, batch_state.kinds)
     nt = min(_tforeach_nthreads(), length(items))
     pool = Channel{Tuple{_NearWS, Vector{Float64}, _CurvedBatchWorkspace}}(nt)
     foreach(_ -> put!(pool, (_NearWS(), Float64[], _CurvedBatchWorkspace())), 1:nt)
     _tforeach(order) do i
-        k, ix, own, kind = items[i]
+        k, ix, own, kind, _ = items[i]
         ws, buf, work = take!(pool)
         try
-            key = kernel === :dt ? Val(:dt) : Val(:sl)
             if kind === :gl || kind === :gcq
                 batch_counts[i] = _curved_batch_stream_rows!(sink!, gs[k], Ts[k], k, ix, kind, key, ws, buf,
-                                                             work, sources[k]; η_leaf, max_depth, batch)
+                                                             work, plans[k]::_CurvedBatchSourcePlan, i == first_stream[k];
+                                                             η_leaf, max_depth, batch)
             elseif kind === :gl_self
                 nodes = [_gl_self_node(ps[k], Ts[k], t) for t in ix]
                 _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, buf, work, radials[k])

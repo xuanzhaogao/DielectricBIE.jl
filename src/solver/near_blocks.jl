@@ -1011,7 +1011,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     batch_state = if q isa _BatchCurvedNear
         kinds = map(_curved_batch_kind, gsub)
         (; kinds, q.stream_rows, counts = fill(_EMPTY_CURVED_BATCH, length(prod)),
-           streams = zeros(Int, length(prod)), max_stream_rows = zeros(Int, length(prod)))
+           streams = zeros(Int, length(prod)), max_stream_rows = zeros(Int, length(prod)),
+           max_stream_points = zeros(Int, length(prod)))
     else
         nothing
     end
