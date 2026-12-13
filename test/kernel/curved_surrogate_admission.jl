@@ -130,3 +130,30 @@ end
     ref = _near_review_flat_reference((1.0,1.0),h,(0.0,0.25,0.0))
     @test sum(row) ≈ ref rtol=1e-12
 end
+
+@testset "Higher anisotropic whole GL rule" begin
+    DB = DielectricBIE
+    panel = _review_panel(DB,Val(:rect4),12)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    x,n = (2.0,0.5,2.2),(0.0,0.0,1.0)
+    target = DB._CurvedGLNearTarget(g,cache,x,n)
+    rows = zeros(length(panel.points),1)
+    tiers = [:unset]
+    low = _whole_panel_reference_data(panel,44)
+    high = _whole_panel_reference_data(panel,58)
+    for kernel in (:sl,:dt)
+        DB._curved_gl_near_rows!(rows,g,cache,[target],Val(kernel);tiers)
+        @test only(tiers) === :higher_whole
+        reference = _whole_panel_reference_row(high,x,n,kernel)
+        @test _near_review_l1(_whole_panel_reference_row(low,x,n,kernel),reference) <= 2e-13
+        @test _near_review_l1(vec(rows),reference) <= 1e-12
+        @test _near_batch_allocations(rows,g,cache,[target],Val(kernel)) == 0
+
+        batch = fill(target,19)
+        grouped = zeros(size(rows,1),length(batch))
+        DB._curved_gl_near_rows!(grouped,g,cache,batch,Val(kernel))
+        bits = reinterpret(UInt64,vec(rows))
+        @test all(col -> reinterpret(UInt64,col) == bits,eachcol(grouped))
+    end
+end

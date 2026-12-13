@@ -353,6 +353,8 @@ end
     panel = _review_panel(DB,Val(:rect4),p)
     g = DB._fit_curved_surrogate(panel)
     cache = DB._curved_gl_near_cache(panel,g;smooth_order=q,fine_order=q,box_order=q)
+    # Isolate the box route from the independently tested higher whole rules.
+    empty!(cache.higher_whole)
     low = _whole_panel_reference_data(panel,48)
     high = _whole_panel_reference_data(panel,62)
     legacy = (1.2sinh(-log(1e-11)/(2q-p+1)))^2
