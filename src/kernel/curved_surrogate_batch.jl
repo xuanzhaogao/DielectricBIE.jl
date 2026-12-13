@@ -560,7 +560,7 @@ function _curved_gl_batch_build_rule(cache, box)
         points,jac = _curved_gl_box_direct_geometry(workspace,g,box.bounds,z)
         return _CurvedBatchRule(points,jac,u,v)
     end
-    series = _curved_gl_box_series(workspace,g,box.bounds)
+    series = _curved_gl_box_series(workspace,g,box.bounds,box.center)
     points,jac = _curved_batch_geometry(series,z,z)
     rule = _CurvedBatchRule(points,jac,u,v)
     if !_curved_gl_box_measure_resolved(series,size(u,2),size(v,2),cache.box_measure_weights)

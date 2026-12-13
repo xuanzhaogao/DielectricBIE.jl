@@ -31,3 +31,22 @@
         @test !DB._curved_gl_box_measure_resolved(root,12,12,7)
     end
 end
+
+@testset "Restricted GL box preserves its midpoint position" begin
+    DB = DielectricBIE
+    r = DB.gl_tensor_rule(12)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),r,r)
+    coefficients = zeros(DB._CurvedCoeff,2,49)
+    coefficients[1,1] = DB._CurvedCoeff(0.5,0.5,0.0003)
+    coefficients[2,1] = DB._CurvedCoeff(0.5,0.0,0.0)
+    coefficients[1,2] = DB._CurvedCoeff(0.0,0.5,0.0)
+    coefficients[1,end] = DB._CurvedCoeff(0.0,0.0,0.004)
+    g = DB._CurvedSurrogate(panel,1.5,coefficients)
+    bounds = (0.5,0.5625,0.9375,1.0)
+    midpoint = ((bounds[1]+bounds[2])/2,(bounds[3]+bounds[4])/2)
+    expected = DB._curved_surrogate_value(g,midpoint)
+    work = DB._CurvedGLBoxWorkspace(g)
+    series = DB._curved_gl_box_series(work,g,bounds)
+    actual = DB._surrogate_cheb_value(series.coeffs,0.0,0.0)
+    @test all(abs.(actual .- expected) .<= eps.(abs.(expected)))
+end
