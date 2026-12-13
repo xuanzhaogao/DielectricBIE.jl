@@ -102,7 +102,11 @@ function _curved_target(P::Panel, x::NTuple{3, Float64}) where Panel
     i = @inline _curved_nearest_node(P, x)
     us, vs, dist = @inline _curved_closest(P, x, i)
     ui, vi = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
-    if i == 1 && is_gl_panel(P) && us^2 + vs^2 <= ui^2 + vi^2 && all(iszero, curved_lpoint(P, 0.0, 0.0))
+    if is_gl_panel(P) && (us == 0.0 || us == 1.0) && (vs == 0.0 || vs == 1.0)
+        # At a corner the exact parameters are already known. Evaluating
+        # the chart there avoids integrating from a rounded interior node.
+        w = x .- curved_lpoint(P, us, vs)
+    elseif i == 1 && is_gl_panel(P) && us^2 + vs^2 <= ui^2 + vi^2 && all(iszero, curved_lpoint(P, 0.0, 0.0))
         step = @inline _curved_step(P, (0.0, 0.0), (us, vs))
         w = x .- step
     else

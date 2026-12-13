@@ -1,6 +1,11 @@
 # Columns express T_k(center + width*x) in the local Chebyshev basis.
 function _curved_restrict_axis(n, center, width)
-    A = zeros(n,n)
+    return _curved_restrict_axis!(Matrix{Float64}(undef,n,n),center,width)
+end
+
+function _curved_restrict_axis!(A,center,width)
+    n = size(A,1)
+    fill!(A,0.0)
     A[1,1] = 1.0
     n == 1 && return A
     A[1,2], A[2,2] = center, width
@@ -22,6 +27,16 @@ end
 const _CurvedBoxInterval = NTuple{2,Float64}
 const _CurvedBoxRuleInterval = Tuple{Float64,Float64,Int}
 
+mutable struct _CurvedGLBoxScratch
+    bounds::NTuple{4,Float64}
+    restriction::Matrix{_CurvedCoeff}
+    product::Matrix{Float64}
+    u_transform::Matrix{Float64}
+    position::Matrix{_CurvedCoeff}
+    du::Matrix{_CurvedCoeff}
+    dv::Matrix{_CurvedCoeff}
+end
+
 mutable struct _CurvedGLBoxWorkspace
     components::NTuple{3,Matrix{Float64}}
     u_coeffs::Dict{_CurvedBoxInterval,NTuple{3,Matrix{Float64}}}
@@ -31,6 +46,14 @@ mutable struct _CurvedGLBoxWorkspace
     v_basis::Dict{_CurvedBoxRuleInterval,Matrix{Float64}}
     last_bounds::NTuple{4,Float64}
     last_coefficients::Matrix{_CurvedCoeff}
+    scratch::Union{Nothing,_CurvedGLBoxScratch}
+    geometry_u::Vector{Float64}
+    geometry_v::Vector{Float64}
+    geometry_y::Vector{Float64}
+    measure_jac::Vector{Float64}
+    measure_candidate::Vector{Float64}
+    measure_reference::Vector{Float64}
+    geometry_slices::NTuple{3,Vector{_CurvedCoeff}}
 end
 
 function _CurvedGLBoxWorkspace(g)
@@ -38,39 +61,73 @@ function _CurvedGLBoxWorkspace(g)
     return _CurvedGLBoxWorkspace(components,Dict{_CurvedBoxInterval,typeof(components)}(),
         Dict{_CurvedBoxInterval,Matrix{Float64}}(),Dict{_CurvedBoxRuleInterval,NTuple{3,Matrix{_CurvedCoeff}}}(),
         Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),
-        (NaN,NaN,NaN,NaN),Matrix{_CurvedCoeff}(undef,0,0))
+        (NaN,NaN,NaN,NaN),Matrix{_CurvedCoeff}(undef,0,0),nothing,
+        Float64[],Float64[],Float64[],Float64[],Float64[],Float64[],
+        ntuple(_ -> _CurvedCoeff[],Val(3)))
 end
 
-struct _CurvedGLBoxSeries
-    coeffs::Matrix{_CurvedCoeff}
-    cu::Matrix{_CurvedCoeff}
-    cv::Matrix{_CurvedCoeff}
+struct _CurvedGLBoxSeries{C,U,V}
+    coeffs::C
+    cu::U
+    cv::V
     derivative_tail::Float64
 end
 
-function _curved_gl_box_coefficients(work, g, bounds)
-    bounds == work.last_bounds && return work.last_coefficients
+function _curved_gl_box_scratch!(work,g)
+    scratch = work.scratch
+    if scratch === nothing
+        m,n = size(g.coeffs)
+        scratch = _CurvedGLBoxScratch((NaN,NaN,NaN,NaN),
+            similar(g.coeffs),Matrix{Float64}(undef,m,n),Matrix{Float64}(undef,m,m),
+            similar(g.coeffs),similar(g.cu),similar(g.cv))
+        work.scratch = scratch
+    end
+    return scratch
+end
+
+# The restriction is borrowed until the next box. Admission and rule
+# construction consume it within the current stream and publish only
+# their own data.
+function _curved_gl_box_coefficients!(work,g,bounds)
+    scratch = _curved_gl_box_scratch!(work,g)
+    C = scratch.restriction
+    bounds == scratch.bounds && return C
     a,b,c,d = bounds
     u,v = b-a,d-c
-    m,n = size(g.coeffs)
     left = get!(work.u_coeffs,(a,b)) do
-        U = _curved_restrict_axis(m,a+b-1,u)
+        U = _curved_restrict_axis!(scratch.u_transform,a+b-1,u)
         map(C -> U*C,work.components)
     end
-    V = get!(() -> _curved_restrict_axis(n,c+d-1,v),work.v_transform,(c,d))
-    C = map(_CurvedCoeff,map(A -> A*transpose(V),left)...)
-    # Rule preparation can immediately reuse the restriction used for
-    # directional admission. Keep only one tile's coefficients here.
-    work.last_coefficients = C
-    work.last_bounds = bounds
+    V = get!(() -> _curved_restrict_axis(size(C,2),c+d-1,v),work.v_transform,(c,d))
+    for k in 1:3
+        mul!(scratch.product,left[k],transpose(V))
+        @inbounds for j in eachindex(C)
+            C[j] = k == 1 ? _CurvedCoeff(scratch.product[j],0,0) :
+                Base.setindex(C[j],scratch.product[j],k)
+        end
+    end
+    scratch.bounds = bounds
     return C
 end
 
-function _curved_gl_box_series(work, g, bounds,
+function _curved_gl_box_coefficients(work,g,bounds)
+    bounds == work.last_bounds && return work.last_coefficients
+    work.last_coefficients = copy(_curved_gl_box_coefficients!(work,g,bounds))
+    work.last_bounds = bounds
+    return work.last_coefficients
+end
+
+function _curved_gl_box_series(work,g,bounds,
+    center = _CurvedCoeff(_curved_surrogate_value(g, ((bounds[1]+bounds[2])/2,(bounds[3]+bounds[4])/2))))
+    series = _curved_gl_box_series!(work,g,bounds,center)
+    return _CurvedGLBoxSeries(copy(series.coeffs),copy(series.cu),copy(series.cv),series.derivative_tail)
+end
+
+function _curved_gl_box_series!(work, g, bounds,
     center = _CurvedCoeff(_curved_surrogate_value(g, ((bounds[1]+bounds[2])/2,(bounds[3]+bounds[4])/2))))
     a,b,c,d = bounds
     u,v = b-a,d-c
-    C = _curved_gl_box_coefficients(work,g,bounds)
+    C = _curved_gl_box_coefficients!(work,g,bounds)
     m,n = size(C)
 
     # |T′_k| ≤ k² on [-1,1]. Include position and both tangents in
@@ -91,14 +148,21 @@ function _curved_gl_box_series(work, g, bounds,
         discarded += tail
         n = k-1
     end
-    coeffs = C[1:m,1:n]
+    scratch = _curved_gl_box_scratch!(work,g)
+    coeffs = view(scratch.position,1:m,1:n)
+    copyto!(coeffs,view(C,1:m,1:n))
     # Recover the position at the box midpoint directly from the panel
     # expansion. Restriction roundoff in the constant term can dominate
     # a double-layer action using a nearly tangential target normal.
     coeffs[1,1] = zero(_CurvedCoeff)
     coeffs[1,1] = center - _surrogate_cheb_value(coeffs,0.0,0.0)
-    return _CurvedGLBoxSeries(coeffs,_surrogate_cheb_derivative(coeffs)./u,
-        _surrogate_v_derivative(coeffs)./v,2discarded/width)
+    cu = view(scratch.du,1:max(m-1,1),1:n)
+    cv = view(scratch.dv,1:m,1:max(n-1,1))
+    _surrogate_cheb_derivative!(cu,coeffs)
+    _surrogate_v_derivative!(cv,coeffs)
+    cu ./= u
+    cv ./= v
+    return _CurvedGLBoxSeries(coeffs,cu,cv,2discarded/width)
 end
 
 function _curved_gl_box_tangent_bound(C, weights, ::Val{U}) where U
@@ -152,25 +216,63 @@ function _curved_gl_box_measure_resolved(series, pu, pv, weights)
 end
 
 function _curved_gl_box_direct_geometry(work, g, bounds, z)
-    a,b,c,d = bounds
     q = length(z)
-    slices = get!(work.u_slices,(a,b,q)) do
-        x = _surrogate_coordinate.(muladd.(b-a,z,a))
+    points = Matrix{Float64}(undef,q*q,3)
+    jac = Vector{Float64}(undef,q*q)
+    u,v = _curved_gl_box_nodes!(work,bounds,z)
+    _curved_box_geometry!(points,jac,work,g,bounds,u,v)
+    return points,jac
+end
+
+function _curved_gl_box_nodes!(work,bounds,z)
+    a,b,c,d = bounds
+    u = resize!(work.geometry_u,length(z))
+    v = resize!(work.geometry_v,length(z))
+    u .= muladd.(b-a,z,a)
+    v .= muladd.(d-c,z,c)
+    return u,v
+end
+
+function _curved_gl_box_direct_measure!(work,g,bounds,z)
+    u,v = _curved_gl_box_nodes!(work,bounds,z)
+    return _curved_box_measure!(work,g,bounds,u,v)
+end
+
+function _curved_box_measure!(work,g,bounds,u,v)
+    jac = resize!(work.measure_jac,length(u)*length(v))
+    _curved_box_geometry!(nothing,jac,work,g,bounds,u,v)
+    return jac
+end
+
+# The reference measure only needs tangents. Keep its Jacobians in the
+# stream workspace and populate positions only for rules we retain.
+function _curved_box_geometry!(points,jac,work,g,bounds,u,v)
+    a,b,_,_ = bounds
+    slices = get!(work.u_slices,(a,b,length(u))) do
+        x = _surrogate_coordinate.(u)
         map((g.coeffs,g.cu,g.cv)) do C
             [_surrogate_cheb_column(C,xx,j) for j in axes(C,2), xx in x]
         end
     end
-    y = _surrogate_coordinate.(muladd.(d-c,z,c))
-    points = Matrix{Float64}(undef,q*q,3)
-    jac = Vector{Float64}(undef,q*q)
-    @inbounds for i in eachindex(z)
+    y = resize!(work.geometry_y,length(v))
+    y .= _surrogate_coordinate.(v)
+    nv = length(y)
+    @inbounds for i in eachindex(u)
         columns = map(C -> view(C,:,i),slices)
-        for j in eachindex(z)
-            l = (i-1)*q+j
-            point, yu, yv = map(C -> _curved_gl_near_slice(C,y[j],length(C)),columns)
-            points[l,1], points[l,2], points[l,3] = point
-            jac[l] = _norm3(_cross3(yu,yv))/(4π)
+        for j in eachindex(y)
+            l = (i-1)*nv+j
+            if points !== nothing
+                p = columns[1]
+                point = _curved_gl_near_slice(p,y[j],length(p))
+                points[l,1],points[l,2],points[l,3] = point
+            end
+            if jac !== nothing
+                cu,cv = columns[2],columns[3]
+                yu = _curved_gl_near_slice(cu,y[j],length(cu))
+                yv = _curved_gl_near_slice(cv,y[j],length(cv))
+                jac[l] = _norm3(_cross3(yu,yv))/(4π)
+            end
         end
     end
-    return points,jac
+    return nothing
 end

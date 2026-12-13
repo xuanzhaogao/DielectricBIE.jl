@@ -15,14 +15,11 @@ struct _CurvedGCQPatch
     reversed::_CurvedGCQSeries
 end
 
-function _curved_gcq_restrict(g,bounds)
+function _curved_gcq_restrict(g,bounds,workspace=_CurvedGLBoxWorkspace(g))
     a,b,c,d = bounds
     u,v = b-a,d-c
-    m,n = size(g.coeffs)
-    U = _curved_restrict_axis(m,a+b-1,u)
-    V = _curved_restrict_axis(n,c+d-1,v)
-    values = ntuple(k -> U*map(c -> c[k],g.coeffs)*transpose(V),Val(3))
-    C = map(_CurvedCoeff,values...)
+    C = _curved_gl_box_coefficients!(workspace,g,bounds)
+    m,n = size(C)
     # Bound discarded second derivatives as well as positions so the
     # on-chart double layer retains its divided-difference remainder.
     limit = 4eps(Float64)*g.diameter*min(u,v)^2
@@ -69,6 +66,7 @@ mutable struct _CurvedGCQLocalWork
     prefixes::Vector{Union{Nothing,Tuple{Vector{Float64},Matrix{Float64}}}}
     thin_rules::Dict{NTuple{2,Float64},Tuple{Vector{Float64},Matrix{Float64}}}
     patches::Dict{NTuple{4,Float64},_CurvedGCQPatch}
+    restriction::Union{Nothing,_CurvedGLBoxWorkspace}
     geometry::_CurvedGCQSeries
     reversed::_CurvedGCQSeries
     local_geometry::Bool
@@ -92,7 +90,7 @@ function _curved_gcq_jacobi01(order,power)
     return (1 .+ x)./2, w./2^(1+power)
 end
 
-function _CurvedGCQLocalWork(ru,rv,g,order,radial_order,local_geometry)
+function _CurvedGCQLocalWork(ru,rv,g,order,radial_order,local_geometry,restriction=nothing)
     n, p = length(ru.z0), length(rv.x)
     nodes, weights = _curved_gl_near_gauss01(order)
     lanes = _CURVED_SELF_LANES
@@ -105,7 +103,7 @@ function _CurvedGCQLocalWork(ru,rv,g,order,radial_order,local_geometry)
         zeros(n),zeros(p),zeros(p,size(ru.P,1)),zeros(p,length(ru.x)),
         Vector{Union{Nothing,Tuple{Vector{Float64},Matrix{Float64}}}}(nothing,length(ru.segs)),
         Dict{NTuple{2,Float64},Tuple{Vector{Float64},Matrix{Float64}}}(),
-        Dict{NTuple{4,Float64},_CurvedGCQPatch}(),geometry,_curved_gcq_swap(geometry),local_geometry,
+        Dict{NTuple{4,Float64},_CurvedGCQPatch}(),restriction,geometry,_curved_gcq_swap(geometry),local_geometry,
         _has_clusters(ru),(0,NaN,NaN),(NaN,NaN),Float64[],Float64[],zeros(max(n,p)),
         zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m,q),zeros(m,q),
         zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m+1),zeros(m+1))
@@ -513,7 +511,10 @@ function _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart)
                 u = local_u ? (ua,ub) : (0.0,1.0)
                 v = local_v ? (va,vb) : (0.0,1.0)
                 expanded = (u...,v...)
-                patch = get!(() -> _curved_gcq_restrict(g,expanded),work.patches,expanded)
+                patch = get!(work.patches,expanded) do
+                    work.restriction === nothing && (work.restriction = _CurvedGLBoxWorkspace(g))
+                    _curved_gcq_restrict(g,expanded,work.restriction)
+                end
                 return _curved_gcq_local_box!(work,_CurvedGCQEval(patch,target),target,bounds,kernel,on_chart)
             end
         end

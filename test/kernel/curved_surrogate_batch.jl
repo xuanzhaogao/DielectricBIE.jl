@@ -89,6 +89,14 @@ end
     _near_review_check(kind,panel,g,t,c,w)
 end
 
+@testset "Double-layer strip windows follow the nearby dyadic boundaries" begin
+    DB = DielectricBIE
+    @test DB._curved_gl_close_interval(0.0,32) == (0.0,1/32)
+    @test DB._curved_gl_close_interval(0.42,32) == (13/32,14/32)
+    @test DB._curved_gl_close_interval(0.5,32) == (15/32,17/32)
+    @test DB._curved_gl_close_interval(1.0,32) == (31/32,1.0)
+end
+
 @testset "Close GL rows use cached boxes and local strips" begin
     DB = DielectricBIE
     kind = Val(:small_sphere)

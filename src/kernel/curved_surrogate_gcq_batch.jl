@@ -14,15 +14,19 @@ struct _CurvedGCQRuleStore
     axes::_CurvedGCQAxisRules
     lock::ReentrantLock
     rules::Dict{_CurvedGCQRuleKey,_CurvedBatchRule}
+    measures::Dict{_CurvedGCQRuleKey,Bool}
 end
 
 function _curved_gcq_rule_store(panel,g)
     return _CurvedGCQRuleStore(g,panel.ru,panel.rv,_CurvedGCQAxisRules(),ReentrantLock(),
-                               Dict{_CurvedGCQRuleKey,_CurvedBatchRule}())
+                               Dict{_CurvedGCQRuleKey,_CurvedBatchRule}(),Dict{_CurvedGCQRuleKey,Bool}())
 end
 
+_curved_gcq_rule_key(box,order,transverse,refined) =
+    (box.bounds,length(order[1]),length(transverse[1]),length(refined[1]))
+
 function _curved_gcq_published_rule!(build,store,box,order,transverse,refined)
-    key = (box.bounds,length(order[1]),length(transverse[1]),length(refined[1]))
+    key = _curved_gcq_rule_key(box,order,transverse,refined)
     rule = lock(store.lock) do
         get(store.rules,key,nothing)
     end
@@ -35,7 +39,21 @@ function _curved_gcq_published_rule!(build,store,box,order,transverse,refined)
     end
 end
 
-struct _CurvedGCQBoxBatch
+function _curved_gcq_published_measure!(check,store,box,order,transverse,refined)
+    key = _curved_gcq_rule_key(box,order,transverse,refined)
+    accepted = lock(store.lock) do
+        get(store.measures,key,nothing)
+    end
+    accepted === nothing || return accepted
+    # The reference is fixed by the source rule and these orders.
+    # Scratch belongs to the checking stream. Publish only its verdict.
+    candidate = check()
+    return lock(store.lock) do
+        get!(store.measures,key,candidate)
+    end
+end
+
+mutable struct _CurvedGCQBoxBatch
     block::Int
     point::Vector{_CurvedCoeff}
     normal::Vector{_CurvedCoeff}
@@ -50,7 +68,7 @@ end
 function _CurvedGCQBoxBatch(cache,block,depth=cache.tree_depth)
     q = length(cache.legendre[1])
     pv = size(cache.projected,1)
-    vals = map(v -> zeros(size(v,1),q*block),cache.values)
+    vals = (zeros(size(cache.values[1],1),q*block),zeros(0,0))
     pending = [sizehint!(Int[],block) for _ in 1:(depth+2)]
     return _CurvedGCQBoxBatch(block,zeros(_CurvedCoeff,block),zeros(_CurvedCoeff,block),zeros(block),
                          [NTuple{4,Float64}[] for _ in 1:block],pending,sizehint!(Int[],block),
@@ -187,27 +205,24 @@ end
 _curved_gcq_batch_geometry(::Nothing,g,box,u,v) = _curved_batch_geometry(g,u,v)
 
 function _curved_gcq_batch_geometry(work::_CurvedGLBoxWorkspace,g,box,u,v)
-    a,b,_,_ = box.bounds
-    slices = get!(work.u_slices,(a,b,length(u))) do
-        x = _surrogate_coordinate.(u)
-        map((g.coeffs,g.cu,g.cv)) do C
-            [_surrogate_cheb_column(C,xx,j) for j in axes(C,2), xx in x]
-        end
-    end
-    y = _surrogate_coordinate.(v)
-    nv = length(y)
-    points = Matrix{Float64}(undef,length(u)*nv,3)
+    points = Matrix{Float64}(undef,length(u)*length(v),3)
     jac = Vector{Float64}(undef,size(points,1))
-    @inbounds for i in eachindex(u)
-        columns = map(C -> view(C,:,i),slices)
-        for j in eachindex(y)
-            l = (i-1)*nv+j
-            point,yu,yv = map(C -> _curved_gl_near_slice(C,y[j],length(C)),columns)
-            points[l,1],points[l,2],points[l,3] = point
-            jac[l] = _norm3(_cross3(yu,yv))/(4π)
-        end
-    end
+    _curved_box_geometry!(points,jac,work,g,box.bounds,u,v)
     return points,jac
+end
+
+_curved_gcq_batch_measure_geometry!(work::_CurvedGLBoxWorkspace,g,box,u,v) =
+    _curved_box_measure!(work,g,box.bounds,u,v)
+_curved_gcq_batch_measure_geometry!(::Nothing,g,box,u,v) = last(_curved_batch_geometry(g,u,v))
+
+function _curved_gcq_batch_refined_rule(measure,workspace,g,box,u,v,bu,bv)
+    if workspace === nothing
+        points = first(_curved_batch_geometry(g,u,v))
+        return _CurvedBatchRule(points,measure,bu,bv)
+    end
+    points = Matrix{Float64}(undef,length(measure),3)
+    _curved_box_geometry!(points,nothing,workspace,g,box.bounds,u,v)
+    return _CurvedBatchRule(points,copy(measure),bu,bv)
 end
 
 function _curved_gcq_batch_rule(g, panel, legendre, jacobi, box, transverse=legendre,workspace=nothing,axis_store=nothing)
@@ -218,6 +233,14 @@ function _curved_gcq_batch_rule(g, panel, legendre, jacobi, box, transverse=lege
     return _CurvedBatchRule(points,jac,bu,bv)
 end
 
+function _curved_gcq_measure_slices!(buffer,basis,jac,cols)
+    values = reshape(jac,size(basis,1),cols)
+    buffer === nothing && return transpose(basis)*values
+    dest = reshape(resize!(buffer,size(basis,2)*cols),size(basis,2),cols)
+    mul!(dest,transpose(basis),values)
+    return dest
+end
+
 function _curved_gcq_batch_checked_rule(g,panel,legendre,jacobi,box,transverse,refined,workspace=nothing,axis_store=nothing)
     transverse === refined && return _curved_gcq_batch_rule(g,panel,legendre,jacobi,box,transverse,workspace,axis_store)
     ua,ub,va,vb = box.bounds
@@ -225,15 +248,17 @@ function _curved_gcq_batch_checked_rule(g,panel,legendre,jacobi,box,transverse,r
     v,bv = _curved_gl_batch_axis(panel.rv,transverse...,va,vb)
     vr,br = _curved_gl_batch_axis(panel.rv,refined...,va,vb)
     points,jac = _curved_gcq_batch_geometry(workspace,g,box,u,v)
-    reference,measure = _curved_gcq_batch_geometry(workspace,g,box,u,vr)
-    area = transpose(bv)*reshape(jac,length(v),length(u))
-    area_ref = transpose(br)*reshape(measure,length(vr),length(u))
+    measure = _curved_gcq_batch_measure_geometry!(workspace,g,box,u,vr)
+    candidate_buffer = workspace === nothing ? nothing : workspace.measure_candidate
+    reference_buffer = workspace === nothing ? nothing : workspace.measure_reference
+    area = _curved_gcq_measure_slices!(candidate_buffer,bv,jac,length(u))
+    area_ref = _curved_gcq_measure_slices!(reference_buffer,br,measure,length(u))
     # Test each u slice before applying the weighted density transfer.
     # Cancellation in the projected area could hide a v quadrature error.
     for j in axes(area,2)
         a,b = view(area,:,j),view(area_ref,:,j)
         sum(i -> abs(a[i]-b[i]),eachindex(a)) <= 2e-14sum(abs,b) ||
-            return _CurvedBatchRule(reference,measure,bu,br)
+            return _curved_gcq_batch_refined_rule(measure,workspace,g,box,u,vr,bu,br)
     end
     return _CurvedBatchRule(points,jac,bu,bv)
 end
@@ -258,8 +283,15 @@ function _curved_gcq_admission_measure(g,P,box,rule,refs,candidate_v_order,works
     # The checked rule can already have substituted a finer transverse
     # rule. Raise both axes from the actual rule before comparison.
     ref_v = size(rule.v,1) == candidate_v_order ? refs[3] : refs[4]
-    high = _curved_gl_batch_area(_curved_gcq_batch_rule(g,P,refs[1],refs[2],box,ref_v,workspace,axis_store))
-    return sum(abs,_curved_gl_batch_area(rule)-high) <= 2e-14sum(abs,high)
+    ua,ub,va,vb = box.bounds
+    u,bu = _curved_gcq_batch_u(axis_store,P.ru,refs[1],refs[2],ua,ub)
+    v,bv = _curved_gl_batch_axis(P.rv,ref_v...,va,vb)
+    jac = _curved_gcq_batch_measure_geometry!(workspace,g,box,u,v)
+    buffer = workspace === nothing ? nothing : workspace.measure_reference
+    high = _curved_gcq_measure_slices!(buffer,bv,jac,length(u))*bu
+    buffer = workspace === nothing ? nothing : workspace.measure_candidate
+    candidate = _curved_gcq_measure_slices!(buffer,rule.v,rule.jac,size(rule.u,1))*rule.u
+    return sum(abs,candidate-high) <= 2e-14sum(abs,high)
 end
 
 function _curved_gcq_self_order(panel,g,local_order)
@@ -339,14 +371,16 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     refs = (_curved_gl_near_gauss01(order+10),_curved_gcq_jacobi01(order+10,panel.ru.pw),
             _curved_gl_near_gauss01(v_order+10),
             _curved_gl_near_gauss01(length(transverse_reference[1])+10))
-    root_admission = _curved_gcq_admission_measure(g,panel,root,rule,refs,v_order,workspace,axes) ?
-        _curved_admission_ellipse(g.coeffs,root_theta) : _CURVED_ADMISSION_DISABLED
+    measure_resolved = _curved_gcq_published_measure!(rule_store,root,legendre,transverse,transverse_reference) do
+        _curved_gcq_admission_measure(g,panel,root,rule,refs,v_order,workspace,axes)
+    end
+    root_admission = measure_resolved ? _curved_admission_ellipse(g.coeffs,root_theta) : _CURVED_ADMISSION_DISABLED
     root_legacy = _curved_admission_legacy_remainder(root_admission)
     origin = _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.0)))
     global_scale = max(sum(norm,g.cu),sum(norm,g.cv))/2
-    work = _CurvedGCQLocalWork(panel.ru,panel.rv,g,local_order,radial_order,local_geometry)
+    work = _CurvedGCQLocalWork(panel.ru,panel.rv,g,local_order,radial_order,local_geometry,workspace)
     self_work = self_order == local_order ? work :
-        _CurvedGCQLocalWork(panel.ru,panel.rv,g,self_order,radial_order,local_geometry)
+        _CurvedGCQLocalWork(panel.ru,panel.rv,g,self_order,radial_order,local_geometry,workspace)
     self_work.patches = work.patches
     monotone = _curved_gcq_monotone_projection(g)
     return _CurvedGCQNearCache(g,origin,panel,work,self_work,monotone,sizehint!(NTuple{4,Float64}[],64),
@@ -406,7 +440,7 @@ function _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap,
     measured = get(measure,index,nothing)
     measured === false && return false
     ellipse = get!(admission,index) do
-        C = _curved_gl_box_coefficients(cache.admission_workspace,cache.geometry,box.bounds)
+        C = _curved_gl_box_coefficients!(cache.admission_workspace,cache.geometry,box.bounds)
         margin = _curved_admission_aspect_margin(C)
         q,pv = length(cache.legendre[1]),size(cache.projected,1)
         qv = length(cache.transverse[1])
@@ -420,8 +454,11 @@ end
 
 @noinline function _curved_gcq_batch_check_measure!(cache,box,index,measure,rules)
     rule = _curved_gcq_batch_get_rule!(cache,box,index,rules)
-    measured = _curved_gcq_admission_measure(cache.geometry,cache.panel,box,rule,cache.admission_ref,
-        length(cache.transverse[1]),cache.admission_workspace,cache.rule_store.axes)
+    store = cache.rule_store
+    measured = _curved_gcq_published_measure!(store,box,cache.legendre,cache.transverse,cache.transverse_reference) do
+        _curved_gcq_admission_measure(cache.geometry,cache.panel,box,rule,cache.admission_ref,
+            length(cache.transverse[1]),cache.admission_workspace,store.axes)
+    end
     measure[index] = measured
     return measured
 end
@@ -547,7 +584,12 @@ end
         return nothing
     end
     q, nv = size(rule.u,1),size(rule.v,1)
-    values = work.values[nv == size(work.values[1],1) ? 1 : 2]
+    tier = nv == size(work.values[1],1) ? 1 : 2
+    values = work.values[tier]
+    if isempty(values)
+        values = zeros(nv,size(work.values[1],2))
+        work.values = (work.values[1],values)
+    end
     packed = vec(values)
     @inbounds for (j,k) in enumerate(ids)
         section = view(packed,(j-1)*q*nv+1:j*q*nv)
@@ -780,9 +822,10 @@ end
 """
     _curved_near_cost_hint(cache, target, kernel)
 
-Estimate the row's tier and kernel point count for scheduling only. The
-estimate uses the source enclosure and local quadrature orders and leaves
-admission, target ordering and cached rules alone.
+Return the scheduling class `tier` and an estimated kernel point count
+`points` for a prepared target. The source enclosure and quadrature orders
+determine this estimate. The row evaluator assigns its own tier after
+checking admission and any local quadrature.
 """
 function _curved_near_cost_hint(cache::_CurvedGCQNearCache,t::_CurvedGLNearTarget,kernel)
     root = cache.boxes[1]::_CurvedGLBatchBox

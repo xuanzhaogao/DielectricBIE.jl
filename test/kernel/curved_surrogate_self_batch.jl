@@ -147,3 +147,143 @@ end
         @test_throws DimensionMismatch DB._curved_gl_self_rows!(zeros(p^2-1, p^2), s, w, Val(:sl))
     end
 end
+
+_review_angular_warp(t) = t + 0.9sinpi(2t)/(2π)
+_review_map(::Val{:gsin9thin}, u, v) =
+    _review_map(Val(:small_sphere), _review_angular_warp(u), 0.2 * _review_angular_warp(v))
+
+function _review_displacement(::Val{:gsin9thin}, (u,v), (du,dv), n)
+    warp_delta(t, d) = d + 0.9cospi(2t+d)*sinpi(d)/π
+    return _review_displacement(Val(:small_sphere),
+                                (_review_angular_warp(u), 0.2 * _review_angular_warp(v)),
+                                (warp_delta(u,du), 0.2warp_delta(v,dv)), n)
+end
+
+@testset "Curved GL self checks angular convergence on a thin warped chart" begin
+    DB = DielectricBIE
+    kind = Val(:gsin9thin)
+    panel = _review_panel(DB, kind, 12)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_self_batch_cache(panel, g)
+    n = length(panel.points)
+    rows = (zeros(n,n), zeros(n,n))
+    for (row,kernel) in zip(rows, (Val(:sl),Val(:dt)))
+        DB._curved_gl_self_rows!(row, cache, kernel)
+    end
+    for node in (101, 113)
+        low = _review_reference(kind, panel, node, 56)
+        ref = _review_reference(kind, panel, node, 72)
+        for (i,kernel) in enumerate((Val(:sl),Val(:dt)))
+            scale = sum(abs, ref[i])
+            @test sum(abs, low[i] .- ref[i]) <= 2e-13scale
+            @test sum(abs, view(rows[i],:,node) .- ref[i]) <= 1e-12scale
+            fallback = zeros(n)
+            DB._curved_gl_self_fallback!(fallback, cache.convergence, cache.stencils, cache.work, node, kernel)
+            @test sum(abs, fallback .- ref[i]) <= 1e-12scale
+        end
+    end
+end
+
+@testset "GL self stream workspace reuses source tables" begin
+    DB = DielectricBIE
+    scratch = DB._CurvedGLSelfScratch()
+    kinds = (Val(:small_sphere), Val(:skew), Val(:cylinder4))
+    panels = map(kind -> _review_panel(DB, kind, 8), kinds)
+    maps = map(DB._fit_curved_surrogate, panels)
+    radial = DB._curved_gl_self_radial(8, 24)
+    function check_source(slot, kernel)
+        panel, g = panels[slot], maps[slot]
+        n = length(panel.points)
+        rows = zeros(n, n)
+        reference = similar(rows)
+        cache = DB._curved_gl_self_batch_cache(panel, g, radial)
+        DB._curved_gl_self_rows!(reference, cache, kernel)
+        DB._curved_gl_self_rows!(rows, panel, g, radial, scratch, kernel)
+        @test reinterpret(UInt64, vec(rows)) == reinterpret(UInt64, vec(reference))
+        return nothing
+    end
+    for i in (1, 2, 3, 2, 1, 3), kernel in (Val(:sl), Val(:dt))
+        check_source(i, kernel)
+    end
+end
+
+struct _ReviewTiltedSelfQuad
+    amplitude::Float64
+end
+
+function _review_map(chart::_ReviewTiltedSelfQuad, u, v)
+    x, y = u + 0.3u*v, v - 0.2u*v
+    return (x, y, 0.3x + 0.2y + chart.amplitude*u*(1-u)*v*(1-v))
+end
+
+function _review_displacement(chart::_ReviewTiltedSelfQuad, (u,v), (du,dv), n)
+    uv_step = muladd(u, dv, v*du) + du*dv
+    dx, dy = muladd(0.3, uv_step, du), muladd(-0.2, uv_step, dv)
+    U, V = u*(1-u), v*(1-v)
+    dU, dV = du*(1-2u-du), dv*(1-2v-dv)
+    dz = 0.3dx + 0.2dy + chart.amplitude*(dU*V + U*dV + dU*dV)
+    bump_remainder = dU*dV - du^2*V - dv^2*U
+    nd = (0.3n[1] - 0.2n[2] + 0.05n[3])*du*dv + n[3]*chart.amplitude*bump_remainder
+    return (dx,dy,dz), -nd
+end
+
+@testset "Curved GL self on a tilted non-affine plane" begin
+    DB = DielectricBIE
+    kind = _ReviewTiltedSelfQuad(0.0)
+    for p in (8,12,16)
+        panel = _review_panel(DB, kind, p)
+        g = DB._fit_curved_surrogate(panel)
+        cache = DB._curved_gl_self_batch_cache(panel, g)
+        sl, dt = zeros(p^2,p^2), zeros(p^2,p^2)
+        DB._curved_gl_self_rows!(sl, cache, Val(:sl))
+        DB._curved_gl_self_rows!(dt, cache, Val(:dt))
+        @test all(j -> sum(abs, view(dt,:,j)) <= 1e-15sum(abs, view(sl,:,j))/g.diameter, 1:p^2)
+        for j in (1,p^2)
+            ref = _review_reference(kind, panel, j, 40)[1]
+            @test sum(abs, view(sl,:,j) .- ref) <= 1e-12sum(abs, ref)
+        end
+    end
+end
+
+@testset "Curved GL self keeps the action of small nonzero bumps" begin
+    DB = DielectricBIE
+    p = 8
+    for amplitude in (1e-6,1e-8)
+        kind = _ReviewTiltedSelfQuad(amplitude)
+        panel = _review_panel(DB, kind, p)
+        g = DB._fit_curved_surrogate(panel)
+        cache = DB._curved_gl_self_batch_cache(panel, g)
+        dt = zeros(p^2,p^2)
+        DB._curved_gl_self_rows!(dt, cache, Val(:dt))
+        @test maximum(abs,dt) > 1e-3amplitude
+        for j in (1,p^2÷2,p^2)
+            sl_ref, dt_ref = _review_reference(kind, panel, j, 40)
+            scale = sum(abs,sl_ref)/g.diameter
+            @test sum(abs, view(dt,:,j) .- dt_ref) <= 1e-15scale
+        end
+    end
+end
+
+@testset "Curved GL self resolves roundoff on a rotated flare" begin
+    DB = DielectricBIE
+    rotation = Matrix(qr([0.3 -0.8 0.52; 0.9 0.2 -0.39; -0.31 0.57 0.76]).Q)
+    function flare(u, v)
+        λ = oftype(u, log(6.0))
+        x = (exp(λ/2) - exp(λ*(0.5-u)))/λ
+        y = (v-0.5)*exp(-λ*(0.5-u))
+        return ntuple(i -> rotation[i,1]*x + rotation[i,2]*y, 3)
+    end
+    local_map(u,v) = flare(u,v) .- flare(zero(u),zero(v))
+    for (p,node) in ((12,136),(16,253))
+        rule = DB.gl_tensor_rule(p)
+        panel = DB.CurvedPanel(flare(0.0,0.0), local_map, rule, rule)
+        g = DB._fit_curved_surrogate(panel)
+        g === nothing && (g = DB._fit_curved_surrogate(panel; method=:tangents))
+        cache = DB._curved_gl_self_batch_cache(panel, g)
+        rows = zeros(p^2,p^2)
+        DB._curved_gl_self_rows!(rows, cache, Val(:sl))
+        scale = sum(abs, view(rows,:,node))/g.diameter
+        DB._curved_gl_self_rows!(rows, cache, Val(:dt))
+        @test sum(abs, view(rows,:,node)) <= 1e-15scale
+    end
+end

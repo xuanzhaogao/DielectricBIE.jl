@@ -128,6 +128,21 @@ end
     @test isapprox(distance, norm(x); rtol = 4eps(Float64), atol = 0)
 end
 
+@testset "GL corner placement preserves the stored target offset" begin
+    rule = BI.gl_tensor_rule(8)
+    for flare in (1 // 2, 4 // 5)
+        chart(u, v) = (u + flare * (u - 0.5)^2, (v - 0.5) * (1 - flare * (2u - 1)), zero(u))
+        origin = chart(0.0, 0.0)
+        local_chart(u, v) = chart(u, v) .- origin
+        panel = CurvedPanel(origin, local_chart, rule, rule)
+        corner = chart(0.0, 1.0) .- origin
+        height = 1e-4 * BI._curved_diam(panel, 0.0, 1.0, 0.0, 1.0)
+        u, v, _, offset = BI._curved_target(panel, corner .+ (0.0, 0.0, height))
+        @test (u, v) == (0.0, 1.0)
+        @test offset == (0.0, 0.0, height)
+    end
+end
+
 @testset "Weighted local patch trimming avoids boxed coefficients" begin
     r = BI.gl_tensor_rule(4)
     panel = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, u * v / 8), r, r)
@@ -138,7 +153,8 @@ end
     C[2, 2] = BI._CurvedCoeff(0.0, 0.0, 1 / 32)
     g = BI._CurvedSurrogate(panel, sqrt(2.0), C)
     bounds = (0.25, 0.5, 0.25, 0.5)
-    restrict() = BI._curved_gcq_restrict(g, bounds)
+    workspace = BI._CurvedGLBoxWorkspace(g)
+    restrict() = BI._curved_gcq_restrict(g, bounds, workspace)
     @test size(restrict().geometry.coeffs) == (2, 2)
-    @test (@allocated restrict()) < 48_000
+    @test (@allocated restrict()) < 4_096
 end

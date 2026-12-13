@@ -50,3 +50,69 @@ end
     actual = DB._surrogate_cheb_value(series.coeffs,0.0,0.0)
     @test all(abs.(actual .- expected) .<= eps.(abs.(expected)))
 end
+
+@testset "GL box work reuses restrictions without overwriting published geometry" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,0.13sin(u+2v)),rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    work = DB._CurvedGLBoxWorkspace(g)
+    a = (0.0,0.25,0.25,0.5)
+    b = (0.25,0.5,0.25,0.5)
+    saved = DB._curved_gl_box_coefficients(work,g,a)
+    expected_a = copy(saved)
+    expected_b = DB._curved_gl_box_coefficients(work,g,b)
+    scratch = DB._curved_gl_box_coefficients!(work,g,a)
+    @test scratch == expected_a
+    @test DB._curved_gl_box_coefficients!(work,g,b) === scratch
+    @test scratch == expected_b
+    @test saved == expected_a
+
+    snapshot = DB._curved_gl_box_series(work,g,a)
+    series = DB._curved_gl_box_series!(work,g,a)
+    @test series.coeffs == snapshot.coeffs
+    @test series.cu == snapshot.cu
+    @test series.cv == snapshot.cv
+    @test series.derivative_tail == snapshot.derivative_tail
+end
+
+@testset "Box measure work is private to the stream" begin
+    DB = DielectricBIE
+    density = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,0.13sin(u+2v)),density,density)
+    g = DB._fit_curved_surrogate(panel)
+    work = DB._CurvedGLBoxWorkspace(g)
+    bounds = (0.0,0.5,0.25,0.75)
+    box = DB._curved_gl_batch_box(g,map(C -> sum(norm,C),(g.cuu,g.cuv,g.cvv)),bounds)
+    z = first(DB._curved_gl_near_gauss01(16))
+    u = muladd.(0.5,z,bounds[1])
+    v = muladd.(0.5,z,bounds[3])
+    points,published = DB._curved_gcq_batch_geometry(work,g,box,u,v)
+    baseline = copy(published)
+    scratch = DB._curved_gcq_batch_measure_geometry!(work,g,box,u,v)
+    @test scratch == baseline
+    @test scratch !== published
+    @test DB._curved_gcq_batch_measure_geometry!(work,g,box,u,reverse(v)) === scratch
+    @test published == baseline
+    @test size(points,1) == length(scratch)
+end
+
+@testset "Concurrent GL caches share only published box rules" begin
+    DB = DielectricBIE
+    density = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,0.05sin(u+v)),density,density)
+    g = DB._fit_curved_surrogate(panel)
+    store = DB._curved_gl_rule_store(panel,g)
+    caches = ntuple(_ -> DB._curved_gl_near_cache(panel,g;rule_store=store),2)
+    bounds = (0.0,0.5,0.0,0.5)
+    boxes = map(cache -> DB._curved_gl_batch_box(g,cache.hessian,bounds,cache.gradient),caches)
+    tasks = ntuple(i -> Threads.@spawn(DB._curved_gl_batch_prepare_box!(caches[i],boxes[i],2)),2)
+    first_rule,second_rule = map(fetch,tasks)
+    @test first_rule !== nothing
+    @test first_rule === second_rule
+    @test caches[1].box_workspace !== caches[2].box_workspace
+    saved = copy(first_rule.points)
+    other = DB._curved_gl_batch_box(g,caches[1].hessian,(0.5,1.0,0.0,0.5),caches[1].gradient)
+    @test DB._curved_gl_batch_prepare_box!(caches[1],other,3) !== first_rule
+    @test first_rule.points == saved
+end

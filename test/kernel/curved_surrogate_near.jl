@@ -130,3 +130,47 @@ end
         @test all(isfinite,rows)
     end
 end
+
+@testset "Constrained foot beside a saddle panel" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(12)
+    saddle(u,v) = (u,v,0.12sin(2π*u)*cos(1.5π*v))
+    panel = CurvedPanel((0.0,0.0,0.0),saddle,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    x = (0.49999999999999994,1.0,0.3014602074729484)
+    n = (0.0,0.0,1.0)
+    t = DB._CurvedGLNearTarget(g,cache,x,n)
+    _, shift = DB._curved_gl_near_projected_step(g,t.c,t.w)
+    @test t.check_foot
+    @test shift <= DB._curved_gl_near_foot_tolerance(g,norm(t.w))
+    @test t.c[1] ≈ 0.5459047072 atol=5e-9
+    @test t.c[2] ≈ 0.9538118090 atol=5e-9
+    rows = zeros(144,1)
+    for kernel in (Val(:sl),Val(:dt))
+        @test_nowarn DB._curved_gl_near_rows!(rows,g,cache,[t],kernel)
+        @test all(isfinite,rows)
+    end
+end
+
+@testset "Curved GL p8 stable strips on a saddle panel" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(8)
+    saddle(u,v) = (u,v,0.20sin(2π*u)*cos(1.5π*v))
+    panel = CurvedPanel((0.0,0.0,0.0),saddle,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    x = (0.4122735411545683,0.5730648213669368,-0.05911202309515555)
+    target = DB._CurvedGLNearTarget(g,cache,x,(0.3,-0.5,0.81))
+    @test target.check_foot
+    rows = zeros(64,1)
+    reference = zeros(64)
+    tiers = [:unset]
+    refined = DB._CurvedGLNearWorkspace(panel;order=28)
+    for kernel in (Val(:sl),Val(:dt))
+        DB._curved_gl_near_rows!(rows,g,cache,[target],kernel;tiers)
+        @test only(tiers) === :fallback
+        DB._curved_gl_near_row!(reference,g,refined,target,kernel)
+        @test sum(abs,vec(rows) .- reference) <= 1e-12sum(abs,reference)
+    end
+end

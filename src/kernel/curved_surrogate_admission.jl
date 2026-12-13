@@ -189,7 +189,7 @@ end
 end
 
 function _curved_admission_box_ellipse(workspace, g, box, theta)
-    C = _curved_gl_box_coefficients(workspace, g, box.bounds)
+    C = _curved_gl_box_coefficients!(workspace, g, box.bounds)
     return _curved_admission_ellipse(C, theta)
 end
 

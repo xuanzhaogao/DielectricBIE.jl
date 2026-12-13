@@ -97,3 +97,27 @@ end
         @test DB._fit_curved_surrogate(P; method) === nothing
     end
 end
+
+@testset "Surrogate fit resolves the edge-dense cubic sphere chart" begin
+    DB = _SurrogateTestBIE
+    warp(t) = t + 0.9t*(1-t)*(2t-1)
+    chart(u, v) = _review_map(Val(:small_sphere), warp(u), warp(v))
+    local_map(u, v) = chart(u, v) .- chart(zero(u), zero(v))
+    dmap(u, v) = (DB._map_derivative(t -> chart(t, v), u),
+                  DB._map_derivative(t -> chart(u, t), v))
+    rule = DB.gl_tensor_rule(16)
+    panel = CurvedPanel(chart(0.0, 0.0), local_map, rule, rule; dmap)
+    fitted = DB._fit_curved_surrogate(panel)
+    @test fitted !== nothing
+    if fitted !== nothing
+        coordinates = [(u, v) for u in rule.x, v in rule.x]
+        normal_error = maximum(coordinates) do c
+            yu, yv = DB._curved_surrogate_tangents(fitted, c)
+            normal = DB._cross3(yu, yv)
+            return norm(normal ./ DB._norm3(normal) .- chart(big.(c)...))
+        end
+        @test normal_error <= 8eps(Float64)
+    end
+end
+
+include("curved_surrogate_fit_edge.jl")
