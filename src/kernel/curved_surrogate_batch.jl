@@ -810,3 +810,32 @@ function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogat
     box_batch === nothing || _curved_gl_box_group_flush!(rows,cache,box_batch,targets,kernel,tiers)
     return rows
 end
+
+# The scheduler may request this estimate before any lazy rule is built.
+# It is deliberately separate from the per-target admission tests.
+@inline function _curved_near_cost_levels(scale,distance2,depth)
+    distance = max(sqrt(distance2),ldexp(scale,-depth))
+    return 1+ceil(Int,log2(max(1.0,scale/distance)))
+end
+
+function _curved_near_cost_hint(cache::_CurvedGLNearCache,t::_CurvedGLNearTarget,kernel)
+    local_points = length(cache.work.nodes)^2
+    gap2 = _dot3(t.w,t.w)
+    iszero(gap2) && return (tier=:self,points=32local_points)
+    g = cache.geometry
+    x = (t.c == (0.0,0.0) ? cache.origin : _CurvedCoeff(_curved_surrogate_value(g,t.c)))+_CurvedCoeff(t.w)
+    distance2 = _curved_gl_batch_distance2(cache.root,x)
+    tier = _curved_gl_batch_root_tier(cache,distance2,x)
+    tier === :smooth && return (tier,points=length(cache.smooth.jac))
+    tier === :fine && return (tier,points=length(cache.fine.jac))
+    levels = _curved_near_cost_levels(cache.root.scale,max(distance2,t.check_foot ? gap2 : 0.0),cache.max_depth)
+    n = (1+3levels)*length(cache.values)
+    interior = all(c -> 0 < c < 1,t.c)
+    close_edge = kernel isa Val{:dt} && !interior && gap2 < (0.008g.diameter)^2
+    if close_edge || (interior && gap2 < (0.02g.diameter)^2)
+        return (tier=:close,points=n+8local_points)
+    elseif distance2 == 0
+        return (tier=:local,points=n+8local_points)
+    end
+    return (tier=:boxes,points=n)
+end

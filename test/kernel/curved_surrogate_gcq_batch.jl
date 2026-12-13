@@ -460,3 +460,30 @@ end
         @test sum(abs,row-expected) <= 1e-12sum(abs,expected)
     end
 end
+
+@testset "Curved row cost hints" begin
+    z,w = gausslegendre(6)
+    u = vcat((1 .+ z)./4,(3 .+ z)./4)
+    power = -1/3
+    gcq = DB.TensorRule1D(u,zeros(length(u)),[(0.,0.5),(0.5,1.)],z,w,
+                          Matrix(Diagonal(u.^(-power))),power)
+    gl = DB.gl_tensor_rule(12)
+    c,n = (0.34,0.5),(0.,0.,1.)
+    target(h) = DB._CurvedGLNearTarget(c,(0.,0.,h),n;normal_at_foot=iszero(h))
+    for ru in (gcq,gl)
+        P = DB.CurvedPanel((0.,0.,0.),(x,y)->(x,y,zero(x)),ru,gl;kind=:edge)
+        g = DB._fit_curved_surrogate(P)
+        cache = ru === gcq ? DB._curved_gcq_near_cache(P,g) : DB._curved_gl_near_cache(P,g)
+        boxes_before = count(!isnothing,cache.boxes)
+        for kernel in (Val(:sl),Val(:dt))
+            distant = DB._curved_near_cost_hint(cache,target(6.),kernel)
+            close = DB._curved_near_cost_hint(cache,target(0.001),kernel)
+            own = DB._curved_near_cost_hint(cache,target(0.),kernel)
+            @test distant.tier === :smooth
+            @test close.tier in (:close,:mixed,:local)
+            @test own.tier === :self
+            @test 0 < distant.points < close.points <= own.points
+        end
+        @test count(!isnothing,cache.boxes) == boxes_before
+    end
+end
