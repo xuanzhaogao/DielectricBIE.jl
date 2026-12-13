@@ -129,26 +129,28 @@ end
     return nothing
 end
 
-function _curved_gl_self_embedded_rows!(rows, cache, kernel::Val{K}) where K
+function _curved_gl_self_embedded_rows!(rows, cache, kernel::Val{K},
+                                        nodes=Base.OneTo(length(cache.stencils.normals))) where K
     K in (:sl, :dt) || throw(ArgumentError("kernel must be :sl or :dt"))
-    stencils = cache.stencils
-    _curved_gl_self_check_rows(rows, stencils)
+    _curved_gl_self_check_rows(rows, length(cache.stencils.normals), length(nodes))
     jacobians = cache.jacobians
     if jacobians === nothing
-        return _curved_gl_self_embedded_rows!(rows, cache, kernel, nothing, nothing)
+        return _curved_gl_self_embedded_rows!(rows, cache, kernel, nodes, nothing, nothing)
     end
-    return _curved_gl_self_embedded_rows!(rows, cache, kernel, jacobians...)
+    return _curved_gl_self_embedded_rows!(rows, cache, kernel, nodes, jacobians...)
 end
 
-function _curved_gl_self_embedded_rows!(rows, cache, kernel::Val{K}, jac_u::J, jac_v::J) where {K,J}
+function _curved_gl_self_embedded_rows!(rows, cache, kernel::Val{K}, nodes, jac_u::J, jac_v::J) where {K,J}
     stencils = cache.stencils
     x = stencils.radial.density_nodes
     p = length(x)
-    for node in axes(rows, 2)
+    fill!(cache.rejected, false)
+    for (column, index) in enumerate(nodes)
+        node = Int(index)
         i, j = cld(node, p), mod1(node, p)
         c = (x[i], x[j])
         n = stencils.normals[node]
-        row = view(rows, :, node)
+        row = view(rows, :, column)
         fill!(row, 0.0)
         fill!(cache.radial_error, 0.0)
         fill!(cache.angular_error, 0.0)

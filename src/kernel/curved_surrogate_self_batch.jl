@@ -12,17 +12,22 @@ end
 
 function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, stencils::_CurvedGLSelfStencils,
                                workspace::_CurvedGLSelfWorkspace, kernel::Val, jacobians)
-    _curved_gl_self_check_rows(rows, stencils)
-    for j in axes(rows, 2)
-        _curved_gl_self_row!(view(rows, :, j), stencils, workspace, j, kernel, jacobians)
+    n = length(stencils.normals)
+    _curved_gl_self_check_rows(rows, n, n)
+    return _curved_gl_self_fixed_rows!(rows, stencils, workspace, kernel, jacobians, Base.OneTo(n))
+end
+
+function _curved_gl_self_fixed_rows!(rows, stencils, workspace, kernel, jacobians, nodes)
+    for (column, node) in enumerate(nodes)
+        _curved_gl_self_row!(view(rows, :, column), stencils, workspace, Int(node), kernel, jacobians)
     end
     return rows
 end
 
-function _curved_gl_self_check_rows(rows, stencils)
+function _curved_gl_self_check_rows(rows, n, ntargets)
     Base.require_one_based_indexing(rows)
-    n = length(stencils.normals)
-    size(rows) == (n, n) || throw(DimensionMismatch("a curved GL self batch must be p² × p²"))
+    size(rows) == (n, ntargets) ||
+        throw(DimensionMismatch("a curved GL self batch must have p² entries per target column"))
     return nothing
 end
 
@@ -356,18 +361,38 @@ function _curved_gl_self_batch_cache(panel, g, radial, scratch; embedded=true)
     return _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence, embedded_cache)
 end
 
-# Integrate one source using a stream's private scratch. All references
-# to its temporary tables end before the stream starts another source.
 function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, panel::CurvedPanel, g::_CurvedSurrogate,
                                radial::_CurvedGLSelfRadial, scratch::_CurvedGLSelfScratch, kernel::Val)
+    nodes = Base.OneTo(length(panel.normals))
+    return _curved_gl_self_rows!(rows, panel, g, radial, scratch, nodes, kernel)
+end
+
+"""
+    _curved_gl_self_rows!(rows, panel, g, radial, scratch, nodes, Val(kernel))
+
+Fill the columns of a one-based p² × length(nodes) destination with raw
+own-node rows in the order supplied by `nodes`. Node indices use the
+panel's u-major order and may be repeated. The caller leases `scratch`
+exclusively for this call.
+"""
+function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, panel::CurvedPanel, g::_CurvedSurrogate,
+                               radial::_CurvedGLSelfRadial, scratch::_CurvedGLSelfScratch,
+                               nodes::AbstractVector{<:Integer}, kernel::Val{K}) where K
+    n = length(panel.normals)
+    _curved_gl_self_check_rows(rows, n, length(nodes))
+    K in (:sl, :dt) || throw(ArgumentError("kernel must be :sl or :dt"))
+    for node in nodes
+        1 <= node <= n || throw(BoundsError(Base.OneTo(n), node))
+    end
+    isempty(nodes) && return rows
     rejected = nothing
     if _curved_gl_self_uses_embedded(panel, g, radial)
         trial = _curved_gl_self_embedded_cache(panel, g, scratch)
-        rejected = _curved_gl_self_embedded_rows!(rows, trial, kernel)
+        rejected = _curved_gl_self_embedded_rows!(rows, trial, kernel, nodes)
         any(rejected) || return rows
     end
     cache = _curved_gl_self_batch_cache(panel, g, radial, scratch; embedded=false)
-    return _curved_gl_self_gauss_rows!(rows, cache, kernel, rejected)
+    return _curved_gl_self_gauss_rows!(rows, cache, kernel, rejected, nodes)
 end
 
 function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSelfBatchCache,
@@ -380,15 +405,17 @@ function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSe
     return _curved_gl_self_gauss_rows!(rows, cache, kernel, rejected)
 end
 
-function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected) where K
+function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected,
+                                     nodes=Base.OneTo(length(cache.stencils.normals))) where K
     state = cache.convergence
     base, work = cache.stencils, cache.work
-    state === nothing && return _curved_gl_self_rows!(rows, base, work, kernel, cache.jacobians)
-    _curved_gl_self_check_rows(rows, base)
+    _curved_gl_self_check_rows(rows, length(base.normals), length(nodes))
+    state === nothing && return _curved_gl_self_fixed_rows!(rows, base, work, kernel, cache.jacobians, nodes)
     initial = _CurvedGLSelfRefinement(base, cache.jacobians)
-    for node in axes(rows, 2)
+    for (column, index) in enumerate(nodes)
+        node = Int(index)
         rejected === nothing || rejected[node] || continue
-        row = view(rows, :, node)
+        row = view(rows, :, column)
         radial, angular = 1, 1
         while true
             finer = _curved_gl_self_refinement!(state, base, radial)

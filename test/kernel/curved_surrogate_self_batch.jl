@@ -304,3 +304,50 @@ end
         @test sum(abs, view(rows,:,node)) <= 1e-15scale
     end
 end
+
+@testset "GL self streams write mapped target columns" begin
+    DB = DielectricBIE
+    p = 8
+    n = p^2
+    radial = DB._curved_gl_self_radial(p, p + DB._CURVED_GL_SELF_RADIAL_PADDING)
+    explicit = DB._curved_gl_self_radial(p, copy(radial.nodes), copy(radial.weights))
+    sphere = _review_panel(DB, Val(:small_sphere), p)
+    plane = _review_panel(DB, _ReviewTiltedSelfQuad(0.0), p)
+    scratch = DB._CurvedGLSelfScratch()
+    targets = Int32[n, 7, 42, 7, 1]
+    for (panel, table) in ((sphere, radial), (sphere, explicit), (plane, radial))
+        g = DB._fit_curved_surrogate(panel)
+        cache = DB._curved_gl_self_batch_cache(panel, g, table)
+        @test (cache.embedded !== nothing) == (table !== explicit)
+        full = zeros(n, n)
+        for kernel in (Val(:sl), Val(:dt))
+            DB._curved_gl_self_rows!(full, cache, kernel)
+            if table === radial && panel === sphere
+                @test count(cache.embedded.rejected) < n
+            elseif panel === plane && kernel === Val(:dt)
+                @test any(cache.embedded.rejected)
+            end
+            # The backing block includes other target rows and columns.
+            # Transposing its view presents the cardinal-major destination.
+            parent = fill(NaN, 2length(targets), n + 2)
+            dest = transpose(view(parent, 2:2:size(parent, 1), 2:n+1))
+            for nodes in (targets, view(targets, length(targets):-1:1))
+                @test DB._curved_gl_self_rows!(dest, panel, g, table, scratch, nodes, kernel) === dest
+                @test reinterpret(UInt64, vec(collect(dest))) == reinterpret(UInt64, vec(full[:, nodes]))
+            end
+            @test all(isnan, view(parent, 1:2:size(parent, 1), :))
+            @test all(isnan, view(parent, :, [1, n+2]))
+        end
+    end
+
+    g = DB._fit_curved_surrogate(sphere)
+    dest = fill(NaN, n, 2)
+    kernel = Val(:sl)
+    @test_throws DimensionMismatch DB._curved_gl_self_rows!(dest, sphere, g, radial, scratch, 1:1, kernel)
+    @test_throws DimensionMismatch DB._curved_gl_self_rows!(view(dest, 1:n-1, :), sphere, g, radial, scratch, 1:2, kernel)
+    @test_throws BoundsError DB._curved_gl_self_rows!(dest, sphere, g, radial, scratch, [1, 0], kernel)
+    @test_throws BoundsError DB._curved_gl_self_rows!(dest, sphere, g, radial, scratch, [1, n+1], kernel)
+    @test all(isnan, dest)
+    empty_dest = view(dest, :, 1:0)
+    @test DB._curved_gl_self_rows!(empty_dest, sphere, g, radial, scratch, 1:0, kernel) === empty_dest
+end
