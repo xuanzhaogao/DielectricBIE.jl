@@ -72,39 +72,7 @@ end
 _curved_gl_self_batch_adapt(p, g, variation) =
     8 <= p <= 16 && max(size(g.coeffs)...) <= 26 && variation <= 0.85 && _curved_gl_self_batch_regular(g)
 
-function _curved_gl_self_batch_radial_order(panel, g)
-    p = length(panel.ru.x)
-    variation = _curved_gl_self_batch_variation(g)
-    _curved_gl_self_batch_adapt(p,g,variation) || return p + _CURVED_GL_SELF_RADIAL_PADDING
-    d = max(size(g.coeffs)...)-1
-    degree_padding = max(4, cld(d-13,2)+3) + (variation > 0.2)
-    variation_padding = variation > 0.6 ? 10 : variation > 0.4 ? 7 : 0
-    return p + min(max(degree_padding, variation_padding), _CURVED_GL_SELF_RADIAL_PADDING)
-end
-
-function _curved_gl_self_batch_resolved(panel, g, stencils, work, full_order, angular)
-    p, nr = length(stencils.radial.density_nodes), length(stencils.radial.nodes)
-    # On affine charts the supported radial orders integrate the
-    # polynomial density exactly. The reduced angular rule still needs
-    # a check, especially near corners on reparametrized curved charts.
-    refine_radial = nr < full_order && !_curved_gl_self_batch_affine(g)
-    !refine_radial && angular === nothing && return true
-    radial = refine_radial ? _curved_gl_self_radial(p,min(nr+4,full_order)) : stencils.radial
-    probe = _curved_gl_self_stencils(panel,g,radial)
-    probe_work = _CurvedGLSelfWorkspace(probe)
-    row, ref = zeros(p^2), zeros(p^2)
-    for i in 1:p, j in 1:p
-        (i in (1,p) || j in (1,p)) || continue
-        node = (i-1)*p+j
-        for kernel in (Val(:sl),Val(:dt))
-            _curved_gl_self_row!(row,stencils,work,node,kernel)
-            _curved_gl_self_row!(ref,probe,probe_work,node,kernel)
-            error = sum(k -> abs(row[k]-ref[k]),eachindex(row))
-            error <= 5e-13sum(abs,ref) || return false
-        end
-    end
-    return true
-end
+_curved_gl_self_batch_radial_order(panel, g) = length(panel.ru.x) + _CURVED_GL_SELF_RADIAL_PADDING
 
 function _curved_gl_self_measure_coefficients(g)
     m, n = size(g.coeffs)
@@ -179,24 +147,20 @@ end
 
 Cache radial and angular data and the Jacobian measure for a stream of
 own-node rows. The radial table can be shared by panels that select the
-same order. A boundary refinement check can replace the reduced radial
-and angular rules. Use one cache per concurrent caller.
+same order. Use the full radial and angular rules for every row.
+Use one cache per concurrent caller.
 """
 function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
                                      radial::_CurvedGLSelfRadial =
                                          _curved_gl_self_radial(length(panel.ru.x),
                                                                 _curved_gl_self_batch_radial_order(panel,g)))
     p = length(panel.ru.x)
-    variation = _curved_gl_self_batch_variation(g)
-    angular = _curved_gl_self_batch_adapt(p,g,variation) ? _CurvedGLSelfAngularEstimate() : nothing
-    stencils = _curved_gl_self_stencils(panel,g,radial; angular_order=angular)
-    work = _CurvedGLSelfWorkspace(stencils)
     full_order = p + _CURVED_GL_SELF_RADIAL_PADDING
-    if !_curved_gl_self_batch_resolved(panel,g,stencils,work,full_order,angular)
-        length(radial.nodes) < full_order && (radial = _curved_gl_self_radial(p,full_order))
-        stencils = _curved_gl_self_stencils(panel,g,radial)
-        work = _CurvedGLSelfWorkspace(stencils)
-    end
+    # Use the verified full rule directly. This avoids building two sets
+    # of stencils and integrating the boundary ring during cache setup.
+    length(radial.nodes) < full_order && (radial = _curved_gl_self_radial(p,full_order))
+    stencils = _curved_gl_self_stencils(panel,g,radial)
+    work = _CurvedGLSelfWorkspace(stencils)
     jacobians = if p >= 8 && max(size(g.coeffs)...) <= 20
         A, scale = _curved_gl_self_measure_coefficients(g)
         (_curved_gl_self_measure_slices(permutedims(A),scale,radial),
