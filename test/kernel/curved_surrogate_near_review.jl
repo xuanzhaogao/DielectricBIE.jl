@@ -5,6 +5,15 @@ _review_map(::Val{:small_torus}, u, v) = _review_map(Val(:torus), 1.2u, 24+2v)
 _review_displacement(::Val{:small_torus}, (u,v), (du,dv), n) =
     _review_displacement(Val(:torus), (1.2u,24+2v), (1.2du,2dv), n)
 
+_review_map(::Val{:graded_square}, u, v) =
+    (u + 0.8*(u-0.5)^2, (v-0.5)*(1-1.6*(u-0.5)), zero(u))
+
+function _review_displacement(::Val{:graded_square}, (u,v), (du,dv), n)
+    step = ((1+1.6*(u-0.5)+0.8du)*du,
+            (1-1.6*(u-0.5))*dv - 1.6du*(v-0.5+dv), 0.0)
+    return step, 0.0
+end
+
 function _near_review_solid_angle(x, A, B, C)
     a, b, c = A .- x, B .- x, C .- x
     la, lb, lc = norm(a), norm(b), norm(c)
@@ -179,6 +188,18 @@ end
     _, _, n, τ, _ = _near_review_frame(P,c)
     w = (-1e-4*g.diameter).*n
     t = DB._CurvedGLNearTarget(c,w,_near_review_unit(n .+ 0.4.*τ))
+    _near_review_check(kind,P,g,t,c,w)
+end
+
+@testset "Whole GL fallback on a nonuniform planar chart" begin
+    DB = DielectricBIE
+    kind = Val(:graded_square)
+    P = _review_panel(DB,kind,8)
+    g = DB._fit_curved_surrogate(P)
+    c = (0.02,0.5)
+    w = (0.0,0.0,0.01g.diameter)
+    n = _near_review_unit((0.3,0.2,1.0))
+    t = DB._CurvedGLNearTarget(c,w,n)
     _near_review_check(kind,P,g,t,c,w)
 end
 
