@@ -460,3 +460,76 @@ end
         @test reinterpret(UInt64,grouped) == reinterpret(UInt64,reference)
     end
 end
+@testset "Certified GL window widths, orders and strip refinement caps" begin
+    DB = DielectricBIE
+    λ = log(6.0)
+    chart(u,v) = begin
+        a = exp(λ*(0.5-u))
+        y = (v-0.5)/a
+        ((exp(λ/2)-a)/λ,sin(y),cos(y)-1)
+    end
+    p = 12
+    rule = DB.gl_tensor_rule(p)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    c = (0.996875,0.471875)
+    _, _, n, _ = DB.curved_frame(panel,c...)
+    point = DB._CurvedCoeff(chart(c...)) + (1.9e-3*g.diameter)*DB._CurvedCoeff(n)
+    sep = normalize(point - DB._CurvedCoeff(chart(0.5,0.5)))
+    axis = abs(sep[3]) < 0.9 ? DB._CurvedCoeff(0,0,1) : DB._CurvedCoeff(1,0,0)
+    targets = DB._CurvedGLNearTarget[]
+    c2 = (0.996875,0.484375)
+    _, _, n2, _ = DB.curved_frame(panel,c2...)
+    for normal in (Tuple(sep),Tuple(normalize(cross(sep,axis))),Tuple(normalize(DB._CurvedCoeff(0.3,-0.5,0.81))))
+        t = DB._CurvedGLNearTarget(c,(1.9e-3*g.diameter).*n,normal)
+        push!(targets,t,DB._CurvedGLNearTarget(c2,(-1e-4*g.diameter).*n2,normal))
+        x = DB._CurvedCoeff(DB._curved_surrogate_value(g,c)) + DB._CurvedCoeff(t.w)
+        nt = DB._CurvedCoeff(normal)
+        d2 = DB._curved_gl_batch_distance2(cache.root,x)
+        w3,w5 = (30/32,1.0,14/32,17/32),(29/32,1.0,13/32,18/32)
+        window3,window5 = zeros(p^2),zeros(p^2)
+        args = (cache,x,nt,t,Val(:dt),d2)
+        before = DB._curved_gl_strip_stats(cache)
+        process_before = DB._curved_gl_strip_stats()
+        @test DB._curved_gl_batch_close!(window3,args...,w3) === :close
+        @test DB._curved_gl_batch_close!(window5,args...,w5) === :close
+        @test sum(abs,window3-window5) <= 2.5e-13sum(abs,window3)
+        @test DB._curved_gl_strip_stats(cache) == before
+
+        exterior = zeros(p^2)
+        DB._curved_gl_batch_walk!(exterior,cache,cache.root,1,0,x,nt,t,Val(:dt),d2,w5)
+        fill!(window5,0)
+        @test DB._curved_gl_batch_close!(window5,args...,w5;max_levels=0) === :fallback
+        @test window5 == exterior
+        @test DB._curved_gl_strip_stats(cache).close_strip_caps == before.close_strip_caps + 1
+        whole = similar(window5)
+        DB._curved_gl_near_row!(whole,g,cache.work,t,Val(:dt))
+        DB._curved_gl_near_row!(window5,g,cache.work,t,Val(:dt))
+        @test whole == window5
+        @test DB._curved_gl_strip_stats(cache).whole_strip_caps == before.whole_strip_caps
+
+        fill!(window5,0)
+        DB._curved_gl_near_certified_strips!(window5,g,cache.work,t,Val(:dt);max_levels=0)
+        @test all(isfinite,window5)
+        @test DB._curved_gl_strip_stats(cache).whole_strip_caps == before.whole_strip_caps + 1
+        @test DB._curved_gl_strip_stats() == (whole_strip_caps=process_before.whole_strip_caps+1,
+                                               close_strip_caps=process_before.close_strip_caps+1)
+        # Keep the gate's process counts for unforced exits only.
+        Threads.atomic_add!(DB._CURVED_GL_WHOLE_STRIP_CAPS,-1)
+        Threads.atomic_add!(DB._CURVED_GL_CLOSE_STRIP_CAPS,-1)
+    end
+    rows = zeros(p^2,length(targets))
+    tiers = fill(:unset,length(targets))
+    DB._curved_gl_near_rows!(rows,g,cache,targets,Val(:dt);tiers)
+    @test all(==(:close),tiers)
+    replay = similar(rows)
+    replay_tiers = similar(tiers)
+    fresh = DB._curved_gl_near_cache(panel,g)
+    for i in reverse(eachindex(targets))
+        ids = i:i
+        DB._curved_gl_near_rows!(view(replay,:,ids),g,fresh,view(targets,ids),Val(:dt);tiers=view(replay_tiers,ids))
+    end
+    @test reinterpret(UInt64,rows) == reinterpret(UInt64,replay)
+    @test tiers == replay_tiers
+end

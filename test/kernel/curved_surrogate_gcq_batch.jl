@@ -29,6 +29,37 @@ function weighted_flat_reference(c, h, pw, kernel)
     end
 end
 
+@testset "Certified exact-chart GCQ rows" begin
+    z,w = gausslegendre(6)
+    u = vcat((1 .+ z)./4,(3 .+ z)./4)
+    segments = [(0.0,0.5),(0.5,1.0)]
+    rv = DB.gl_tensor_rule(6)
+    chart(s,t) = (s,t,zero(s))
+    normal = (0.0,0.0,1.0)
+
+    plain = DB.TensorRule1D(u,zeros(length(u)),segments,z,w,Matrix{Float64}(I,length(u),length(u)),0.0)
+    own = DB.CurvedPanel((0.0,0.0,0.0),chart,plain,rv;kind=:edge)
+    node = length(rv.x)+2
+    c = (u[2],rv.x[2])
+    row = zeros(length(own.points))
+    DB._curved_gcq_exact_self_row!(row,own,node,Val(:sl))
+    primitive(a,b) = a*asinh(b/a)+b*asinh(a/b)
+    expected = sum(primitive(a,b) for a in (c[1],1-c[1]), b in (c[2],1-c[2]))/(4π)
+    @test sum(row) ≈ expected rtol=1e-12
+    DB._curved_gcq_exact_self_row!(row,own,node,Val(:dt))
+    @test iszero(row)
+
+    power = -1/3
+    weighted = DB.TensorRule1D(u,zeros(length(u)),segments,z,w,Matrix(Diagonal(u.^(-power))),power)
+    near = DB.CurvedPanel((0.0,0.0,0.0),chart,weighted,rv;kind=:edge)
+    c,h = (0.02,0.41),0.07
+    density = repeat(u.^power;inner=length(rv.x))
+    for kernel in (:sl,:dt)
+        DB._curved_gcq_exact_near_row!(row,near,(c...,h),normal,Val(kernel))
+        @test dot(row,density) ≈ weighted_flat_reference(c,h,power,kernel) rtol=1e-12
+    end
+end
+
 @testset "Surrogate-only GCQ edge and on-chart rows" begin
     z, wz = gausslegendre(6)
     x = vcat((1 .+ z)./4,(3 .+ z)./4)

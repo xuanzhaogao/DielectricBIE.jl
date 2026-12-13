@@ -194,6 +194,32 @@ function _surrogate_coefficients(F::Matrix{SVector{3, R}}) where R
     return C
 end
 
+function _surrogate_split(x::BigFloat)
+    h = Float64(x)
+    return _DD(h,Float64(x-h))
+end
+
+# The chart is sampled in BigFloat. Double-double contractions retain the
+# low parts of those samples and the cosine weights until storage in Float64.
+function _surrogate_compensated_coefficients(F::Matrix{SVector{3,BigFloat}})
+    n = size(F,1) - 1
+    cosine = [_surrogate_split(cospi(BigFloat(i)/n)) for i in 0:n]
+    one_n = _surrogate_split(inv(BigFloat(n)))
+    D = [(isodd(k) ? -1 : 1) * cosine[min(mod(k*i,2n),mod(-k*i,2n))+1] *
+        ((i == 0 || i == n ? 0.5 : 1.0) * (k == 0 || k == n ? 1.0 : 2.0)) * one_n
+        for k in 0:n, i in 0:n]
+    input = map(f -> map(_surrogate_split,f),F)
+    work = similar(input)
+    C = Matrix{_CurvedCoeff}(undef,n+1,n+1)
+    for j in 1:n+1, i in 1:n+1
+        work[i,j] = sum(k -> D[i,k]*input[k,j],1:n+1)
+    end
+    for j in 1:n+1, i in 1:n+1
+        C[i,j] = sum(k -> D[j,k]*work[i,k],1:n+1)
+    end
+    return C
+end
+
 function _surrogate_degree(mass, n, tol)
     tail = 0.0
     for k in n:-1:1
@@ -231,24 +257,32 @@ function _surrogate_nodes_resolved(g, p, tangents, geom_tol, ::Type{R} = Float64
     normal_coeffs = R === Float64 ? nothing : (SVector{3,R}.(g.cu), SVector{3,R}.(g.cv))
     flip = p.flip ? -1.0 : 1.0
     n = length(p.rv.x)
-    for (i,u) in enumerate(p.ru.x), (j,v) in enumerate(p.rv.x)
-        k = (i - 1)*n + j
-        c = (u,v)
-        _norm3(_curved_surrogate_value(g,c) .- p.lpoints[k]) <=
-            geom_tol*g.diameter + sample_atol || return false
-        yu,yv = _curved_surrogate_tangents(g,c)
-        tu,tv = tangents[k]
-        _norm3(yu .- tu) <= tangent_tol*_norm3(tu) || return false
-        _norm3(yv .- tv) <= tangent_tol*_norm3(tv) || return false
-        if R !== Float64
-            x,y = _surrogate_coordinate.((R(u),R(v)))
-            yu = _surrogate_cheb_value(normal_coeffs[1],x,y)
-            yv = _surrogate_cheb_value(normal_coeffs[2],x,y)
+    for (i,u) in enumerate(p.ru.x)
+        # In the precise witness all targets at this u share the inner
+        # Clenshaw contractions, with the same rounding as a full evaluation.
+        columns = if R !== Float64
+            x = _surrogate_coordinate(R(u))
+            map(C -> [_surrogate_cheb_column(C,x,k) for k in axes(C,2)],normal_coeffs)
         end
-        cross = _cross3(yu,yv)
-        area = _norm3(cross)
-        area > 0 || return false
-        _norm3((flip/area) .* cross .- p.normals[k]) <= normal_tol || return false
+        for (j,v) in enumerate(p.rv.x)
+            k = (i - 1)*n + j
+            c = (u,v)
+            _norm3(_curved_surrogate_value(g,c) .- p.lpoints[k]) <=
+                geom_tol*g.diameter + sample_atol || return false
+            yu,yv = _curved_surrogate_tangents(g,c)
+            tu,tv = tangents[k]
+            _norm3(yu .- tu) <= tangent_tol*_norm3(tu) || return false
+            _norm3(yv .- tv) <= tangent_tol*_norm3(tv) || return false
+            if R !== Float64
+                y = _surrogate_coordinate(R(v))
+                yu = _surrogate_cheb_column(columns[1],y,1)
+                yv = _surrogate_cheb_column(columns[2],y,1)
+            end
+            cross = _cross3(yu,yv)
+            area = _norm3(cross)
+            area > 0 || return false
+            _norm3((flip/area) .* cross .- p.normals[k]) <= normal_tol || return false
+        end
     end
     return true
 end
@@ -300,14 +334,15 @@ end
 # Position-only Float64 interpolation magnifies sample noise when taking
 # derivatives. For charts restricted to Float64 use the supplied tangent
 # data to reconstruct a coherent position polynomial by integration.
-function _surrogate_tangent_coefficients(p, n, origin, ::Type{R}=Float64) where R
+function _surrogate_tangent_coefficients(p, n, origin, ::Type{R}=Float64;
+                                         transform=_surrogate_coefficients) where R
     x = [sinpi(R(i)/(2n))^2 for i in 0:n]
     tangent = R === Float64 ? _tangents : _surrogate_fit_tangents
     tangents = [tangent(p,u,v) for u in x, v in x]
     U,V = map(t -> SVector{3,R}(t[1]),tangents),map(t -> SVector{3,R}(t[2]),tangents)
     all(t -> all(isfinite, t), U) && all(t -> all(isfinite, t), V) || return nothing
-    A = _surrogate_integrate_u(_surrogate_coefficients(U))
-    B = permutedims(_surrogate_integrate_u(permutedims(_surrogate_coefficients(V))))
+    A = _surrogate_integrate_u(transform(U))
+    B = permutedims(_surrogate_integrate_u(permutedims(transform(V))))
     C = zeros(_CurvedCoeff, n+2, n+2)
     # Recover mixed modes along the more oscillatory axis. Dividing
     # by its degree avoids amplifying noise across the other axis.
@@ -329,7 +364,7 @@ function _surrogate_derivative_degrees(mass, tangent_scale, tol)
             _surrogate_degree(vec(sum(derivative_mass;dims=1)),size(mass,2)-1,tol))
 end
 
-function _surrogate_precise_tangent_agreement(p, g, n, origin, R, geom_tol, sample_atol)
+function _surrogate_precise_tangent_agreement(p, g, n, origin, R, geom_tol, sample_atol, transform)
     # A finer grid of Hessians is independent of the tangent grid and
     # much cheaper than evaluating a second high-precision tangent grid.
     refined = try
@@ -339,11 +374,13 @@ function _surrogate_precise_tangent_agreement(p, g, n, origin, R, geom_tol, samp
         nothing
     end
     _surrogate_finer_grid_agrees(g,refined,geom_tol,sample_atol) && return true
-    refined = _surrogate_tangent_coefficients(p,n+8,origin,R)
+    refined = _surrogate_tangent_coefficients(p,n+8,origin,R;transform)
     return _surrogate_finer_grid_agrees(g,refined,geom_tol,sample_atol)
 end
 
-function _fit_surrogate_from_precise_tangents(p, geom_tol, max_degree, ::Type{R}) where R
+function _fit_surrogate_from_precise_tangents(p, geom_tol, max_degree, ::Type{R};
+                                               grid_limit=max_degree,
+                                               transform=_surrogate_coefficients) where R
     tangents = _surrogate_fit_tangents(p,R(0.375),R(0.625))
     any(t -> any(x -> x isa R,t),tangents) || return nothing
     origin = _CurvedCoeff(p.lmap(0.0,0.0))
@@ -356,9 +393,10 @@ function _fit_surrogate_from_precise_tangents(p, geom_tol, max_degree, ::Type{R}
     tangent_scale = ntuple(k -> minimum(t -> _norm3(t[k]),node_tangents),2)
     min(tangent_scale...) > 0 || return nothing
     sample_atol = 2eps(Float64)*_norm3(p.anchor)
-    n = min(32,max_degree)
+    n = min(32,grid_limit)
+    curvature = nothing
     while true
-        C = _surrogate_tangent_coefficients(p,n,origin,R)
+        C = _surrogate_tangent_coefficients(p,n,origin,R;transform)
         C === nothing && return nothing
         mass = map(_norm3,C)
         tol = geom_tol*diam/4
@@ -370,12 +408,15 @@ function _fit_surrogate_from_precise_tangents(p, geom_tol, max_degree, ::Type{R}
             g = _CurvedSurrogate(p,diam,C[1:u+1,1:v+1])
             if _surrogate_resolved(g,positions,geom_tol;sample_atol) &&
                     _surrogate_nodes_resolved(g,p,node_tangents,geom_tol;sample_atol)
-                _surrogate_needs_finer_grid(g,n,max_degree) || return g
-                _surrogate_precise_tangent_agreement(p,g,n,origin,R,geom_tol,sample_atol) && return g
+                curvature === nothing && (curvature = _surrogate_curvature_checks(p))
+                if _surrogate_curvature_resolved(g,curvature,geom_tol)
+                    _surrogate_needs_finer_grid(g,n,max_degree) || return g
+                    _surrogate_precise_tangent_agreement(p,g,n,origin,R,geom_tol,sample_atol,transform) && return g
+                end
             end
         end
-        n == max_degree && return nothing
-        n = min(n+8,max_degree)
+        n == grid_limit && return nothing
+        n = min(n+8,grid_limit)
     end
 end
 
@@ -390,6 +431,7 @@ function _fit_surrogate_from_tangents(p, geom_tol, max_degree)
     diam = maximum(_norm3(x-y) for x in (o,a,b,c) for y in (o,a,b,c))
     isfinite(diam) && diam > 0 || return nothing
     sample_atol = 2eps(Float64)*_norm3(p.anchor)
+    curvature = nothing
     while true
         C = _surrogate_tangent_coefficients(p,n,o)
         C === nothing && return nothing
@@ -406,8 +448,10 @@ function _fit_surrogate_from_tangents(p, geom_tol, max_degree)
             # the rounded anchor. Account for that sample uncertainty.
             if _surrogate_resolved(g,validation,geom_tol;sample_atol) &&
                     _surrogate_nodes_resolved(g,p,node_tangents,geom_tol;sample_atol)
-                if !_surrogate_needs_finer_grid(g,n,max_degree) ||
-                        _surrogate_finer_grid_agrees(g,_surrogate_tangent_coefficients(p,n+8,o),geom_tol,sample_atol)
+                curvature === nothing && (curvature = _surrogate_curvature_checks(p))
+                if _surrogate_curvature_resolved(g,curvature,geom_tol) &&
+                        (!_surrogate_needs_finer_grid(g,n,max_degree) ||
+                         _surrogate_finer_grid_agrees(g,_surrogate_tangent_coefficients(p,n+8,o),geom_tol,sample_atol))
                     return g
                 end
             end
@@ -426,7 +470,9 @@ at fresh abscissae. Check positions, tangents and normals at all panel
 nodes, and compare coefficients on a finer grid near the resolution
 limit. Retry with tangent samples if the Hessian fit remains unresolved
 or chart evaluation throws a chart error. Try high-precision tangent and
-position samples if both Float64 fits fail and the map supports them. Return
+position samples if both Float64 fits fail and the map supports them. For
+default GL fits, check the degree budget before precise sampling and limit
+the precise tangent retry to one fitting grid. Return
 `nothing` for an unsupported or unresolved chart so the caller can use
 the exact chart.
 For Float64 position samples the empirical residual tolerance is
@@ -451,9 +497,15 @@ function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degre
             g !== nothing && return g
         end
         R = _surrogate_sample_type(p)
+        bounded = method === :hessian && p.kind === :gl
+        if bounded && R !== Float64 && _surrogate_degree_limited(p,geom_tol,max_degree)
+            return nothing
+        end
+        transform = bounded ? _surrogate_compensated_coefficients : _surrogate_coefficients
         if method !== :reference && R !== Float64
+            grid_limit = bounded ? min(32,max_degree) : max_degree
             g = try
-                _fit_surrogate_from_precise_tangents(p,geom_tol,max_degree,R)
+                _fit_surrogate_from_precise_tangents(p,geom_tol,max_degree,R;grid_limit,transform)
             catch err
                 _surrogate_chart_error(err) || rethrow()
                 nothing
@@ -461,7 +513,7 @@ function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degre
             g !== nothing && return g
         end
         method === :tangents && return nothing
-        R !== Float64 && return _fit_curved_surrogate(p,R,Float64(geom_tol),max_degree)
+        R !== Float64 && return _fit_curved_surrogate(p,R,Float64(geom_tol),max_degree;transform)
         return method === :reference ? _fit_surrogate_from_tangents(p,geom_tol,max_degree) : nothing
     catch err
         _surrogate_chart_error(err) || rethrow()
@@ -469,7 +521,8 @@ function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degre
     end
 end
 
-function _fit_curved_surrogate(p, ::Type{R}, geom_tol, max_degree) where R
+function _fit_curved_surrogate(p, ::Type{R}, geom_tol, max_degree;
+                               transform=_surrogate_coefficients) where R
     n = min(4, max_degree)
     F = Matrix{SVector{3, R}}(undef, 0, 0)
     validation = _surrogate_validation(p, R)
@@ -479,20 +532,22 @@ function _fit_curved_surrogate(p, ::Type{R}, geom_tol, max_degree) where R
     # Stored nodes come from the Float64 chart even in a higher-precision
     # fit. Allow the rounding of their anchor-relative offsets.
     sample_atol = 2eps(Float64)*_norm3(p.anchor)
+    curvature = nothing
     while true
         F = _surrogate_samples(p, R, n, F)
         all(v -> all(isfinite, v), F) || return nothing
         corners = (F[1, 1], F[end, 1], F[end, end], F[1, end])
         diam = Float64(maximum(_norm3(a - b) for a in corners, b in corners))
         isfinite(diam) && diam > 0 || return nothing
-        C = _surrogate_coefficients(F)
+        C = transform(F)
         mass = map(_norm3, C)
         umass, vmass = vec(sum(mass; dims = 2)), vec(sum(mass; dims = 1))
         tol = geom_tol * diam / 4
         u, v = _surrogate_degree(umass, n, tol), _surrogate_degree(vmass, n, tol)
         # Chebyshev second derivatives amplify the position tail by
         # O(k⁴). Retain four more modes in each non-polynomial direction.
-        noise = 64eps(R)*diam
+        sample_roundoff = transform === _surrogate_compensated_coefficients ? eps(Float64)^2 : eps(R)
+        noise = 64sample_roundoff*diam
         u += any(>(noise), view(umass, u+2:n+1)) ? 4 : 0
         v += any(>(noise), view(vmass, v+2:n+1)) ? 4 : 0
         # Position-based trimming can discard modes that still affect the
@@ -523,10 +578,14 @@ function _fit_curved_surrogate(p, ::Type{R}, geom_tol, max_degree) where R
                     resolved = _surrogate_nodes_resolved(g,p,node_tangents,geom_tol,R;sample_atol)
                 end
                 if resolved
+                    curvature === nothing && (curvature = _surrogate_curvature_checks(p))
+                    resolved = _surrogate_curvature_resolved(g,curvature,geom_tol)
+                end
+                if resolved
                     finer || return g
                     refined = _surrogate_samples(p,R,n+8,F)
                     all(v -> all(isfinite,v),refined) || return nothing
-                    _surrogate_finer_grid_agrees(g,_surrogate_coefficients(refined),geom_tol,0.0) && return g
+                    _surrogate_finer_grid_agrees(g,transform(refined),geom_tol,0.0) && return g
                 end
             end
         end
@@ -590,6 +649,8 @@ include("curved_surrogate_self_embedded.jl")
 include("curved_surrogate_self_batch.jl")
 
 include("curved_surrogate_near.jl")
+include("curved_surrogate_exact.jl")
+include("curved_surrogate_exact_gcq.jl")
 include("curved_surrogate_box_series.jl")
 include("curved_surrogate_admission.jl")
 include("curved_surrogate_batch.jl")

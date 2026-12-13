@@ -270,10 +270,8 @@ function _curved_gl_self_resolve_roundoff!(row, state, base, work, node, floor)
     floor === nothing && return nothing
     floor < sum(abs, row) <= 4floor || return nothing
     panel = state.panel
-    p = length(panel.ru.x)
-    c = (panel.ru.x[cld(node,p)], panel.rv.x[mod1(node,p)])
     exact = try
-        gcq_curved_row(:dt, panel, panel.lpoints[node]; n=panel.normals[node], on=c)
+        _curved_gl_exact_self_row!(similar(row),panel,node,Val(:dt))
     catch err
         _surrogate_chart_error(err) || rethrow()
         nothing

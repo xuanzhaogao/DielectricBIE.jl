@@ -351,3 +351,31 @@ end
     empty_dest = view(dest, :, 1:0)
     @test DB._curved_gl_self_rows!(empty_dest, sphere, g, radial, scratch, 1:0, kernel) === empty_dest
 end
+
+@testset "Direct exact-chart GL self and off-panel rows" begin
+    DB = DielectricBIE
+    p = 8
+    n = p^2
+    kind = Val(:small_sphere)
+    sphere = _review_panel(DB, kind, p; flip=true)
+    ids = [n, 1]
+    rows = zeros(n, length(ids))
+    for (k,kernel) in enumerate((Val(:sl),Val(:dt)))
+        @test DB._curved_gl_exact_self_rows!(rows,sphere,ids,kernel) === rows
+        for (column,node) in enumerate(ids)
+            reference = _review_reference(kind,sphere,node,40)[k]
+            @test sum(abs,view(rows,:,column).-reference) <= 1e-12sum(abs,reference)
+        end
+    end
+    rule = DB.gl_tensor_rule(p)
+    map(u::Float64,v::Float64) = (u,v,0.0)
+    tangents(u,v) = ((1.0,0.0,0.0),(0.0,1.0,0.0))
+    plane = DB.CurvedPanel((0.0,0.0,0.0),map,rule,rule;dmap=tangents)
+    row = zeros(n)
+    DB._curved_gl_exact_self_row!(row,plane,1,Val(:dt))
+    @test all(iszero,row)
+    h = 1e-3
+    DB._curved_gl_exact_near_row!(row,plane,(0.5,0.5,h),(0.0,0.0,1.0),Val(:dt))
+    solid_angle = atan(0.25/(h*sqrt(0.5+h^2)))/π
+    @test sum(row) ≈ solid_angle rtol=1e-12
+end

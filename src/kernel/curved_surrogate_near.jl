@@ -250,6 +250,28 @@ function _curved_gl_near_validate_target(g, t, kernel)
     return nothing
 end
 
+const _CURVED_GL_WHOLE_STRIP_CAPS = Threads.Atomic{Int}(0)
+const _CURVED_GL_CLOSE_STRIP_CAPS = Threads.Atomic{Int}(0)
+
+_curved_gl_strip_stats() = (whole_strip_caps=_CURVED_GL_WHOLE_STRIP_CAPS[],
+                            close_strip_caps=_CURVED_GL_CLOSE_STRIP_CAPS[])
+
+mutable struct _CurvedGLStripCaps
+    whole::Int
+    close::Int
+end
+
+struct _CurvedGLStripOrder
+    lower::Vector{Int}
+    added::Vector{Int}
+    transfer::Matrix{Float64}
+    selected::BitVector
+    bu::Matrix{Float64}
+    bv::Matrix{Float64}
+    moment::Matrix{Float64}
+    row::Vector{Float64}
+end
+
 struct _CurvedGLNearWorkspace
     ru::TensorRule1D
     rv::TensorRule1D
@@ -281,6 +303,9 @@ struct _CurvedGLNearWorkspace
     local_coeffs::Matrix{_CurvedCoeff}
     strip_refinements::Vector{_CurvedGLNearWorkspace}
     strip_comparison::Vector{Float64}
+    strip_candidate::Vector{Float64}
+    strip_caps::_CurvedGLStripCaps
+    strip_order::Base.RefValue{Union{Nothing,_CurvedGLStripOrder}}
 end
 
 function _curved_gl_near_gauss01(order)
@@ -321,7 +346,34 @@ function _curved_gl_near_workspace(ru,rv,z,w,r,wr,m)
                                   zeros(_CurvedCoeff,m,padded),zeros(_CurvedCoeff,m,padded),
                                   zeros(_CurvedCoeff,m+1),zeros(m+1),
                                   zeros(m,m),zeros(m,m),zeros(_CurvedCoeff,m,m),
-                                  zeros(_CurvedCoeff,m,m),_CurvedGLNearWorkspace[],Float64[])
+                                  zeros(_CurvedCoeff,m,m),_CurvedGLNearWorkspace[],Float64[],Float64[],
+                                  _CurvedGLStripCaps(0,0),Ref{Union{Nothing,_CurvedGLStripOrder}}(nothing))
+end
+
+_curved_gl_strip_stats(work::_CurvedGLNearWorkspace) =
+    (whole_strip_caps=work.strip_caps.whole,close_strip_caps=work.strip_caps.close)
+
+function _curved_gl_strip_order!(work)
+    saved = work.strip_order[]
+    saved === nothing || return saved
+    nodes = work.nodes
+    q,p = size(work.bu)
+    lower = round.(Int,range(1,q;length=q-2))
+    added = setdiff(1:q,lower)
+    coarse = nodes[lower]
+    bary = _curved_gcq_own_bary(coarse)
+    transfer = zeros(length(lower),length(added))
+    for (j,i) in enumerate(added)
+        column = view(transfer,:,j)
+        s = _barycentric!(column,coarse,bary,nodes[i])
+        column ./= s
+    end
+    selected = falses(q)
+    selected[lower] .= true
+    check = _CurvedGLStripOrder(lower,added,transfer,selected,similar(work.bu),similar(work.bv),
+                               similar(work.moment),zeros(p^2))
+    work.strip_order[] = check
+    return check
 end
 
 function _curved_gl_near_axis!(d, basis, L, rule, work, c, (a,b))
@@ -580,11 +632,12 @@ end
     return max(abs(u[1]),abs(u[2]),abs(v[1]),abs(v[2])) <= _CURVED_GL_LOCAL_RADIUS
 end
 
-function _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree)
+function _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree,order_check)
     use_local = degree > 0 && _curved_gl_local_contains(u,v)
     was_local = degree > 0 && _curved_gl_local_contains(prev_u,prev_v)
     if u != prev_u
         _curved_gl_near_axis!(work.du,work.bu,work.lu,work.ru,work,t.c[1],u)
+        order_check === nothing || _curved_gcq_own_embed!(order_check.bu,order_check,work.bu)
     end
     if u != prev_u || use_local != was_local
         if use_local
@@ -593,7 +646,10 @@ function _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,
             _curved_gl_near_slices_u!(work,g,t,x,kernel)
         end
     end
-    v == prev_v || _curved_gl_near_axis!(work.dv,work.bv,work.lv,work.rv,work,t.c[2],v)
+    if v != prev_v
+        _curved_gl_near_axis!(work.dv,work.bv,work.lv,work.rv,work,t.c[2],v)
+        order_check === nothing || _curved_gcq_own_embed!(order_check.bv,order_check,work.bv)
+    end
     p = length(work.lu)
     @inbounds for i in eachindex(work.nodes)
         if use_local
@@ -609,6 +665,15 @@ function _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,
             end
             work.moment[b,i] = z
         end
+        if order_check !== nothing && order_check.selected[i]
+            for b in 1:p
+                z = 0.0
+                @simd for j in eachindex(work.dv)
+                    z += work.kernel[j]*order_check.bv[j,b]
+                end
+                order_check.moment[b,i] = z
+            end
+        end
     end
     @inbounds for a in 1:p
         offset = (a-1)*p
@@ -616,6 +681,17 @@ function _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,
             s = work.bu[i,a]
             @simd for b in 1:p
                 row[offset+b] += s*work.moment[b,i]
+            end
+        end
+    end
+    if order_check !== nothing
+        @inbounds for a in 1:p
+            offset = (a-1)*p
+            for i in order_check.lower
+                s = order_check.bu[i,a]
+                @simd for b in 1:p
+                    order_check.row[offset+b] += s*order_check.moment[b,i]
+                end
             end
         end
     end
@@ -642,54 +718,52 @@ function _curved_gl_strip_distance2(metric, u, v)
 end
 
 function _curved_gl_strip_subrectangles!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,
-                                        kernel,degree,pieces)
+                                        kernel,degree,pieces,order_check)
     if pieces == 1
-        _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree)
+        _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree,order_check)
         return u,v
     end
     us,vs = range(u...;length=pieces+1),range(v...;length=pieces+1)
     for i in 1:pieces, j in 1:pieces
         a,b = (us[i],us[i+1]),(vs[j],vs[j+1])
         (a[1] == a[2] || b[1] == b[2]) && continue
-        _curved_gl_near_rectangle!(row,g,work,t,a,b,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree)
+        _curved_gl_near_rectangle!(row,g,work,t,a,b,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree,order_check)
         prev_u,prev_v = a,b
     end
     return prev_u,prev_v
 end
 
 function _curved_gl_strip_partition!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,
-                                    kernel,metric,degree,pieces)::Tuple{NTuple{2,Float64},NTuple{2,Float64}}
+                                    kernel,metric,degree,pieces,order_check)::Tuple{NTuple{2,Float64},NTuple{2,Float64}}
     a, b, d = metric
     du, dv = abs(u[2]-u[1]), abs(v[2]-v[1])
     usq, vsq = a*du^2, d*dv^2
     diameter2 = usq + vsq + 2abs(b)*du*dv
     if _curved_gl_strip_distance2(metric,u,v) >= 0.16diameter2
-        return _curved_gl_strip_subrectangles!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree,pieces)
+        return _curved_gl_strip_subrectangles!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree,pieces,order_check)
     end
     if usq >= vsq
         m = (u[1]+u[2])/2
         if m != u[1] && m != u[2]
             p,q = _curved_gl_strip_partition!(row,g,work,t,(u[1],m),v,prev_u,prev_v,
-                                             x,y,wn,nu,nv,kernel,metric,degree,pieces)
+                                             x,y,wn,nu,nv,kernel,metric,degree,pieces,order_check)
             return _curved_gl_strip_partition!(row,g,work,t,(m,u[2]),v,p,q,
-                                               x,y,wn,nu,nv,kernel,metric,degree,pieces)
+                                               x,y,wn,nu,nv,kernel,metric,degree,pieces,order_check)
         end
     end
     m = (v[1]+v[2])/2
     if m != v[1] && m != v[2]
         p,q = _curved_gl_strip_partition!(row,g,work,t,u,(v[1],m),prev_u,prev_v,
-                                         x,y,wn,nu,nv,kernel,metric,degree,pieces)
+                                         x,y,wn,nu,nv,kernel,metric,degree,pieces,order_check)
         return _curved_gl_strip_partition!(row,g,work,t,u,(m,v[2]),p,q,
-                                           x,y,wn,nu,nv,kernel,metric,degree,pieces)
+                                           x,y,wn,nu,nv,kernel,metric,degree,pieces,order_check)
     end
     # Offsets at the floating-point split limit still have a stable
     # displacement from the foot, even when a midpoint has rounded away.
-    return _curved_gl_strip_subrectangles!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree,pieces)
+    return _curved_gl_strip_subrectangles!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree,pieces,order_check)
 end
 
-function _curved_gl_near_strips!(row, g, work, t, kernel,
-                                 bounds=(0.0,1.0,0.0,1.0),
-                                 local_geometry=bounds == (0.0,1.0,0.0,1.0),pieces=1)
+function _curved_gl_near_strip_setup!(g,work,t,kernel,local_geometry)
     yu, yv = _curved_surrogate_tangents(g,t.c)
     x, y = _surrogate_coordinate.(t.c)
     wn = _dot3(t.n,t.w)
@@ -710,48 +784,75 @@ function _curved_gl_near_strips!(row, g, work, t, kernel,
     gap = _norm3(t.w)
     degree = local_geometry && gap < 2e-3g.diameter ?
              _curved_gl_near_local_series!(work,g,t.c) : 0
+    return x,y,wn,nu,nv,metric,su,sv,gap,degree
+end
+
+function _curved_gl_near_strips!(row, g, work, t, kernel,
+                                 bounds=(0.0,1.0,0.0,1.0),
+                                 local_geometry=bounds == (0.0,1.0,0.0,1.0),pieces=1,split=0.5,
+                                 setup=_curved_gl_near_strip_setup!(g,work,t,kernel,local_geometry),order_check=nothing)
+    x,y,wn,nu,nv,metric,su,sv,gap,degree = setup
     prev_u = prev_v = (NaN, NaN)
     u0, u1, v0, v1 = bounds
     for us in (u0-t.c[1], u1-t.c[1]), vs in (v0-t.c[2], v1-t.c[2])
         (iszero(us) || iszero(vs)) && continue
         u, v = us, vs
-        # Peel the outer half of the longer metric side. The two directions
+        # Peel the outer part of the longer metric side. The two directions
         # alternate once the sides have become comparable.
         while max(abs(u)*su, abs(v)*sv) > gap
             if abs(u)*su >= abs(v)*sv
-                iu, iv = (u/2,u), (0.0,v)
-                u /= 2
+                next = split*u
+                next == u && break
+                iu, iv = (next,u), (0.0,v)
+                u = next
             else
-                iu, iv = (0.0,u), (v/2,v)
-                v /= 2
+                next = split*v
+                next == v && break
+                iu, iv = (0.0,u), (next,v)
+                v = next
             end
             prev_u, prev_v = _curved_gl_strip_partition!(row,g,work,t,iu,iv,prev_u,prev_v,
-                                                       x,y,wn,nu,nv,kernel,metric,degree,pieces)
+                                                       x,y,wn,nu,nv,kernel,metric,degree,pieces,order_check)
+        end
+        # A window wholly inside the metric gap has no outer strip. Split
+        # its longer side in the width check so it still changes the grid.
+        if split != 0.5 && u == us && v == vs
+            if abs(u)*su >= abs(v)*sv && 0 < abs(split*u) < abs(u)
+                prev_u, prev_v = _curved_gl_strip_partition!(row,g,work,t,(split*u,u),(0.0,v),prev_u,prev_v,
+                    x,y,wn,nu,nv,kernel,metric,degree,pieces,order_check)
+                u *= split
+            elseif 0 < abs(split*v) < abs(v)
+                prev_u, prev_v = _curved_gl_strip_partition!(row,g,work,t,(0.0,u),(split*v,v),prev_u,prev_v,
+                    x,y,wn,nu,nv,kernel,metric,degree,pieces,order_check)
+                v *= split
+            end
         end
         iu, iv = (0.0,u), (0.0,v)
         prev_u, prev_v = _curved_gl_strip_partition!(row,g,work,t,iu,iv,prev_u,prev_v,
-                                                   x,y,wn,nu,nv,kernel,metric,degree,pieces)
+                                                   x,y,wn,nu,nv,kernel,metric,degree,pieces,order_check)
     end
     return row
 end
 
-function _curved_gl_near_strip_refinement!(work,level)
+function _curved_gl_near_strip_refinement!(work,increment)
     refinements = work.strip_refinements
-    if length(refinements) < level
-        z,w = _curved_gl_near_gauss01(length(work.nodes)+8level)
-        push!(refinements,_curved_gl_near_workspace(work.ru,work.rv,z,w,
-              work.radial,work.radial_weights,size(work.pos,1)))
+    order = length(work.nodes)+increment
+    for candidate in refinements
+        length(candidate.nodes) == order && return candidate
     end
-    return refinements[level]
+    z,w = _curved_gl_near_gauss01(order)
+    fine = _curved_gl_near_workspace(work.ru,work.rv,z,w,work.radial,work.radial_weights,size(work.pos,1))
+    push!(refinements,fine)
+    return fine
 end
 
-function _curved_gl_near_certified_strips!(row,g,work,t,kernel)
+function _curved_gl_near_certified_strips!(row,g,work,t,kernel;max_levels=3)
     bounds = (0.0,1.0,0.0,1.0)
     comparison = work.strip_comparison
     resize!(comparison,length(row))
     _curved_gl_near_strips!(row,g,work,t,kernel)
-    for level in 1:3
-        fine = _curved_gl_near_strip_refinement!(work,level)
+    for level in 1:max_levels
+        fine = _curved_gl_near_strip_refinement!(work,8level)
         pieces = 1 << (level-1)
         fill!(comparison,0.0)
         _curved_gl_near_strips!(comparison,g,fine,t,kernel,bounds,true,pieces)
@@ -767,7 +868,84 @@ function _curved_gl_near_certified_strips!(row,g,work,t,kernel)
     end
     # Retain the stable, highest-order composite evaluation when the
     # convergence test reaches its refinement limit.
+    work.strip_caps.whole += 1
+    Threads.atomic_add!(_CURVED_GL_WHOLE_STRIP_CAPS,1)
     return row
+end
+
+function _curved_gl_near_window_width!(row,g,work,t,kernel,bounds,setup,candidate,comparison,order_error)
+    scale = sum(i -> abs(row[i]+candidate[i]),eachindex(row))
+    budget = 1e-13scale
+    isfinite(scale) && order_error <= budget || return false
+    fill!(comparison,0.0)
+    # Check changed widths on the actual window with the order held fixed.
+    _curved_gl_near_strips!(comparison,g,work,t,kernel,bounds,true,1,0.625,setup)
+    width_error = sum(i -> abs(candidate[i]-comparison[i]),eachindex(row))
+    order_error+width_error <= budget || return false
+    row .+= candidate
+    return true
+end
+
+function _curved_gl_near_window_composite!(row,g,work,t,kernel,bounds,candidate,comparison)
+    # If the centered polynomial and the shifted strip grids did not
+    # converge, check a composite rule on the full surrogate directly.
+    setup = _curved_gl_near_strip_setup!(g,work,t,kernel,false)
+    low = _curved_gl_near_strip_refinement!(work,16)
+    for level in 1:2
+        high = _curved_gl_near_strip_refinement!(work,16+8level)
+        pieces = 1 << (level-1)
+        fill!(candidate,0.0)
+        _curved_gl_near_strips!(candidate,g,low,t,kernel,bounds,false,pieces,0.5,setup)
+        fill!(comparison,0.0)
+        _curved_gl_near_strips!(comparison,g,high,t,kernel,bounds,false,pieces,0.5,setup)
+        order_error = sum(i -> abs(candidate[i]-comparison[i]),eachindex(row))
+        fill!(candidate,0.0)
+        _curved_gl_near_strips!(candidate,g,high,t,kernel,bounds,false,2pieces,0.5,setup)
+        width_error = sum(i -> abs(candidate[i]-comparison[i]),eachindex(row))
+        scale = sum(i -> abs(row[i]+candidate[i]),eachindex(row))
+        if isfinite(scale) && order_error+width_error <= 2.5e-13scale
+            row .+= candidate
+            return true
+        end
+        low = high
+    end
+    return false
+end
+
+function _curved_gl_near_certified_window!(row,g,work,t,kernel,bounds,max_levels)
+    if max_levels > 0
+        comparison, candidate = work.strip_comparison,work.strip_candidate
+        resize!(comparison,length(row))
+        resize!(candidate,length(row))
+        setup = _curved_gl_near_strip_setup!(g,work,t,kernel,true)
+        order_check = _curved_gl_strip_order!(work)
+        fill!(candidate,0.0)
+        fill!(order_check.row,0.0)
+        # Both interpolants use the same kernel points. The lower cardinal
+        # is represented exactly in the fine cardinal basis before applying
+        # the density moments. The second sweep changes strip width only.
+        _curved_gl_near_strips!(candidate,g,work,t,kernel,bounds,true,1,0.5,setup,order_check)
+        order_error = sum(i -> abs(candidate[i]-order_check.row[i]),eachindex(row))
+        _curved_gl_near_window_width!(row,g,work,t,kernel,bounds,setup,candidate,comparison,order_error) && return true
+        degree = last(setup)
+        coefficients = 1:degree+1
+        for level in 1:max_levels
+            copyto!(comparison,candidate)
+            fine = _curved_gl_near_strip_refinement!(work,4level)
+            if degree > 0
+                copyto!(view(fine.local_coeffs,coefficients,coefficients),
+                        view(work.local_coeffs,coefficients,coefficients))
+            end
+            fill!(candidate,0.0)
+            _curved_gl_near_strips!(candidate,g,fine,t,kernel,bounds,true,1,0.5,setup)
+            order_error = sum(i -> abs(candidate[i]-comparison[i]),eachindex(row))
+            _curved_gl_near_window_width!(row,g,fine,t,kernel,bounds,setup,candidate,comparison,order_error) && return true
+        end
+        _curved_gl_near_window_composite!(row,g,work,t,kernel,bounds,candidate,comparison) && return true
+    end
+    work.strip_caps.close += 1
+    Threads.atomic_add!(_CURVED_GL_CLOSE_STRIP_CAPS,1)
+    return false
 end
 
 function _curved_gl_near_fan!(row, g, work, t, kernel, normal)
