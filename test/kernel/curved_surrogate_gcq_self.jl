@@ -24,6 +24,33 @@ function gcq_cylinder_self_reference(c, order)
     return sl,dt
 end
 
+@testset "Weighted GCQ self rows on a sheared quarter cylinder" begin
+    geom = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
+    mesh = curved_gcq_mesh(geom;nlev=1,n_quad=12,tol=1e-6)
+    template = first(P for P in mesh.interface.panels if !DB.is_gl_panel(P))
+    θ,shear = π/2,0.4
+    function chart(u,v)
+        a = θ*(u-0.5)+shear*v
+        return (cos(a)-cos(θ/2),sin(a)+sin(θ/2),v)
+    end
+    P = CurvedPanel((0.0,0.0,0.0),chart,template.ru,template.rv;kind=:edge)
+    g = DB._fit_curved_surrogate(P)
+    cache = DB._curved_gcq_near_cache(P,g)
+    refined = DB._curved_gcq_near_cache(P,g;self_order=28,radial_order=32)
+    targets = [DB._CurvedGLNearTarget((u,v),(0.0,0.0,0.0),P.normals[(i-1)*length(P.rv.x)+j];
+                 normal_at_foot=true)
+               for (i,u) in enumerate(P.ru.x) for (j,v) in enumerate(P.rv.x)]
+    rows = zeros(length(targets),length(targets))
+    reference = similar(rows)
+    for kernel in (Val(:sl),Val(:dt))
+        DB._curved_gcq_near_rows!(rows,g,cache,targets,kernel)
+        DB._curved_gcq_near_rows!(reference,g,refined,targets,kernel)
+        errors = [sum(abs,rows[:,j].-reference[:,j])/sum(abs,reference[:,j])
+                  for j in eachindex(targets)]
+        @test maximum(errors) <= 1e-12
+    end
+end
+
 @testset "Weighted GCQ self rows on a quarter cylinder" begin
     z,w = gausslegendre(8)
     segments = [(0.,0.0625),(0.0625,0.25),(0.25,0.5),(0.5,1.)]

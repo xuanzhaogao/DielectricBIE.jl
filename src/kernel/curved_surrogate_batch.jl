@@ -152,10 +152,6 @@ function _curved_gl_batch_whole_limits(g, panel, root, small, fine, logtol, hess
     p = length(panel.ru.x)
     orders = (size(small.u,1),size(fine.u,1))
 
-    # Keep the old distance check as a fast path on mild charts. The
-    # target-specific ellipses use complex roots in both coordinates.
-    limits = variation <= 0.3 ? map(q -> (1.2sinh(logtol/(2q-p+1)))^2,orders) : (Inf,Inf)
-
     # Verify the measure independently on every panel, including charts
     # whose old geometry-only cutoff had rejected both whole tiers.
     z,w = _curved_gl_near_gauss01(orders[2]+10)
@@ -171,7 +167,15 @@ function _curved_gl_batch_whole_limits(g, panel, root, small, fine, logtol, hess
     fine_ellipse = _curved_admission_ellipse(g.coeffs,directional_logtol/(2orders[2]-p+1))
     small_ellipse = small_resolved ?
         _curved_admission_ellipse(g.coeffs,directional_logtol/(2orders[1]-p+1)) : _CURVED_ADMISSION_DISABLED
-    return (small_resolved ? limits[1] : Inf,limits[2]),(small_ellipse,fine_ellipse)
+    ellipses = (small_ellipse,fine_ellipse)
+    # A mild real-axis Hessian and resolved measure alone cannot detect
+    # a high-frequency arclength ripple. Check the complex coefficient
+    # remainder before permitting the geometry-independent shortcut.
+    limits = map(orders,ellipses) do q,ellipse
+        variation <= 0.3 && _curved_admission_legacy_remainder(ellipse) ?
+            (1.2sinh(logtol/(2q-p+1)))^2 : Inf
+    end
+    return limits,ellipses
 end
 
 function _curved_gl_batch_box_limit(logtol, p, q, depth)
@@ -251,6 +255,9 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     directional_logtol = max(whole_logtol,32.0)
     box_theta = [_curved_admission_gl_theta(directional_logtol,p,box_order,exp2(-k))
                  for k in 0:max_depth]
+    if min_box_depth == 0 && !_curved_admission_legacy_remainder(_curved_admission_ellipse(g.coeffs,box_theta[1]))
+        box_limits[1] = Inf
+    end
     boxes = Vector{Union{Nothing,_CurvedGLBatchBox}}(nothing,(4^(max_depth+1)-1)÷3)
     rejected_boxes = falses(length(boxes))
     boxes[1] = root

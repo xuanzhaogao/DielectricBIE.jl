@@ -3,6 +3,78 @@ function _near_batch_allocations(rows, g, cache, targets, kernel)
     return @allocated DielectricBIE._curved_gl_near_rows!(rows, g, cache, targets, kernel)
 end
 
+using SpecialFunctions: besselj
+
+function _review_arc_ripple(p, frequency, amplitude)
+    cx = [besselj(2m,amplitude)/(m*frequency) for m in 1:8]
+    cz = [2besselj(m,amplitude)/(m*frequency) for m in 1:2:15]
+    map(u,v) = (besselj(0,amplitude)*u + sum(cx[m]*sin(2m*frequency*u) for m in eachindex(cx)),
+                v, sum(cz[m]*(1-cos((2m-1)*frequency*u)) for m in eachindex(cz)))
+    function tangents(u,v)
+        sn, cs = sincos(amplitude*sin(frequency*u))
+        return ((cs,0.0,sn),(0.0,1.0,0.0))
+    end
+    rule = DielectricBIE.gl_tensor_rule(p)
+    return CurvedPanel((0.0,0.0,0.0),map,rule,rule;dmap=tangents)
+end
+
+function _review_arc_rows(P, x, n, order)
+    z,w = gausslegendre(order)
+    uv = (1 .+ z)./2
+    quad = w./2
+    nodes = P.ru.x
+    p = length(nodes)
+    bw = [inv(prod(nodes[j]-nodes[k] for k in 1:p if j != k)) for j in 1:p]
+    L = zeros(p,order)
+    for i in eachindex(uv)
+        _review_cardinal!(view(L,:,i),nodes,bw,uv[i])
+    end
+    sl = zeros(order,order)
+    dt = similar(sl)
+    for i in eachindex(uv), j in eachindex(uv)
+        d = x .- P.lmap(uv[i],uv[j])
+        r2 = sum(abs2,d)
+        sl[j,i] = quad[i]*quad[j]/(4π*sqrt(r2))
+        dt[j,i] = sl[j,i]*dot(n,d)/r2
+    end
+    return map(K -> vec(L*K*transpose(L)),(sl,dt))
+end
+
+@testset "Constant-measure ripple at whole-panel cutoffs" begin
+    DB = DielectricBIE
+    for p in (8,12), (frequency,amplitude) in ((8.0,0.032482),(12.0,0.019375))
+        panel = _review_arc_ripple(p,frequency,amplitude)
+        g = DB._fit_curved_surrogate(panel)
+        cache = DB._curved_gl_near_cache(panel,g)
+        c = (0.3,0.7)
+        _,_,n,_ = DB.curved_frame(panel,c...)
+        y = panel.lmap(c...)
+        for rule in (cache.smooth,cache.fine), sign in (-1,1)
+            q = size(rule.u,1)
+            cutoff = 1.001*(1.2sinh(-log(4e-14)/(2q-p+1))*cache.root.scale)^2
+            lo,hi = 0.0,16g.diameter
+            for _ in 1:52
+                h = (lo+hi)/2
+                x = y .+ (sign*h).*n
+                if DB._curved_gl_batch_distance2(cache.root,DB._CurvedCoeff(x)) > cutoff
+                    hi = h
+                else
+                    lo = h
+                end
+            end
+            x = y .+ (sign*hi).*n
+            target = DB._CurvedGLNearTarget(g,cache,x,n)
+            low,high = _review_arc_rows(panel,x,n,44),_review_arc_rows(panel,x,n,56)
+            rows = zeros(p^2,1)
+            for (i,key) in enumerate((:sl,:dt))
+                @test _near_review_l1(low[i],high[i]) <= 2e-13
+                DB._curved_gl_near_rows!(rows,g,cache,[target],Val(key))
+                @test _near_review_l1(vec(rows),high[i]) <= 1e-12
+            end
+        end
+    end
+end
+
 @testset "Short GL strips on a regular curved chart" begin
     DB = DielectricBIE
     kind = Val(:cylinder4)
@@ -248,8 +320,11 @@ end
             panel = _review_panel(DB,Val(kind),p)
             g = DB._fit_curved_surrogate(panel)
             cache = DB._curved_gl_near_cache(panel,g)
-            if kind in (:rect4,:small_sphere,:small_torus)
+            if kind === :rect4
                 @test all(isfinite,cache.limits)
+            elseif kind in (:small_sphere,:small_torus)
+                @test all(ellipse -> all(d -> isfinite(d.margin2),ellipse.directions),
+                          cache.whole_admission)
             elseif kind in (:quarter_cylinder,:sphere_face)
                 @test cache.limits == (Inf,Inf)
             end
@@ -258,9 +333,9 @@ end
             for (side,label,rule) in ((1,:smooth,cache.smooth),(2,:fine,cache.fine))
                 q = size(rule.u,1)
                 legacy = (1.2sinh(-log(1e-11)/(2q-p+1)))^2
-                corrected = cache.limits[side]
-                levs = isfinite(corrected) && corrected != legacy ?
-                       ((legacy,:off),(corrected,label)) : ((legacy,isfinite(corrected) ? label : :off),)
+                corrected = (1.2sinh(-log(4e-14)/(2q-p+1)))^2
+                selection = isfinite(cache.limits[side]) ? label : :off
+                levs = ((legacy,:off),(corrected,selection))
                 for (level,selection) in levs
                     check = _whole_panel_cutoff_errors(panel,g,cache,low,high,selection,level)
                     @test check.increment <= 2e-13
