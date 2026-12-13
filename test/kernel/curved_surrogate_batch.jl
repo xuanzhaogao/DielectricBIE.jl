@@ -334,6 +334,9 @@ end
                 q = size(rule.u,1)
                 legacy = (1.2sinh(-log(1e-11)/(2q-p+1)))^2
                 corrected = (1.2sinh(-log(4e-14)/(2q-p+1)))^2
+                if isfinite(cache.limits[side])
+                    corrected = cache.limits[side]
+                end
                 selection = isfinite(cache.limits[side]) ? label : :off
                 levs = ((legacy,:off),(corrected,selection))
                 for (level,selection) in levs

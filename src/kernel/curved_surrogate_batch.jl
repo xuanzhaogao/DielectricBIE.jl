@@ -178,7 +178,7 @@ function _curved_gl_batch_area(rule)
     return transpose(rule.v)*reshape(rule.jac,qv,qu)*rule.u
 end
 
-function _curved_gl_batch_whole_limits(g, panel, root, small, fine, logtol, hessian, yu, yv)
+function _curved_gl_batch_whole_limits(g,panel,root,small,fine,logtol,directional_logtol,hessian,yu,yv)
     uu,uv,vv = hessian
     variation = max((uu+uv)/(2*_norm3(yu)),(uv+vv)/(2*_norm3(yv)))
     p = length(panel.ru.x)
@@ -195,7 +195,6 @@ function _curved_gl_batch_whole_limits(g, panel, root, small, fine, logtol, hess
 
     # The directional certificate controls the exponential factor. The
     # additional log margin leaves room for the kernel and density factors.
-    directional_logtol = max(logtol,32.0)
     fine_ellipse = _curved_admission_ellipse(g.coeffs,directional_logtol/(2orders[2]-p+1))
     small_ellipse = small_resolved ?
         _curved_admission_ellipse(g.coeffs,directional_logtol/(2orders[1]-p+1)) : _CURVED_ADMISSION_DISABLED
@@ -264,7 +263,10 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     fine = _curved_gl_batch_rule(g,ru,rv,_curved_gl_near_gauss01(fine_order)...,root)
     z, w = _curved_gl_near_gauss01(box_order)
     whole_logtol = -Float64(log(min(estimate_tol,4e-14)))
-    limits, whole_admission = _curved_gl_batch_whole_limits(g,panel,root,small,fine,whole_logtol,hessian,yu,yv)
+    aspect_margin = _curved_admission_aspect_margin(g)
+    directional_logtol = max(whole_logtol,32.0)+aspect_margin
+    limits, whole_admission = _curved_gl_batch_whole_limits(g,panel,root,small,fine,
+        whole_logtol+aspect_margin,directional_logtol,hessian,yu,yv)
     # A rejected whole-panel rule must not re-enter through the root box.
     # When even the fine rule fails, split off another level before using
     # the lower-order box rule on the smaller chart intervals.
@@ -283,10 +285,9 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
         _curved_gl_box_measure_weights(size(g.coeffs),p,p,box_order)
     box_logtol = -Float64(log(estimate_tol))
     # The root box also integrates over the entire chart.
-    box_limits = [_curved_gl_batch_box_limit(k == 0 ? whole_logtol : box_logtol,p,box_order,k)
+    box_limits = [_curved_gl_batch_box_limit(k == 0 ? whole_logtol+aspect_margin : box_logtol,p,box_order,k)
                   for k in 0:max_depth]
-    directional_logtol = max(whole_logtol,32.0)
-    box_theta = [_curved_admission_gl_theta(directional_logtol,p,box_order,exp2(-k))
+    box_theta = [_curved_admission_gl_theta(k == 0 ? directional_logtol : max(whole_logtol,32.0),p,box_order,exp2(-k))
                  for k in 0:max_depth]
     if min_box_depth == 0 && !_curved_admission_legacy_remainder(_curved_admission_ellipse(g.coeffs,box_theta[1]))
         box_limits[1] = Inf
@@ -503,12 +504,14 @@ end
 end
 
 @inline function _curved_gl_batch_child_admit!(cache, box, index, depth, x, distance2)
-    distance2 > cache.box_limits[depth+1]*box.scale^2 && return true
-    # On the root the dedicated whole-panel rules already test the chart.
-    depth > 0 && distance2 > 0 || return false
+    cutoff = cache.box_limits[depth+1]*box.scale^2
+    # Cache setup already checks the whole-panel remainder at depth zero.
+    depth == 0 && return distance2 > cutoff
+    distance2 > 0 || return false
     ellipse = _curved_admission_child!(cache.box_admission,cache.box_workspace,
                                        cache.geometry,box,index,cache.box_theta[depth+1])
-    return _curved_admission_outside(ellipse,x)
+    return (distance2 > cutoff && _curved_admission_legacy_remainder(ellipse)) ||
+           _curved_admission_outside(ellipse,x)
 end
 
 function _curved_gl_batch_walk!(row, cache, box, index, depth, x, n, target, kernel, lower2,

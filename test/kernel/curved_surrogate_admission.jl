@@ -73,8 +73,7 @@ end
     g = DB._fit_curved_surrogate(panel)
     cache = DB._curved_gl_near_cache(panel,g)
     @test cache.limits == (Inf,Inf)
-    q = size(cache.fine.u,1)
-    ellipse = DB._curved_admission_ellipse(g.coeffs,32/(2q-p+1))
+    ellipse = cache.whole_admission[2]
     c = (0.5,0.5)
     _,_,direction,_,_ = _near_review_frame(panel,c)
     apex = panel.anchor .+ panel.lmap(c...)
@@ -106,6 +105,43 @@ end
             @test _near_review_l1(r0,ref) <= 2e-13
             @test _near_review_l1(view(rows,:,j),ref) <= 1e-12
         end
+    end
+end
+
+@testset "Whole GL rules resolve the short-side double layer" begin
+    DB = DielectricBIE
+    p = 8
+    rule = DB.gl_tensor_rule(p)
+    panel = CurvedPanel((0.0,0.0,0.0),(u,v) -> (4u,0.5v,zero(u)),rule,rule;
+                        dmap=(u,v) -> ((4.0,0.0,0.0),(0.0,0.5,0.0)))
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    low = _whole_panel_reference_data(panel,48)
+    high = _whole_panel_reference_data(panel,64)
+    n = (0.0,1.0,0.0)
+    rows = zeros(p^2,1)
+    tiers = [:unset]
+    for tier in (:smooth,:fine)
+        lo,hi = 0.0,16.0
+        for _ in 1:52
+            h = (lo+hi)/2
+            x = DB._CurvedCoeff(-h,0.25,0.0)
+            distance2 = DB._curved_gl_batch_distance2(cache.root,x)
+            selected = DB._curved_gl_batch_root_tier(cache,distance2,x)
+            if selected === :smooth || (tier === :fine && selected === :fine)
+                hi = h
+            else
+                lo = h
+            end
+        end
+        x = (-1.00001hi,0.25,0.0)
+        target = DB._CurvedGLNearTarget(g,cache,x,n)
+        DB._curved_gl_near_rows!(rows,g,cache,[target],Val(:dt);tiers)
+        @test only(tiers) === tier
+        r0 = _whole_panel_reference_row(low,x,n,:dt)
+        r1 = _whole_panel_reference_row(high,x,n,:dt)
+        @test _near_review_l1(r0,r1) <= 2e-13
+        @test _near_review_l1(vec(rows),r1) <= 6.5e-13
     end
 end
 

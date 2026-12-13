@@ -81,6 +81,17 @@ const _CURVED_ADMISSION_DISABLED = let
     _CurvedAdmissionEllipse(origin,(direction,direction))
 end
 
+function _curved_admission_aspect_margin(g)
+    u,v = g.coeffs[2,1],g.coeffs[1,2]
+    a,b,d = dot(u,u),dot(u,v),dot(v,v)
+    largest = (a+d+hypot(a-d,2b))/2
+    area = norm(cross(u,v))
+    # Bound the amplification from normalizing a double-layer row by its
+    # short projected width. The shorter real scale can also enter the
+    # distance factor. The complex remainder is checked separately.
+    return 2log(max(1.0,largest/area))
+end
+
 @inline function _curved_admission_transform(x, axis, inv_minor, inverse_difference)
     return inv_minor*x+(inverse_difference*dot(x,axis))*axis
 end
@@ -91,7 +102,7 @@ function _curved_admission_direction(C, theta, direction)
     v = size(C,2) > 1 ? C[1,2] : zero3
     tangent,transverse = direction == 1 ? (u,v) : (v,u)
     len = norm(tangent)
-    len > 0 || return _CurvedAdmissionDirection(zero3,zero3,0.0,0.0,0.0,Inf)
+    len > 0 && isfinite(theta) || return _CurvedAdmissionDirection(zero3,zero3,0.0,0.0,0.0,Inf)
     axis = tangent/len
     major,minor = cosh(theta),sinh(theta)
     inverse = inv(len*minor)

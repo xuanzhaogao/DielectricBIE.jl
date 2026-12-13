@@ -313,3 +313,28 @@ end
         end
     end
 end
+
+@testset "GCQ whole rules exclude unresolved transverse ripples" begin
+    arc = _review_arc_ripple(12,16.0,0.0133)
+    geometry = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
+    mesh = curved_gcq_mesh(geometry;nlev=1,n_quad=12,tol=1e-6)
+    template = first(P for P in mesh.interface.panels if !DB.is_gl_panel(P))
+    chart(u,v) = arc.lmap(v,u)
+    panel = CurvedPanel((0.0,0.0,0.0),chart,template.ru,template.rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gcq_near_cache(panel,g)
+    @test !cache.root_legacy
+    c = (0.5,0.5)
+    y = chart(c...)
+    _,_,n,_ = DB.curved_frame(panel,c...)
+    targets = [DB._CurvedGLNearTarget(g,cache,y .+ (sign*0.6g.diameter).*n,n) for sign in (-1,1)]
+    rows = zeros(length(panel.points),length(targets))
+    batch = similar(rows,length(panel.points),32)
+    tiers = [:unset,:unset]
+    for kernel in (Val(:sl),Val(:dt))
+        DB._curved_gcq_near_rows!(rows,g,cache,targets,kernel;tiers)
+        @test all(==(:boxes),tiers)
+        DB._curved_gcq_near_rows!(batch,g,cache,repeat(targets,16),kernel)
+        @test reinterpret(UInt64,batch) == reinterpret(UInt64,repeat(rows,1,16))
+    end
+end
