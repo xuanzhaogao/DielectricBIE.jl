@@ -814,9 +814,10 @@ end
 """
     _curved_near_cost_hint(cache, target, kernel)
 
-Estimate the row's tier and kernel point count for scheduling only. The
-estimate uses the source enclosure and local quadrature orders and leaves
-admission, target ordering and cached rules alone.
+Return the scheduling class `tier` and an estimated kernel point count
+`points` for a prepared target. The source enclosure and quadrature orders
+determine this estimate. The row evaluator assigns its own tier after
+checking admission and any local quadrature.
 """
 function _curved_near_cost_hint(cache::_CurvedGCQNearCache,t::_CurvedGLNearTarget,kernel)
     root = cache.boxes[1]::_CurvedGLBatchBox

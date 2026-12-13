@@ -13,10 +13,14 @@ end
 
 function _curved_gl_self_radial(p::Int, nr::Int)
     p > 0 || throw(ArgumentError("density order must be positive"))
-    rule = gl_tensor_rule(p)
     nr >= p || throw(ArgumentError("the Duffy radial order must be at least the density order"))
     z, w = gausslegendre(nr)
-    nodes, weights = (z .+ 1) ./ 2, w ./ 2
+    return _curved_gl_self_radial(p, (z .+ 1) ./ 2, w ./ 2)
+end
+
+function _curved_gl_self_radial(p::Int, nodes, weights)
+    rule = gl_tensor_rule(p)
+    nr = length(nodes)
     along = Array{Float64}(undef, p, p, nr, p)
     across = Array{Float64}(undef, p, nr, p, 2)
     for (i, c) in enumerate(rule.x), (q, r) in enumerate(nodes)

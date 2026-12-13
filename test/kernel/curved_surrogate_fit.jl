@@ -97,3 +97,5 @@ end
         @test DB._fit_curved_surrogate(P; method) === nothing
     end
 end
+
+include("curved_surrogate_fit_edge.jl")

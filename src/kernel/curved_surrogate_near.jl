@@ -17,12 +17,15 @@ struct _CurvedGLNearTarget
     end
 end
 
-# Minimize the Gauss–Newton model on the square. If the unconstrained
-# minimum is infeasible the constrained minimum is on one of four edges.
 function _curved_gl_near_foot_step(c, w, yu, yv)
     a, b, d = _dot3(yu,yu), _dot3(yu,yv), _dot3(yv,yv)
     e, f = _dot3(yu,w), _dot3(yv,w)
-    det = muladd(a,d,-b*b)
+    return _curved_gl_near_quadratic_step(c,a,b,d,e,f,muladd(a,d,-b*b))
+end
+
+# Minimize the distance model over the parameter square. If the
+# unconstrained minimum is infeasible, minimize on each of its edges.
+function _curved_gl_near_quadratic_step(c,a,b,d,e,f,det)
     if det > 0
         u, v = c[1] + (d*e - b*f)/det, c[2] + (a*f - b*e)/det
         0 <= u <= 1 && 0 <= v <= 1 && return (u,v)
@@ -142,15 +145,46 @@ function _curved_gl_near_physical_target(g,xh,xl,n)
         c, w = next, trial
     end
     c, w = _curved_gl_near_recover_foot(g,c,w,xh,xl)
-    return _CurvedGLNearTarget(c,w,n)
+    _, shift = _curved_gl_near_projected_step(g,c,w)
+    verified = shift <= _curved_gl_near_foot_tolerance(g,_norm3(w))
+    # A stalled fit still provides a compensated displacement from a
+    # chart point. Keep that reference point without certifying a foot.
+    return _CurvedGLNearTarget(c,w,n;check_foot=verified)
+end
+
+function _curved_gl_near_descend(g,c,w,direction,scale)
+    for _ in 1:20
+        trial = clamp.(muladd.(scale,direction,c),0.0,1.0)
+        trial == c && break
+        # The two objectives can round to the same value near a foot.
+        step, _ = _curved_surrogate_step(g,c,trial .- c)
+        _dot3(step,step .- 2 .* w) <= 0 && return trial
+        scale = scale > 1 ? max(1.0,scale/2) : scale/2
+    end
+    return c
 end
 
 function _curved_gl_near_recover_foot(g,c,w,xh,xl)
     for _ in 1:64
         next, shift = _curved_gl_near_projected_step(g,c,w)
         shift <= _curved_gl_near_foot_tolerance(g,_norm3(w)) && break
-        du,dv = next .- c
         d = _curved_surrogate_derivatives(g,c)
+        h11 = _dot3(d.yu,d.yu) - _dot3(w,d.yuu)
+        h12 = _dot3(d.yu,d.yv) - _dot3(w,d.yuv)
+        h22 = _dot3(d.yv,d.yv) - _dot3(w,d.yvv)
+        det = muladd(h11,h22,-h12*h12)
+        if h11 > 0 && det > 0
+            e, f = _dot3(d.yu,w), _dot3(d.yv,w)
+            newton = _curved_gl_near_quadratic_step(c,h11,h12,h22,e,f,det)
+            trial = _curved_gl_near_descend(g,c,w,newton .- c,1.0)
+            if trial != c
+                c = trial
+                w = _curved_gl_near_offset(g,c,xh,xl)
+                continue
+            end
+        end
+
+        du,dv = next .- c
         tangent = du .* d.yu .+ dv .* d.yv
         curvature = du^2 .* d.yuu .+ (2du*dv) .* d.yuv .+ dv^2 .* d.yvv
 
@@ -167,22 +201,10 @@ function _curved_gl_near_recover_foot(g,c,w,xh,xl)
             max_v = iszero(dv) ? Inf : (v_edge - c[2])/dv
             scale = min(slope/hessian,max_u,max_v)
         end
-        accepted = false
-        for _ in 1:20
-            trial = clamp.(muladd.(scale,(du,dv),c),0.0,1.0)
-            trial == c && break
-            # The change of the objective can be resolved after the two
-            # squared residuals have rounded to the same value.
-            step, _ = _curved_surrogate_step(g,c,trial .- c)
-            if _dot3(step,step .- 2 .* w) <= 0
-                c = trial
-                w = _curved_gl_near_offset(g,c,xh,xl)
-                accepted = true
-                break
-            end
-            scale = scale > 1 ? max(1.0,scale/2) : scale/2
-        end
-        accepted || break
+        trial = _curved_gl_near_descend(g,c,w,(du,dv),scale)
+        trial == c && break
+        c = trial
+        w = _curved_gl_near_offset(g,c,xh,xl)
     end
     return c, w
 end
@@ -265,7 +287,7 @@ function _curved_gl_near_gauss01(order)
 end
 
 """
-    _CurvedGLNearWorkspace(panel; order=max(18,p+10), radial_order=p+16, max_degree=48)
+    _CurvedGLNearWorkspace(panel; order=max(18,p+10), radial_order=p+16, max_degree=64)
 
 Cache Gauss rules and reserve the separable density stencil and contraction
 buffers. Use one workspace per concurrent row stream with the same rules.
@@ -274,7 +296,7 @@ The workspace accommodates surrogates up to max_degree in each coordinate.
 """
 function _CurvedGLNearWorkspace(panel::CurvedPanel;
                                 order::Int=max(18, length(panel.ru.x)+10),
-                                radial_order::Int=length(panel.ru.x)+16, max_degree::Int=48)
+                                radial_order::Int=length(panel.ru.x)+16, max_degree::Int=64)
     ru, rv = panel.ru, panel.rv
     p = length(ru.x)
     is_gl_panel(panel) && ru.pw == rv.pw == 0 && length(rv.x) == p ||

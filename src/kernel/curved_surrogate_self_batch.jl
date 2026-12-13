@@ -32,14 +32,15 @@ struct _CurvedGLSelfRefinement
 end
 
 struct _CurvedGLSelfConvergence
+    panel::CurvedPanel
     surrogate::_CurvedSurrogate
     measure::Union{Nothing,Tuple{Matrix{Float64},Float64}}
     refinements::Vector{_CurvedGLSelfRefinement}
     comparison::Vector{Float64}
     scratch::Union{Nothing,_CurvedGLSelfScratch}
-    density_rules::NTuple{2,TensorRule1D}
     angular_rules::Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}
     angular_refinements::Vector{Tuple{Matrix{_CurvedGLSelfTriangle},Int}}
+    fallback::Ref{Union{Nothing,_CurvedGLSelfStencils}}
 end
 
 struct _CurvedGLSelfBatchCache
@@ -139,7 +140,7 @@ function _curved_gl_self_measure_coefficients(g)
     return C[1:k1,1:k2], scale
 end
 
-function _CurvedGLSelfJacobianSlices(m, columns)
+function _CurvedGLSelfJacobianSlices(m::Int, columns::Int)
     return _CurvedGLSelfJacobianSlices(Matrix{Float64}(undef, m, columns), zeros(Int, columns))
 end
 
@@ -224,8 +225,9 @@ function _curved_gl_self_angular_level!(state, stencils, level)
     level == 0 && return stencils.angular, stencils.max_angular
     if level > length(state.angular_refinements)
         order = _CurvedGLSelfAngularRefinement(level*_CURVED_GL_SELF_ANGULAR_INCREMENT)
-        ru, rv = state.density_rules
-        angles = _curved_gl_self_angular_tables(ru, rv, state.surrogate, order, state.angular_rules, state.scratch, level)
+        panel = state.panel
+        angles = _curved_gl_self_angular_tables(panel.ru, panel.rv, state.surrogate,
+                                                order, state.angular_rules, state.scratch, level)
         push!(state.angular_refinements, (angles, maximum(t -> length(t.weights), angles)))
     end
     return state.angular_refinements[level]
@@ -235,13 +237,80 @@ function _curved_gl_self_with_angular(s, (angles, n))
     return _CurvedGLSelfStencils(s.radial, angles, s.slices, s.normals, n)
 end
 
-function _curved_gl_self_agrees(coarse, fine)
+function _curved_gl_self_excess(coarse, fine)
     difference, scale = 0.0, 0.0
     @inbounds @simd for j in eachindex(coarse, fine)
         difference += abs(coarse[j] - fine[j])
         scale += abs(fine[j])
     end
-    return isfinite(scale) && difference <= _CURVED_GL_SELF_AGREEMENT * scale
+    return difference - _CURVED_GL_SELF_AGREEMENT * scale
+end
+
+# Dᵀ may vanish even on a non-affine chart. In that case a relative
+# comparison sees only rounding in the normal projection. Use the SL
+# action of the same rule divided by a length to scale that noise.
+function _curved_gl_self_roundoff!(state, high, work, node, jacobians, ::Val{K}) where K
+    K === :dt || return 0.0
+    _curved_gl_self_row!(state.comparison, high, work, node, Val(:sl), jacobians)
+    return 4eps(Float64) * sum(abs, state.comparison) / state.surrogate.diameter
+end
+
+function _curved_gl_self_resolve_roundoff!(row, state, base, work, node, floor)
+    # When the whole Dᵀ row is at the precision of its normal projection,
+    # a converged rule can still reproduce noise from the surrogate fit.
+    # Re-evaluate that row with the original chart's second derivatives.
+    floor === nothing && return nothing
+    floor < sum(abs, row) <= 4floor || return nothing
+    panel = state.panel
+    p = length(panel.ru.x)
+    c = (panel.ru.x[cld(node,p)], panel.rv.x[mod1(node,p)])
+    exact = try
+        gcq_curved_row(:dt, panel, panel.lpoints[node]; n=panel.normals[node], on=c)
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    # Keep the refined surrogate path if the exact-chart traversal uses
+    # a different resolution and moves the action outside rounding error.
+    if exact === nothing || !(_curved_gl_self_excess(exact, row) <= 4floor)
+        _curved_gl_self_fallback!(row, state, base, work, node, Val(:dt))
+    else
+        copyto!(row, exact)
+    end
+    return nothing
+end
+
+function _curved_gl_self_composite_gauss(order)
+    nodes, weights = gausslegendre(order)
+    # Four equal pieces on [-1,1]. Each piece has its own Gauss rule.
+    x = [muladd(0.25, t, (2piece-5)/4) for piece in 1:4 for t in nodes]
+    return x, repeat(weights ./ 4, 4)
+end
+
+function _curved_gl_self_fallback!(row, state, base, work, node, kernel)
+    stencils = state.fallback[]
+    if stencils === nothing
+        p = length(base.radial.density_nodes)
+        radial_cap = length(base.radial.nodes) + _CURVED_GL_SELF_MAX_RADIAL_REFINEMENTS*_CURVED_GL_SELF_RADIAL_INCREMENT
+        angular_cap = base.max_angular + _CURVED_GL_SELF_MAX_ANGULAR_REFINEMENTS*_CURVED_GL_SELF_ANGULAR_INCREMENT
+        nr = max(48, p + _CURVED_GL_SELF_RADIAL_PADDING, cld(radial_cap, 4))
+        x, w = _curved_gl_self_composite_gauss(nr)
+        radial = _curved_gl_self_radial(p, (x .+ 1) ./ 2, w ./ 2)
+        na = max(64, _CURVED_SELF_LANES * cld(angular_cap, 4*_CURVED_SELF_LANES))
+        # Keep the physical sinh map and replace its one Gaussian rule
+        # by a composite rule. Use a private dictionary since the key
+        # counts points and may also name an ordinary Gaussian rule.
+        rules = Dict(4na => _curved_gl_self_composite_gauss(na))
+        panel = state.panel
+        g = state.surrogate
+        angular = _curved_gl_self_angular_tables(panel.ru, panel.rv, g, 4na, rules, nothing, 0)
+        slices = _curved_gl_self_panel_slices(g, radial, nothing)
+        stencils = _CurvedGLSelfStencils(radial, angular, slices, base.normals, 4na)
+        state.fallback[] = stencils
+    end
+    length(work.kernel) < stencils.max_angular && resize!(work.kernel, stencils.max_angular)
+    # Evaluate the vector Jacobian on the composite rule.
+    return _curved_gl_self_row!(row, stencils, work, node, kernel)
 end
 
 """
@@ -250,7 +319,7 @@ end
 Cache radial and angular data and the Jacobian measure for a stream of
 own-node rows. Use the supplied radial table as the starting order, with
 a minimum of p+16. Check each row against a lower order in each direction
-with the other held fixed. Report an unresolved row at the refinement limit.
+with the other held fixed. Use composite quadrature at the refinement limit.
 Use one cache per concurrent caller.
 """
 function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
@@ -270,8 +339,9 @@ function _curved_gl_self_batch_cache(panel, g, radial, scratch)
     jacobians = _curved_gl_self_jacobians(measure, radial, scratch)
     refined = _curved_gl_self_refinement(stencils, g, measure, 1, scratch)
     rules = scratch === nothing ? Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}() : scratch.gauss
-    convergence = _CurvedGLSelfConvergence(g, measure, [refined], zeros(p^2), scratch,
-                                           (panel.ru,panel.rv), rules, [])
+    fallback = Ref{Union{Nothing,_CurvedGLSelfStencils}}(nothing)
+    convergence = _CurvedGLSelfConvergence(panel, g, measure, [refined], zeros(p^2), scratch,
+                                           rules, [], fallback)
     return _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence)
 end
 
@@ -302,10 +372,12 @@ function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSe
             low_radial = _curved_gl_self_with_angular(coarser.stencils, high_angles)
             _curved_gl_self_row!(row, high, work, node, kernel, finer.jacobians)
             _curved_gl_self_row!(state.comparison, low_radial, work, node, kernel, coarser.jacobians)
-            if !_curved_gl_self_agrees(state.comparison, row)
+            excess = _curved_gl_self_excess(state.comparison, row)
+            floor = excess <= 0 ? nothing : _curved_gl_self_roundoff!(state, high, work, node, finer.jacobians, kernel)
+            if !(excess <= something(floor, 0.0))
                 if radial == _CURVED_GL_SELF_MAX_RADIAL_REFINEMENTS
-                    order = length(high.radial.nodes)
-                    error("curved GL self $K row $node did not converge through radial order $order")
+                    _curved_gl_self_fallback!(row, state, base, work, node, kernel)
+                    break
                 end
                 radial += 1
                 continue
@@ -313,9 +385,18 @@ function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSe
             low_angles = _curved_gl_self_angular_level!(state, base, angular-1)
             low_angular = _curved_gl_self_with_angular(finer.stencils, low_angles)
             _curved_gl_self_row!(state.comparison, low_angular, work, node, kernel, finer.jacobians)
-            _curved_gl_self_agrees(state.comparison, row) && break
-            angular == _CURVED_GL_SELF_MAX_ANGULAR_REFINEMENTS &&
-                error("curved GL self $K row $node did not converge through angular refinement $angular")
+            excess = _curved_gl_self_excess(state.comparison, row)
+            if excess > 0 && floor === nothing
+                floor = _curved_gl_self_roundoff!(state, high, work, node, finer.jacobians, kernel)
+            end
+            if excess <= something(floor, 0.0)
+                K === :dt && _curved_gl_self_resolve_roundoff!(row, state, base, work, node, floor)
+                break
+            end
+            if angular == _CURVED_GL_SELF_MAX_ANGULAR_REFINEMENTS
+                _curved_gl_self_fallback!(row, state, base, work, node, kernel)
+                break
+            end
             angular += 1
         end
     end

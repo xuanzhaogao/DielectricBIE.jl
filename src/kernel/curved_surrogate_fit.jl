@@ -37,7 +37,7 @@ _surrogate_integrate_v(C) = permutedims(_surrogate_integrate_u(permutedims(C)))
 
 _surrogate_roots(n) = [sinpi((2i-1)/(4n))^2 for i in 1:n]
 
-function _surrogate_hessian_coefficients(p, n)
+function _surrogate_hessian_coefficients(p, n, origin)
     # Even-order roots avoid panel endpoints and coordinate midpoints,
     # where some charts give undefined AD derivatives at an isolated pole.
     x = _surrogate_roots(n)
@@ -68,6 +68,7 @@ function _surrogate_hessian_coefficients(p, n)
     yu, yv = map(_CurvedCoeff,_surrogate_fit_tangents(p,uv...))
     C[2,1] = (yu - _surrogate_cheb_value(_surrogate_cheb_derivative(C),x0,y0))/2
     C[1,2] = (yv - _surrogate_cheb_value(_surrogate_v_derivative(C),x0,y0))/2
+    C[1,1] = origin - _surrogate_cheb_value(C,-1.0,-1.0)
     return C
 end
 
@@ -91,6 +92,7 @@ function _fit_surrogate_from_hessian(p, geom_tol, max_degree)
     diam = maximum(_norm3(a-b) for a in corners, b in corners)
     isfinite(diam) && diam > 0 || return nothing
     positions = _surrogate_validation(p,Float64)
+    node_tangents = _surrogate_node_tangents(p)
     # Check the high-curvature region near edges and a few interior points.
     points = ((0.0011,0.0027), (0.0013,0.9984), (0.9972,0.9981),
               (0.9973,0.0019), (0.2491,0.8827), (0.6129,0.5431), (0.8117,0.2497))
@@ -99,17 +101,21 @@ function _fit_surrogate_from_hessian(p, geom_tol, max_degree)
     sample_atol = 2eps(Float64)*_norm3(p.anchor)
     n = min(8,max_degree)
     while true
-        C = _surrogate_hessian_coefficients(p,n)
+        C = _surrogate_hessian_coefficients(p,n,o)
         if C !== nothing
-            C[1,1] = o - _surrogate_cheb_value(C,-1.0,-1.0)
             m = min(max_degree+1,size(C,1))
             # The derivative transforms already removed their sample noise.
             # Exact affine and polynomial charts retain their active modes.
             u = findlast(i -> any(!iszero,view(C,i,1:m)),1:m)
             v = findlast(j -> any(!iszero,view(C,1:m,j)),1:m)
             g = _CurvedSurrogate(p,diam,C[1:something(u,1),1:something(v,1)])
-            _surrogate_resolved(g,positions,geom_tol; sample_atol) &&
-                _surrogate_hessian_resolved(g,checks,scale,geom_tol) && return g
+            if _surrogate_resolved(g,positions,geom_tol;sample_atol) &&
+                    _surrogate_hessian_resolved(g,checks,scale,geom_tol) &&
+                    _surrogate_nodes_resolved(g,p,node_tangents,geom_tol;sample_atol)
+                _surrogate_needs_finer_grid(g,n,max_degree) || return g
+                refined = _surrogate_hessian_coefficients(p,n+8,o)
+                _surrogate_finer_grid_agrees(g,refined,geom_tol,sample_atol) && return g
+            end
         end
         n == max_degree && return nothing
         n = min(n+8,max_degree)
@@ -124,5 +130,10 @@ function _fit_surrogate_hessian_or_tangents(p, geom_tol, max_degree)
         nothing
     end
     g !== nothing && return g
-    return _fit_surrogate_from_tangents(p, geom_tol, max_degree)
+    return try
+        _fit_surrogate_from_tangents(p,geom_tol,max_degree)
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
 end

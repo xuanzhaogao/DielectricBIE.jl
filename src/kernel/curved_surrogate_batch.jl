@@ -310,6 +310,8 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     # the lower-order box rule on the smaller chart intervals.
     min_box_depth = isinf(limits[2]) ? 2 : isinf(limits[1]) ? 1 : 0
     strip_order = skewed ? max(24,p+18) : max(18,p+10)
+    # The stable strips on a p8 saddle can need the same order as p12.
+    p == 8 && (strip_order = max(strip_order,22))
     # With insufficient box levels, strips also cover the coarse chart
     # intervals whose measure required the higher-order reference.
     max_depth < min_box_depth && (strip_order = max(strip_order,fine_order+10))
