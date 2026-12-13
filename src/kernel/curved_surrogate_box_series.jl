@@ -22,20 +22,23 @@ end
 const _CurvedBoxInterval = NTuple{2,Float64}
 const _CurvedBoxRuleInterval = Tuple{Float64,Float64,Int}
 
-struct _CurvedGLBoxWorkspace
+mutable struct _CurvedGLBoxWorkspace
     components::NTuple{3,Matrix{Float64}}
     u_coeffs::Dict{_CurvedBoxInterval,NTuple{3,Matrix{Float64}}}
     v_transform::Dict{_CurvedBoxInterval,Matrix{Float64}}
     u_slices::Dict{_CurvedBoxRuleInterval,NTuple{3,Matrix{_CurvedCoeff}}}
     u_basis::Dict{_CurvedBoxRuleInterval,Matrix{Float64}}
     v_basis::Dict{_CurvedBoxRuleInterval,Matrix{Float64}}
+    last_bounds::NTuple{4,Float64}
+    last_coefficients::Matrix{_CurvedCoeff}
 end
 
 function _CurvedGLBoxWorkspace(g)
     components = ntuple(k -> map(c -> c[k],g.coeffs),Val(3))
     return _CurvedGLBoxWorkspace(components,Dict{_CurvedBoxInterval,typeof(components)}(),
         Dict{_CurvedBoxInterval,Matrix{Float64}}(),Dict{_CurvedBoxRuleInterval,NTuple{3,Matrix{_CurvedCoeff}}}(),
-        Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),Dict{_CurvedBoxRuleInterval,Matrix{Float64}}())
+        Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),
+        (NaN,NaN,NaN,NaN),Matrix{_CurvedCoeff}(undef,0,0))
 end
 
 struct _CurvedGLBoxSeries
@@ -46,6 +49,7 @@ struct _CurvedGLBoxSeries
 end
 
 function _curved_gl_box_coefficients(work, g, bounds)
+    bounds == work.last_bounds && return work.last_coefficients
     a,b,c,d = bounds
     u,v = b-a,d-c
     m,n = size(g.coeffs)
@@ -54,7 +58,12 @@ function _curved_gl_box_coefficients(work, g, bounds)
         map(C -> U*C,work.components)
     end
     V = get!(() -> _curved_restrict_axis(n,c+d-1,v),work.v_transform,(c,d))
-    return map(_CurvedCoeff,map(A -> A*transpose(V),left)...)
+    C = map(_CurvedCoeff,map(A -> A*transpose(V),left)...)
+    # Rule preparation can immediately reuse the restriction used for
+    # directional admission. Keep only one tile's coefficients here.
+    work.last_coefficients = C
+    work.last_bounds = bounds
+    return C
 end
 
 function _curved_gl_box_series(work, g, bounds)

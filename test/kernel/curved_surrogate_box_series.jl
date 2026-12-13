@@ -9,6 +9,13 @@
         @test g !== nothing
         box = (0.375,0.40625,0.625,0.65625)
         work = DB._CurvedGLBoxWorkspace(g)
+        first_bounds = (0.0,0.25,0.0,0.25)
+        second_bounds = (0.25,0.5,0.25,0.5)
+        first_coeffs = DB._curved_gl_box_coefficients(work,g,first_bounds)
+        @test DB._curved_gl_box_coefficients(work,g,first_bounds) === first_coeffs
+        second_coeffs = DB._curved_gl_box_coefficients(work,g,second_bounds)
+        @test second_coeffs !== first_coeffs
+        @test DB._curved_gl_box_coefficients(work,g,first_bounds) == first_coeffs
         series = DB._curved_gl_box_series(work,g,box)
         @test DB._curved_gl_box_measure_resolved(series,12,12,16)
         for (u,v) in ((0.0,0.0),(0.21,0.83),(0.61,0.47),(1.0,1.0))
