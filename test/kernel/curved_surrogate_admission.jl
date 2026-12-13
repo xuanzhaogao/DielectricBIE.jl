@@ -1,0 +1,132 @@
+@testset "Complex roots of curved near-chart distance" begin
+    DB = DielectricBIE
+    @test isdefined(DB,:_curved_admission_slice_root)
+    if isdefined(DB,:_curved_admission_slice_root)
+        rule = DB.gl_tensor_rule(8)
+        bounds = (0.0,1.0,0.0,1.0)
+        panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(4u,v,zero(u)),rule,rule)
+        g = DB._fit_curved_surrogate(panel)
+        x = DB._CurvedCoeff(5,0.3,0.5)
+        @test DB._curved_admission_slice_root(g,bounds,1,0.3,x) ≈ 1.5+0.25im
+        @test DB._curved_admission_slice_root(g,bounds,2,0.75,x) ≈ -0.4+sqrt(17.0)*im
+        @test DB._curved_admission_slice_root(g,(0.25,0.75,0.1,0.9),1,0.3,x) ≈ 3+0.5im
+
+        cylinder(u,v) = (cos(u-0.5),sin(u-0.5),v)
+        panel = DB.CurvedPanel((0.0,0.0,0.0),cylinder,rule,rule)
+        g = DB._fit_curved_surrogate(panel)
+        x = DB._CurvedCoeff(1.2,0,0.6)
+        @test DB._curved_admission_slice_root(g,bounds,1,0.6,x) ≈ 2log(1.2)*im atol=1e-12
+    end
+end
+
+@testset "Directional exponents for subdivided curved rules" begin
+    DB = DielectricBIE
+    @test isdefined(DB,:_curved_admission_gl_theta)
+    if isdefined(DB,:_curved_admission_gl_theta)
+        logtol,p,q = 32.0,12,16
+        root = DB._curved_admission_gl_theta(logtol,p,q,1.0)
+        child = DB._curved_admission_gl_theta(logtol,p,q,0.25)
+        @test root ≈ logtol/(2q-p+1)
+        @test child < root
+        @test 2q*child-(p-1)*2asinh(0.5sinh(child/2)) ≈ logtol
+
+        rule = DB.gl_tensor_rule(8)
+        panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(u,v,zero(u)),rule,rule)
+        g = DB._fit_curved_surrogate(panel)
+        ellipse = DB._curved_admission_ellipse(g.coeffs,(0.75,1.25))
+        @test !DB._curved_admission_outside(ellipse,DB._CurvedCoeff(0.5,0.5,0.75))
+        @test DB._curved_admission_outside(ellipse,DB._CurvedCoeff(0.5,0.5,1.0))
+    end
+end
+
+@testset "Curved root exclusion distinguishes lateral and normal targets" begin
+    DB = DielectricBIE
+    @test isdefined(DB,:_curved_admission_ellipse)
+    if isdefined(DB,:_curved_admission_ellipse)
+        rule = DB.gl_tensor_rule(8)
+        panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(4u,v,zero(u)),rule,rule)
+        g = DB._fit_curved_surrogate(panel)
+        ellipse = DB._curved_admission_ellipse(g.coeffs,1.0)
+        # An axis-1 root at (x/2-1, h/2) sits inside this ellipse when
+        # the target is above the chart centre and outside at the side.
+        @test !DB._curved_admission_outside(ellipse,DB._CurvedCoeff(2,0.5,2.0))
+        @test DB._curved_admission_outside(ellipse,DB._CurvedCoeff(5.5,0.5,0.0))
+        # The perpendicular coordinate is attained inside the transverse
+        # interval, not just at the ends or at the central slice.
+        @test !DB._curved_admission_outside(ellipse,DB._CurvedCoeff(5,0.2,0.0))
+
+        cylinder(u,v) = (cos(u-0.5),sin(u-0.5),v)
+        panel = DB.CurvedPanel((0.0,0.0,0.0),cylinder,rule,rule)
+        g = DB._fit_curved_surrogate(panel)
+        ellipse = DB._curved_admission_ellipse(g.coeffs,1.0)
+        # The true root is 2im*log(1.7), inside this ellipse. The affine
+        # part alone would put it outside.
+        @test !DB._curved_admission_outside(ellipse,DB._CurvedCoeff(1.7,0,0.5))
+        @test DB._curved_admission_outside(ellipse,DB._CurvedCoeff(5,0,0.5))
+    end
+end
+
+@testset "Directional whole-panel admission on a quarter cylinder" begin
+    DB = DielectricBIE
+    p = 8
+    panel = _review_panel(DB,Val(:quarter_cylinder),p)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    @test cache.limits == (Inf,Inf)
+    q = size(cache.fine.u,1)
+    ellipse = DB._curved_admission_ellipse(g.coeffs,32/(2q-p+1))
+    c = (0.5,0.5)
+    _,_,direction,_,_ = _near_review_frame(panel,c)
+    apex = panel.anchor .+ panel.lmap(c...)
+    anchor = DB._CurvedCoeff(panel.anchor)
+    lo,hi = 0.0,8g.diameter
+    for _ in 1:52
+        h = (lo+hi)/2
+        x = DB._CurvedCoeff(apex .+ h.*direction)-anchor
+        if DB._curved_admission_outside(ellipse,x)
+            hi = h
+        else
+            lo = h
+        end
+    end
+    x = apex .+ (1.001hi).*direction
+    perpendicular = _near_review_unit(_review_cross(direction,(0.0,0.0,1.0)))
+    normals = (direction,perpendicular,_near_review_unit((0.3,-0.5,0.81)))
+    targets = [DB._CurvedGLNearTarget(g,cache,x,n) for n in normals]
+    low = _whole_panel_reference_data(panel,48)
+    high = _whole_panel_reference_data(panel,62)
+    rows = zeros(p^2,length(targets))
+    tiers = fill(:unset,length(targets))
+    for kernel in (:sl,:dt)
+        DB._curved_gl_near_rows!(rows,g,cache,targets,Val(kernel);tiers)
+        @test all(==(:fine),tiers)
+        for (j,n) in enumerate(normals)
+            r0 = _whole_panel_reference_row(low,x,n,kernel)
+            ref = _whole_panel_reference_row(high,x,n,kernel)
+            @test _near_review_l1(r0,ref) <= 2e-13
+            @test _near_review_l1(view(rows,:,j),ref) <= 1e-12
+        end
+    end
+end
+
+@testset "Directional GL child stops at the certified box" begin
+    DB = DielectricBIE
+    panel = _review_panel(DB,Val(:rect4),12)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    bounds = (0.75,1.0,0.75,1.0)
+    box = DB._curved_gl_batch_box(g,cache.hessian,bounds,cache.gradient)
+    h = 0.66
+    x,n = DB._CurvedCoeff(4,1,h),DB._CurvedCoeff(0,0,1)
+    distance2 = DB._curved_gl_batch_distance2(box,x)
+    @test distance2 < cache.box_limits[3]*box.scale^2
+    target = DB._CurvedGLNearTarget(g,cache,Tuple(x),Tuple(n))
+    row = zeros(length(panel.points))
+    # Depth-two box at the upper-right corner of the upper-right quadrant.
+    cache.boxes[21] = box
+    tier = DB._curved_gl_batch_walk!(row,cache,box,21,2,x,n,target,Val(:dt),0.0)
+    @test tier === :boxes
+    @test box.rule !== nothing
+    ref = _near_review_flat_reference((1.0,1.0),h,(0.0,0.25,0.0))
+    @test sum(row) ≈ ref rtol=1e-12
+end

@@ -96,6 +96,105 @@ include("curved_surrogate_gcq_fold.jl")
     end
 end
 
+@testset "Nearby GCQ boxes reuse moments across fine segments" begin
+    z,w = gausslegendre(6)
+    cuts = [0.0,0.25,0.2578125,0.265625,0.28125,0.5,1.0]
+    segments = collect(zip(cuts[1:end-1],cuts[2:end]))
+    x = reduce(vcat,[a .+ (b-a)/2 .* (1 .+ z) for (a,b) in segments])
+    power = -1/3
+    ru = DB.TensorRule1D(x,zeros(length(x)),segments,z,w,Matrix(Diagonal(x.^(-power))),power)
+    rv = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.,0.,0.),(u,v) -> (u,v,zero(u)),ru,rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gcq_near_cache(panel,g)
+    a,b,c,d = 0.25,0.28125,0.5,0.75
+    target = DB._CurvedGLNearTarget((0.86,0.9),(0.0,0.0,0.15),(0.0,0.0,1.0))
+    push!(cache.tail,(a,b,c,d))
+    row = zeros(length(panel.points))
+    density = repeat(x.^power;inner=length(rv.x))
+    ref_nodes,ref_weights = gausslegendre(32)
+    for kernel in (:sl,:dt)
+        fill!(row,0.0)
+        DB._curved_gcq_batch_local!(row,cache,target,Val(kernel),false)
+        h = target.w[3]
+        value(u) = begin
+            r2 = (u-target.c[1])^2+h^2
+            vc,vd = c-target.c[2],d-target.c[2]
+            kernel === :sl ? asinh(vd/sqrt(r2))-asinh(vc/sqrt(r2)) :
+                h/r2*(vd/sqrt(r2+vd^2)-vc/sqrt(r2+vc^2))
+        end
+        ref = (b-a)/(8π)*sum(eachindex(ref_nodes)) do i
+            u = a+(b-a)/2*(1+ref_nodes[i])
+            ref_weights[i]*u^power*value(u)
+        end
+        @test dot(row,density) ≈ ref rtol=1e-12
+    end
+    @test haskey(cache.work.thin_rules,(a,b))
+end
+
+@testset "Cached GCQ boxes resolve the transverse chart measure" begin
+    z,w = gausslegendre(6)
+    x = vcat((1 .+ z)./4,(3 .+ z)./4)
+    ru = DB.TensorRule1D(x,zeros(length(x)),[(0.0,0.5),(0.5,1.0)],z,w,
+                        Matrix{Float64}(I,length(x),length(x)),0.0)
+    rv = DB.gl_tensor_rule(8)
+    amplitude = 1.075e-6
+    function ripple(u,v)
+        s = 2v-1
+        a,b = one(s),s
+        for _ in 2:18
+            a,b = b,2s*b-a
+        end
+        return (u,v,amplitude*(b-1))
+    end
+    P = DB.CurvedPanel((0.0,0.0,0.0),ripple,ru,rv;kind=:edge)
+    g = DB._fit_curved_surrogate(P)
+    cache = DB._curved_gcq_near_cache(P,g)
+    x0 = (0.5,0.5,50.0)
+    target = DB._CurvedGLNearTarget(g,cache,x0)
+    rows = zeros(length(P.points),1)
+    DB._curved_gcq_near_rows!(rows,g,cache,[target],Val(:sl))
+    function reference(q)
+        t,wt = gausslegendre(q)
+        return sum(eachindex(t),init=0.0) do j
+            angle = acos(t[j])
+            y = amplitude*(cos(18angle)-1)
+            jac = hypot(1,36amplitude*sin(18angle)/sin(angle))
+            r = hypot(t[j]/2,50-y)
+            wt[j]*jac*asinh(0.5/r)/(4π)
+        end
+    end
+    @test reference(64) ≈ reference(96) rtol=2e-14
+    @test sum(rows) ≈ reference(96) rtol=1e-12
+end
+
+@testset "Low-order weighted strips retain their segment rules" begin
+    z,w = gausslegendre(6)
+    cuts = [0.0,0.5,0.5078125,0.515625,0.5234375,0.53125,1.0]
+    segments = collect(zip(cuts[1:end-1],cuts[2:end]))
+    x = reduce(vcat,[a .+ (b-a)/2 .* (1 .+ z) for (a,b) in segments])
+    ru = DB.TensorRule1D(x,zeros(length(x)),segments,z,w,Matrix(Diagonal(cbrt.(x))),-1/3)
+    rv = DB.gl_tensor_rule(6)
+    P = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),ru,rv;kind=:edge)
+    g = DB._fit_curved_surrogate(P)
+    cache = DB._curved_gcq_near_cache(P,g;local_order=6)
+    target = DB._CurvedGLNearTarget((0.34375,0.515625),(0.0,0.0,0.001),(0.0,0.0,1.0))
+    push!(cache.tail,(0.5,0.53125,0.5,0.53125))
+    row = zeros(length(P.points))
+    DB._curved_gcq_batch_local!(row,cache,target,Val(:sl),false)
+    density = zeros(length(P.points))
+    for i in 7:12, j in eachindex(rv.x)
+        density[(i-1)*length(rv.x)+j] = inv(cbrt(x[i]))
+    end
+    t,wt = gausslegendre(64)
+    ref = sum(eachindex(t),init=0.0) do i
+        u = 0.5+(1+t[i])/256
+        r = hypot(u-0.34375,0.001)
+        wt[i]*asinh(0.015625/r)/(512π*cbrt(u))
+    end
+    @test dot(row,density) ≈ ref rtol=1e-12
+end
+
 @testset "Cached GCQ rows on a weighted flat panel" begin
     z, wz = gausslegendre(6)
     fine = vcat((1 .+ z)./4,(3 .+ z)./4)
@@ -107,6 +206,10 @@ end
     @test isdefined(DB,:_curved_gcq_near_cache)
     if isdefined(DB,:_curved_gcq_near_cache)
         cache = DB._curved_gcq_near_cache(panel,g)
+        # The transverse GL rule spends p_v-1 degrees on the density.
+        # Its remaining Gauss exponent covers the composed u order.
+        nu = size(cache.rules[1].u,1)
+        @test size(cache.rules[1].v,1) == cld(nu+length(V.x)-1,2)
         c, n = (0.37,0.61), (0.0,0.0,1.0)
         hs = (1.9, -0.16, 1e-3)
         targets = [DB._CurvedGLNearTarget(c,(0.0,0.0,h),n;normal_at_foot=true) for h in hs]
@@ -129,3 +232,27 @@ end
         @test_throws DimensionMismatch DB._curved_gcq_near_rows!(view(rows,1:5,:),g,cache,targets,Val(:sl))
     end
 end
+
+@testset "Directional GCQ admission on a weighted flat chart" begin
+    z,w = gausslegendre(6)
+    x = vcat((1 .+ z)./4,(3 .+ z)./4)
+    power = -1/3
+    ru = DB.TensorRule1D(x,zeros(12),[(0.0,0.5),(0.5,1.0)],z,w,Matrix(Diagonal(x.^(-power))),power)
+    rv = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(u,v,0.0),ru,rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gcq_near_cache(panel,g)
+    c,h,n = (0.37,0.61),0.93,(0.0,0.0,1.0)
+    target = DB._CurvedGLNearTarget(g,cache,(c...,h),n)
+    rows = zeros(length(panel.points),1)
+    tiers = [:unset]
+    density = repeat(x.^power;inner=length(rv.x))
+    for kernel in (:sl,:dt)
+        DB._curved_gcq_near_rows!(rows,g,cache,[target],Val(kernel);tiers)
+        @test only(tiers) === :smooth
+        @test gcq_smooth_allocations(rows,g,cache,[target],Val(kernel)) == 0
+        @test dot(vec(rows),density) ≈ weighted_flat_reference(c,h,power,kernel) rtol=1e-12
+    end
+end
+
+include("curved_surrogate_gcq_self.jl")

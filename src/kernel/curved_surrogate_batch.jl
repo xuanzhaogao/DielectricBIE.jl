@@ -31,13 +31,18 @@ struct _CurvedGLNearCache
     smooth::_CurvedBatchRule
     fine::_CurvedBatchRule
     limits::NTuple{2,Float64}
+    whole_admission::NTuple{2,_CurvedAdmissionEllipse}
     box_limits::Vector{Float64}
+    box_admission::Dict{Int,_CurvedAdmissionEllipse}
+    box_theta::Vector{Float64}
     hessian::NTuple{3,Float64}
     gradient::NTuple{2,Float64}
     boxes::Vector{Union{Nothing,_CurvedGLBatchBox}}
     box_nodes::Vector{Float64}
     box_weights::Vector{Float64}
+    box_workspace::_CurvedGLBoxWorkspace
     box_measure_rule::Union{Nothing,NTuple{2,Vector{Float64}}}
+    box_measure_weights::Union{Nothing,NTuple{2,Vector{Float64}}}
     rejected_boxes::BitVector
     min_box_depth::Int
     max_depth::Int
@@ -137,32 +142,36 @@ end
 _curved_gl_batch_scratch(p, q, batch) = _CurvedGLBatchScratch(zeros(q,q*batch),zeros(p,q*batch))
 
 function _curved_gl_batch_area(rule)
-    q = size(rule.v,1)
-    return transpose(rule.v)*reshape(rule.jac,q,q)*rule.u
+    qv,qu = size(rule.v,1),size(rule.u,1)
+    return transpose(rule.v)*reshape(rule.jac,qv,qu)*rule.u
 end
 
 function _curved_gl_batch_whole_limits(g, panel, root, small, fine, logtol, hessian, yu, yv)
     uu,uv,vv = hessian
-    # Bound the change of each tangent from the panel midpoint relative to
-    # its length there. Reject the whole-panel ellipse estimate when the
-    # chart varies substantially over that ellipse's real interval.
     variation = max((uu+uv)/(2*_norm3(yu)),(uv+vv)/(2*_norm3(yv)))
-    variation <= 0.3 || return (Inf,Inf)
-
     p = length(panel.ru.x)
-    smooth_order, fine_order = size(small.u,1), size(fine.u,1)
-    # Allow for directional cancellation in Dᵀ and for the cardinal factor
-    # spending p-1 degrees from the Gauss exponent.
-    limits = map(q -> (1.2sinh(logtol/(2q-p+1)))^2,(smooth_order,fine_order))
+    orders = (size(small.u,1),size(fine.u,1))
 
-    # The ellipse estimate is for the kernel. Check separately that each
-    # rule resolves the cardinal-weighted chart measure.
-    z,w = _curved_gl_near_gauss01(fine_order+10)
+    # Keep the old distance check as a fast path on mild charts. The
+    # target-specific ellipses use complex roots in both coordinates.
+    limits = variation <= 0.3 ? map(q -> (1.2sinh(logtol/(2q-p+1)))^2,orders) : (Inf,Inf)
+
+    # Verify the measure independently on every panel, including charts
+    # whose old geometry-only cutoff had rejected both whole tiers.
+    z,w = _curved_gl_near_gauss01(orders[2]+10)
     reference = _curved_gl_batch_area(_curved_gl_batch_rule(g,panel.ru,panel.rv,z,w,root))
     tolerance = 2e-14sum(abs,reference)
-    sum(abs,_curved_gl_batch_area(fine)-reference) <= tolerance || return (Inf,Inf)
-    sum(abs,_curved_gl_batch_area(small)-reference) <= tolerance || return (Inf,limits[2])
-    return limits
+    sum(abs,_curved_gl_batch_area(fine)-reference) <= tolerance ||
+        return (Inf,Inf),(_CURVED_ADMISSION_DISABLED,_CURVED_ADMISSION_DISABLED)
+    small_resolved = sum(abs,_curved_gl_batch_area(small)-reference) <= tolerance
+
+    # The directional certificate controls the exponential factor. The
+    # additional log margin leaves room for the kernel and density factors.
+    directional_logtol = max(logtol,32.0)
+    fine_ellipse = _curved_admission_ellipse(g.coeffs,directional_logtol/(2orders[2]-p+1))
+    small_ellipse = small_resolved ?
+        _curved_admission_ellipse(g.coeffs,directional_logtol/(2orders[1]-p+1)) : _CURVED_ADMISSION_DISABLED
+    return (small_resolved ? limits[1] : Inf,limits[2]),(small_ellipse,fine_ellipse)
 end
 
 function _curved_gl_batch_box_limit(logtol, p, q, depth)
@@ -218,7 +227,7 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     fine = _curved_gl_batch_rule(g,ru,rv,_curved_gl_near_gauss01(fine_order)...,root)
     z, w = _curved_gl_near_gauss01(box_order)
     whole_logtol = -Float64(log(min(estimate_tol,4e-14)))
-    limits = _curved_gl_batch_whole_limits(g,panel,root,small,fine,whole_logtol,hessian,yu,yv)
+    limits, whole_admission = _curved_gl_batch_whole_limits(g,panel,root,small,fine,whole_logtol,hessian,yu,yv)
     # A rejected whole-panel rule must not re-enter through the root box.
     # When even the fine rule fails, split off another level before using
     # the lower-order box rule on the smaller chart intervals.
@@ -233,10 +242,15 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                  _CurvedGLNearWorkspace(panel;order=16,max_degree) : work
     verified_order = isfinite(limits[1]) ? smooth_order : isfinite(limits[2]) ? fine_order : typemax(Int)
     box_measure_rule = box_order < verified_order ? _curved_gl_near_gauss01(box_order+10) : nothing
+    box_measure_weights = box_measure_rule === nothing ? nothing :
+        _curved_gl_box_measure_weights(size(g.coeffs),p,p,box_order)
     box_logtol = -Float64(log(estimate_tol))
     # The root box also integrates over the entire chart.
     box_limits = [_curved_gl_batch_box_limit(k == 0 ? whole_logtol : box_logtol,p,box_order,k)
                   for k in 0:max_depth]
+    directional_logtol = max(whole_logtol,32.0)
+    box_theta = [_curved_admission_gl_theta(directional_logtol,p,box_order,exp2(-k))
+                 for k in 0:max_depth]
     boxes = Vector{Union{Nothing,_CurvedGLBatchBox}}(nothing,(4^(max_depth+1)-1)÷3)
     rejected_boxes = falses(length(boxes))
     boxes[1] = root
@@ -248,8 +262,9 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     deepest = box_limits[end]*(ldexp(root.scale,-max_depth))^2
     box_place_limit2 = max_depth >= min_box_depth ? max(deepest,min_gap^2) : min_gap^2
     placement_limit2 = min(limits[2]*root.scale^2,box_place_limit2)
-    return _CurvedGLNearCache(g,origin,work,close_work,root,small,fine,limits,box_limits,hessian,gradient,boxes,z,w,
-                              box_measure_rule,rejected_boxes,min_box_depth,max_depth,placement_limit2,
+    box_workspace = _CurvedGLBoxWorkspace(g)
+    return _CurvedGLNearCache(g,origin,work,close_work,root,small,fine,limits,whole_admission,box_limits,Dict{Int,_CurvedAdmissionEllipse}(),box_theta,hessian,gradient,boxes,z,w,box_workspace,
+                              box_measure_rule,box_measure_weights,rejected_boxes,min_box_depth,max_depth,placement_limit2,
                               targets,_curved_gl_batch_scratch(p,smooth_order,block_size),
                               _curved_gl_batch_scratch(p,fine_order,block_size),
                               zeros(p,p,block_size),zeros(box_order,box_order),
@@ -259,6 +274,17 @@ end
 @inline function _curved_gl_batch_root_tier(cache, d2)
     scale2 = cache.root.scale^2
     return d2 > cache.limits[1]*scale2 ? :smooth : d2 > cache.limits[2]*scale2 ? :fine : :boxes
+end
+
+@inline function _curved_gl_batch_root_tier(cache, d2, x)
+    scale2 = cache.root.scale^2
+    small,fine = cache.whole_admission
+    if d2 > cache.limits[1]*scale2 || _curved_admission_outside(small,x)
+        return :smooth
+    elseif d2 > cache.limits[2]*scale2 || _curved_admission_outside(fine,x)
+        return :fine
+    end
+    return :boxes
 end
 
 """
@@ -344,14 +370,35 @@ function _curved_gl_batch_local!(row, cache, box, target, kernel)
     return :local
 end
 
-function _curved_gl_batch_prepare_box!(cache, box, index)
+function _curved_gl_box_rule_bases(cache, bounds, z, weights)
     w = cache.work
+    a,b,c,d = bounds
+    q = length(z)
+    workspace = cache.box_workspace
+    u = get!(() -> last(_curved_gl_batch_axis(w.ru,z,weights,a,b)),workspace.u_basis,(a,b,q))
+    v = get!(() -> last(_curved_gl_batch_axis(w.rv,z,weights,c,d)),workspace.v_basis,(c,d,q))
+    return u,v
+end
+
+function _curved_gl_batch_prepare_box!(cache, box, index)
     g = cache.geometry
-    rule = _curved_gl_batch_rule(g,w.ru,w.rv,cache.box_nodes,cache.box_weights,box)
+    z,weights = cache.box_nodes,cache.box_weights
+    workspace = cache.box_workspace
+    u,v = _curved_gl_box_rule_bases(cache,box.bounds,z,weights)
     measure_rule = cache.box_measure_rule
-    if measure_rule !== nothing
-        z,weights = measure_rule
-        reference = _curved_gl_batch_area(_curved_gl_batch_rule(g,w.ru,w.rv,z,weights,box))
+    if measure_rule === nothing
+        points,jac = _curved_gl_box_direct_geometry(workspace,g,box.bounds,z)
+        box.rule = _CurvedBatchRule(points,jac,u,v)
+        return box.rule
+    end
+    series = _curved_gl_box_series(workspace,g,box.bounds)
+    points,jac = _curved_batch_geometry(series,z,z)
+    rule = _CurvedBatchRule(points,jac,u,v)
+    if !_curved_gl_box_measure_resolved(series,size(u,2),size(v,2),cache.box_measure_weights)
+        high_nodes,high_weights = measure_rule
+        high_u,high_v = _curved_gl_box_rule_bases(cache,box.bounds,high_nodes,high_weights)
+        high_points,high_jac = _curved_gl_box_direct_geometry(workspace,g,box.bounds,high_nodes)
+        reference = _curved_gl_batch_area(_CurvedBatchRule(high_points,high_jac,high_u,high_v))
         if sum(abs,_curved_gl_batch_area(rule)-reference) > 2e-14sum(abs,reference)
             cache.rejected_boxes[index] = true
             return nothing
@@ -370,6 +417,15 @@ end
     return a <= u0 <= u1 <= b && c <= v0 <= v1 <= d ? :inside : :partial
 end
 
+@inline function _curved_gl_batch_child_admit!(cache, box, index, depth, x, distance2)
+    distance2 > cache.box_limits[depth+1]*box.scale^2 && return true
+    # On the root the dedicated whole-panel rules already test the chart.
+    depth > 0 && distance2 > 0 || return false
+    ellipse = _curved_admission_child!(cache.box_admission,cache.box_workspace,
+                                       cache.geometry,box,index,cache.box_theta[depth+1])
+    return _curved_admission_outside(ellipse,x)
+end
+
 function _curved_gl_batch_walk!(row, cache, box, index, depth, x, n, target, kernel, lower2,
                                 window=nothing)
     relation = _curved_gl_window_relation(box.bounds,window)
@@ -377,8 +433,8 @@ function _curved_gl_batch_walk!(row, cache, box, index, depth, x, n, target, ker
     # The parent's enclosure also bounds this patch, including when the
     # child's differently oriented enclosure extends outside the parent.
     distance2 = max(lower2,_curved_gl_batch_distance2(box,x))
-    if relation === :outside && depth >= cache.min_box_depth &&
-       distance2 > cache.box_limits[depth+1]*box.scale^2 && !cache.rejected_boxes[index]
+    if relation === :outside && depth >= cache.min_box_depth && !cache.rejected_boxes[index] &&
+       _curved_gl_batch_child_admit!(cache,box,index,depth,x,distance2)
         rule = box.rule
         rule === nothing && (rule = _curved_gl_batch_prepare_box!(cache,box,index))
         if rule !== nothing
@@ -455,7 +511,7 @@ function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogat
         base = t.c == (0.0,0.0) ? cache.origin : _CurvedCoeff(_curved_surrogate_value(g,t.c))
         x, n = base+_CurvedCoeff(t.w), _CurvedCoeff(t.n)
         distance2 = _curved_gl_batch_distance2(cache.root,x)
-        tier = _curved_gl_batch_root_tier(cache,distance2)
+        tier = _curved_gl_batch_root_tier(cache,distance2,x)
         if tier === :smooth
             ns += 1
             cache.targets[ns] = (j,x,n)
