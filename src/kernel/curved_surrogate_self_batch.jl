@@ -48,11 +48,14 @@ struct _CurvedGLSelfBatchCache
     work::_CurvedGLSelfWorkspace
     jacobians::Union{Nothing,NTuple{2,_CurvedGLSelfJacobianSlices}}
     convergence::Union{Nothing,_CurvedGLSelfConvergence}
+    embedded::Union{Nothing,_CurvedGLSelfEmbeddedCache}
 end
 
 # A prepared fixed rule remains available for diagnostics.
 _CurvedGLSelfBatchCache(stencils, work, jacobians) =
-    _CurvedGLSelfBatchCache(stencils, work, jacobians, nothing)
+    _CurvedGLSelfBatchCache(stencils, work, jacobians, nothing, nothing)
+_CurvedGLSelfBatchCache(stencils, work, jacobians, convergence) =
+    _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence, nothing)
 
 # A constant tangent matrix bounds the metric variation only on smooth
 # charts. Use the full Duffy rule when the two tangent fields vary enough
@@ -318,8 +321,10 @@ end
 
 Cache radial and angular data and the Jacobian measure for a stream of
 own-node rows. Use the supplied radial table as the starting order, with
-a minimum of p+16. Check each row against a lower order in each direction
-with the other held fixed. Use composite quadrature at the refinement limit.
+a minimum of p+16 for the Gaussian fallback. Resolved fits can use shared
+Gauss–Kronrod points first. Check each row against a lower order in each
+direction with the other held fixed. At the Gaussian refinement limit use
+composite quadrature.
 Use one cache per concurrent caller.
 """
 function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
@@ -329,7 +334,8 @@ function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
     return _curved_gl_self_batch_cache(panel, g, radial, nothing)
 end
 
-function _curved_gl_self_batch_cache(panel, g, radial, scratch)
+function _curved_gl_self_batch_cache(panel, g, radial, scratch; embedded=true)
+    use_embedded = embedded && _curved_gl_self_uses_embedded(panel, g, radial)
     p = length(panel.ru.x)
     full_order = p + _CURVED_GL_SELF_RADIAL_PADDING
     length(radial.nodes) < full_order && (radial = _curved_gl_self_stream_radial(p,full_order,scratch))
@@ -337,30 +343,51 @@ function _curved_gl_self_batch_cache(panel, g, radial, scratch)
     work = _CurvedGLSelfWorkspace(stencils)
     measure = p >= 8 && max(size(g.coeffs)...) <= 20 ? _curved_gl_self_measure_coefficients(g) : nothing
     jacobians = _curved_gl_self_jacobians(measure, radial, scratch)
-    refined = _curved_gl_self_refinement(stencils, g, measure, 1, scratch)
+    refinements = use_embedded ? _CurvedGLSelfRefinement[] :
+        [_curved_gl_self_refinement(stencils, g, measure, 1, scratch)]
     rules = scratch === nothing ? Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}() : scratch.gauss
     fallback = Ref{Union{Nothing,_CurvedGLSelfStencils}}(nothing)
-    convergence = _CurvedGLSelfConvergence(panel, g, measure, [refined], zeros(p^2), scratch,
+    convergence = _CurvedGLSelfConvergence(panel, g, measure, refinements, zeros(p^2), scratch,
                                            rules, [], fallback)
-    return _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence)
+    # An owned batch can retain the embedded tables with its own scratch.
+    embedded_cache = use_embedded ?
+        _curved_gl_self_embedded_cache(panel, g, scratch === nothing ? _CurvedGLSelfScratch() : scratch,
+                                       measure) : nothing
+    return _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence, embedded_cache)
 end
 
 # Integrate one source using a stream's private scratch. All references
 # to its temporary tables end before the stream starts another source.
 function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, panel::CurvedPanel, g::_CurvedSurrogate,
                                radial::_CurvedGLSelfRadial, scratch::_CurvedGLSelfScratch, kernel::Val)
-    cache = _curved_gl_self_batch_cache(panel, g, radial, scratch)
-    return _curved_gl_self_rows!(rows, cache, kernel)
+    rejected = nothing
+    if _curved_gl_self_uses_embedded(panel, g, radial)
+        trial = _curved_gl_self_embedded_cache(panel, g, scratch)
+        rejected = _curved_gl_self_embedded_rows!(rows, trial, kernel)
+        any(rejected) || return rows
+    end
+    cache = _curved_gl_self_batch_cache(panel, g, radial, scratch; embedded=false)
+    return _curved_gl_self_gauss_rows!(rows, cache, kernel, rejected)
 end
 
 function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSelfBatchCache,
-                               kernel::Val{K}) where K
+                               kernel::Val)
+    rejected = nothing
+    if cache.embedded !== nothing
+        rejected = _curved_gl_self_embedded_rows!(rows, cache.embedded, kernel)
+        any(rejected) || return rows
+    end
+    return _curved_gl_self_gauss_rows!(rows, cache, kernel, rejected)
+end
+
+function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected) where K
     state = cache.convergence
     base, work = cache.stencils, cache.work
     state === nothing && return _curved_gl_self_rows!(rows, base, work, kernel, cache.jacobians)
     _curved_gl_self_check_rows(rows, base)
     initial = _CurvedGLSelfRefinement(base, cache.jacobians)
     for node in axes(rows, 2)
+        rejected === nothing || rejected[node] || continue
         row = view(rows, :, node)
         radial, angular = 1, 1
         while true

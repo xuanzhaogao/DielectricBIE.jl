@@ -17,9 +17,13 @@ end
         P = _review_panel(DB, kind, p)
         g = DB._fit_curved_surrogate(P)
         cache = DB._curved_gl_self_batch_cache(P, g)
+        @test cache.embedded !== nothing
         rows = zeros(p^2, p^2)
         for (i, k) in enumerate((Val(:sl), Val(:dt)))
             @test _self_batch_cache_allocations(rows, cache, k) == 0
+            if cache.embedded !== nothing
+                @test count(!, cache.embedded.rejected) > 0
+            end
             for j in (1, p, p^2-p+1, p^2, 6p+7)
                 ref = _review_reference(kind, P, j, 36)[i]
                 @test sum(abs, rows[:,j] .- ref) <= 1e-12sum(abs, ref)
@@ -204,6 +208,19 @@ end
     end
     for i in (1, 2, 3, 2, 1, 3), kernel in (Val(:sl), Val(:dt))
         check_source(i, kernel)
+    end
+    panel, g = first(panels), first(maps)
+    explicit = DB._curved_gl_self_radial(8, copy(radial.nodes), copy(radial.weights))
+    short = DB._curved_gl_self_radial(8, 14)
+    for table in (short, explicit)
+        cache = DB._curved_gl_self_batch_cache(panel, g, table)
+        @test cache.embedded === nothing
+        rows, reference = zeros(64, 64), zeros(64, 64)
+        for kernel in (Val(:sl), Val(:dt))
+            DB._curved_gl_self_rows!(reference, cache, kernel)
+            DB._curved_gl_self_rows!(rows, panel, g, table, scratch, kernel)
+            @test reinterpret(UInt64, vec(rows)) == reinterpret(UInt64, vec(reference))
+        end
     end
 end
 

@@ -2,7 +2,7 @@ module DielectricBIE
 
 using LinearAlgebra
 using SparseArrays, StaticArrays
-using QuadGK: quadgk_segbuf_count
+using QuadGK: kronrod, quadgk_segbuf_count
 using Serialization
 using FastGaussQuadrature, SpecialFunctions
 using Krylov, LinearMaps
