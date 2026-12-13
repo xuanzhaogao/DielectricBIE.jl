@@ -776,3 +776,34 @@ function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurroga
     end
     return rows
 end
+
+"""
+    _curved_near_cost_hint(cache, target, kernel)
+
+Estimate the row's tier and kernel point count for scheduling only. The
+estimate uses the source enclosure and local quadrature orders and leaves
+admission, target ordering and cached rules alone.
+"""
+function _curved_near_cost_hint(cache::_CurvedGCQNearCache,t::_CurvedGLNearTarget,kernel)
+    root = cache.boxes[1]::_CurvedGLBatchBox
+    rule = cache.rules[1]::_CurvedBatchRule
+    points = length(rule.jac)
+    if all(iszero,t.w)
+        # Near the graded edge an own row intersects more fine intervals.
+        cells = cache.panel.ru.segs
+        left = searchsortedlast(cells,(0.0,t.c[1]);by=last)
+        n = (64+8(length(cells)-left))*length(cache.self_work.nodes)^2
+        return (tier=:self,points=48points+n)
+    end
+    g = cache.geometry
+    x = (t.c == (0.0,0.0) ? cache.origin : _CurvedCoeff(_curved_surrogate_value(g,t.c)))+_CurvedCoeff(t.w)
+    distance2 = _curved_gl_batch_distance2(root,x)
+    _curved_gcq_batch_root_admit(cache,x,distance2) && return (tier=:smooth,points)
+    gap2 = max(distance2,t.check_foot ? _dot3(t.w,t.w) : 0.0)
+    levels = _curved_near_cost_levels(root.scale,gap2,cache.max_depth)
+    n = (1+3levels)*points
+    if gap2 < cache.min_gap^2
+        return (tier=:mixed,points=n+48length(cache.work.nodes)^2)
+    end
+    return (tier=:boxes,points=n)
+end
