@@ -37,7 +37,7 @@ _surrogate_integrate_v(C) = permutedims(_surrogate_integrate_u(permutedims(C)))
 
 _surrogate_roots(n) = [sinpi((2i-1)/(4n))^2 for i in 1:n]
 
-function _surrogate_hessian_coefficients(p, n, origin)
+function _surrogate_hessian_coefficients(p, n, origin; mixed_for_v=false)
     # Even-order roots avoid panel endpoints and coordinate midpoints,
     # where some charts give undefined AD derivatives at an isolated pole.
     x = _surrogate_roots(n)
@@ -51,12 +51,15 @@ function _surrogate_hessian_coefficients(p, n, origin)
     all(isfinite,Huu) && all(isfinite,Huv) && all(isfinite,Hvv) || return nothing
     U = _surrogate_integrate_u(_surrogate_integrate_u(_surrogate_roots_coefficients!(Huu)))
     V = _surrogate_integrate_v(_surrogate_integrate_v(_surrogate_roots_coefficients!(Hvv)))
-    # Only the T₁×T₁ coefficient needs the mixed derivative. Its integration
-    # constants are independent of at least one coordinate.
+    # Take the T₁×T₁ term from the mixed derivative. On a graded chart the
+    # same derivative can also recover mixed modes otherwise obtained from
+    # the second v derivative, which has a larger scale along the edge.
     M = _surrogate_integrate_u(_surrogate_integrate_v(_surrogate_roots_coefficients!(Huv)))
     C = zeros(_CurvedCoeff,n+2,n+2)
     for j in 1:n+2, i in 1:n+2
-        if i >= 3 && i >= j && j <= n
+        if mixed_for_v && 2 <= i < j <= n+1
+            C[i,j] = M[i,j]
+        elseif i >= 3 && i >= j && j <= n
             C[i,j] = U[i,j]
         elseif j >= 3 && i <= n
             C[i,j] = V[i,j]
@@ -101,8 +104,10 @@ function _fit_surrogate_from_hessian(p, geom_tol, max_degree)
     sample_atol = 2eps(Float64)*_norm3(p.anchor)
     n = min(8,max_degree)
     while true
-        C = _surrogate_hessian_coefficients(p,n,o)
-        if C !== nothing
+        for mixed_for_v in (false,true)
+            mixed_for_v && p.kind !== :edge && break
+            C = _surrogate_hessian_coefficients(p,n,o; mixed_for_v)
+            C === nothing && break
             m = min(max_degree+1,size(C,1))
             # The derivative transforms already removed their sample noise.
             # Exact affine and polynomial charts retain their active modes.
@@ -112,7 +117,11 @@ function _fit_surrogate_from_hessian(p, geom_tol, max_degree)
             if _surrogate_resolved(g,positions,geom_tol;sample_atol) &&
                     _surrogate_hessian_resolved(g,checks,scale,geom_tol) &&
                     _surrogate_nodes_resolved(g,p,node_tangents,geom_tol;sample_atol)
-                _surrogate_needs_finer_grid(g,n,max_degree) || return g
+                # Confirm the alternative with the ordinary reconstruction
+                # on a finer grid, including the modes the fit omitted.
+                if !mixed_for_v && !_surrogate_needs_finer_grid(g,n,max_degree)
+                    return g
+                end
                 refined = _surrogate_hessian_coefficients(p,n+8,o)
                 _surrogate_finer_grid_agrees(g,refined,geom_tol,sample_atol) && return g
             end

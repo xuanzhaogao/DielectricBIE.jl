@@ -120,4 +120,29 @@ end
     end
 end
 
+@testset "Surrogate fit resolves p16 rounded node normals" begin
+    DB = _SurrogateTestBIE
+    warp(t) = t + 0.9sinpi(2t)/(2π)
+    thin(u, v) = _review_map(Val(:small_sphere), warp(u), 0.2warp(v))
+    thin_local(u, v) = thin(u, v) .- thin(zero(u), zero(v))
+    thin_tangents(u, v) = (DB._map_derivative(t -> thin(t, v), u),
+                            DB._map_derivative(t -> thin(u, t), v))
+
+    primal_type(x) = x isa DB.ForwardDiff.Dual ? primal_type(DB.ForwardDiff.value(x)) : typeof(x)
+    function flare(u, v)
+        T = primal_type(u)
+        λ = T(log(9.0))
+        s = λ*(T(0.5) - u)
+        x = (exp(λ/2) - exp(s))/λ
+        y = (v - 0.5)*exp(-s)
+        return (x, sin(y), cos(y) - 1)
+    end
+    flare_local(u, v) = flare(u, v) .- flare(zero(primal_type(u)), zero(primal_type(u)))
+    rule = DB.gl_tensor_rule(16)
+    thin_panel = CurvedPanel(thin(0.0, 0.0), thin_local, rule, rule; dmap = thin_tangents)
+    flare_panel = CurvedPanel(flare(0.0, 0.0), flare_local, rule, rule)
+    @test DB._fit_curved_surrogate(thin_panel) !== nothing
+    @test DB._fit_curved_surrogate(flare_panel) !== nothing
+end
+
 include("curved_surrogate_fit_edge.jl")

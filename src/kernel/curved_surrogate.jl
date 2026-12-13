@@ -224,9 +224,11 @@ function _surrogate_node_tangents(p)
     return [_surrogate_fit_tangents(p,u,v) for u in p.ru.x for v in p.rv.x]
 end
 
-function _surrogate_nodes_resolved(g, p, tangents, geom_tol; sample_atol = 0.0)
+function _surrogate_nodes_resolved(g, p, tangents, geom_tol, ::Type{R} = Float64;
+                                   sample_atol = 0.0) where R
     tangent_tol = max(16geom_tol, 32eps(Float64))
     normal_tol = max(geom_tol, 8eps(Float64))
+    normal_coeffs = R === Float64 ? nothing : (SVector{3,R}.(g.cu), SVector{3,R}.(g.cv))
     flip = p.flip ? -1.0 : 1.0
     n = length(p.rv.x)
     for (i,u) in enumerate(p.ru.x), (j,v) in enumerate(p.rv.x)
@@ -238,6 +240,11 @@ function _surrogate_nodes_resolved(g, p, tangents, geom_tol; sample_atol = 0.0)
         tu,tv = tangents[k]
         _norm3(yu .- tu) <= tangent_tol*_norm3(tu) || return false
         _norm3(yv .- tv) <= tangent_tol*_norm3(tv) || return false
+        if R !== Float64
+            x,y = _surrogate_coordinate.((R(u),R(v)))
+            yu = _surrogate_cheb_value(normal_coeffs[1],x,y)
+            yv = _surrogate_cheb_value(normal_coeffs[2],x,y)
+        end
         cross = _cross3(yu,yv)
         area = _norm3(cross)
         area > 0 || return false
@@ -502,10 +509,18 @@ function _fit_curved_surrogate(p, ::Type{R}, geom_tol, max_degree) where R
                     # Trimming can change rounding in tangent evaluation near
                     # nodes with small Jacobians. Retry with one more mode in
                     # each available direction and require grid agreement.
-                    g = _CurvedSurrogate(p,diam,C[1:min(u+2,n+1),1:min(v+2,n+1)])
-                    finer = true
-                    resolved = _surrogate_resolved(g,validation,geom_tol) &&
-                        _surrogate_nodes_resolved(g,p,node_tangents,geom_tol;sample_atol)
+                    extended = _CurvedSurrogate(p,diam,C[1:min(u+2,n+1),1:min(v+2,n+1)])
+                    if _surrogate_resolved(extended,validation,geom_tol)
+                        g = extended
+                        finer = true
+                        resolved = _surrogate_nodes_resolved(g,p,node_tangents,geom_tol;sample_atol)
+                    end
+                end
+                if !resolved && n == max_degree
+                    # Float64 Clenshaw rounding can dominate a node normal.
+                    # Recompute the normal of the same stored polynomial in
+                    # sample precision, retaining the node and finer-grid checks.
+                    resolved = _surrogate_nodes_resolved(g,p,node_tangents,geom_tol,R;sample_atol)
                 end
                 if resolved
                     finer || return g
