@@ -15,33 +15,12 @@ struct _CurvedGCQPatch
     reversed::_CurvedGCQSeries
 end
 
-# Columns express T_k(center + width*x) in the local Chebyshev basis.
-function _curved_gcq_restrict_axis(n,center,width)
-    A = zeros(n,n)
-    A[1,1] = 1.0
-    n == 1 && return A
-    A[1,2],A[2,2] = center,width
-    for j in 2:n-1
-        for i in 1:j
-            c = A[i,j]
-            A[i,j+1] += 2center*c-A[i,j-1]
-            if i == 1
-                A[2,j+1] += 2width*c
-            else
-                A[i-1,j+1] += width*c
-                A[i+1,j+1] += width*c
-            end
-        end
-    end
-    return A
-end
-
 function _curved_gcq_restrict(g,bounds)
     a,b,c,d = bounds
     u,v = b-a,d-c
     m,n = size(g.coeffs)
-    U = _curved_gcq_restrict_axis(m,a+b-1,u)
-    V = _curved_gcq_restrict_axis(n,c+d-1,v)
+    U = _curved_restrict_axis(m,a+b-1,u)
+    V = _curved_restrict_axis(n,c+d-1,v)
     values = ntuple(k -> U*map(c -> c[k],g.coeffs)*transpose(V),Val(3))
     C = map(_CurvedCoeff,values...)
     # Bound discarded second derivatives as well as positions so the

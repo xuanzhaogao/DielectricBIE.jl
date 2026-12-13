@@ -1,0 +1,154 @@
+# Columns express T_k(center + width*x) in the local Chebyshev basis.
+function _curved_restrict_axis(n, center, width)
+    A = zeros(n,n)
+    A[1,1] = 1.0
+    n == 1 && return A
+    A[1,2], A[2,2] = center, width
+    for j in 2:n-1
+        for i in 1:j
+            c = A[i,j]
+            A[i,j+1] += 2center*c - A[i,j-1]
+            if i == 1
+                A[2,j+1] += 2width*c
+            else
+                A[i-1,j+1] += width*c
+                A[i+1,j+1] += width*c
+            end
+        end
+    end
+    return A
+end
+
+const _CurvedBoxInterval = NTuple{2,Float64}
+const _CurvedBoxRuleInterval = Tuple{Float64,Float64,Int}
+
+struct _CurvedGLBoxWorkspace
+    components::NTuple{3,Matrix{Float64}}
+    u_coeffs::Dict{_CurvedBoxInterval,NTuple{3,Matrix{Float64}}}
+    v_transform::Dict{_CurvedBoxInterval,Matrix{Float64}}
+    u_slices::Dict{_CurvedBoxRuleInterval,NTuple{3,Matrix{_CurvedCoeff}}}
+    u_basis::Dict{_CurvedBoxRuleInterval,Matrix{Float64}}
+    v_basis::Dict{_CurvedBoxRuleInterval,Matrix{Float64}}
+end
+
+function _CurvedGLBoxWorkspace(g)
+    components = ntuple(k -> map(c -> c[k],g.coeffs),Val(3))
+    return _CurvedGLBoxWorkspace(components,Dict{_CurvedBoxInterval,typeof(components)}(),
+        Dict{_CurvedBoxInterval,Matrix{Float64}}(),Dict{_CurvedBoxRuleInterval,NTuple{3,Matrix{_CurvedCoeff}}}(),
+        Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),Dict{_CurvedBoxRuleInterval,Matrix{Float64}}())
+end
+
+struct _CurvedGLBoxSeries
+    coeffs::Matrix{_CurvedCoeff}
+    cu::Matrix{_CurvedCoeff}
+    cv::Matrix{_CurvedCoeff}
+    derivative_tail::Float64
+end
+
+function _curved_gl_box_series(work, g, bounds)
+    a,b,c,d = bounds
+    u,v = b-a,d-c
+    m,n = size(g.coeffs)
+    left = get!(work.u_coeffs,(a,b)) do
+        U = _curved_restrict_axis(m,a+b-1,u)
+        map(C -> U*C,work.components)
+    end
+    V = get!(() -> _curved_restrict_axis(n,c+d-1,v),work.v_transform,(c,d))
+    C = map(_CurvedCoeff,map(A -> A*transpose(V),left)...)
+
+    # |T′_k| ≤ k² on [-1,1]. Include position and both tangents in
+    # the discarded tail, with tangents expressed in panel coordinates.
+    width = min(u,v)
+    limit = eps(Float64)*g.diameter*width/2048
+    discarded = 0.0
+    loss(i,j) = max(i-1,j-1)^2*norm(C[i,j])
+    for k in m:-1:2
+        tail = sum(j -> loss(k,j),1:n)
+        discarded+tail <= limit || break
+        discarded += tail
+        m = k-1
+    end
+    for k in n:-1:2
+        tail = sum(i -> loss(i,k),1:m)
+        discarded+tail <= limit || break
+        discarded += tail
+        n = k-1
+    end
+    coeffs = (m,n) == size(C) ? C : C[1:m,1:n]
+    return _CurvedGLBoxSeries(coeffs,_surrogate_cheb_derivative(coeffs)./u,
+        _surrogate_v_derivative(coeffs)./v,2discarded/width)
+end
+
+function _curved_gl_box_tangent_bound(C, weights, ::Val{U}) where U
+    bound = 0.0
+    @inbounds for j in axes(C,2), i in axes(C,1)
+        i == j == 1 && continue
+        bound += norm(C[i,j])*weights[U ? i : j]
+    end
+    return bound
+end
+
+function _curved_gl_box_measure_weights(dims, pu, pv, q)
+    # With x-dependent cardinal polynomials of degree p-1, the q-point
+    # rule integrates a Chebyshev truncation of the measure to 2q-p.
+    # The GL Lebesgue constant is bounded by p via Cauchy-Schwarz on
+    # the discrete Legendre reproducing kernel. Account for both
+    # directions and |J|/min(J) ≤ 1.4/0.6 on the admitted ellipse.
+    n_u,n_v = 2q-pu,2q-pv
+    min(n_u,n_v) > 0 || return nothing
+    return map(dims,(n_u,n_v)) do degree,n
+        log_rho = max(log(2.0),log(32pu*pv/1e-14)/n)
+        [cosh(j*log_rho) for j in 0:degree-1]
+    end
+end
+
+function _curved_gl_box_measure_resolved(series, pu, pv, q::Int)
+    dims = max.(size(series.cu),size(series.cv))
+    return _curved_gl_box_measure_resolved(series,pu,pv,_curved_gl_box_measure_weights(dims,pu,pv,q))
+end
+
+function _curved_gl_box_measure_resolved(series, pu, pv, weights)
+    weights === nothing && return false
+    u0,v0 = series.cu[1],series.cv[1]
+    nu,nv = norm(u0),norm(v0)
+    area = norm(cross(u0,v0))
+    area > 0 || return false
+    for k in 1:2
+        du = _curved_gl_box_tangent_bound(series.cu,weights[k],Val(k==1))
+        dv = _curved_gl_box_tangent_bound(series.cv,weights[k],Val(k==1))
+        normal_bound = nu*dv+nv*du+du*dv
+        # If a cross product deviates by B, its squared bilinear norm
+        # deviates by at most 2|n₀|B+B². Below 0.4|n₀| the square root
+        # stays in the analytic disk about the positive constant.
+        normal_bound <= 0.4area || return false
+        tail = series.derivative_tail
+        # The cardinal action of the real truncation error also carries
+        # the two Lebesgue factors in the error bound.
+        tail*(nu+nv+du+dv+tail) <= 2e-15area/(pu*pv) || return false
+    end
+    return true
+end
+
+function _curved_gl_box_direct_geometry(work, g, bounds, z)
+    a,b,c,d = bounds
+    q = length(z)
+    slices = get!(work.u_slices,(a,b,q)) do
+        x = _surrogate_coordinate.(muladd.(b-a,z,a))
+        map((g.coeffs,g.cu,g.cv)) do C
+            [_surrogate_cheb_column(C,xx,j) for j in axes(C,2), xx in x]
+        end
+    end
+    y = _surrogate_coordinate.(muladd.(d-c,z,c))
+    points = Matrix{Float64}(undef,q*q,3)
+    jac = Vector{Float64}(undef,q*q)
+    @inbounds for i in eachindex(z)
+        columns = map(C -> view(C,:,i),slices)
+        for j in eachindex(z)
+            l = (i-1)*q+j
+            point, yu, yv = map(C -> _curved_gl_near_slice(C,y[j],length(C)),columns)
+            points[l,1], points[l,2], points[l,3] = point
+            jac[l] = _norm3(_cross3(yu,yv))/(4π)
+        end
+    end
+    return points,jac
+end

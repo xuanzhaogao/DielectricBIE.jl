@@ -37,7 +37,9 @@ struct _CurvedGLNearCache
     boxes::Vector{Union{Nothing,_CurvedGLBatchBox}}
     box_nodes::Vector{Float64}
     box_weights::Vector{Float64}
+    box_workspace::_CurvedGLBoxWorkspace
     box_measure_rule::Union{Nothing,NTuple{2,Vector{Float64}}}
+    box_measure_weights::Union{Nothing,NTuple{2,Vector{Float64}}}
     rejected_boxes::BitVector
     min_box_depth::Int
     max_depth::Int
@@ -233,6 +235,8 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                  _CurvedGLNearWorkspace(panel;order=16,max_degree) : work
     verified_order = isfinite(limits[1]) ? smooth_order : isfinite(limits[2]) ? fine_order : typemax(Int)
     box_measure_rule = box_order < verified_order ? _curved_gl_near_gauss01(box_order+10) : nothing
+    box_measure_weights = box_measure_rule === nothing ? nothing :
+        _curved_gl_box_measure_weights(size(g.coeffs),p,p,box_order)
     box_logtol = -Float64(log(estimate_tol))
     # The root box also integrates over the entire chart.
     box_limits = [_curved_gl_batch_box_limit(k == 0 ? whole_logtol : box_logtol,p,box_order,k)
@@ -248,8 +252,9 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     deepest = box_limits[end]*(ldexp(root.scale,-max_depth))^2
     box_place_limit2 = max_depth >= min_box_depth ? max(deepest,min_gap^2) : min_gap^2
     placement_limit2 = min(limits[2]*root.scale^2,box_place_limit2)
-    return _CurvedGLNearCache(g,origin,work,close_work,root,small,fine,limits,box_limits,hessian,gradient,boxes,z,w,
-                              box_measure_rule,rejected_boxes,min_box_depth,max_depth,placement_limit2,
+    box_workspace = _CurvedGLBoxWorkspace(g)
+    return _CurvedGLNearCache(g,origin,work,close_work,root,small,fine,limits,box_limits,hessian,gradient,boxes,z,w,box_workspace,
+                              box_measure_rule,box_measure_weights,rejected_boxes,min_box_depth,max_depth,placement_limit2,
                               targets,_curved_gl_batch_scratch(p,smooth_order,block_size),
                               _curved_gl_batch_scratch(p,fine_order,block_size),
                               zeros(p,p,block_size),zeros(box_order,box_order),
@@ -344,14 +349,35 @@ function _curved_gl_batch_local!(row, cache, box, target, kernel)
     return :local
 end
 
-function _curved_gl_batch_prepare_box!(cache, box, index)
+function _curved_gl_box_rule_bases(cache, bounds, z, weights)
     w = cache.work
+    a,b,c,d = bounds
+    q = length(z)
+    workspace = cache.box_workspace
+    u = get!(() -> last(_curved_gl_batch_axis(w.ru,z,weights,a,b)),workspace.u_basis,(a,b,q))
+    v = get!(() -> last(_curved_gl_batch_axis(w.rv,z,weights,c,d)),workspace.v_basis,(c,d,q))
+    return u,v
+end
+
+function _curved_gl_batch_prepare_box!(cache, box, index)
     g = cache.geometry
-    rule = _curved_gl_batch_rule(g,w.ru,w.rv,cache.box_nodes,cache.box_weights,box)
+    z,weights = cache.box_nodes,cache.box_weights
+    workspace = cache.box_workspace
+    u,v = _curved_gl_box_rule_bases(cache,box.bounds,z,weights)
     measure_rule = cache.box_measure_rule
-    if measure_rule !== nothing
-        z,weights = measure_rule
-        reference = _curved_gl_batch_area(_curved_gl_batch_rule(g,w.ru,w.rv,z,weights,box))
+    if measure_rule === nothing
+        points,jac = _curved_gl_box_direct_geometry(workspace,g,box.bounds,z)
+        box.rule = _CurvedBatchRule(points,jac,u,v)
+        return box.rule
+    end
+    series = _curved_gl_box_series(workspace,g,box.bounds)
+    points,jac = _curved_batch_geometry(series,z,z)
+    rule = _CurvedBatchRule(points,jac,u,v)
+    if !_curved_gl_box_measure_resolved(series,size(u,2),size(v,2),cache.box_measure_weights)
+        high_nodes,high_weights = measure_rule
+        high_u,high_v = _curved_gl_box_rule_bases(cache,box.bounds,high_nodes,high_weights)
+        high_points,high_jac = _curved_gl_box_direct_geometry(workspace,g,box.bounds,high_nodes)
+        reference = _curved_gl_batch_area(_CurvedBatchRule(high_points,high_jac,high_u,high_v))
         if sum(abs,_curved_gl_batch_area(rule)-reference) > 2e-14sum(abs,reference)
             cache.rejected_boxes[index] = true
             return nothing
