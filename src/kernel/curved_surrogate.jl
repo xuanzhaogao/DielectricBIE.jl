@@ -381,6 +381,7 @@ include("curved_surrogate_self_batch.jl")
 
 include("curved_surrogate_near.jl")
 include("curved_surrogate_box_series.jl")
+include("curved_surrogate_admission.jl")
 include("curved_surrogate_batch.jl")
 include("curved_surrogate_gcq_local.jl")
 include("curved_surrogate_gcq_batch.jl")

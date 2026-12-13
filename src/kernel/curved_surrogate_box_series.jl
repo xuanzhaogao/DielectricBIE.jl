@@ -45,7 +45,7 @@ struct _CurvedGLBoxSeries
     derivative_tail::Float64
 end
 
-function _curved_gl_box_series(work, g, bounds)
+function _curved_gl_box_coefficients(work, g, bounds)
     a,b,c,d = bounds
     u,v = b-a,d-c
     m,n = size(g.coeffs)
@@ -54,7 +54,14 @@ function _curved_gl_box_series(work, g, bounds)
         map(C -> U*C,work.components)
     end
     V = get!(() -> _curved_restrict_axis(n,c+d-1,v),work.v_transform,(c,d))
-    C = map(_CurvedCoeff,map(A -> A*transpose(V),left)...)
+    return map(_CurvedCoeff,map(A -> A*transpose(V),left)...)
+end
+
+function _curved_gl_box_series(work, g, bounds)
+    a,b,c,d = bounds
+    u,v = b-a,d-c
+    C = _curved_gl_box_coefficients(work,g,bounds)
+    m,n = size(C)
 
     # |T′_k| ≤ k² on [-1,1]. Include position and both tangents in
     # the discarded tail, with tangents expressed in panel coordinates.

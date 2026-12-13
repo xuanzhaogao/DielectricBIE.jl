@@ -233,4 +233,26 @@ end
     end
 end
 
+@testset "Directional GCQ admission on a weighted flat chart" begin
+    z,w = gausslegendre(6)
+    x = vcat((1 .+ z)./4,(3 .+ z)./4)
+    power = -1/3
+    ru = DB.TensorRule1D(x,zeros(12),[(0.0,0.5),(0.5,1.0)],z,w,Matrix(Diagonal(x.^(-power))),power)
+    rv = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(u,v,0.0),ru,rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gcq_near_cache(panel,g)
+    c,h,n = (0.37,0.61),0.93,(0.0,0.0,1.0)
+    target = DB._CurvedGLNearTarget(g,cache,(c...,h),n)
+    rows = zeros(length(panel.points),1)
+    tiers = [:unset]
+    density = repeat(x.^power;inner=length(rv.x))
+    for kernel in (:sl,:dt)
+        DB._curved_gcq_near_rows!(rows,g,cache,[target],Val(kernel);tiers)
+        @test only(tiers) === :smooth
+        @test gcq_smooth_allocations(rows,g,cache,[target],Val(kernel)) == 0
+        @test dot(vec(rows),density) ≈ weighted_flat_reference(c,h,power,kernel) rtol=1e-12
+    end
+end
+
 include("curved_surrogate_gcq_self.jl")
