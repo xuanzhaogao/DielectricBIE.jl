@@ -8,6 +8,19 @@ struct _CurvedBatchRule
     v::Matrix{Float64}
 end
 
+struct _CurvedGLRuleStore
+    geometry::_CurvedSurrogate
+    ru::TensorRule1D
+    rv::TensorRule1D
+    lock::ReentrantLock
+    boxes::Dict{Tuple{NTuple{4,Float64},Int},Union{Nothing,_CurvedBatchRule}}
+end
+
+function _curved_gl_rule_store(panel,g)
+    return _CurvedGLRuleStore(g,panel.ru,panel.rv,ReentrantLock(),
+        Dict{Tuple{NTuple{4,Float64},Int},Union{Nothing,_CurvedBatchRule}}())
+end
+
 struct _CurvedGLBatchScratch
     values::Matrix{Float64}
     moment::Matrix{Float64}
@@ -61,6 +74,7 @@ struct _CurvedGLNearCache
     box_nodes::Vector{Float64}
     box_weights::Vector{Float64}
     box_workspace::_CurvedGLBoxWorkspace
+    rule_store::Union{Nothing,_CurvedGLRuleStore}
     box_measure_rule::Union{Nothing,NTuple{2,Vector{Float64}}}
     box_measure_weights::Union{Nothing,NTuple{2,Vector{Float64}}}
     rejected_boxes::BitVector
@@ -131,13 +145,18 @@ function _curved_gl_batch_axis(rule, z, w, a, b)
     return x, basis
 end
 
-function _curved_batch_geometry(g, u, v)
+function _curved_batch_geometry(g,u,v,workspace=nothing)
     q = length(v)
     points = Matrix{Float64}(undef,length(u)*q,3)
     jac = Vector{Float64}(undef,size(points,1))
     coeffs = (g.coeffs,g.cu,g.cv)
-    slices = map(C -> Vector{_CurvedCoeff}(undef,size(C,2)),coeffs)
-    vy = _surrogate_coordinate.(v)
+    slices = if workspace === nothing
+        map(C -> Vector{_CurvedCoeff}(undef,size(C,2)),coeffs)
+    else
+        map((buf,C) -> resize!(buf,size(C,2)),workspace.geometry_slices,coeffs)
+    end
+    vy = workspace === nothing ? Vector{Float64}(undef,q) : resize!(workspace.geometry_y,q)
+    vy .= _surrogate_coordinate.(v)
     @inbounds for i in eachindex(u)
         ux = _surrogate_coordinate(u[i])
         for (slice,C) in zip(slices,coeffs), j in eachindex(slice)
@@ -185,9 +204,10 @@ function _curved_gl_higher_whole(g, p, q, box_order, logtol)
     return groups
 end
 
-function _curved_gl_batch_area(rule)
-    qv,qu = size(rule.v,1),size(rule.u,1)
-    return transpose(rule.v)*reshape(rule.jac,qv,qu)*rule.u
+_curved_gl_batch_area(rule) = _curved_gl_batch_area(rule.u,rule.v,rule.jac)
+
+function _curved_gl_batch_area(u,v,jac)
+    return transpose(v)*reshape(jac,size(v,1),size(u,1))*u
 end
 
 function _curved_gl_batch_whole_limits(g,panel,root,small,fine,logtol,directional_logtol,hessian,yu,yv)
@@ -247,7 +267,8 @@ buffers. Separated targets can use a certified higher rule with more nodes
 in one direction if it costs less point work than subdividing the panel.
 Whole-panel rules require resolved cardinal-weighted area. Build
 panel-aligned child rules on demand. Use one cache for one source and one
-concurrent row stream. The p12 defaults use order 16 and eight dyadic levels
+concurrent row stream. Streams on the same source can pass a common
+`rule_store` to share read-only child rules. The p12 defaults use order 16 and eight dyadic levels
 for adjacent targets.
 """
 function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
@@ -257,7 +278,8 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                              max(cld(length(panel.ru.x),2)+4,10),
                                estimate_tol::Real=1e-11,
                                max_depth::Int=length(panel.ru.x) == 12 ? 8 : 5,
-                               block_size::Int=64,group_boxes::Bool=length(panel.ru.x)==12)
+                               block_size::Int=64,group_boxes::Bool=length(panel.ru.x)==12,
+                               rule_store::Union{Nothing,_CurvedGLRuleStore}=nothing)
     p = length(panel.ru.x)
     _curved_surrogate_has_collapsed_edge(g) &&
         throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
@@ -265,6 +287,10 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
         throw(ArgumentError("cached quadrature orders must cover the density order"))
     0 < estimate_tol < 1 && 0 <= max_depth <= 8 && block_size > 0 ||
         throw(ArgumentError("invalid cached quadrature tolerance, depth or block size"))
+    if rule_store !== nothing
+        (rule_store.geometry === g && rule_store.ru === panel.ru && rule_store.rv === panel.rv) ||
+            throw(ArgumentError("shared GL rules need the same source geometry and density rules"))
+    end
     yu, yv = _curved_surrogate_tangents(g,(0.5,0.5))
     skewed = abs(_dot3(yu,yv)) > 0.45*_norm3(yu)*_norm3(yv)
     hessian = map(C -> sum(norm,C), (g.cuu,g.cuv,g.cvv))
@@ -324,7 +350,7 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     higher_whole = _curved_gl_higher_whole(g,p,fine_order,box_order,directional_logtol)
     return _CurvedGLNearCache(g,origin,work,close_work,root,small,fine,limits,whole_admission,
                               higher_whole,Ref(zeros(0,0)),box_limits,Dict{Int,Tuple{Float64,_CurvedAdmissionEllipse}}(),
-                              box_logtol,box_theta,hessian,gradient,boxes,z,w,box_workspace,
+                              box_logtol,box_theta,hessian,gradient,boxes,z,w,box_workspace,rule_store,
                               box_measure_rule,box_measure_weights,rejected_boxes,min_box_depth,max_depth,placement_limit2,
                               targets,_curved_gl_batch_scratch(p,smooth_order,block_size),
                               _curved_gl_batch_scratch(p,fine_order,block_size),
@@ -485,7 +511,7 @@ function _curved_gl_box_rule_bases(cache, bounds, z, weights)
     return u,v
 end
 
-function _curved_gl_batch_prepare_box!(cache, box, index)
+function _curved_gl_batch_build_box(cache,box)
     g = cache.geometry
     z,weights = cache.box_nodes,cache.box_weights
     workspace = cache.box_workspace
@@ -493,21 +519,42 @@ function _curved_gl_batch_prepare_box!(cache, box, index)
     measure_rule = cache.box_measure_rule
     if measure_rule === nothing
         points,jac = _curved_gl_box_direct_geometry(workspace,g,box.bounds,z)
-        box.rule = _CurvedBatchRule(points,jac,u,v)
-        return box.rule
+        return _CurvedBatchRule(points,jac,u,v)
     end
-    series = _curved_gl_box_series(workspace,g,box.bounds,box.center)
-    points,jac = _curved_batch_geometry(series,z,z)
+    series = _curved_gl_box_series!(workspace,g,box.bounds,box.center)
+    points,jac = _curved_batch_geometry(series,z,z,workspace)
     rule = _CurvedBatchRule(points,jac,u,v)
     if !_curved_gl_box_measure_resolved(series,size(u,2),size(v,2),cache.box_measure_weights)
         high_nodes,high_weights = measure_rule
         high_u,high_v = _curved_gl_box_rule_bases(cache,box.bounds,high_nodes,high_weights)
-        high_points,high_jac = _curved_gl_box_direct_geometry(workspace,g,box.bounds,high_nodes)
-        reference = _curved_gl_batch_area(_CurvedBatchRule(high_points,high_jac,high_u,high_v))
+        high_jac = _curved_gl_box_direct_measure!(workspace,g,box.bounds,high_nodes)
+        reference = _curved_gl_batch_area(high_u,high_v,high_jac)
         if sum(abs,_curved_gl_batch_area(rule)-reference) > 2e-14sum(abs,reference)
-            cache.rejected_boxes[index] = true
             return nothing
         end
+    end
+    return rule
+end
+
+function _curved_gl_batch_shared_box!(cache,box,store)
+    key = (box.bounds,length(cache.box_nodes))
+    saved = lock(store.lock) do
+        get(store.boxes,key,missing)
+    end
+    saved === missing || return saved
+    # Build privately so rule construction for different tiles can overlap.
+    candidate = _curved_gl_batch_build_box(cache,box)
+    return lock(store.lock) do
+        get!(store.boxes,key,candidate)
+    end
+end
+
+function _curved_gl_batch_prepare_box!(cache,box,index)
+    store = cache.rule_store
+    rule = store === nothing ? _curved_gl_batch_build_box(cache,box) :
+        _curved_gl_batch_shared_box!(cache,box,store)
+    if rule === nothing
+        cache.rejected_boxes[index] = true
     end
     box.rule = rule
     return rule
@@ -523,7 +570,7 @@ end
 end
 
 function _curved_gl_batch_child_certificate(cache,box,depth)
-    C = _curved_gl_box_coefficients(cache.box_workspace,cache.geometry,box.bounds)
+    C = _curved_gl_box_coefficients!(cache.box_workspace,cache.geometry,box.bounds)
     margin = _curved_admission_aspect_margin(C)
     a,b,c,d = box.bounds
     wu,wv = b-a,d-c

@@ -419,6 +419,9 @@ end
         @test tiers == split_tiers
         @test cache.rules[1] === split_cache.rules[1]
         @test cache.work !== split_cache.work
+        @test cache.admission_workspace.measure_jac !== split_cache.admission_workspace.measure_jac
+        @test cache.rule_store === split_cache.rule_store
+        @test length(cache.rule_store.measures) > 1
         for i in findall(!isnothing,cache.rules)
             @test cache.rules[i] === split_cache.rules[i]
         end
@@ -459,6 +462,10 @@ end
         @test haskey(cache.self_work.patches,(0.,1.,0.125,0.4375))
         @test sum(abs,row-expected) <= 1e-12sum(abs,expected)
     end
+    saved = cache.self_work.patches[(0.,1.,0.125,0.4375)].geometry.coeffs
+    expected = copy(saved)
+    DB._curved_gcq_restrict(g,(0.,1.,0.4375,0.75),cache.admission_workspace)
+    @test saved == expected
 end
 
 @testset "Curved row cost hints" begin

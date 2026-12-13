@@ -61,10 +61,15 @@ struct _CurvedGLSelfStencils
     max_angular::Int
 end
 
-function _curved_gl_self_slices(C, Cb, nodes, radial)
+function _CurvedGLSelfSlices(m, columns)
+    y = Matrix{_CurvedCoeff}(undef, m, columns)
+    ya = Matrix{_CurvedCoeff}(undef, max(1, m-1), columns)
+    return _CurvedGLSelfSlices(y, ya, similar(y), similar(y), similar(ya), similar(y))
+end
+
+function _curved_gl_self_slices(C, Cb, nodes, radial,
+                               slices=_CurvedGLSelfSlices(size(C, 2), 2length(nodes)*length(radial.nodes)))
     nr, p = length(radial.nodes), length(nodes)
-    y = Matrix{_CurvedCoeff}(undef, size(C, 2), 2p*nr)
-    yb, step, remainder = similar(y), similar(y), similar(y)
     for side in 1:2, (i, c) in enumerate(nodes), (q, r) in enumerate(radial.nodes)
         k = q + nr*((i - 1) + p*(side - 1))
         x0 = _surrogate_coordinate(c)
@@ -72,14 +77,15 @@ function _curved_gl_self_slices(C, Cb, nodes, radial)
         for j in axes(C, 2)
             jet = _surrogate_jet_column(C, x0, dx, j)
             d = jet.linear + jet.remainder
-            y[j, k] = jet.base + d
-            yb[j, k] = _surrogate_cheb_column(Cb, x0 + dx, j)
-            step[j, k] = d / r
-            remainder[j, k] = jet.remainder / r^2
+            slices.y[j, k] = jet.base + d
+            slices.yb[j, k] = _surrogate_cheb_column(Cb, x0 + dx, j)
+            slices.step[j, k] = d / r
+            slices.remainder[j, k] = jet.remainder / r^2
         end
     end
-    return _CurvedGLSelfSlices(y, _surrogate_cheb_derivative(y), yb,
-                               step, _surrogate_cheb_derivative(step), remainder)
+    _surrogate_cheb_derivative!(slices.ya, slices.y)
+    _surrogate_cheb_derivative!(slices.mixed, slices.step)
+    return slices
 end
 
 struct _CurvedGLSelfWorkspace
@@ -94,6 +100,18 @@ struct _CurvedGLSelfJacobianSlices
     coeffs::Matrix{Float64}
     degree::Vector{Int}
 end
+
+# A stream takes temporary ownership of these mutable tables for one
+# source at a time. The rule tables can be shared as read-only data.
+struct _CurvedGLSelfScratch
+    radial::Dict{Tuple{Int,Int},_CurvedGLSelfRadial}
+    gauss::Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}
+    angular::Dict{Tuple{Int,Int},Matrix{_CurvedGLSelfTriangle}}
+    slices::Dict{NTuple{3,Int},_CurvedGLSelfSlices}
+    measure_slices::Dict{NTuple{3,Int},_CurvedGLSelfJacobianSlices}
+end
+
+_CurvedGLSelfScratch() = _CurvedGLSelfScratch(Dict(), Dict(), Dict(), Dict(), Dict())
 
 function _CurvedGLSelfWorkspace(s::_CurvedGLSelfStencils)
     p = size(s.radial.across, 1)
@@ -116,7 +134,8 @@ _curved_gl_self_angular_order(order::_CurvedGLSelfAngularRefinement, p, span) =
 _curved_gl_self_angular_order(::_CurvedGLSelfAngularEstimate, p, span) =
     max(2p, ceil(Int, 37/(2asinh(π/span))) + p÷2)
 
-function _curved_gl_self_angular(rule, rules, angular_order, alpha0, beta_step, ya, yb)
+function _curved_gl_self_angular(rule, rules, angular_order, alpha0, beta_step, ya, yb,
+                                 previous=nothing, L=Vector{Float64}(undef, length(rule.x)))
     # A line in the target's tangent plane spans the edge. Cluster
     # angular samples near the closest point of this line segment.
     center = clamp(alpha0 - beta_step * _dot3(ya, yb) / _dot3(ya, ya), 0.0, 1.0)
@@ -135,9 +154,13 @@ function _curved_gl_self_angular(rule, rules, angular_order, alpha0, beta_step, 
     end
     half = (hi - lo) / 2
     weight_scale = abs(beta_step) * scale * half
-    angular, weight = similar(z), similar(w)
-    basis = Matrix{Float64}(undef, length(z), p)
-    L = Vector{Float64}(undef, p)
+    angular, weight = if previous === nothing
+        similar(z), similar(w)
+    else
+        resize!(previous.angular, length(z)), resize!(previous.weights, length(w))
+    end
+    basis = previous === nothing || size(previous.basis, 1) < length(z) ?
+        Matrix{Float64}(undef, length(z), p) : previous.basis
     @inbounds for i in eachindex(z)
         t = lo + (1 + z[i]) * half
         a = center + scale * sinh(t)
@@ -178,31 +201,54 @@ const _CURVED_SELF_LANES = 8
 const _CurvedSelfLane = SVector{_CURVED_SELF_LANES, Float64}
 
 function _curved_gl_self_stencils(panel::CurvedPanel, g::_CurvedSurrogate, radial::_CurvedGLSelfRadial;
-                                 angular_order::Union{Nothing,Int,_CurvedGLSelfAngularEstimate} = nothing)
+                                 angular_order::Union{Nothing,Int,_CurvedGLSelfAngularEstimate} = nothing,
+                                 scratch::Union{Nothing,_CurvedGLSelfScratch} = nothing)
     p = length(panel.ru.x)
     is_gl_panel(panel) && panel.ru.pw == panel.rv.pw == 0 &&
         isone(panel.ru.P) && isone(panel.rv.P) && panel.ru.x == panel.rv.x == radial.density_nodes ||
         throw(ArgumentError("the Duffy stencils require the same Gauss–Legendre rule in both directions"))
     angular_order isa Int && angular_order <= 0 && throw(ArgumentError("angular_order must be positive"))
-    angular = _curved_gl_self_angular_tables(panel.ru, panel.rv, g, angular_order)
-    slices = (_curved_gl_self_slices(permutedims(g.coeffs), permutedims(g.cv), panel.ru.x, radial),
-              _curved_gl_self_slices(g.coeffs, g.cu, panel.ru.x, radial))
+    rules = scratch === nothing ? Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}() : scratch.gauss
+    angular = _curved_gl_self_angular_tables(panel.ru, panel.rv, g, angular_order, rules, scratch, 0)
+    slices = _curved_gl_self_panel_slices(g, radial, scratch)
     return _CurvedGLSelfStencils(radial, angular, slices, panel.normals, maximum(t -> length(t.weights), angular))
 end
 
-function _curved_gl_self_angular_tables(ru, rv, g, angular_order,
-                                        rules=Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}())
+function _curved_gl_self_angular_tables(ru, rv, g, angular_order, rules, scratch, level)
     p = length(ru.x)
-    angular = Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
+    angular = if scratch === nothing
+        Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
+    else
+        get!(scratch.angular, (p, level)) do
+            Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
+        end
+    end
+    L = Vector{Float64}(undef, p)
     for (i, u) in enumerate(ru.x), (j, v) in enumerate(rv.x)
         node = (i - 1)*p + j
         yu, yv = _curved_surrogate_tangents(g, (u, v))
-        angular[1, node] = _curved_gl_self_angular(ru, rules, angular_order, u, -v, yu, yv)
-        angular[2, node] = _curved_gl_self_angular(rv, rules, angular_order, v, -u, yv, yu)
-        angular[3, node] = _curved_gl_self_angular(ru, rules, angular_order, u, 1 - v, yu, yv)
-        angular[4, node] = _curved_gl_self_angular(rv, rules, angular_order, v, 1 - u, yv, yu)
+        for (edge, rule, alpha, beta, ya, yb) in ((1, ru, u, -v, yu, yv),
+                                                 (2, rv, v, -u, yv, yu),
+                                                 (3, ru, u, 1-v, yu, yv),
+                                                 (4, rv, v, 1-u, yv, yu))
+            previous = isassigned(angular, edge, node) ? angular[edge, node] : nothing
+            angular[edge, node] = _curved_gl_self_angular(rule, rules, angular_order, alpha, beta, ya, yb, previous, L)
+        end
     end
     return angular
+end
+
+function _curved_gl_self_panel_slices(g, radial, scratch)
+    nodes = radial.density_nodes
+    return ntuple(Val(2)) do axis
+        C, Cb = axis == 1 ? (PermutedDimsArray(g.coeffs, (2,1)), PermutedDimsArray(g.cv, (2,1))) : (g.coeffs, g.cu)
+        scratch === nothing && return _curved_gl_self_slices(C, Cb, nodes, radial)
+        m, columns = size(C, 2), 2length(nodes)*length(radial.nodes)
+        slices = get!(scratch.slices, (axis, m, columns)) do
+            _CurvedGLSelfSlices(m, columns)
+        end
+        return _curved_gl_self_slices(C, Cb, nodes, radial, slices)
+    end
 end
 
 # Synthetic division by (x - c) in the Chebyshev basis. The constant

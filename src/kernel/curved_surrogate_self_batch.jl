@@ -36,6 +36,7 @@ struct _CurvedGLSelfConvergence
     measure::Union{Nothing,Tuple{Matrix{Float64},Float64}}
     refinements::Vector{_CurvedGLSelfRefinement}
     comparison::Vector{Float64}
+    scratch::Union{Nothing,_CurvedGLSelfScratch}
     density_rules::NTuple{2,TensorRule1D}
     angular_rules::Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}
     angular_refinements::Vector{Tuple{Matrix{_CurvedGLSelfTriangle},Int}}
@@ -138,11 +139,16 @@ function _curved_gl_self_measure_coefficients(g)
     return C[1:k1,1:k2], scale
 end
 
-function _curved_gl_self_measure_slices(A, scale, radial)
+function _CurvedGLSelfJacobianSlices(m, columns)
+    return _CurvedGLSelfJacobianSlices(Matrix{Float64}(undef, m, columns), zeros(Int, columns))
+end
+
+function _curved_gl_self_measure_slices(A, scale, radial,
+                                       slices=_CurvedGLSelfJacobianSlices(size(A,2), 2length(radial.nodes)*length(radial.density_nodes)))
     nr = length(radial.nodes)
     p = length(radial.density_nodes)
-    C = Matrix{Float64}(undef, size(A,2), 2p*nr)
-    degree = zeros(Int, size(C,2))
+    C, degree = slices.coeffs, slices.degree
+    fill!(degree, 0)
     for side in 1:2, (i,c) in enumerate(radial.density_nodes), (q,r) in enumerate(radial.nodes)
         k = q + nr*((i-1)+p*(side-1))
         x = _surrogate_coordinate(muladd(r,side-1-c,c))
@@ -164,15 +170,22 @@ function _curved_gl_self_measure_slices(A, scale, radial)
         end
         degree[k] = m
     end
-    return _CurvedGLSelfJacobianSlices(C,degree)
+    return slices
 end
 
-_curved_gl_self_jacobians(::Nothing, radial) = nothing
+_curved_gl_self_jacobians(::Nothing, radial, scratch=nothing) = nothing
 
-function _curved_gl_self_jacobians(measure, radial)
+function _curved_gl_self_jacobians(measure, radial, scratch=nothing)
     coefficients, scale = measure
-    return (_curved_gl_self_measure_slices(permutedims(coefficients), scale, radial),
-            _curved_gl_self_measure_slices(coefficients, scale, radial))
+    return ntuple(Val(2)) do axis
+        A = axis == 1 ? PermutedDimsArray(coefficients, (2,1)) : coefficients
+        scratch === nothing && return _curved_gl_self_measure_slices(A, scale, radial)
+        m, columns = size(A,2), 2length(radial.nodes)*length(radial.density_nodes)
+        slices = get!(scratch.measure_slices, (axis, m, columns)) do
+            _CurvedGLSelfJacobianSlices(m, columns)
+        end
+        return _curved_gl_self_measure_slices(A, scale, radial, slices)
+    end
 end
 
 const _CURVED_GL_SELF_RADIAL_INCREMENT = 8
@@ -183,20 +196,26 @@ const _CURVED_GL_SELF_AGREEMENT = 2.5e-13
 const _CURVED_GL_SELF_MAX_RADIAL_REFINEMENTS = 12
 const _CURVED_GL_SELF_MAX_ANGULAR_REFINEMENTS = 12
 
-function _curved_gl_self_refinement(stencils, g, measure, level)
+_curved_gl_self_stream_radial(p, nr, ::Nothing) = _curved_gl_self_radial(p, nr)
+function _curved_gl_self_stream_radial(p, nr, scratch::_CurvedGLSelfScratch)
+    return get!(scratch.radial, (p,nr)) do
+        _curved_gl_self_radial(p,nr)
+    end
+end
+
+function _curved_gl_self_refinement(stencils, g, measure, level, scratch=nothing)
     nodes = stencils.radial.density_nodes
     nr = length(stencils.radial.nodes) + level * _CURVED_GL_SELF_RADIAL_INCREMENT
-    radial = _curved_gl_self_radial(length(nodes), nr)
+    radial = _curved_gl_self_stream_radial(length(nodes), nr, scratch)
     # The physical angular transform is independent of the radial order.
-    slices = (_curved_gl_self_slices(permutedims(g.coeffs), permutedims(g.cv), nodes, radial),
-              _curved_gl_self_slices(g.coeffs, g.cu, nodes, radial))
+    slices = _curved_gl_self_panel_slices(g, radial, scratch)
     refined = _CurvedGLSelfStencils(radial, stencils.angular, slices, stencils.normals, stencils.max_angular)
-    return _CurvedGLSelfRefinement(refined, _curved_gl_self_jacobians(measure, radial))
+    return _CurvedGLSelfRefinement(refined, _curved_gl_self_jacobians(measure, radial, scratch))
 end
 
 function _curved_gl_self_refinement!(state, stencils, level)
     if level > length(state.refinements)
-        push!(state.refinements, _curved_gl_self_refinement(stencils, state.surrogate, state.measure, level))
+        push!(state.refinements, _curved_gl_self_refinement(stencils, state.surrogate, state.measure, level, state.scratch))
     end
     return state.refinements[level]
 end
@@ -206,7 +225,7 @@ function _curved_gl_self_angular_level!(state, stencils, level)
     if level > length(state.angular_refinements)
         order = _CurvedGLSelfAngularRefinement(level*_CURVED_GL_SELF_ANGULAR_INCREMENT)
         ru, rv = state.density_rules
-        angles = _curved_gl_self_angular_tables(ru, rv, state.surrogate, order, state.angular_rules)
+        angles = _curved_gl_self_angular_tables(ru, rv, state.surrogate, order, state.angular_rules, state.scratch, level)
         push!(state.angular_refinements, (angles, maximum(t -> length(t.weights), angles)))
     end
     return state.angular_refinements[level]
@@ -238,17 +257,30 @@ function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
                                      radial::_CurvedGLSelfRadial =
                                          _curved_gl_self_radial(length(panel.ru.x),
                                                                 _curved_gl_self_batch_radial_order(panel,g)))
+    return _curved_gl_self_batch_cache(panel, g, radial, nothing)
+end
+
+function _curved_gl_self_batch_cache(panel, g, radial, scratch)
     p = length(panel.ru.x)
     full_order = p + _CURVED_GL_SELF_RADIAL_PADDING
-    length(radial.nodes) < full_order && (radial = _curved_gl_self_radial(p,full_order))
-    stencils = _curved_gl_self_stencils(panel,g,radial)
+    length(radial.nodes) < full_order && (radial = _curved_gl_self_stream_radial(p,full_order,scratch))
+    stencils = _curved_gl_self_stencils(panel,g,radial; scratch)
     work = _CurvedGLSelfWorkspace(stencils)
     measure = p >= 8 && max(size(g.coeffs)...) <= 20 ? _curved_gl_self_measure_coefficients(g) : nothing
-    jacobians = _curved_gl_self_jacobians(measure, radial)
-    refined = _curved_gl_self_refinement(stencils, g, measure, 1)
-    convergence = _CurvedGLSelfConvergence(g, measure, [refined], zeros(p^2),
-                                           (panel.ru,panel.rv), Dict(), [])
+    jacobians = _curved_gl_self_jacobians(measure, radial, scratch)
+    refined = _curved_gl_self_refinement(stencils, g, measure, 1, scratch)
+    rules = scratch === nothing ? Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}() : scratch.gauss
+    convergence = _CurvedGLSelfConvergence(g, measure, [refined], zeros(p^2), scratch,
+                                           (panel.ru,panel.rv), rules, [])
     return _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence)
+end
+
+# Integrate one source using a stream's private scratch. All references
+# to its temporary tables end before the stream starts another source.
+function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, panel::CurvedPanel, g::_CurvedSurrogate,
+                               radial::_CurvedGLSelfRadial, scratch::_CurvedGLSelfScratch, kernel::Val)
+    cache = _curved_gl_self_batch_cache(panel, g, radial, scratch)
+    return _curved_gl_self_rows!(rows, cache, kernel)
 end
 
 function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSelfBatchCache,

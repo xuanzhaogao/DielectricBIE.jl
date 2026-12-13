@@ -18,8 +18,14 @@ end
 
 function _surrogate_cheb_derivative(C)
     m, n = size(C)
-    D = zeros(eltype(C), max(m - 1, 1), n)
-    for j in 1:n
+    D = Matrix{eltype(C)}(undef,max(m-1,1),n)
+    return _surrogate_cheb_derivative!(D,C)
+end
+
+function _surrogate_cheb_derivative!(D,C)
+    m,n = size(C)
+    fill!(D,zero(eltype(D)))
+    @inbounds for j in 1:n
         for k in m-1:-1:1
             D[k, j] = 4k * C[k + 1, j]
             k + 2 < m && (D[k, j] += D[k + 2, j])
@@ -29,7 +35,24 @@ function _surrogate_cheb_derivative(C)
     return D
 end
 
-_surrogate_v_derivative(C) = permutedims(_surrogate_cheb_derivative(permutedims(C)))
+function _surrogate_v_derivative(C)
+    m,n = size(C)
+    D = Matrix{eltype(C)}(undef,m,max(n-1,1))
+    return _surrogate_v_derivative!(D,C)
+end
+
+function _surrogate_v_derivative!(D,C)
+    m,n = size(C)
+    fill!(D,zero(eltype(D)))
+    @inbounds for i in 1:m
+        for k in n-1:-1:1
+            D[i,k] = 4k*C[i,k+1]
+            k+2 < n && (D[i,k] += D[i,k+2])
+        end
+        D[i,1] *= 0.5
+    end
+    return D
+end
 
 function _surrogate_collapsed_edge(p)
     a, b, c, d = map(uv -> _CurvedCoeff(p.lmap(uv...)),

@@ -190,7 +190,7 @@ end
 
 function _curved_admission_child!(boxes, workspace, g, box, index, theta)
     return get!(boxes,index) do
-        C = _curved_gl_box_coefficients(workspace,g,box.bounds)
+        C = _curved_gl_box_coefficients!(workspace,g,box.bounds)
         _curved_admission_ellipse(C,theta)
     end
 end

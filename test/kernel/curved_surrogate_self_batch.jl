@@ -180,3 +180,26 @@ end
         end
     end
 end
+
+@testset "GL self stream workspace reuses source tables" begin
+    DB = DielectricBIE
+    scratch = DB._CurvedGLSelfScratch()
+    kinds = (Val(:small_sphere), Val(:skew), Val(:cylinder4))
+    panels = map(kind -> _review_panel(DB, kind, 8), kinds)
+    maps = map(DB._fit_curved_surrogate, panels)
+    radial = DB._curved_gl_self_radial(8, 24)
+    function check_source(slot, kernel)
+        panel, g = panels[slot], maps[slot]
+        n = length(panel.points)
+        rows = zeros(n, n)
+        reference = similar(rows)
+        cache = DB._curved_gl_self_batch_cache(panel, g, radial)
+        DB._curved_gl_self_rows!(reference, cache, kernel)
+        DB._curved_gl_self_rows!(rows, panel, g, radial, scratch, kernel)
+        @test reinterpret(UInt64, vec(rows)) == reinterpret(UInt64, vec(reference))
+        return nothing
+    end
+    for i in (1, 2, 3, 2, 1, 3), kernel in (Val(:sl), Val(:dt))
+        check_source(i, kernel)
+    end
+end
