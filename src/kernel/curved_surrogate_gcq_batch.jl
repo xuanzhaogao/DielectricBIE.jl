@@ -1,15 +1,13 @@
 # The weighted u cardinal on each fine strip is u^pw times the strip's
 # polynomial interpolant. Compose its map to the GCQ nodes at cache setup.
-struct _CurvedGCQNearCache{G<:_CurvedGeom}
+struct _CurvedGCQNearCache{P<:CurvedPanel}
     geometry::_CurvedSurrogate
     origin::_CurvedCoeff
-    exact::G
-    work::_NearWS
-    exact_target::_NearTargets{Matrix{Float64}}
-    exact_rows::Array{Float64,3}
-    exact_index::Vector{Int}
-    exact_roots::Vector{_NearBox}
-    tail::Vector{_NearBox}
+    panel::P
+    work::_CurvedGCQLocalWork
+    self_work::_CurvedGCQLocalWork
+    monotone::Bool
+    tail::Vector{NTuple{4,Float64}}
     legendre::Tuple{Vector{Float64},Vector{Float64}}
     jacobi::Tuple{Vector{Float64},Vector{Float64}}
     boxes::Vector{Union{Nothing,_CurvedGLBatchBox}}
@@ -110,19 +108,27 @@ an unweighted GL v rule. The u quadrature respects fine segment boundaries
 and uses a Jacobi rule for any box that touches the weighted edge.
 """
 function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
-                                order::Int=max(length(panel.ru.z0)+10,length(panel.rv.x)+12,24),
-                                estimate_tol::Real=4e-14,max_depth::Int=5)
+                                order::Int=max(length(panel.ru.z0)+10,length(panel.rv.x)+12,
+                                               length(panel.rv.x)==12 ? 32 : 24),
+                                estimate_tol::Real=4e-14,max_depth::Int=5,
+                                local_order::Int=max(length(panel.ru.z0)+6,length(panel.rv.x)+6,18),
+                                self_order::Int=length(panel.rv.x)==12 ?
+                                    max(length(panel.ru.z0),16) : local_order,
+                                radial_order::Int=max(cld(length(panel.ru.z0)+length(panel.rv.x),2)+10,22),
+                                local_geometry::Bool=true,
+                                min_gap_ratio::Real=length(panel.rv.x)==12 ? 0.015 : 0.04)
     _curved_surrogate_has_collapsed_edge(g) &&
         throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
     is_gcq(panel.ru) && length(panel.rv.segs) == 1 && panel.rv.pw == 0 ||
         throw(ArgumentError("cached GCQ rows require a weighted or graded u rule and a GL v rule"))
     g.anchor == panel.anchor || throw(ArgumentError("GCQ cache needs a surrogate of the source panel"))
     p = max(length(panel.ru.z0),length(panel.rv.x))
-    order >= p && 0 < estimate_tol < 1 && 0 <= max_depth <= 8 ||
+    min(order,local_order,self_order,radial_order) >= p &&
+        0 < estimate_tol < 1 && 0 <= max_depth <= 8 &&
+        0 < min_gap_ratio < 1 ||
         throw(ArgumentError("invalid cached GCQ quadrature order, tolerance or depth"))
     legendre = _curved_gl_near_gauss01(order)
-    t, w = gaussjacobi(order,0.0,panel.ru.pw)
-    jacobi = ((1 .+ t)./2, w./2^(1+panel.ru.pw))
+    jacobi = _curved_gcq_jacobi01(order,panel.ru.pw)
     hessian = map(C -> sum(norm,C),(g.cuu,g.cuv,g.cvv))
     boxes = Vector{Union{Nothing,_CurvedGLBatchBox}}(nothing,(4^(max_depth+1)-1)÷3)
     rules = Vector{Union{Nothing,_CurvedBatchRule}}(nothing,length(boxes))
@@ -133,15 +139,17 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     # The composed u rule interpolates the kernel, spending q degrees.
     # A v Gauss rule uses 2q-(p-1) degrees after the v cardinal basis.
     cutoff2 = (1.2sinh(-log(estimate_tol)/order))^2
-    index = [1]
-    exact = _CurvedGeom(panel)
     pu, pv = length(panel.ru.x), length(panel.rv.x)
-    exact_target = _NearTargets([0.0],[0.0],zeros(3,1),zeros(3,1))
     origin = _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.0)))
     global_scale = max(sum(norm,g.cu),sum(norm,g.cv))/2
-    return _CurvedGCQNearCache(g,origin,exact,_NearWS(),exact_target,zeros(pu,1,pv),index,
-        _near_roots(exact,panel.ru,panel.rv,index),sizehint!(_NearBox[],64),legendre,jacobi,boxes,rules,hessian,global_scale,
-        cutoff2,max_depth,0.04g.diameter,zeros(order,order),zeros(pv,order),zeros(pv,pu))
+    work = _CurvedGCQLocalWork(panel.ru,panel.rv,g,local_order,radial_order,local_geometry)
+    self_work = self_order == local_order ? work :
+        _CurvedGCQLocalWork(panel.ru,panel.rv,g,self_order,radial_order,local_geometry)
+    self_work.patches = work.patches
+    monotone = _curved_gcq_monotone_projection(g)
+    return _CurvedGCQNearCache(g,origin,panel,work,self_work,monotone,sizehint!(NTuple{4,Float64}[],64),
+        legendre,jacobi,boxes,rules,hessian,global_scale,
+        cutoff2,max_depth,Float64(min_gap_ratio)*g.diameter,zeros(order,order),zeros(pv,order),zeros(pv,pu))
 end
 
 function _CurvedGLNearTarget(g::_CurvedSurrogate,cache::_CurvedGCQNearCache,x,
@@ -151,7 +159,7 @@ function _CurvedGLNearTarget(g::_CurvedSurrogate,cache::_CurvedGCQNearCache,x,
     w = (_CurvedCoeff(hi)-cache.origin)+_CurvedCoeff(lo)
     root = cache.boxes[1]::_CurvedGLBatchBox
     # The panel distance lower bound applies to every child. If it clears
-    # the largest threshold at maximum depth, no exact tail needs a foot.
+    # the largest threshold at maximum depth, no local tile needs a foot.
     depth_scale = ldexp(cache.global_scale,-cache.max_depth)
     if _curved_gl_batch_distance2(root,cache.origin+w) > max(cache.cutoff2*depth_scale^2,cache.min_gap^2)
         return _CurvedGLNearTarget((0.0,0.0),Tuple(w),n;check_foot=false)
@@ -178,7 +186,7 @@ function _curved_gcq_batch_walk!(row, cache, box, index, depth, x, n, kernel, ro
     if distance2 > max(cache.cutoff2*scale^2,cache.min_gap^2)
         rule = cache.rules[index]
         if rule === nothing
-            rule = _curved_gcq_batch_rule(cache.geometry,cache.exact.P,cache.legendre,cache.jacobi,box)
+            rule = _curved_gcq_batch_rule(cache.geometry,cache.panel,cache.legendre,cache.jacobi,box)
             cache.rules[index] = rule
         end
         _curved_gcq_batch_add!(row,cache,rule,x,n,kernel)
@@ -186,10 +194,9 @@ function _curved_gcq_batch_walk!(row, cache, box, index, depth, x, n, kernel, ro
     end
     u0, u1, v0, v1 = box.bounds
     if depth == cache.max_depth || norm(x-box.center)+norm(box.extent) < cache.min_gap
-        # Keep near boxes in the exact weighted traversal. The retained
-        # shell uses a gap floor for the cached absolute positions.
-        k = first(_near_piece(cache.exact.P.ru,u0,u1))
-        push!(cache.tail,_NearBox(k,u0,u1,1,v0,v1,_ORIGIN0,_ORIGIN0,0,1))
+        # Inside the gap floor, the weighted strips use stable relative
+        # displacements from the target foot.
+        push!(cache.tail,box.bounds)
         return nothing
     end
     u, v = (u0+u1)/2, (v0+v1)/2
@@ -206,76 +213,27 @@ function _curved_gcq_batch_walk!(row, cache, box, index, depth, x, n, kernel, ro
     return nothing
 end
 
-@inline function _curved_gcq_dot(n,x)
-    a, ea = _two_prod(n[1],x[1])
-    b, eb = _two_prod(n[2],x[2])
-    c, ec = _two_prod(n[3],x[3])
-    s, eab = _two_sum(a,b)
-    h, eabc = _two_sum(s,c)
-    return h + (((ea+eb)+ec)+(eab+eabc))
-end
-
-struct _CurvedGCQTangentDT
-    geometry::_CurvedSurrogate
-    w::NTuple{3,Float64}
-    w_normal::Float64
-    u_normal::Float64
-    v_normal::Float64
-    radius2::Float64
-end
-
-# Near a tangential target, use the linear terms at the exact foot and a
-# divided-difference remainder. The walk supplies a stable distance.
-@inline function _curved_kval(kernel::_CurvedGCQTangentDT,P,c,Δ,n,d,r2,J,hess)
-    diam = kernel.geometry.diameter
-    if (GCQ_CURVED_PLAIN*diam)^2 <= r2 < (0.02diam)^2
-        d = kernel.w .- _curved_step(P,c,Δ)
-        r2 = _dot3(d,d)
-    end
-    nd = if r2 < kernel.radius2
-        rem = _surrogate_jet(kernel.geometry,c,Δ).remainder
-        muladd(-Δ[1],kernel.u_normal,muladd(-Δ[2],kernel.v_normal,kernel.w_normal))-_curved_gcq_dot(n,rem)
-    else
-        _curved_gcq_dot(n,d)
-    end
-    return J*nd/(4π*r2*sqrt(r2))
-end
-
-function _curved_gcq_tail_kernel(cache,t,kernel)
-    kernel isa Val{:dt} || return kernel
-    gap = _norm3(t.w)
-    wn = _curved_gcq_dot(t.n,t.w)
-    abs(wn) < 0.1gap*_norm3(t.n) && gap < 0.01cache.geometry.diameter || return kernel
-    yu, yv = _tangents(cache.exact.P,t.c...)
-    nu = _curved_gcq_dot(t.n,yu)
-    nv = _curved_gcq_dot(t.n,yv)
-    return _CurvedGCQTangentDT(cache.geometry,t.w,wn,nu,nv,(16gap)^2)
-end
-
-function _curved_gcq_batch_exact!(row,cache,t,kernel,roots)
-    P = cache.exact.P
-    T = cache.exact_target
-    T.ur[1], T.vr[1] = t.c
-    T.w[:,1] .= t.w
-    T.nrm[:,1] .= t.n
-    fill!(cache.exact_rows,0.0)
-    if all(iszero,t.w)
-        kernel isa Val{:dt} && !t.normal_at_foot &&
-            throw(ArgumentError("on-chart GCQ Dᵀ requires a certified normal"))
-        T.cell[1] = _self_cell(P,t.c...)
-        try
-            _self_rows!(cache.exact_rows,cache.exact,P.ru,P.rv,T,cache.work;tix=cache.exact_index,kern=kernel)
-        finally
-            T.cell[1] = (0,0)
+function _curved_gcq_batch_local!(row,cache,t,kernel,on_chart)
+    work = on_chart ? cache.self_work : cache.work
+    fill!(work.fine,0.0)
+    fill!(work.grouped,0.0)
+    work.last_u = (0,NaN,NaN)
+    work.last_v = (NaN,NaN)
+    g = cache.geometry
+    if cache.monotone
+        target = _CurvedGCQLocalTarget(g,t,kernel)
+        for bounds in cache.tail
+            _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart)
         end
     else
-        tail_kernel = _curved_gcq_tail_kernel(cache,t,kernel)
-        _near_rows!(cache.exact_rows,cache.exact,P.ru,P.rv,T,cache.work,tail_kernel;
-                    tix=cache.exact_index,roots)
+        xh,xl = _curved_gcq_dd_target(g,t)
+        for bounds in cache.tail
+            _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,cache.hessian,kernel,on_chart)
+        end
     end
-    pu, _, pv = size(cache.exact_rows)
-    @inbounds for i in 1:pu, j in 1:pv
-        row[(i-1)*pv+j] += cache.exact_rows[i,1,j]
+    mul!(cache.projected,work.fine,work.ru.P)
+    @inbounds @simd for i in eachindex(row)
+        row[i] += cache.projected[i]+work.grouped[i]
     end
     return nothing
 end
@@ -285,8 +243,9 @@ end
 
 Write raw GCQ cardinal rows in panel node order. Prepared targets use
 the same foot and displacement convention as the GL near-row API.
-Close offsets use cached rules away from the target and the exact-chart
-walk on the unresolved boxes. Certified self targets use weighted Duffy.
+Close offsets use cached rules away from the target and metric-aware
+weighted strips on the unresolved boxes. Certified self targets use local
+weighted Duffy fans.
 """
 function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogate,
                                cache::_CurvedGCQNearCache, targets::AbstractVector{_CurvedGLNearTarget},
@@ -306,26 +265,22 @@ function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurroga
         _curved_gl_near_validate_target(g,t,kernel)
         row = view(rows,:,j)
         fill!(row,0.0)
-        tier = if all(iszero,t.w)
-            _curved_gcq_batch_exact!(row,cache,t,kernel,cache.exact_roots)
-            :fallback
+        on_chart = all(iszero,t.w)
+        origin = t.c == (0.0,0.0) ? cache.origin : _CurvedCoeff(_curved_surrogate_value(g,t.c))
+        x = origin+_CurvedCoeff(t.w)
+        n = _CurvedCoeff(t.n)
+        root_distance2 = _curved_gl_batch_distance2(root,x)
+        tier = if !on_chart && root_distance2 > max(cache.cutoff2*root.scale^2,cache.min_gap^2)
+            _curved_gcq_batch_add!(row,cache,rule,x,n,kernel)
+            :smooth
         else
-            origin = t.c == (0.0,0.0) ? cache.origin : _CurvedCoeff(_curved_surrogate_value(g,t.c))
-            x = origin+_CurvedCoeff(t.w)
-            n = _CurvedCoeff(t.n)
-            root_distance2 = _curved_gl_batch_distance2(root,x)
-            if root_distance2 > max(cache.cutoff2*root.scale^2,cache.min_gap^2)
-                _curved_gcq_batch_add!(row,cache,rule,x,n,kernel)
-                :smooth
+            empty!(cache.tail)
+            _curved_gcq_batch_walk!(row,cache,root,1,0,x,n,kernel,root_distance2)
+            if isempty(cache.tail)
+                :boxes
             else
-                empty!(cache.tail)
-                _curved_gcq_batch_walk!(row,cache,root,1,0,x,n,kernel,root_distance2)
-                if isempty(cache.tail)
-                    :boxes
-                else
-                    _curved_gcq_batch_exact!(row,cache,t,kernel,cache.tail)
-                    :mixed
-                end
+                _curved_gcq_batch_local!(row,cache,t,kernel,on_chart)
+                on_chart ? :self : :mixed
             end
         end
         tiers === nothing || (tiers[j] = tier)
