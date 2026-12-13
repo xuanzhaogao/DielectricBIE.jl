@@ -3,6 +3,68 @@ function _near_batch_allocations(rows, g, cache, targets, kernel)
     return @allocated DielectricBIE._curved_gl_near_rows!(rows, g, cache, targets, kernel)
 end
 
+@testset "Short GL strips on a regular curved chart" begin
+    DB = DielectricBIE
+    kind = Val(:cylinder4)
+    panel = _review_panel(DB,kind,12)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    @test length(cache.close_work.nodes) == 16
+    c = (0.41,0.58)
+    _, _, n, τ, _ = _near_review_frame(panel,c)
+    w = (1e-8*g.diameter) .* n
+    t = DB._CurvedGLNearTarget(c,w,_near_review_unit(n .+ 0.4 .* τ))
+    _near_review_check(kind,panel,g,t,c,w)
+end
+
+@testset "Close GL rows use cached boxes and local strips" begin
+    DB = DielectricBIE
+    kind = Val(:small_sphere)
+    panel = _review_panel(DB, kind, 12)
+    g = DB._fit_curved_surrogate(panel)
+    work = DB._CurvedGLNearWorkspace(panel)
+    c = (0.38,0.61)
+    _, _, n, τ, _ = _near_review_frame(panel,c)
+    target_normal = _near_review_unit(n .+ 0.4 .* τ)
+    @test DB._curved_gl_near_local_series!(work,g,c) > 0
+    for h in (-1e-4,1e-8)
+        w = (h*g.diameter) .* n
+        t = DB._CurvedGLNearTarget(c,w,target_normal)
+        _near_review_check(kind,panel,g,t,c,w)
+    end
+    t = DB._CurvedGLNearTarget(c,(1e-8*g.diameter).*n,target_normal)
+    cache = DB._curved_gl_near_cache(panel,g)
+    rows = zeros(length(panel.points),1)
+    DB._curved_gl_near_rows!(rows,g,cache,[t],Val(:dt))
+    @test any(b -> b !== nothing && b.rule !== nothing,cache.boxes)
+    @test _near_batch_allocations(rows,g,cache,[t],Val(:dt)) == 0
+end
+
+@testset "Grazing double layer near a skew chart edge" begin
+    DB = DielectricBIE
+    kind = Val(:skew)
+    panel = _review_panel(DB,kind,12)
+    g = DB._fit_curved_surrogate(panel)
+    u,v = last(panel.ru.x)-1,first(panel.rv.x)
+    x = _review_map(kind,u,v)
+    yu = DB._map_derivative(s -> _review_map(kind,s,v),u)
+    yv = DB._map_derivative(s -> _review_map(kind,u,s),v)
+    n = _near_review_unit(_review_cross(yu,yv))
+    placed = DB._CurvedGLNearTarget(g,x,n)
+    exact = _review_map(kind,big(u),big(v))
+    w = Float64.(exact .- _review_map(kind,big.(placed.c)...))
+    target = DB._CurvedGLNearTarget(placed.c,w,n)
+    cache = DB._curved_gl_near_cache(panel,g)
+    rows = zeros(length(panel.points),1)
+    tiers = [:unset]
+    DB._curved_gl_near_rows!(rows,g,cache,[target],Val(:dt);tiers)
+    old = last(_near_review_reference(kind,panel,target.c,w,n,24))
+    ref = last(_near_review_reference(kind,panel,target.c,w,n,36))
+    @test _near_review_l1(old,ref) <= 2e-13
+    @test _near_review_l1(vec(rows),ref) <= 1e-12
+    @test only(tiers) === :close
+end
+
 @testset "Cached curved rows resolve the skew chart measure" begin
     DB = DielectricBIE
     p = 12
@@ -34,6 +96,23 @@ end
     @test sum(abs,vec(rows)-vec(reference)) <= 1e-12sum(abs,reference)
 end
 
+@testset "Resolved GL boxes accept the anchor displacement" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(12)
+    panel = DB.CurvedPanel((0.,0.,0.),(u,v)->(u,v,zero(u)),rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g;box_order=16,max_depth=6)
+    x = (1.04,0.5,0.03)
+    target = DB._CurvedGLNearTarget(g,cache,x,(0.,0.,1.))
+    @test !target.check_foot
+    rows = zeros(length(panel.points),1)
+    tiers = fill(:unset,1)
+    DB._curved_gl_near_rows!(rows,g,cache,[target],Val(:dt);tiers)
+    @test only(tiers) === :boxes
+    ref = _near_review_flat_reference(x[1:2],x[3],(0.,1.,0.))
+    @test sum(rows) ≈ ref rtol=1e-12
+end
+
 @testset "Cached curved GL rows" begin
     DB = DielectricBIE
     p = 8
@@ -63,4 +142,210 @@ end
     end
     @test_throws DimensionMismatch DB._curved_gl_near_rows!(zeros(3,8), g, cache, targets, Val(:sl))
     @test_throws DimensionMismatch DB._curved_gl_near_rows!(rows, g, cache, targets, Val(:sl); tiers=[:unset])
+end
+
+# Whole-panel cutoff fixtures and an independent exact-chart tensor rule.
+_review_map(::Val{:rect4}, u, v) = (4u,v,zero(u))
+_review_map(::Val{:quarter_cylinder}, u, v) =
+    (cospi((u-0.5)/2),sinpi((u-0.5)/2),v)
+_review_map(::Val{:sphere_face}, u, v) = _review_sphere(2u,2v)
+_review_map(::Val{:measure_ripple}, u, v) = (u,v,2e-4sin(24u))
+function _review_map(::Val{:chebyshev_ripple}, u, v)
+    x = 2u-1
+    previous, value = one(x), x
+    for _ in 2:24
+        previous, value = value, muladd(2x,value,-previous)
+    end
+    return (u,v,3.4e-7*(value-1))
+end
+
+function _whole_panel_reference_data(panel, order)
+    z,w = gausslegendre(order)
+    z,w = (z .+ 1)./2,w./2
+    nodes = panel.ru.x
+    p = length(nodes)
+    weights = [inv(prod(nodes[j]-nodes[k] for k in 1:p if k != j)) for j in 1:p]
+    basis = zeros(order,p)
+    for (i,u) in enumerate(z)
+        _review_cardinal!(view(basis,i,:),nodes,weights,u)
+    end
+    points = [(panel.anchor .+ panel.lmap(u,v)) for v in z, u in z]
+    measure = [begin
+                   yu,yv = panel.dmap(z[j],z[i])
+                   (w[i]*w[j]/(4π))*norm(_review_cross(yu,yv))
+               end for i in eachindex(z), j in eachindex(z)]
+    return (;points,measure,basis)
+end
+
+function _whole_panel_reference_row(data,x,n,kernel)
+    values = map(data.points,data.measure) do point,weight
+        d = x .- point
+        r2 = dot(d,d)
+        sl = weight/sqrt(r2)
+        return kernel === :dt ? sl*dot(n,d)/r2 : sl
+    end
+    return vec(transpose(data.basis)*values*data.basis)
+end
+
+function _whole_panel_cutoff_point(cache, g, x, n, cutoff)
+    dist2(y) = DielectricBIE._curved_gl_batch_distance2(
+        cache.root,DielectricBIE._CurvedCoeff(y .- g.anchor))
+    lo,hi = 0.0,max(g.diameter,sqrt(cutoff))
+    while dist2(x .+ hi.*n) <= cutoff
+        hi *= 2
+    end
+    for _ in 1:52
+        m = (lo+hi)/2
+        if dist2(x .+ m.*n) <= cutoff
+            lo = m
+        else
+            hi = m
+        end
+    end
+    return x .+ hi.*n
+end
+
+function _whole_panel_cutoff_errors(panel,g,cache,low,high,selection,limit)
+    DB = DielectricBIE
+    p = length(panel.ru.x)
+    center = panel.anchor .+ panel.lmap(0.5,0.5)
+    rows = zeros(p^2,3)
+    tiers = fill(:unset,3)
+    worst,increment = 0.0,0.0
+    actual_tiers = Symbol[]
+    for c in ((0.5,0.5),(0.0,0.0),(1.0,1.0),(0.0,0.5),(0.2,0.8))
+        apex = panel.anchor .+ panel.lmap(c...)
+        _,_,normal,_,_ = _near_review_frame(panel,c)
+        for sign in (-1,1)
+            x = _whole_panel_cutoff_point(cache,g,apex,sign.*normal,1.001limit*cache.root.scale^2)
+            separation = _near_review_unit(x .- center)
+            axis = abs(separation[3]) < 0.9 ? (0.,0.,1.) : (1.,0.,0.)
+            perpendicular = _near_review_unit(_review_cross(separation,axis))
+            normals = (separation,perpendicular,_near_review_unit((0.3,-0.5,0.81)))
+            targets = [DB._CurvedGLNearTarget(g,cache,x,n) for n in normals]
+            for kernel in (:sl,:dt)
+                DB._curved_gl_near_rows!(rows,g,cache,targets,Val(kernel);tiers)
+                push!(actual_tiers,first(tiers))
+                # The single layer is independent of the target normal.
+                for j in 1:(kernel === :dt ? 3 : 1)
+                    l = _whole_panel_reference_row(low,x,normals[j],kernel)
+                    r = _whole_panel_reference_row(high,x,normals[j],kernel)
+                    worst = max(worst,_near_review_l1(view(rows,:,j),r))
+                    increment = max(increment,_near_review_l1(l,r))
+                end
+            end
+        end
+    end
+    expected = selection === :off || all(==(selection),actual_tiers)
+    return (;worst,increment,expected)
+end
+
+@testset "GL whole-panel cutoff rows on exact charts" begin
+    DB = DielectricBIE
+    for kind in (:rect4,:cylinder4,:small_sphere,:small_torus,:quarter_cylinder,:sphere_face),
+        p in (8,12,16,20)
+        @testset "$kind at p=$p" begin
+            panel = _review_panel(DB,Val(kind),p)
+            g = DB._fit_curved_surrogate(panel)
+            cache = DB._curved_gl_near_cache(panel,g)
+            if kind in (:rect4,:small_sphere,:small_torus)
+                @test all(isfinite,cache.limits)
+            elseif kind in (:quarter_cylinder,:sphere_face)
+                @test cache.limits == (Inf,Inf)
+            end
+            low = _whole_panel_reference_data(panel,48)
+            high = _whole_panel_reference_data(panel,62)
+            for (side,label,rule) in ((1,:smooth,cache.smooth),(2,:fine,cache.fine))
+                q = size(rule.u,1)
+                legacy = (1.2sinh(-log(1e-11)/(2q-p+1)))^2
+                corrected = cache.limits[side]
+                levs = isfinite(corrected) && corrected != legacy ?
+                       ((legacy,:off),(corrected,label)) : ((legacy,isfinite(corrected) ? label : :off),)
+                for (level,selection) in levs
+                    check = _whole_panel_cutoff_errors(panel,g,cache,low,high,selection,level)
+                    @test check.increment <= 2e-13
+                    @test check.worst <= 1e-12
+                    @test check.expected
+                end
+            end
+        end
+    end
+end
+
+@testset "GL root box uses the whole-panel kernel tolerance" begin
+    DB = DielectricBIE
+    p,q = 8,12
+    panel = _review_panel(DB,Val(:rect4),p)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g;smooth_order=q,fine_order=q,box_order=q)
+    low = _whole_panel_reference_data(panel,48)
+    high = _whole_panel_reference_data(panel,62)
+    legacy = (1.2sinh(-log(1e-11)/(2q-p+1)))^2
+    check = _whole_panel_cutoff_errors(panel,g,cache,low,high,:boxes,legacy)
+    @test check.expected
+    @test check.worst <= 1e-12
+end
+
+@testset "GL whole-panel admission checks the chart measure" begin
+    DB = DielectricBIE
+    for p in (8,12,16,20)
+        panel = _review_panel(DB,Val(:sphere_face),p)
+        g = DB._fit_curved_surrogate(panel)
+        cache = DB._curved_gl_near_cache(panel,g)
+        q = size(cache.fine.u,1)
+        ref = _whole_panel_reference_data(panel,q+10)
+        area = transpose(ref.basis)*ref.measure*ref.basis
+        error = _near_review_l1(DB._curved_gl_batch_area(cache.fine),area)
+        @test error <= 2e-14 || isinf(cache.limits[2])
+    end
+
+    # Mild tangent variation leaves this fixture eligible for the kernel
+    # estimate, but its speed has higher frequencies than its tangents.
+    panel = _review_panel(DB,Val(:measure_ripple),8)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    a,b,c = cache.hessian
+    yu,yv = DB._curved_surrogate_tangents(g,(0.5,0.5))
+    @test max((a+b)/(2norm(yu)),(b+c)/(2norm(yv))) < 0.3
+    q = size(cache.fine.u,1)
+    ref = _whole_panel_reference_data(panel,q+10)
+    area = transpose(ref.basis)*ref.measure*ref.basis
+    @test _near_review_l1(DB._curved_gl_batch_area(cache.fine),area) > 2e-14
+    @test cache.limits == (Inf,Inf)
+
+    panel = _review_panel(DB,Val(:chebyshev_ripple),8)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    x, n = (0.5,0.5,50.0), (0.0,0.0,1.0)
+    target = DB._CurvedGLNearTarget(g,cache,x,n)
+    rows = zeros(64,1)
+    DB._curved_gl_near_rows!(rows,g,cache,[target],Val(:sl))
+    low = _whole_panel_reference_row(_whole_panel_reference_data(panel,48),x,n,:sl)
+    high = _whole_panel_reference_row(_whole_panel_reference_data(panel,62),x,n,:sl)
+    @test _near_review_l1(low,high) <= 2e-13
+    @test any(cache.rejected_boxes)
+    @test _near_review_l1(vec(rows),high) <= 1e-12
+
+    cache = DB._curved_gl_near_cache(panel,g;box_order=5,max_depth=2)
+    target = DB._CurvedGLNearTarget(g,cache,x,n)
+    @test !target.check_foot
+    tiers = [:unset]
+    DB._curved_gl_near_rows!(rows,g,cache,[target],Val(:sl);tiers)
+    @test only(tiers) === :local
+    @test _near_review_l1(vec(rows),high) <= 1e-12
+
+    panel = _review_panel(DB,Val(:sphere_face),8)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g;max_depth=0)
+    c = (0.5,0.5)
+    _,_,normal,_,_ = _near_review_frame(panel,c)
+    x = panel.anchor .+ panel.lmap(c...) .+ 10 .* normal
+    @test !DB._CurvedGLNearTarget(g,cache,x,normal).check_foot
+    low = _whole_panel_reference_data(panel,48)
+    high = _whole_panel_reference_data(panel,62)
+    q = size(cache.smooth.u,1)
+    legacy = (1.2sinh(-log(1e-11)/(2q-8+1)))^2
+    check = _whole_panel_cutoff_errors(panel,g,cache,low,high,:local,legacy)
+    @test check.expected
+    @test check.worst <= 1e-12
 end

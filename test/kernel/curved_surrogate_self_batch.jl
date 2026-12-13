@@ -44,6 +44,51 @@ end
     end
 end
 
+for (kind, a) in ((:grep45, 0.45), (:grep6, 0.6))
+    @eval begin
+        function _review_map(::Val{$(QuoteNode(kind))}, u, v)
+            warp(t) = t + $a*t*(1-t)
+            return _review_map(Val(:small_sphere), warp(u), warp(v))
+        end
+
+        function _review_displacement(::Val{$(QuoteNode(kind))}, c, delta, n)
+            warped_c = c .+ $a .* c .* (1 .- c)
+            warped_delta = delta .* (1 .+ $a .* (1 .- 2 .* c .- delta))
+            return _review_displacement(Val(:small_sphere), warped_c, warped_delta, n)
+        end
+    end
+end
+
+@testset "Curved GL self batch on nonuniform spherical charts" begin
+    DB = DielectricBIE
+    for p in (8,12), kind in (Val(:grep45),Val(:grep6))
+        @testset "p=$p $kind" begin
+            P = _review_panel(DB,kind,p)
+            g = DB._fit_curved_surrogate(P)
+            @test g !== nothing
+            cache = DB._curved_gl_self_batch_cache(P,g)
+            rows = ntuple(_ -> zeros(p^2,p^2),2)
+            for (i,kernel) in enumerate((Val(:sl),Val(:dt)))
+                DB._curved_gl_self_rows!(rows[i],cache,kernel)
+            end
+            for j in (1,p,p^2-p+1,p^2)
+                lo = _review_reference(kind,P,j,32)
+                hi = _review_reference(kind,P,j,44)
+                for i in eachindex(rows)
+                    scale = sum(abs,hi[i])
+                    @test sum(abs,hi[i].-lo[i]) <= 2e-13scale
+                    @test sum(abs,view(rows[i],:,j).-hi[i]) <= 1e-12scale
+                end
+            end
+            if p == 8 && kind isa Val{:grep6}
+                low = DB._curved_gl_self_radial(p,p+6)
+                checked = DB._curved_gl_self_batch_cache(P,g,low)
+                @test length(checked.stencils.radial.nodes) == p + DB._CURVED_GL_SELF_RADIAL_PADDING
+            end
+        end
+    end
+end
+
 @testset "Curved GL own-node batches" begin
     DB = DielectricBIE
     @test isdefined(DB, :_curved_gl_self_rows!)

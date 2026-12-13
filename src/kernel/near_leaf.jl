@@ -649,10 +649,11 @@ function _near_leaf!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _Curved
 end
 
 # the normals of a curved panel's Dᵀ targets on it (w = 0) checked (_curved_check_normal)
-function _curved_check_normals(g::_CurvedGeom, T::_NearTargets, tix::Vector{Int})
+function _curved_check_normals(g::_CurvedGeom, T::_NearTargets, tix::Vector{Int}; who = nothing)
     for t in tix
         T.w[1, t] == 0 && T.w[2, t] == 0 && T.w[3, t] == 0 || continue
-        _curved_check_normal(g.P, (T.ur[t], T.vr[t]), _near_nrm(T.nrm, t), "near rows (target $t on the panel)")
+        context = who === nothing ? "near rows (target $t on the panel)" : who
+        _curved_check_normal(g.P, (T.ur[t], T.vr[t]), _near_nrm(T.nrm, t), context)
     end
     return nothing
 end

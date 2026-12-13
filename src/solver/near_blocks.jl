@@ -719,6 +719,15 @@ function _put_rows!(B::AbstractMatrix{Float64}, rows::AbstractVector{Int}, ix::A
     return B
 end
 
+# Cached quadrature emits contiguous cardinal coefficients per target column.
+function _put_rows!(B::AbstractMatrix{Float64}, rows::AbstractVector{Int}, ix::AbstractVector{Int},
+                    R::AbstractMatrix{Float64})
+    @inbounds for c in axes(R, 1), b in axes(R, 2)
+        B[rows[ix[b]], c] = R[c, b]
+    end
+    return B
+end
+
 # Per-call selections for studies and tests of the exact curved builder.
 struct _ExactCurvedNear <: NearQuadrature
     quad::GCQNearQuad
@@ -742,16 +751,24 @@ _GLCurvedNear(q::GCQNearQuad; bernstein::Bool = false) = _GLCurvedNear(q, bernst
 _uses_bernstein(q::_GLCurvedNear) = q.bernstein
 _strict_curved_walk(::_GLCurvedNear) = true
 
+struct _BatchCurvedNear <: NearQuadrature
+    quad::GCQNearQuad
+    bernstein::Bool
+end
+_BatchCurvedNear(q::GCQNearQuad; bernstein::Bool = false) = _BatchCurvedNear(q, bernstein)
+_uses_bernstein(q::_BatchCurvedNear) = q.bernstein
+_strict_curved_walk(::_BatchCurvedNear) = true
+
 struct _ExactCurvedPotential{F} <: PotentialEvaluator
     quad::GCQPotential{F}
 end
 
-const _FittedCurvedNear = Union{_SurrogateCurvedNear, _GLCurvedNear}
+const _FittedCurvedNear = Union{_SurrogateCurvedNear, _GLCurvedNear, _BatchCurvedNear}
 const _PrivateCurvedNear = Union{_ExactCurvedNear, _BernsteinCurvedNear, _FittedCurvedNear}
 _near_config(q::_PrivateCurvedNear, itf::DielectricInterface) = _near_config(q.quad, itf)
 
 function _fit_builder_surrogate(g::_CurvedGeom, q::_FittedCurvedNear)
-    (is_gl_panel(g.P) || (q isa _SurrogateCurvedNear && q.gcq)) || return g
+    (is_gl_panel(g.P) || q isa _BatchCurvedNear || (q isa _SurrogateCurvedNear && q.gcq)) || return g
     s = _fit_curved_surrogate(g.P)
     return s === nothing ? g : _CurvedGeom(g.P, g.diam, g.η, g.strict, s)
 end
@@ -800,7 +817,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     X = Matrix{Float64}(X); m = size(X, 2)
     size(X, 1) == 3 || throw(DimensionMismatch("near builder: the targets must be 3 × m, got $(size(X))"))
     length(owners) == m || throw(DimensionMismatch("near builder: $(length(owners)) owner lists for $m targets"))
-    unowned_dt = kernel === :dt && any(isempty, owners)
+    unowned_targets = any(isempty, owners)
+    unowned_dt = kernel === :dt && unowned_targets
+    defer_fit = q isa _BatchCurvedNear && !unowned_targets
     if kernel === :dt
         (Nrm === nothing || size(Nrm) != size(X)) && throw(DimensionMismatch("near builder: Dᵀ needs a normal per target"))
         unowned_dt && !(q isa _PrivateCurvedNear) &&
@@ -833,7 +852,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         gs[k] = g isa _CurvedGeom && _strict_curved_walk(q) ? _CurvedGeom(g.P, g.diam, g.η, true) : g
     end
     t_fit = 0.0
-    if q isa _FittedCurvedNear
+    # Contact reach can use the fitted derivatives before unowned targets
+    # are placed. For node builds, the row work item owns the fit as well.
+    if q isa _FittedCurvedNear && !defer_fit
         tfit = time()
         _tforeach_checked(prod) do k
             gs[k] = _fit_builder_surrogate(gs[k], q)
@@ -857,7 +878,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     zero = Vector{BitVector}(undef, np)
     hb = kernel in (:dt, :dl) || hbox === nothing ? _snap_floor(ps) : Float64(hbox)
     hon = kernel === :sl || unowned_dt ? hb : -1.0
-    unowned = hon >= 0 && any(isempty, owners)
+    unowned = hon >= 0 && unowned_targets
     TT = kernel in (:dt, :dl) ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
     Ts = Vector{TT}(undef, length(prod))
     if m == 0                                                   # (no targets: empty lists, no KD tree)
@@ -896,10 +917,16 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     # BLAS at one thread while the rows run on Julia's tasks: several tasks calling a threaded BLAS at once oversubscribe
     # the cores, and the leaf maps' products (mul!) are then the same whatever BLAS thread count the caller set
     gl_near_rows = 0
+    batch_state = if q isa _BatchCurvedNear
+        kinds = map(g -> defer_fit && g isa _CurvedGeom ? :deferred_fit : _curved_batch_kind(g), gsub)
+        (; kinds, selector = q, counts = fill(_EMPTY_CURVED_BATCH, length(prod)), fit_work = zeros(length(prod)))
+    else
+        nothing
+    end
     if plan !== nothing
         gl_near_rows = _blas_single() do
             _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch,
-                             gl_near = q isa _GLCurvedNear) do i, ix, R
+                             gl_near = q isa _GLCurvedNear, batch_state) do i, ix, R
                 k = prod[i]
                 contract === nothing ? _put_rows!(blocks[k], rpos[i], ix, R) :
                     _contract_rows!(vals[k], ps[k], view(rpos[i], ix), tsl[k], R, X, policy, node_rule,
@@ -932,18 +959,19 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
              t_lists = t_lists, t_keys = t_keys, t_rows = t_rows, t_assembly = t_asm,
              t_total = time() - tstart + t_targets)
     if q isa _FittedCurvedNear
-        fitted = filter(k -> _has_surrogate(gs[k]), prod)
+        fitted = findall(_has_surrogate, gsub)
         stencil_rows = sum(eachindex(Ts); init = 0) do i
             k = prod[i]; T = Ts[i]
-            _supports_curved_stencils(gs[k]) || return 0
+            _supports_curved_stencils(gsub[i]) || return 0
             count(t -> T.cell[t] != (0, 0) && _gl_self_node(ps[k], T, t) != 0, eachindex(T.cell))
         end
         stats = merge(stats, (; t_fit, surrogate_panels = length(fitted),
-            surrogate_rows = sum(k -> length(tsl[k]), fitted; init = 0),
-            surrogate_bytes = sum(k -> Base.summarysize(gs[k].surrogate), fitted; init = 0),
+            surrogate_rows = sum(i -> length(tsl[prod[i]]), fitted; init = 0),
+            surrogate_bytes = sum(i -> Base.summarysize(gsub[i].surrogate), fitted; init = 0),
             stencil_rows))
     end
     q isa _GLCurvedNear && (stats = merge(stats, (; gl_near_rows)))
+    batch_state === nothing || (stats = merge(stats, _curved_batch_summary(batch_state, plan)))
     # (the planar quadrature's log keys, which the study harness reads: near_rows, in_plane, distinct, ...)
     cf.verbose && @info "near builder" kernel near_rows = nrows in_plane = nzero distinct = pc.computed exact = pc.exact gated = pc.gated uncertified = pc.uncertified keys = pc.keys entries = stats.entries t_lists t_keys t_rows t_assembly = t_asm t_total = stats.t_total
     return tsl, contract === nothing ? blocks : vals, stats
@@ -955,7 +983,8 @@ end
 # forms it), each row then contracted alone with the panel's nodal values σk (_row_dots!) into vals[rr]: every pair is
 # written by one batch, so the tasks never share an entry
 function _contract_rows!(vals::Vector{Float64}, P, rr::AbstractVector{Int}, ts::Vector{Int},
-                         R::AbstractArray{Float64, 3}, X::Matrix{Float64}, policy::_NodeRulePolicy, node_rule::Bool,
+                         R::Union{AbstractMatrix{Float64}, AbstractArray{Float64, 3}},
+                         X::Matrix{Float64}, policy::_NodeRulePolicy, node_rule::Bool,
                          σk::AbstractVector{Float64})
     nb = length(rr)
     B = Matrix{Float64}(undef, nb, num_points(P))

@@ -1034,8 +1034,9 @@ end
 
 The rows of the computed pairs of `plan` (_reuse_plan of the same ps, gs, Ts and kernel), batch by batch, each handed
 to `sink!(k, ix, R)` as it is produced: panel k, the batch's targets ix (indices into Ts[k], in their order) and R
-(nb_u × length(ix) × nb_v, as _near_rows! writes them), a buffer of the calling task that sink! must read before it
-returns (no row is kept here). Snapped coordinates and ownership are decided before the reuse plan and are
+(nb_u × length(ix) × nb_v for the walk, or nb_u * nb_v × length(ix) for the cached quadrature),
+a buffer of the calling task that sink! must read before it returns (no row is kept here).
+Snapped coordinates and ownership are decided before the reuse plan and are
 independent of the target batch. When reuse is enabled, changing the target set or order may change a row's representative
 within the certified reuse bound. The batches of a panel: its owned targets (its own nodes: the single layer's, and on a
 curved panel Dᵀ's) in their order, SELF_BATCH at a time by _self_rows!, then the others `batch` (≤ NEAR_BATCH) at a
@@ -1055,7 +1056,7 @@ returns, from plan.src as it then stands. A plan's rows computed once more find 
 """
 function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                           plan::_ReusePlan, kernel::Symbol; η_leaf::Real = 1.0, max_depth::Int = 120,
-                          batch::Int = NEAR_BATCH, gl_near::Bool = false) where F
+                          batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing) where F
     kernel in (:dt, :sl, :dl) || throw(ArgumentError("_near_pair_rows!: kernel must be :dt, :sl or :dl, got :$kernel"))
     for k in eachindex(ps), t in eachindex(plan.tier[k])          # the panels of gated representatives record
         plan.tier[k][t] == 0x02 || continue
@@ -1065,7 +1066,7 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
                                   plan.scale[k2] = fill(NaN, nt2))
     end
     gl_rows = _pair_batches!(sink!, ps, gs, Ts, plan, [findall(==((0, 0)), s) for s in plan.src], kernel, true;
-                             η_leaf, max_depth, batch, gl_near)
+                             η_leaf, max_depth, batch, gl_near, batch_state)
     redo = [Int[] for _ in ps]
     for k in eachindex(ps), t in eachindex(plan.tier[k])
         plan.tier[k][t] == 0x02 || continue
@@ -1076,7 +1077,7 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
     end
     nr = sum(length, redo)
     if nr > 0
-        gl_rows += _pair_batches!(sink!, ps, gs, Ts, plan, redo, kernel, false; η_leaf, max_depth, batch, gl_near)
+        gl_rows += _pair_batches!(sink!, ps, gs, Ts, plan, redo, kernel, false; η_leaf, max_depth, batch, gl_near, batch_state)
         plan.computed += nr; plan.gated -= nr; plan.uncertified += nr
     end
     return gl_rows
@@ -1087,13 +1088,14 @@ end
 # plan.nleaf[k], plan.scale[k]
 function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                         plan::_ReusePlan, sel::Vector{Vector{Int}}, kernel::Symbol, record::Bool; η_leaf,
-                        max_depth, batch::Int = NEAR_BATCH, gl_near::Bool = false) where F
+                        max_depth, batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing) where F
     source_stream = gl_near && kernel !== :dl
     gl_sources = source_stream ? map(_supports_curved_stencils, gs) : falses(0)
     counts = source_stream ? zeros(Int, length(ps)) : Int[]
     items = Tuple{Int, Vector{Int}, Bool}[]                     # (panel, targets, owned)
     for k in eachindex(ps)
-        if source_stream && gl_sources[k]
+        kind = batch_state === nothing ? :walk : batch_state.kinds[k]
+        if (source_stream && gl_sources[k]) || kind === :gl || kind === :gcq || kind === :deferred_fit
             isempty(sel[k]) || push!(items, (k, sel[k], false))
             continue
         end
@@ -1117,7 +1119,24 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         k, ix, own = items[i]
         ws, buf = take!(pool)
         try
-            if source_stream && gl_sources[k]
+            kind = batch_state === nothing ? :walk : batch_state.kinds[k]
+            deferred = kind === :deferred_fit
+            if deferred
+                fit_start = time_ns()
+                g = _fit_builder_surrogate(gs[k], batch_state.selector)
+                gs[k] = g
+                batch_state.fit_work[k] = 1e-9 * (time_ns() - fit_start)
+                kind = _curved_batch_kind(g)
+                batch_state.kinds[k] = kind
+            end
+            if kind === :gl || kind === :gcq
+                key = kernel === :dt ? Val(:dt) : Val(:sl)
+                batch_state.counts[k] = _curved_batch_source_rows!(sink!, gs[k], Ts[k], k, ix, kind, key, ws, buf;
+                                                                   η_leaf, max_depth, batch)
+            elseif deferred
+                _curved_batch_walk_source_rows!(sink!, gs[k], Ts[k], k, ix, kernel, ws, buf;
+                                                η_leaf, max_depth, batch)
+            elseif source_stream && gl_sources[k]
                 key = kernel === :dt ? Val(:dt) : Val(:sl)
                 counts[k] = _curved_gl_source_rows!(sink!, gs[k], Ts[k], k, ix, key, ws, buf; η_leaf, max_depth, batch)
             else
@@ -1137,7 +1156,8 @@ end
 _supports_curved_stencils(g) = false
 function _supports_curved_stencils(g::_CurvedGeom)
     P = g.P
-    return g.surrogate !== nothing && is_gl_panel(P) && P.ru.pw == P.rv.pw == 0 &&
+    return g.surrogate !== nothing && !_curved_surrogate_has_collapsed_edge(g.surrogate) &&
+           is_gl_panel(P) && P.ru.pw == P.rv.pw == 0 &&
            P.ru.x == P.rv.x && isone(P.ru.P) && isone(P.rv.P)
 end
 

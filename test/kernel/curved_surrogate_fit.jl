@@ -17,6 +17,30 @@
     end
 end
 
+@testset "Unresolved Hessian fits retry with tangents" begin
+    DB = _SurrogateTestBIE
+    rule = DB.gl_tensor_rule(12)
+    for span in (0.4, 1.2)
+        chart(u, v) = let θ = π/2 - 0.05 + 0.1v, φ = span*u
+            (sin(θ)*cos(φ), sin(θ)*sin(φ), cos(θ))
+        end
+        origin = chart(0.0, 0.0)
+        local_map(u, v) = chart(u, v) .- chart(zero(u), zero(v))
+        panel = CurvedPanel(origin, local_map, rule, rule)
+        tangent = DB._fit_curved_surrogate(panel; method = :tangents)
+        fitted = DB._fit_curved_surrogate(panel)
+        @test tangent !== nothing
+        @test fitted !== nothing
+        if fitted !== nothing
+            for c in ((0.011, 0.96), (0.87, 0.19))
+                reference = local_map(big.(c)...)
+                @test norm(DB._curved_surrogate_value(fitted, c) .- reference) <=
+                    1e-15*fitted.diameter + 2eps(Float64)*norm(origin)
+            end
+        end
+    end
+end
+
 @testset "Float64-only surrogate tangent charts" begin
     DB = _SurrogateTestBIE
     kind = Val(:skew)

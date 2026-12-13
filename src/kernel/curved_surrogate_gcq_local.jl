@@ -1,0 +1,577 @@
+struct _CurvedGCQSeries
+    coeffs::Matrix{_CurvedCoeff}
+    cu::Matrix{_CurvedCoeff}
+    cv::Matrix{_CurvedCoeff}
+end
+
+_CurvedGCQSeries(g::_CurvedSurrogate) = _CurvedGCQSeries(g.coeffs,g.cu,g.cv)
+
+_curved_gcq_swap(g::_CurvedGCQSeries) =
+    _CurvedGCQSeries(permutedims(g.coeffs),permutedims(g.cv),permutedims(g.cu))
+
+struct _CurvedGCQPatch
+    bounds::NTuple{4,Float64}
+    geometry::_CurvedGCQSeries
+    reversed::_CurvedGCQSeries
+end
+
+# Columns express T_k(center + width*x) in the local Chebyshev basis.
+function _curved_gcq_restrict_axis(n,center,width)
+    A = zeros(n,n)
+    A[1,1] = 1.0
+    n == 1 && return A
+    A[1,2],A[2,2] = center,width
+    for j in 2:n-1
+        for i in 1:j
+            c = A[i,j]
+            A[i,j+1] += 2center*c-A[i,j-1]
+            if i == 1
+                A[2,j+1] += 2width*c
+            else
+                A[i-1,j+1] += width*c
+                A[i+1,j+1] += width*c
+            end
+        end
+    end
+    return A
+end
+
+function _curved_gcq_restrict(g,bounds)
+    a,b,c,d = bounds
+    u,v = b-a,d-c
+    m,n = size(g.coeffs)
+    U = _curved_gcq_restrict_axis(m,a+b-1,u)
+    V = _curved_gcq_restrict_axis(n,c+d-1,v)
+    values = ntuple(k -> U*map(c -> c[k],g.coeffs)*transpose(V),Val(3))
+    C = map(_CurvedCoeff,values...)
+    # Bound discarded second derivatives as well as positions so the
+    # on-chart double layer retains its divided-difference remainder.
+    limit = 4eps(Float64)*g.diameter*min(u,v)^2
+    error = 0.0
+    loss(i,j) = max(i-1,j-1)^4*norm(C[i,j])
+    for k in m:-1:3
+        tail = sum(j -> loss(k,j),1:n)
+        error+tail <= limit || break
+        error += tail
+        m = k-1
+    end
+    for k in n:-1:3
+        tail = sum(i -> loss(i,k),1:m)
+        error+tail <= limit || break
+        error += tail
+        n = k-1
+    end
+    C = C[1:m,1:n]
+    geometry = _CurvedGCQSeries(C,_surrogate_cheb_derivative(C),_surrogate_v_derivative(C))
+    return _CurvedGCQPatch(bounds,geometry,_curved_gcq_swap(geometry))
+end
+
+# Work in the fine-segment basis inside the close tiles. Apply the GCQ
+# interpolation matrix once at the end, outside the kernel loop.
+mutable struct _CurvedGCQLocalWork
+    ru::TensorRule1D
+    rv::TensorRule1D
+    nodes::Vector{Float64}
+    weights::Vector{Float64}
+    jacobi::Tuple{Vector{Float64},Vector{Float64}}
+    radial::Tuple{Vector{Float64},Vector{Float64}}
+    edge_radial::Tuple{Vector{Float64},Vector{Float64}}
+    du::Vector{Float64}
+    dv::Vector{Float64}
+    bu::Matrix{Float64}
+    bv::Matrix{Float64}
+    kernel::Vector{Float64}
+    moment::Matrix{Float64}
+    lu::Vector{Float64}
+    lv::Vector{Float64}
+    fine::Matrix{Float64}
+    grouped::Matrix{Float64}
+    prefixes::Vector{Union{Nothing,Tuple{Vector{Float64},Matrix{Float64}}}}
+    thin_rules::Dict{NTuple{2,Float64},Tuple{Vector{Float64},Matrix{Float64}}}
+    patches::Dict{NTuple{4,Float64},_CurvedGCQPatch}
+    geometry::_CurvedGCQSeries
+    reversed::_CurvedGCQSeries
+    local_geometry::Bool
+    clustered::Bool
+    last_u::Tuple{Int,Float64,Float64}
+    last_v::NTuple{2,Float64}
+    angles::Vector{Float64}
+    angle_weights::Vector{Float64}
+    fan_moment::Vector{Float64}
+    pos::Matrix{_CurvedCoeff}
+    step::Matrix{_CurvedCoeff}
+    second::Matrix{Float64}
+    tu::Matrix{_CurvedCoeff}
+    tv::Matrix{_CurvedCoeff}
+    first::Vector{_CurvedCoeff}
+    normal_second::Vector{Float64}
+end
+
+function _curved_gcq_jacobi01(order,power)
+    x, w = gaussjacobi(order,0.0,power)
+    return (1 .+ x)./2, w./2^(1+power)
+end
+
+function _CurvedGCQLocalWork(ru,rv,g,order,radial_order,local_geometry)
+    n, p = length(ru.z0), length(rv.x)
+    nodes, weights = _curved_gl_near_gauss01(order)
+    lanes = _CURVED_SELF_LANES
+    q = lanes*cld(order,lanes)
+    m = max(size(g.coeffs)...,size(g.cu,2),size(g.cv,2))
+    geometry = _CurvedGCQSeries(g)
+    return _CurvedGCQLocalWork(ru,rv,nodes,weights,_curved_gcq_jacobi01(order,ru.pw),
+        _curved_gl_near_gauss01(radial_order),_curved_gcq_jacobi01(radial_order,ru.pw),
+        zeros(q),zeros(q),zeros(order,n),zeros(q,p),zeros(q),zeros(p,order),
+        zeros(n),zeros(p),zeros(p,size(ru.P,1)),zeros(p,length(ru.x)),
+        Vector{Union{Nothing,Tuple{Vector{Float64},Matrix{Float64}}}}(nothing,length(ru.segs)),
+        Dict{NTuple{2,Float64},Tuple{Vector{Float64},Matrix{Float64}}}(),
+        Dict{NTuple{4,Float64},_CurvedGCQPatch}(),geometry,_curved_gcq_swap(geometry),local_geometry,
+        _has_clusters(ru),(0,NaN,NaN),(NaN,NaN),Float64[],Float64[],zeros(max(n,p)),
+        zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m,q),zeros(m,q),
+        zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m+1),zeros(m+1))
+end
+
+struct _CurvedGCQEval
+    geometry::_CurvedGCQSeries
+    reversed::_CurvedGCQSeries
+    t::_CurvedGLNearTarget
+    xy::NTuple{2,Float64}
+    normal::NTuple{3,Float64}
+    inverse_widths::NTuple{2,Float64}
+    inverse_area::Float64
+end
+
+_CurvedGCQEval(w::_CurvedGCQLocalWork,t) =
+    _CurvedGCQEval(w.geometry,w.reversed,t.t,t.xy,t.normal,(1.0,1.0),1.0)
+
+function _CurvedGCQEval(p::_CurvedGCQPatch,target)
+    a,b,c,d = p.bounds
+    u,v = b-a,d-c
+    c0 = target.t.c
+    uv = ((c0[1]-a)/u,(c0[2]-c)/v)
+    t = _CurvedGLNearTarget(uv,target.t.w,target.t.n;normal_at_foot=target.t.normal_at_foot)
+    wn,nu,nv = target.normal
+    return _CurvedGCQEval(p.geometry,p.reversed,t,_surrogate_coordinate.(uv),
+                          (wn,u*nu,v*nv),(inv(u),inv(v)),inv(u*v))
+end
+
+struct _CurvedGCQLocalTarget
+    t::_CurvedGLNearTarget
+    metric::NTuple{7,Float64}
+    xy::NTuple{2,Float64}
+    normal::NTuple{3,Float64}
+end
+
+function _CurvedGCQLocalTarget(g,t,kernel)
+    yu,yv = _curved_surrogate_tangents(g,t.c)
+    a,b,d = _dot3(yu,yu),_dot3(yu,yv),_dot3(yv,yv)
+    e,f = _dot3(yu,t.w),_dot3(yv,t.w)
+    n = _cross3(yu,yv)
+    det = _dot3(n,n)
+    det > 0 || throw(ArgumentError("singular chart metric at curved GCQ target"))
+    metric = (a,b,d,det,(d*e-b*f)/det,(a*f-b*e)/det,_dot3(n,t.w)^2/det)
+    linear = kernel isa Val{:dt} && !(t.normal_at_foot && all(iszero,t.w)) ?
+        (_dot3(t.n,_surrogate_jet(g,t.c,(1.0,0.0)).linear),
+         _dot3(t.n,_surrogate_jet(g,t.c,(0.0,1.0)).linear)) : (0.0,0.0)
+    return _CurvedGCQLocalTarget(t,metric,_surrogate_coordinate.(t.c),(_dot3(t.n,t.w),linear...))
+end
+
+function _curved_gcq_fine_axis!(work,c,u,k)
+    a,b = u
+    u0, u1 = work.ru.segs[k]
+    power = work.ru.pw
+    edge = power != 0 && a == -c
+    z, w = edge ? work.jacobi : (work.nodes,work.weights)
+    width = b-a
+    scale = edge ? width^(1+power) : width
+    for i in eachindex(z)
+        h = muladd(width,z[i],a)
+        work.du[i] = h
+        p = muladd(width,z[i],(c-u0)+a)
+        s = _barycentric!(work.lu,work.ru.z0,work.ru.bw,2p/(u1-u0)-1)
+        weight = scale*w[i]/s
+        power != 0 && !edge && (weight *= muladd(width,z[i],c+a)^power)
+        @inbounds for j in eachindex(work.lu)
+            work.bu[i,j] = weight*work.lu[j]
+        end
+    end
+    @inbounds for i in length(z)+1:length(work.du)
+        work.du[i] = work.du[length(z)]
+    end
+    return nothing
+end
+
+function _curved_gcq_local_rectangle!(work,eval,target,u,v,k,kernel,mapped)
+    t = target.t
+    x,y = eval.xy
+    wn,nu,nv = eval.normal
+    if (k,u...) != work.last_u
+        if mapped !== nothing
+            nodes,_ = mapped
+            for i in eachindex(nodes)
+                work.du[i] = nodes[i]-t.c[1]
+            end
+            @inbounds for i in length(nodes)+1:length(work.du)
+                work.du[i] = work.du[length(nodes)]
+            end
+        else
+            _curved_gcq_fine_axis!(work,t.c[1],u,k)
+        end
+        work.du .*= eval.inverse_widths[1]
+        _curved_gl_near_slices_u!(work,eval.geometry,eval.t,x,kernel)
+        work.last_u = (k,u...)
+    end
+    if v != work.last_v
+        _curved_gl_near_axis!(work.dv,work.bv,work.lv,work.rv,work,t.c[2],v)
+        work.dv .*= eval.inverse_widths[2]
+        work.last_v = v
+    end
+    p = length(work.lv)
+    @inbounds for i in eachindex(work.nodes)
+        _curved_gl_near_kernel_column!(work,eval.geometry,eval.t,i,y,wn,nu,nv,kernel)
+        for b in 1:p
+            z = 0.0
+            @simd for j in eachindex(work.dv)
+                z += work.kernel[j]*work.bv[j,b]
+            end
+            work.moment[b,i] = eval.inverse_area*z
+        end
+    end
+    if mapped !== nothing
+        _,basis = mapped
+        mul!(work.grouped,work.moment,basis,1.0,1.0)
+        return nothing
+    end
+    offset = (k-1)*length(work.lu)
+    @inbounds for a in eachindex(work.lu), i in eachindex(work.nodes)
+        z = work.bu[i,a]
+        @simd for b in 1:p
+            work.fine[b,offset+a] += z*work.moment[b,i]
+        end
+    end
+    return nothing
+end
+
+function _curved_gcq_prefix_rule(work,k)
+    rule = work.prefixes[k]
+    if rule === nothing
+        legendre = (work.nodes,work.weights)
+        rule = _curved_gcq_batch_u(work.ru,legendre,work.jacobi,0.0,work.ru.segs[k][2])
+        work.prefixes[k] = rule
+    end
+    return rule
+end
+
+function _curved_gcq_local_partition!(work,eval,target,u,v,k,kernel,mapped=nothing)
+    a,b,d = target.metric
+    du,dv = u[2]-u[1],v[2]-v[1]
+    usq,vsq = a*du^2,d*dv^2
+    diameter2 = usq + vsq + 2abs(b)*du*dv
+    if _curved_gl_strip_distance2(target.metric,u,v) >= 0.16diameter2
+        # A regular rule integrates the weight on intervals bounded away
+        # from zero. Split an unbalanced remaining interval geometrically.
+        c = target.t.c[1]
+        if mapped === nothing && work.ru.pw != 0 && -c < u[1]
+            l = u[1]
+            while c+l < (c+u[2])/2
+                m = l+(c+l)
+                _curved_gcq_local_rectangle!(work,eval,target,(l,m),v,k,kernel,mapped)
+                l = m
+            end
+            return _curved_gcq_local_rectangle!(work,eval,target,(l,u[2]),v,k,kernel,mapped)
+        end
+        return _curved_gcq_local_rectangle!(work,eval,target,u,v,k,kernel,mapped)
+    end
+    if mapped === nothing && usq >= vsq
+        m = (u[1]+u[2])/2
+        u[1] < m < u[2] || throw(ArgumentError("unresolved curved GCQ target strip"))
+        _curved_gcq_local_partition!(work,eval,target,(u[1],m),v,k,kernel,mapped)
+        return _curved_gcq_local_partition!(work,eval,target,(m,u[2]),v,k,kernel,mapped)
+    end
+    m = (v[1]+v[2])/2
+    v[1] < m < v[2] || throw(ArgumentError("unresolved curved GCQ target strip"))
+    _curved_gcq_local_partition!(work,eval,target,u,(v[1],m),k,kernel,mapped)
+    return _curved_gcq_local_partition!(work,eval,target,u,(m,v[2]),k,kernel,mapped)
+end
+
+function _curved_gcq_fan_angles!(work,metric,interval,side,across_u,edge)
+    eu,b,ev,det = metric
+    aa = across_u ? ev : eu
+    center = clamp(-side*b/aa,interval...)
+    scale = hypot(center+side*b/aa,side*sqrt(det)/aa)
+    lo,hi = asinh.((interval .- center)./scale)
+    pieces = max(1,ceil(Int,(hi-lo)/1.5))
+    span = (hi-lo)/pieces
+    q = length(work.nodes)
+    resize!(work.angles,q*pieces)
+    resize!(work.angle_weights,q*pieces)
+    weighted = edge && !across_u
+    power = work.ru.pw
+    for k in 1:pieces
+        at_edge = weighted && k == 1
+        z,w = at_edge ? work.jacobi : (work.nodes,work.weights)
+        for j in 1:q
+            h = span*(k-1+z[j])
+            theta = lo+h
+            alpha = if weighted
+                # The side starts at u=0. Form sinh(lo+h)-sinh(lo)
+                # without canceling the small positive angular step.
+                2scale*cosh(lo+h/2)*sinh(h/2)
+            else
+                center+scale*sinh(theta)
+            end
+            measure = abs(side)*scale*span*cosh(theta)*w[j]
+            weighted && (measure *= (at_edge ? alpha/z[j] : alpha)^power)
+            i = (k-1)*q+j
+            work.angles[i] = alpha
+            work.angle_weights[i] = measure
+        end
+    end
+    return nothing
+end
+
+function _curved_gcq_fan_stencil!(out,nodes,first,last,scale)
+    for i in first:last
+        out[i-first+1] = nodes[i]*scale
+    end
+    @inbounds for i in last-first+2:length(out)
+        out[i] = out[last-first+1]
+    end
+    return nothing
+end
+
+function _curved_gcq_local_fan!(work,eval,target,u,v,k,kernel)
+    t = target.t
+    n,p = length(work.lu),length(work.lv)
+    power = work.ru.pw
+    u0,u1 = work.ru.segs[k]
+    width = u1-u0
+    local_u = t.c[1]-u0
+    offset = (k-1)*n
+    edge = iszero(t.c[1]) && power != 0
+    radial,weights = edge ? work.edge_radial : work.radial
+    order = length(work.nodes)
+    # Group radial offsets into the same vectorized surrogate slices
+    # used by strips. For the other two sides interchange the axes.
+    work.last_u = (0,NaN,NaN)
+    work.last_v = (NaN,NaN)
+    for across_u in (true,false)
+        along,across = across_u ? (v,u) : (u,v)
+        g = across_u ? eval.geometry : eval.reversed
+        xy = across_u ? eval.xy : reverse(eval.xy)
+        inv_r,inv_a = across_u ? eval.inverse_widths : reverse(eval.inverse_widths)
+        et = across_u ? eval.t :
+            _CurvedGLNearTarget(reverse(eval.t.c),eval.t.w,eval.t.n;normal_at_foot=true)
+        for side in across
+            iszero(side) && continue
+            _curved_gcq_fan_angles!(work,target.metric,along,side,across_u,edge)
+            for ir in 1:order:length(radial)
+                nr = min(ir+order-1,length(radial))
+                _curved_gcq_fan_stencil!(work.du,radial,ir,nr,side*inv_r)
+                _curved_gl_near_slices_u!(work,g,et,xy[1],kernel)
+                for i in ir:nr
+                    r = radial[i]
+                    db = r*side
+                    if across_u
+                        s = _barycentric!(work.lu,work.ru.z0,work.ru.bw,2(local_u+db)/width-1)
+                        factor = power == 0 ? 1.0 : (edge ? side : t.c[1]+db)^power
+                    else
+                        s = _barycentric!(work.lv,work.rv.x,work.rv.bw,t.c[2]+db)
+                        factor = 1.0
+                    end
+                    outer_weight = weights[i]*r*factor*eval.inverse_area/s
+                    fill!(work.fan_moment,0.0)
+                    for ja in 1:order:length(work.angles)
+                        na = min(ja+order-1,length(work.angles))
+                        _curved_gcq_fan_stencil!(work.dv,work.angles,ja,na,r*inv_a)
+                        _curved_gl_near_kernel_column!(work,g,et,i-ir+1,xy[2],0.0,0.0,0.0,kernel)
+                        for j in ja:na
+                            da = r*work.angles[j]
+                            if across_u
+                                sb = _barycentric!(work.lv,work.rv.x,work.rv.bw,t.c[2]+da)
+                                basis, density = work.lv,1.0
+                            else
+                                sb = _barycentric!(work.lu,work.ru.z0,work.ru.bw,2(local_u+da)/width-1)
+                                basis = work.lu
+                                density = power == 0 || edge ? 1.0 : (t.c[1]+da)^power
+                            end
+                            q = work.angle_weights[j]*work.kernel[j-ja+1]*density/sb
+                            @inbounds @simd for a in eachindex(basis)
+                                work.fan_moment[a] += q*basis[a]
+                            end
+                        end
+                    end
+                    if across_u
+                        @inbounds for a in 1:n
+                            w = outer_weight*work.lu[a]
+                            @simd for b in 1:p
+                                work.fine[b,offset+a] += w*work.fan_moment[b]
+                            end
+                        end
+                    else
+                        @inbounds for a in 1:n
+                            w = outer_weight*work.fan_moment[a]
+                            @simd for b in 1:p
+                                work.fine[b,offset+a] += w*work.lv[b]
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+function _curved_gcq_monotone_projection(g)
+    yu,yv = _curved_surrogate_tangents(g,(0.5,0.5))
+    a,b,d = _dot3(yu,yu),_dot3(yu,yv),_dot3(yv,yv)
+    det = _dot3(_cross3(yu,yv),_cross3(yu,yv))
+    det > 0 || return false
+    u = ((d .* yu) .- (b .* yv))./det
+    v = ((a .* yv) .- (b .* yu))./det
+    tail(q,C) = sum(i -> abs(_dot3(q,C[i])),2:length(C);init=0.0)
+    a = _dot3(u,g.cu[1])-tail(u,g.cu)
+    d = _dot3(v,g.cv[1])-tail(v,g.cv)
+    b = abs(_dot3(u,g.cv[1]))+tail(u,g.cv)
+    c = abs(_dot3(v,g.cu[1]))+tail(v,g.cu)
+    # These bounds also enclose the Jacobian averaged along any chart
+    # segment. The product test gives strict diagonal dominance after
+    # scaling the two axes, even when one cross derivative is large.
+    return min(a,d) > 0.25 && b*c < 0.5a*d
+end
+
+function _curved_gcq_dd_target(g,t)
+    x,ex = _two_sum(2t.c[1],-1.0)
+    y,ey = _two_sum(2t.c[2],-1.0)
+    yu,yv = _curved_surrogate_tangents(g,t.c)
+    C = g.coeffs
+    parts = ntuple(Val(3)) do k
+        a = b = (0.0,0.0)
+        for j in size(C,2):-1:2
+            a,b = _curved_gl_near_dd_step(2y,a,b,_curved_gl_near_dd_column(C,x,j,k)),a
+        end
+        hi,lo = _curved_gl_near_dd_step(y,a,b,_curved_gl_near_dd_column(C,x,1,k))
+        s,e = _two_sum(hi,t.w[k])
+        _two_sum(s,e+lo+(ex*yu[k]+ey*yv[k])/2)
+    end
+    return map(first,parts),map(last,parts)
+end
+
+function _curved_gcq_box_foot(g,t,xh,xl,bounds)
+    a,b,c,d = bounds
+    widths = (b-a,d-c)
+    lo = (a,c)
+    uv = clamp.((t.c .- lo)./widths,0.0,1.0)
+    point = muladd.(widths,uv,lo)
+    w = _curved_gl_near_offset(g,point,xh,xl)
+    for _ in 1:16
+        yu,yv = _curved_surrogate_tangents(g,point)
+        trial = _curved_gl_near_foot_step(uv,w,widths[1] .* yu,widths[2] .* yv)
+        next = muladd.(widths,trial,lo)
+        next == point && break
+        updated = _curved_gl_near_offset(g,next,xh,xl)
+        # This is a small regular tile. Dampen a step if the curvature
+        # makes it increase the physical distance.
+        for _ in 1:6
+            _dot3(updated,updated) <= (1+8eps(Float64))*_dot3(w,w) && break
+            trial = (uv .+ trial)./2
+            next = muladd.(widths,trial,lo)
+            updated = _curved_gl_near_offset(g,next,xh,xl)
+        end
+        _dot3(updated,updated) <= (1+8eps(Float64))*_dot3(w,w) || break
+        point,uv,w = next,trial,updated
+    end
+    return _CurvedGLNearTarget(point,w,t.n)
+end
+
+function _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,hessian,kernel,on_chart)
+    a,b,c,d = bounds
+    hu,hv = (b-a)/2,(d-c)/2
+    u,v = a+hu,c+hv
+    yu,yv = _curved_surrogate_tangents(g,(u,v))
+    sigma = _norm3(_cross3(yu,yv))/hypot(_norm3(yu),_norm3(yv))
+    huu,huv,hvv = hessian
+    du,dv = (huu+huv)*hu,(huv+hvv)*hv
+    # A regular tile has a locally reliable metric. Its foot must be
+    # found in that tile even when it lies across a fold from the target.
+    if hypot(du,dv) > 0.25sigma
+        if du >= dv
+            a < u < b || throw(ArgumentError("unresolved curved GCQ chart tile"))
+            _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,u,c,d),hessian,kernel,on_chart)
+            return _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(u,b,c,d),hessian,kernel,on_chart)
+        end
+        c < v < d || throw(ArgumentError("unresolved curved GCQ chart tile"))
+        _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,b,c,v),hessian,kernel,on_chart)
+        return _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,b,v,d),hessian,kernel,on_chart)
+    end
+    same_foot = a <= t.c[1] <= b && c <= t.c[2] <= d
+    placed = same_foot ? t : _curved_gcq_box_foot(g,t,xh,xl,bounds)
+    !same_foot && all(iszero,placed.w) &&
+        throw(ArgumentError("curved GCQ target has coincident chart branches"))
+    target = _CurvedGCQLocalTarget(g,placed,kernel)
+    return _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart && same_foot)
+end
+
+function _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart)
+    if work.local_geometry && max(size(g.coeffs)...) > 8
+        a,b,c,d = bounds
+        u0,v0 = target.t.c
+        width = max(b-a,d-c)
+        expanded = (max(0.0,a-width),min(1.0,b+width),max(0.0,c-width),min(1.0,d+width))
+        if width <= 0.125 && expanded[1] <= u0 <= expanded[2] && expanded[3] <= v0 <= expanded[4]
+            patch = get!(() -> _curved_gcq_restrict(g,expanded),work.patches,expanded)
+            return _curved_gcq_local_box!(work,_CurvedGCQEval(patch,target),target,bounds,kernel,on_chart)
+        end
+    end
+    return _curved_gcq_local_box!(work,_CurvedGCQEval(work,target),target,bounds,kernel,on_chart)
+end
+
+function _curved_gcq_local_box!(work,eval::_CurvedGCQEval,target,bounds,kernel,on_chart)
+    a,b,c,d = bounds
+    work.last_u = (0,NaN,NaN)
+    work.last_v = (NaN,NaN)
+    u0,v0 = target.t.c
+    v = (c-v0,d-v0)
+    segs = work.ru.segs
+    prefix = 0
+    if iszero(a) && work.clustered
+        # The small segments next to the edge can share a smooth u
+        # interpolation grid when the cluster is narrow compared with
+        # the target's distance. Only v then needs metric subdivision.
+        separation = sqrt(_curved_gl_strip_distance2(target.metric,(-u0,-u0),v))
+        span = min(b,0.20separation/sqrt(target.metric[1]))
+        prefix = searchsortedlast(segs,(0.0,span);by=last)
+        if prefix > 0
+            mapped = _curved_gcq_prefix_rule(work,prefix)
+            _curved_gcq_local_partition!(work,eval,target,(-u0,segs[prefix][2]-u0),v,-prefix,kernel,mapped)
+        end
+    end
+    for k in prefix+1:length(segs)
+        sa,sb = segs[k]
+        ua,ub = max(sa,a),min(sb,b)
+        ua < ub || continue
+        l,r = ua-u0,ub-u0
+        width = ub-ua
+        # An absolute fine interval can be narrower than the ulp of its
+        # displacement. Preserve its measure and density in a mapped rule.
+        loss = abs((r-l)-width)
+        thin = l == r || (loss > 32eps(Float64)*width &&
+            target.metric[1]*width^2 <= 0.04*_curved_gl_strip_distance2(target.metric,(l,r),v))
+        if thin
+            mapped = get!(work.thin_rules,(ua,ub)) do
+                _curved_gcq_batch_u(work.ru,(work.nodes,work.weights),work.jacobi,ua,ub)
+            end
+            _curved_gcq_local_partition!(work,eval,target,(l,r),v,k,kernel,mapped)
+        elseif on_chart && l <= 0 <= r && v[1] <= 0 <= v[2]
+            # The radial weight is smooth on the fan when u stays at
+            # least half the positive apex coordinate.
+            left = work.ru.pw == 0 ? l : max(l,-u0/2)
+            l < left && _curved_gcq_local_partition!(work,eval,target,(l,left),v,k,kernel)
+            _curved_gcq_local_fan!(work,eval,target,(left,r),v,k,kernel)
+        else
+            _curved_gcq_local_partition!(work,eval,target,(l,r),v,k,kernel)
+        end
+    end
+    return nothing
+end

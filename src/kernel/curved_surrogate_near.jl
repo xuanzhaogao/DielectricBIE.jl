@@ -209,6 +209,10 @@ struct _CurvedGLNearWorkspace
     tv::Matrix{_CurvedCoeff}
     first::Vector{_CurvedCoeff}
     normal_second::Vector{Float64}
+    local_u::Matrix{Float64}
+    local_v::Matrix{Float64}
+    local_tmp::Matrix{_CurvedCoeff}
+    local_coeffs::Matrix{_CurvedCoeff}
 end
 
 function _curved_gl_near_gauss01(order)
@@ -243,7 +247,9 @@ function _CurvedGLNearWorkspace(panel::CurvedPanel;
                                   zeros(p),zeros(p),zeros(p),zeros(_CurvedCoeff,m,padded),
                                   zeros(_CurvedCoeff,m,padded),zeros(m,padded),
                                   zeros(_CurvedCoeff,m,padded),zeros(_CurvedCoeff,m,padded),
-                                  zeros(_CurvedCoeff,m+1),zeros(m+1))
+                                  zeros(_CurvedCoeff,m+1),zeros(m+1),
+                                  zeros(m,m),zeros(m,m),zeros(_CurvedCoeff,m,m),
+                                  zeros(_CurvedCoeff,m,m))
 end
 
 function _curved_gl_near_axis!(d, basis, L, rule, work, c, (a,b))
@@ -386,15 +392,143 @@ function _curved_gl_near_kernel_column!(work,g,t,i,y,wn,nu,nv,::Val{K}) where K
     return nothing
 end
 
-function _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel)
+const _CURVED_GL_LOCAL_RADIUS = 0.03125
+
+# Columns hold the coefficients of T_j(x + 2radius*s) in powers of s.
+function _curved_gl_local_axis!(A, x, m)
+    fill!(A,0.0)
+    A[1,1] = 1.0
+    m == 1 && return nothing
+    A[1,2], A[2,2] = x,2*_CURVED_GL_LOCAL_RADIUS
+    @inbounds for j in 3:m, i in 1:j
+        lower = i == 1 ? 0.0 : 4*_CURVED_GL_LOCAL_RADIUS*A[i-1,j-1]
+        A[i,j] = muladd(2x,A[i,j-1],lower-A[i,j-2])
+    end
+    return nothing
+end
+
+function _curved_gl_near_local_series!(work,g,c)
+    C, U, V = g.coeffs, work.local_u, work.local_v
+    tmp, coeffs = work.local_tmp, work.local_coeffs
+    m, n = size(C)
+    m+n >= 8 && min(m,n) > 1 && max(m,n) <= 32 || return 0
+    x,y = _surrogate_coordinate.(c)
+    _curved_gl_local_axis!(U,x,m)
+    _curved_gl_local_axis!(V,y,n)
+    z = zero(_CurvedCoeff)
+    @inbounds for j in 1:n, i in 1:m
+        a = z
+        for k in i:m
+            a = muladd(U[i,k],C[k,j],a)
+        end
+        tmp[i,j] = a
+    end
+    variation = 0.0
+    fill!(coeffs,z)
+    @inbounds for j in 1:n, i in 1:m
+        order = i+j-2
+        iszero(order) && continue
+        a = z
+        for k in j:n
+            a = muladd(V[j,k],tmp[i,k],a)
+        end
+        coeffs[i,j] = a
+        order > 1 && (variation += order*_norm3(a))
+    end
+    a,b = coeffs[2,1],coeffs[1,2]
+    # Lower bound for the least stretch of the scaled chart on the local
+    # square. Each discarded term is bounded in value and first derivative.
+    scale = _norm3(_cross3(a,b))/(_norm3(a)+_norm3(b)) - variation
+    scale > 0 || return 0
+    tolerance = 16eps(Float64)*scale
+    discarded = 0.0
+    @inbounds for order in (m+n-2):-1:2
+        for i in max(1,order+2-n):min(m,order+1)
+            discarded += order*_norm3(coeffs[i,order+2-i])
+        end
+        discarded > tolerance && return order <= min(10,size(coeffs,1)-1) ? order : 0
+    end
+    return 1
+end
+
+function _curved_gl_local_slices!(work,t,degree,::Val{K}) where K
+    C = work.local_coeffs
+    @inbounds for i in eachindex(work.du)
+        s = work.du[i]/_CURVED_GL_LOCAL_RADIUS
+        for j in 1:degree+1
+            a = b = zero(_CurvedCoeff)
+            for k in (degree+2-j):-1:2
+                a = muladd(s,a,C[k,j])
+                b = muladd(s,b,(k-1)*C[k,j])
+            end
+            step = muladd(s,a,C[1,j])
+            work.step[j,i] = step
+            work.tu[j,i] = b
+            K === :dt && (work.second[j,i] = _dot3(t.n,step))
+        end
+    end
+    return nothing
+end
+
+@inline _curved_gl_local_horner(s,a,b) = ntuple(k -> muladd.(s,a[k],b[k]),Val(3))
+
+@noinline function _curved_gl_local_kernel_column!(work,t,i,degree,wn,::Val{K}) where K
+    z = zero(_CurvedSelfLane)
+    offset = _CurvedCoeff(t.w) - work.step[1,i]
+    jac_scale = inv(4π*_CURVED_GL_LOCAL_RADIUS^2)
+    @inbounds for l in 1:_CURVED_SELF_LANES:length(work.dv)
+        v = _CurvedSelfLane(ntuple(k -> work.dv[l+k-1]/_CURVED_GL_LOCAL_RADIUS,
+                                  Val(_CURVED_SELF_LANES)))
+        a = av = au = (z,z,z)
+        an = z
+        for j in (degree+1):-1:2
+            av = _curved_gl_local_horner(v,av,a)
+            a = _curved_gl_local_horner(v,a,work.step[j,i])
+            au = _curved_gl_local_horner(v,au,work.tu[j,i])
+            K === :dt && (an = muladd.(v,an,work.second[j,i]))
+        end
+        d = _curved_gl_local_horner(-v,a,offset)
+        yu = _curved_gl_local_horner(v,au,work.tu[1,i])
+        yv = _curved_gl_local_horner(v,av,a)
+        r2 = _surrogate_lane_norm2(d)
+        jac2 = _surrogate_lane_norm2(_surrogate_lane_cross(yu,yv))
+        value = @. jac_scale*sqrt(jac2)/sqrt(r2)
+        if K === :dt
+            nd = muladd.(-v,an,wn-work.second[1,i])
+            value = @. value*nd/r2
+        end
+        for k in 1:_CURVED_SELF_LANES
+            work.kernel[l+k-1] = value[k]
+        end
+    end
+    return nothing
+end
+
+@inline function _curved_gl_local_contains(u,v)
+    return max(abs(u[1]),abs(u[2]),abs(v[1]),abs(v[2])) <= _CURVED_GL_LOCAL_RADIUS
+end
+
+function _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree)
+    use_local = degree > 0 && _curved_gl_local_contains(u,v)
+    was_local = degree > 0 && _curved_gl_local_contains(prev_u,prev_v)
     if u != prev_u
         _curved_gl_near_axis!(work.du,work.bu,work.lu,work.ru,work,t.c[1],u)
-        _curved_gl_near_slices_u!(work,g,t,x,kernel)
+    end
+    if u != prev_u || use_local != was_local
+        if use_local
+            _curved_gl_local_slices!(work,t,degree,kernel)
+        else
+            _curved_gl_near_slices_u!(work,g,t,x,kernel)
+        end
     end
     v == prev_v || _curved_gl_near_axis!(work.dv,work.bv,work.lv,work.rv,work,t.c[2],v)
     p = length(work.lu)
     @inbounds for i in eachindex(work.nodes)
-        _curved_gl_near_kernel_column!(work,g,t,i,y,wn,nu,nv,kernel)
+        if use_local
+            _curved_gl_local_kernel_column!(work,t,i,degree,wn,kernel)
+        else
+            _curved_gl_near_kernel_column!(work,g,t,i,y,wn,nu,nv,kernel)
+        end
         # First contract along v, its quadrature index is contiguous.
         for b in 1:p
             z = 0.0
@@ -435,29 +569,35 @@ function _curved_gl_strip_distance2(metric, u, v)
     return best+normal2
 end
 
-function _curved_gl_strip_partition!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,metric)::Tuple{NTuple{2,Float64},NTuple{2,Float64}}
+function _curved_gl_strip_partition!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,
+                                    kernel,metric,degree)::Tuple{NTuple{2,Float64},NTuple{2,Float64}}
     a, b, d = metric
     du, dv = abs(u[2]-u[1]), abs(v[2]-v[1])
     usq, vsq = a*du^2, d*dv^2
     diameter2 = usq + vsq + 2abs(b)*du*dv
     if _curved_gl_strip_distance2(metric,u,v) >= 0.16diameter2
-        _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel)
+        _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree)
         return u,v
     end
     if usq >= vsq
         m = (u[1]+u[2])/2
         (m == u[1] || m == u[2]) && throw(ArgumentError("unresolved curved target strip"))
-        p, q = _curved_gl_strip_partition!(row,g,work,t,(u[1],m),v,prev_u,prev_v,x,y,wn,nu,nv,kernel,metric)
-        return _curved_gl_strip_partition!(row,g,work,t,(m,u[2]),v,p,q,x,y,wn,nu,nv,kernel,metric)
+        p, q = _curved_gl_strip_partition!(row,g,work,t,(u[1],m),v,prev_u,prev_v,
+                                          x,y,wn,nu,nv,kernel,metric,degree)
+        return _curved_gl_strip_partition!(row,g,work,t,(m,u[2]),v,p,q,
+                                           x,y,wn,nu,nv,kernel,metric,degree)
     end
     m = (v[1]+v[2])/2
     (m == v[1] || m == v[2]) && throw(ArgumentError("unresolved curved target strip"))
-    p, q = _curved_gl_strip_partition!(row,g,work,t,u,(v[1],m),prev_u,prev_v,x,y,wn,nu,nv,kernel,metric)
-    return _curved_gl_strip_partition!(row,g,work,t,u,(m,v[2]),p,q,x,y,wn,nu,nv,kernel,metric)
+    p, q = _curved_gl_strip_partition!(row,g,work,t,u,(v[1],m),prev_u,prev_v,
+                                      x,y,wn,nu,nv,kernel,metric,degree)
+    return _curved_gl_strip_partition!(row,g,work,t,u,(m,v[2]),p,q,
+                                       x,y,wn,nu,nv,kernel,metric,degree)
 end
 
 function _curved_gl_near_strips!(row, g, work, t, kernel,
-                                 bounds=(0.0,1.0,0.0,1.0))
+                                 bounds=(0.0,1.0,0.0,1.0),
+                                 local_geometry=bounds == (0.0,1.0,0.0,1.0))
     yu, yv = _curved_surrogate_tangents(g,t.c)
     x, y = _surrogate_coordinate.(t.c)
     wn = _dot3(t.n,t.w)
@@ -476,6 +616,8 @@ function _curved_gl_near_strips!(row, g, work, t, kernel,
     metric = (a,b,d,det,(d*e-b*f)/det,(a*f-b*e)/det,_dot3(n,t.w)^2/det)
     su, sv = sqrt(a), sqrt(d)
     gap = _norm3(t.w)
+    degree = local_geometry && gap < 2e-3g.diameter ?
+             _curved_gl_near_local_series!(work,g,t.c) : 0
     prev_u = prev_v = (NaN, NaN)
     u0, u1, v0, v1 = bounds
     for us in (u0-t.c[1], u1-t.c[1]), vs in (v0-t.c[2], v1-t.c[2])
@@ -492,11 +634,11 @@ function _curved_gl_near_strips!(row, g, work, t, kernel,
                 v /= 2
             end
             prev_u, prev_v = _curved_gl_strip_partition!(row,g,work,t,iu,iv,prev_u,prev_v,
-                                                       x,y,wn,nu,nv,kernel,metric)
+                                                       x,y,wn,nu,nv,kernel,metric,degree)
         end
         iu, iv = (0.0,u), (0.0,v)
         prev_u, prev_v = _curved_gl_strip_partition!(row,g,work,t,iu,iv,prev_u,prev_v,
-                                                   x,y,wn,nu,nv,kernel,metric)
+                                                   x,y,wn,nu,nv,kernel,metric,degree)
     end
     return row
 end
