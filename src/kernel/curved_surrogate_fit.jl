@@ -115,3 +115,12 @@ function _fit_surrogate_from_hessian(p, geom_tol, max_degree)
         n = min(n+8,max_degree)
     end
 end
+
+function _fit_surrogate_hessian_or_tangents(p, geom_tol, max_degree)
+    try
+        return _fit_surrogate_from_hessian(p, geom_tol, max_degree)
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+    end
+    return _fit_surrogate_from_tangents(p, geom_tol, max_degree)
+end

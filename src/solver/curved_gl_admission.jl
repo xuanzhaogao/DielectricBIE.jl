@@ -1,5 +1,4 @@
-# A secondary filter inside the legacy GL near list. The near sphere still
-# encloses every pair retained by the metric and Bernstein tests.
+# Identify candidates for a cardinal-row check inside the legacy GL near list.
 struct _CurvedBernsteinSel
     legacy::_CurvedNearSel
     tol::Float64
@@ -61,8 +60,7 @@ function _curved_bernstein_selector(P::CurvedPanel, legacy::_CurvedNearSel, q)
     min(n, m) >= 6 || return legacy
     ρu, ρv = _curved_map_rho(P)
     max(ρu^(-(n + 1)), ρv^(-(m + 1))) <= q / 10 || return legacy
-    # The local quadratic root is an estimate. Keep a margin for the
-    # coupling of the chart directions and the Dᵀ numerator.
+    # This estimate only selects pairs for the subsequent quadrature check.
     return _CurvedBernsteinSel(legacy, q / 4)
 end
 
@@ -93,4 +91,104 @@ function _bernstein_keep(P, sel::_CurvedBernsteinSel, center, diam, x)
     eu = _curved_bernstein_term(P, (u, v), w, yu, (1.0, 0.0), u, length(P.ru.x))
     ev = _curved_bernstein_term(P, (u, v), w, yv, (0.0, 1.0), v, length(P.rv.x))
     return !(eu + ev < sel.tol)
+end
+
+struct _CurvedBernsteinRule
+    points::Matrix{NTuple{3, Float64}}
+    weights::Matrix{Float64}
+    roundoff_weights::Matrix{Float64}
+    u_basis::Matrix{Float64}
+    v_basis::Matrix{Float64}
+    values::Matrix{Float64}
+    moment::Matrix{Float64}
+    row::Matrix{Float64}
+end
+
+function _curved_bernstein_rule(P, extra_order)
+    p, q = length(P.ru.x), length(P.rv.x)
+    u, wu = gausslegendre(2p + extra_order)
+    v, wv = gausslegendre(2q + extra_order)
+    u .= (1 .+ u) ./ 2
+    v .= (1 .+ v) ./ 2
+    u_basis, v_basis = zeros(length(u), p), zeros(length(v), q)
+    global_interp!(u_basis, P.ru, u, nothing)
+    global_interp!(v_basis, P.rv, v, nothing)
+    u_lebesgue, v_lebesgue = sum(abs, u_basis; dims = 2), sum(abs, v_basis; dims = 2)
+    points = Matrix{NTuple{3, Float64}}(undef, length(v), length(u))
+    weights, roundoff_weights = zeros(size(points)), zeros(size(points))
+    for i in eachindex(u), j in eachindex(v)
+        points[j, i] = curved_lpoint(P, u[i], v[j])
+        yu, yv = _tangents(P, u[i], v[j])
+        weights[j, i] = wu[i] * wv[j] * _norm3(_cross3(yu, yv)) / (16π)
+        roundoff_weights[j, i] = weights[j, i] * u_lebesgue[i] * v_lebesgue[j]
+    end
+    return _CurvedBernsteinRule(points, weights, roundoff_weights, u_basis, v_basis,
+                                zeros(size(points)), zeros(q, length(u)), zeros(q, p))
+end
+
+struct _CurvedBernsteinCheck
+    coarse::_CurvedBernsteinRule
+    fine::_CurvedBernsteinRule
+    node_row::Matrix{Float64}
+    target::Matrix{Float64}
+    normal::Matrix{Float64}
+end
+
+_curved_bernstein_cache() = Ref{Union{Nothing, _CurvedBernsteinCheck}}(nothing)
+
+function _curved_bernstein_row!(rule::_CurvedBernsteinRule, x, n, minimum_distance2)
+    magnitude = 0.0
+    normal_norm = n === nothing ? 0.0 : _norm3(n)
+    @inbounds for j in eachindex(rule.points)
+        d = x .- rule.points[j]
+        r2 = _dot3(d, d)
+        isfinite(r2) && r2 > minimum_distance2 || return Inf
+        weight = rule.weights[j] / sqrt(r2)
+        if n === nothing
+            rule.values[j] = weight
+        else
+            rule.values[j] = weight * _dot3(n, d) / r2
+            # A transverse normal can make the row small. Budget roundoff
+            # using the uncancelled kernel magnitude and cardinal weights.
+            magnitude += rule.roundoff_weights[j] * normal_norm / r2
+        end
+    end
+    mul!(rule.moment, transpose(rule.v_basis), rule.values)
+    mul!(rule.row, rule.moment, rule.u_basis)
+    return 8eps(Float64) * magnitude
+end
+
+# The cache belongs to a single panel's list task. Only a tentative omission
+# needs the two upsampled rules. Integrate from the local target offset and
+# compare with the original far node sum, which uses the stored global nodes.
+function _bernstein_keep(cache, P, sel::_CurvedBernsteinSel, center, diam, x, x_abs, n, kernel)
+    _bernstein_keep(P, sel, center, diam, x) && return true
+    (kernel === :sl || kernel === :dt && n !== nothing) || return true
+    check = cache[]
+    if check === nothing
+        check = _CurvedBernsteinCheck(_curved_bernstein_rule(P, 0), _curved_bernstein_rule(P, 8),
+                                     zeros(1, num_points(P)), zeros(3, 1), zeros(3, 1))
+        cache[] = check
+    end
+    minimum_distance2 = (diam / 4)^2
+    coarse_roundoff = _curved_bernstein_row!(check.coarse, x, n, minimum_distance2)
+    fine_roundoff = _curved_bernstein_row!(check.fine, x, n, minimum_distance2)
+    isfinite(coarse_roundoff + fine_roundoff) || return true
+    check.target[:, 1] .= x_abs
+    n === nothing || (check.normal[:, 1] .= n)
+    fill!(check.node_row, 0.0)
+    _sub_node_rule!(check.node_row, P.points, P.weights, [1], check.target,
+                    n === nothing ? nothing : check.normal, kernel, _NodeRulePolicy(0.0))
+    scale, node_error, refinement = 0.0, 0.0, 0.0
+    @inbounds for j in eachindex(check.fine.row)
+        value = check.fine.row[j]
+        scale += abs(value)
+        node_error += abs(value + check.node_row[j])
+        refinement += abs(value - check.coarse.row[j])
+    end
+    # sel.tol is the requested tolerance divided by four. Spend at most
+    # one eighth on the node discrepancy and one sixteenth on refinement.
+    return !(0 < scale < Inf &&
+             node_error + fine_roundoff <= (sel.tol / 2) * scale &&
+             refinement + coarse_roundoff + fine_roundoff <= (sel.tol / 4) * scale)
 end

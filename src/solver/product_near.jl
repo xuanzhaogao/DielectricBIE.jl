@@ -1182,20 +1182,14 @@ end
 
 @inline _curved_gl_offset(T, t) = (T.w[1, t], T.w[2, t], T.w[3, t])
 
-function _curved_gl_off_chart_walk(g, c, w)
-    gap2 = _dot3(w, w)
-    iszero(gap2) && return false  # the prepared target will require a certificate
-    gap2 <= (64eps(Float64) * g.diam)^2 && return true
-    yu, yv = _geom_tangents(g, c...)
-    # A close oblique chart can need finer quadrature even at the true foot.
-    if gap2 <= (0.2g.diam)^2 && abs(_dot3(yu, yv)) > 0.45 * _norm3(yu) * _norm3(yv)
-        return true
-    end
-    # The strips size their innermost box from the supplied gap. A clamped
-    # projection can overestimate it when there is descent along the edge.
-    u, v = _curved_gl_near_foot_step(c, w, yu, yv)
-    trial = w .- (u - c[1]) .* yu .- (v - c[2]) .* yv
-    return _dot3(trial, trial) < 0.9999gap2
+function _curved_gl_off_chart_walk(s, c, w)
+    gap = _norm3(w)
+    iszero(gap) && return false  # the prepared target will require a certificate
+    gap <= 64eps(Float64) * max(_norm3(s.anchor), s.diameter) && return true
+    # The exact-chart offset can be well resolved while its clamped foot
+    # misses the stricter projected-step check in the strip kernel.
+    _, shift = _curved_gl_near_projected_step(s, c, w)
+    return shift > _curved_gl_near_foot_tolerance(s, gap)
 end
 
 # One source owns the row workspace and the self stencils. Stream row batches to
@@ -1203,6 +1197,7 @@ end
 function _curved_gl_source_rows!(sink!::F, g::_CurvedGeom, T::_NearTargets, k, ix, kernel::Val{K}, ws, buf;
                                  η_leaf, max_depth, batch) where {F, K}
     P = g.P
+    s = g.surrogate
     own = Int[]
     strips = Int[]
     fallback = Int[]
@@ -1212,7 +1207,7 @@ function _curved_gl_source_rows!(sink!::F, g::_CurvedGeom, T::_NearTargets, k, i
         if on_chart && _gl_self_node(P, T, t) != 0
             all(iszero, w) || throw(ArgumentError("GL self node has a nonzero target offset"))
             push!(own, t)
-        elseif !on_chart && _curved_gl_off_chart_walk(g, (T.ur[t], T.vr[t]), w)
+        elseif !on_chart && _curved_gl_off_chart_walk(s, (T.ur[t], T.vr[t]), w)
             push!(fallback, t)
         else
             push!(strips, t)
@@ -1224,7 +1219,6 @@ function _curved_gl_source_rows!(sink!::F, g::_CurvedGeom, T::_NearTargets, k, i
         _pair_batch!(sink!, P, g, nothing, perm, T, k, collect(ids), false, K, ws, buf, nothing; η_leaf, max_depth)
     end
     isempty(strips) && return length(own)
-    s = g.surrogate
     degree = max(size(s.coeffs)..., size(s.cu, 2), size(s.cv, 2)) - 1
     work = _CurvedGLNearWorkspace(P; max_degree = degree)
     p = length(P.ru.x)

@@ -83,6 +83,7 @@ using Test
     include("solver/product_near_snap.jl")
     include("solver/near_builder_curved.jl")
     include("solver/curved_gl_source_rows.jl")
+    include("solver/curved_sl_contact.jl")
     include("solver/curved_gl_admission.jl")
     include("solver/curved_surrogate_builder.jl")
     include("solver/curved_surrogate_gcq.jl")

@@ -87,3 +87,21 @@ end
     @test_throws DimensionMismatch DB._curved_gl_near_row!(zeros(3), g, work, on, Val(:sl))
     @test_throws ArgumentError DB._CurvedGLNearTarget((-0.01, 0.5), (0.,0.,0.), n)
 end
+
+@testset "Collapsed-edge near row refusal" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(8)
+    panel = CurvedPanel((0.,0.,0.), (u,v) -> (u,u*v,zero(u)), rule, rule)
+    e = DB._CurvedCoeff(.5,.25,0.)
+    f = DB._CurvedCoeff(0.,.25,0.)
+    coefficients = reshape([e,e,f,f],2,2)
+    g = DB._CurvedSurrogate(panel,sqrt(2.0),coefficients)
+    work = DB._CurvedGLNearWorkspace(panel)
+    row = zeros(length(panel.points))
+    n = (0.,0.,1.)
+    for h in (1e-2,1e-4,1e-8), kernel in (Val(:sl),Val(:dt))
+        target = DB._CurvedGLNearTarget((0.,.5),h .* n,n)
+        @test_throws ArgumentError DB._curved_gl_near_row!(row,g,work,target,kernel)
+    end
+    @test_throws ArgumentError DB._curved_gl_near_cache(panel,g)
+end

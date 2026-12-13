@@ -6,6 +6,8 @@ struct _CurvedSurrogate
     anchor::NTuple{3, Float64}
     diameter::Float64
     flip::Bool
+    source_lpoints::Vector{NTuple{3, Float64}}
+    collapsed_edge::Bool
     coeffs::Matrix{_CurvedCoeff}
     cu::Matrix{_CurvedCoeff}
     cv::Matrix{_CurvedCoeff}
@@ -29,9 +31,31 @@ end
 
 _surrogate_v_derivative(C) = permutedims(_surrogate_cheb_derivative(permutedims(C)))
 
+function _surrogate_collapsed_edge(p)
+    a, b, c, d = map(uv -> _CurvedCoeff(p.lmap(uv...)),
+                     ((0.0,0.0), (1.0,0.0), (0.0,1.0), (1.0,1.0)))
+    corners = (a, b, c, d)
+    diam = maximum(_norm3(x-y) for x in corners, y in corners)
+    isfinite(diam) || return false
+    tol = eps(Float64) * (64diam + 2*_norm3(p.anchor))
+    # A loose position fit can mask collapse, so check the original map.
+    for (first, last, fixed, along_v) in ((a,c,0.0,true), (b,d,1.0,true),
+                                        (a,b,0.0,false), (c,d,1.0,false))
+        _norm3(last-first) <= tol || continue
+        collapsed = all((0.17,0.39,0.66,0.85)) do t
+            uv = along_v ? (fixed,t) : (t,fixed)
+            return _norm3(_CurvedCoeff(p.lmap(uv...)) - first) <= tol
+        end
+        collapsed && return true
+    end
+    return false
+end
+
+_curved_surrogate_has_collapsed_edge(g::_CurvedSurrogate) = g.collapsed_edge
+
 function _CurvedSurrogate(p, diam, C)
     cu, cv = _surrogate_cheb_derivative(C), _surrogate_v_derivative(C)
-    return _CurvedSurrogate(p.anchor, diam, p.flip, C, cu, cv,
+    return _CurvedSurrogate(p.anchor, diam, p.flip, p.lpoints, _surrogate_collapsed_edge(p), C, cu, cv,
                            _surrogate_cheb_derivative(cu), _surrogate_v_derivative(cu),
                            _surrogate_v_derivative(cv))
 end
@@ -102,7 +126,7 @@ end
 # Sample in higher precision when the chart supports it. Differentiating
 # degree-k interpolation data amplifies sample roundoff by up to O(k²).
 _surrogate_chart_error(err) =
-    err isa Union{MethodError, TypeError, DomainError, InexactError, ArgumentError, DimensionMismatch}
+    err isa Union{MethodError, TypeError, DomainError, InexactError, ArgumentError, DimensionMismatch, ErrorException}
 
 function _surrogate_sample_type(p)
     probe = try
@@ -247,8 +271,12 @@ end
 
 Sample the Float64 curvature on increasing Chebyshev grids, reconstruct a
 position polynomial, and check position, tangents and normal curvature
-at fresh abscissae. Return `nothing` for a chart unresolved at the cap.
-The sample checks are empirical for general callable charts.
+at fresh abscissae. Retry with tangent samples if the Hessian chart
+evaluation throws a chart error. Return `nothing` for collapsed edges,
+unsupported chart evaluations, or an unresolved chart at the cap.
+For Float64 position samples the empirical residual tolerance is
+`geom_tol * diameter + 2eps(Float64) * norm(panel.anchor)`, allowing for
+charts that form local values by subtracting a rounded anchor.
 Use `method=:reference` to compare with the high-precision position fit.
 """
 function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degree::Int = 48,
@@ -257,7 +285,8 @@ function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degre
     max_degree >= 2 || throw(ArgumentError("max_degree must be at least 2"))
     method in (:reference, :hessian, :tangents) || throw(ArgumentError("unknown surrogate fit method"))
     try
-        method === :hessian && return _fit_surrogate_from_hessian(p,geom_tol,max_degree)
+        _surrogate_collapsed_edge(p) && return nothing
+        method === :hessian && return _fit_surrogate_hessian_or_tangents(p,geom_tol,max_degree)
         method === :tangents && return _fit_surrogate_from_tangents(p,geom_tol,max_degree)
         R = _surrogate_sample_type(p)
         return R === Float64 ? _fit_surrogate_from_tangents(p, geom_tol, max_degree) :

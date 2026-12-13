@@ -6,11 +6,14 @@ struct _CurvedGLNearTarget
     w::NTuple{3, Float64}
     n::NTuple{3, Float64}
     normal_at_foot::Bool
+    check_foot::Bool
 
-    function _CurvedGLNearTarget(c, w, n=(0.0, 0.0, 0.0); normal_at_foot::Bool=false)
+    function _CurvedGLNearTarget(c, w, n=(0.0, 0.0, 0.0);
+                                 normal_at_foot::Bool=false, check_foot::Bool=true)
         all(t -> 0 <= t <= 1, c) || throw(ArgumentError("near target foot is outside the parameter square"))
         all(isfinite, w) && all(isfinite, n) || throw(ArgumentError("nonfinite near target"))
-        return new(NTuple{2, Float64}(c), NTuple{3, Float64}(w), NTuple{3, Float64}(n), normal_at_foot)
+        return new(NTuple{2, Float64}(c), NTuple{3, Float64}(w), NTuple{3, Float64}(n),
+                   normal_at_foot, check_foot)
     end
 end
 
@@ -24,12 +27,14 @@ function _curved_gl_near_foot_step(c, w, yu, yv)
         u, v = c[1] + (d*e - b*f)/det, c[2] + (a*f - b*e)/det
         0 <= u <= 1 && 0 <= v <= 1 && return (u,v)
     end
-    best, err = c, _dot3(w,w)
+    # Compare the change in the squared residual. On a constrained edge
+    # the absolute residual can round to the same value for both feet.
+    best, err = c, 0.0
     for u in (0.0, 1.0)
         du = u - c[1]
         v = d > 0 ? clamp(c[2] + (f - b*du)/d, 0.0, 1.0) : c[2]
-        r = w .- du .* yu .- (v - c[2]) .* yv
-        r2 = _dot3(r,r)
+        dv = v - c[2]
+        r2 = du*(a*du + b*dv - 2e) + dv*(b*du + d*dv - 2f)
         if r2 < err
             best, err = (u,v), r2
         end
@@ -37,8 +42,8 @@ function _curved_gl_near_foot_step(c, w, yu, yv)
     for v in (0.0, 1.0)
         dv = v - c[2]
         u = a > 0 ? clamp(c[1] + (e - b*dv)/a, 0.0, 1.0) : c[1]
-        r = w .- (u - c[1]) .* yu .- dv .* yv
-        r2 = _dot3(r,r)
+        du = u - c[1]
+        r2 = du*(a*du + b*dv - 2e) + dv*(b*du + d*dv - 2f)
         if r2 < err
             best, err = (u,v), r2
         end
@@ -114,19 +119,69 @@ g. An owner pair (panel,node) uses its anchor and local node instead of
 its rounded global position. An explicit w preserves small prescribed
 offsets or offsets computed from higher-precision chart coordinates. Set
 normal_at_foot=true only when n is normal to the exact chart at c.
-At zero offset Dᵀ requires this certificate. The normal can be omitted for SL.
+An on-chart or numerically unresolved Dᵀ offset requires this certificate.
+For nonzero offsets the quadrature keeps the full target-normal terms.
+The normal can be omitted for SL.
 """
 function _CurvedGLNearTarget(g::_CurvedSurrogate, x, n=(0.0, 0.0, 0.0); owner=nothing)
-    xh, xl = if owner === nothing
-        let parts = _two_sum.(NTuple{3, Float64}(x), .-g.anchor)
-            map(first, parts), map(last, parts)
-        end
-    else
-        Q, j = owner
-        _side_point_dd(Q.anchor, Q.lpoints[j], -1.0, g.anchor)
-    end
+    xh, xl = _curved_gl_near_local_position(g, x, owner)
+    return _curved_gl_near_physical_target(g,xh,xl,n)
+end
+
+function _curved_gl_near_physical_target(g,xh,xl,n)
     c = _curved_gl_near_foot(g, xh, xl)
-    return _CurvedGLNearTarget(c, _curved_gl_near_offset(g, c, xh, xl), n)
+    w = _curved_gl_near_offset(g, c, xh, xl)
+    # Finish at the precision of the compensated displacement. The
+    # coarse line search can stop when its objective rounds to a tie.
+    for _ in 1:6
+        next, shift = _curved_gl_near_projected_step(g,c,w)
+        shift <= _curved_gl_near_foot_tolerance(g,_norm3(w)) && break
+        trial = _curved_gl_near_offset(g,next,xh,xl)
+        _dot3(trial,trial) <= (1+8eps(Float64))*_dot3(w,w) || break
+        c, w = next, trial
+    end
+    return _CurvedGLNearTarget(c,w,n)
+end
+
+function _curved_gl_near_local_position(g, x, ::Nothing)
+    parts = _two_sum.(NTuple{3, Float64}(x), .-g.anchor)
+    return map(first, parts), map(last, parts)
+end
+
+function _curved_gl_near_local_position(g, x, owner)
+    Q, j = owner
+    local_point = Q.lpoints[j]
+    Q.lpoints === g.source_lpoints && throw(ArgumentError("source-panel nodes require self quadrature"))
+    NTuple{3,Float64}(x) == Q.anchor .+ local_point ||
+        throw(ArgumentError("target position does not match its owner node"))
+    return _side_point_dd(Q.anchor, local_point, -1.0, g.anchor)
+end
+
+@inline _curved_gl_near_foot_tolerance(g,gap) = max(1e-8gap,32eps(Float64)*g.diameter)
+
+function _curved_gl_near_projected_step(g,c,w)
+    yu, yv = _curved_surrogate_tangents(g,c)
+    next = _curved_gl_near_foot_step(c,w,yu,yv)
+    Δ = next .- c
+    return next,_norm3(Δ[1] .* yu .+ Δ[2] .* yv)
+end
+
+function _curved_gl_near_validate_target(g, t, kernel)
+    _curved_surrogate_has_collapsed_edge(g) &&
+        throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
+    gap = _norm3(t.w)
+    if kernel isa Val{:dt}
+        all(iszero,t.n) && throw(ArgumentError("curved near Dᵀ requires a target normal"))
+        tolerance = 64eps(Float64)*max(_norm3(g.anchor),g.diameter)
+        gap <= tolerance && !t.normal_at_foot &&
+            throw(ArgumentError("an on-chart or unresolved Dᵀ offset requires an explicit normal certificate"))
+    end
+    if t.check_foot && !iszero(gap)
+        _, shift = _curved_gl_near_projected_step(g,t.c,t.w)
+        shift <= _curved_gl_near_foot_tolerance(g,gap) ||
+            throw(ArgumentError("near target parameter $(t.c) is not a constrained foot at gap $gap"))
+    end
+    return nothing
 end
 
 struct _CurvedGLNearWorkspace
@@ -361,7 +416,47 @@ function _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,
     return nothing
 end
 
-function _curved_gl_near_strips!(row, g, work, t, kernel, normal,
+function _curved_gl_strip_distance2(metric, u, v)
+    # Minimize the first fundamental form on all four edges when the
+    # orthogonal projection into the linearized chart is outside the box.
+    a, b, d, det, uc, vc, normal2 = metric
+    u0, u1 = minmax(u[1]-uc,u[2]-uc)
+    v0, v1 = minmax(v[1]-vc,v[2]-vc)
+    u0 <= 0 <= u1 && v0 <= 0 <= v1 && return normal2
+    best = Inf
+    for x in (u0,u1)
+        y = clamp(-b*x/d,v0,v1)
+        best = min(best, d*(y+(b/d)*x)^2+(det/d)*x^2)
+    end
+    for y in (v0,v1)
+        x = clamp(-b*y/a,u0,u1)
+        best = min(best, a*(x+(b/a)*y)^2+(det/a)*y^2)
+    end
+    return best+normal2
+end
+
+function _curved_gl_strip_partition!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,metric)::Tuple{NTuple{2,Float64},NTuple{2,Float64}}
+    a, b, d = metric
+    du, dv = abs(u[2]-u[1]), abs(v[2]-v[1])
+    usq, vsq = a*du^2, d*dv^2
+    diameter2 = usq + vsq + 2abs(b)*du*dv
+    if _curved_gl_strip_distance2(metric,u,v) >= 0.16diameter2
+        _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel)
+        return u,v
+    end
+    if usq >= vsq
+        m = (u[1]+u[2])/2
+        (m == u[1] || m == u[2]) && throw(ArgumentError("unresolved curved target strip"))
+        p, q = _curved_gl_strip_partition!(row,g,work,t,(u[1],m),v,prev_u,prev_v,x,y,wn,nu,nv,kernel,metric)
+        return _curved_gl_strip_partition!(row,g,work,t,(m,u[2]),v,p,q,x,y,wn,nu,nv,kernel,metric)
+    end
+    m = (v[1]+v[2])/2
+    (m == v[1] || m == v[2]) && throw(ArgumentError("unresolved curved target strip"))
+    p, q = _curved_gl_strip_partition!(row,g,work,t,u,(v[1],m),prev_u,prev_v,x,y,wn,nu,nv,kernel,metric)
+    return _curved_gl_strip_partition!(row,g,work,t,u,(m,v[2]),p,q,x,y,wn,nu,nv,kernel,metric)
+end
+
+function _curved_gl_near_strips!(row, g, work, t, kernel,
                                  bounds=(0.0,1.0,0.0,1.0))
     yu, yv = _curved_surrogate_tangents(g,t.c)
     x, y = _surrogate_coordinate.(t.c)
@@ -369,13 +464,17 @@ function _curved_gl_near_strips!(row, g, work, t, kernel, normal,
     # Use the position polynomial's tangents in the displacement identity,
     # including when the separately fitted metric has its own coefficients.
     nu = nv = 0.0
-    if kernel isa Val{:dt} && normal isa Val{false}
+    if kernel isa Val{:dt}
         nu = _dot3(t.n,_surrogate_jet(g,t.c,(1.0,0.0)).linear)
         nv = _dot3(t.n,_surrogate_jet(g,t.c,(0.0,1.0)).linear)
     end
-    # The diameter floor accounts for vanishing tangents at polar edges.
-    su = max(_norm3(yu), g.diameter/4)
-    sv = max(_norm3(yv), g.diameter/4)
+    a, b, d = _dot3(yu,yu), _dot3(yu,yv), _dot3(yv,yv)
+    e, f = _dot3(yu,t.w), _dot3(yv,t.w)
+    n = _cross3(yu,yv)
+    det = _dot3(n,n)
+    det > 0 || throw(ArgumentError("singular chart metric at curved near target"))
+    metric = (a,b,d,det,(d*e-b*f)/det,(a*f-b*e)/det,_dot3(n,t.w)^2/det)
+    su, sv = sqrt(a), sqrt(d)
     gap = _norm3(t.w)
     prev_u = prev_v = (NaN, NaN)
     u0, u1, v0, v1 = bounds
@@ -392,12 +491,12 @@ function _curved_gl_near_strips!(row, g, work, t, kernel, normal,
                 iu, iv = (0.0,u), (v/2,v)
                 v /= 2
             end
-            _curved_gl_near_rectangle!(row,g,work,t,iu,iv,prev_u,prev_v,x,y,wn,nu,nv,kernel)
-            prev_u, prev_v = iu, iv
+            prev_u, prev_v = _curved_gl_strip_partition!(row,g,work,t,iu,iv,prev_u,prev_v,
+                                                       x,y,wn,nu,nv,kernel,metric)
         end
         iu, iv = (0.0,u), (0.0,v)
-        _curved_gl_near_rectangle!(row,g,work,t,iu,iv,prev_u,prev_v,x,y,wn,nu,nv,kernel)
-        prev_u, prev_v = iu, iv
+        prev_u, prev_v = _curved_gl_strip_partition!(row,g,work,t,iu,iv,prev_u,prev_v,
+                                                   x,y,wn,nu,nv,kernel,metric)
     end
     return row
 end
@@ -471,12 +570,9 @@ function _curved_gl_near_row!(row::AbstractVector{Float64}, g::_CurvedSurrogate,
     max(size(g.coeffs)...,size(g.cu,2),size(g.cv,2)) <= size(work.pos,1) ||
         throw(DimensionMismatch("curved near workspace geometry degree"))
     on = all(iszero,t.w)
-    if kernel isa Val{:dt}
-        all(iszero,t.n) && throw(ArgumentError("curved near Dᵀ requires a target normal"))
-        on && !t.normal_at_foot && throw(ArgumentError("on-chart Dᵀ requires a normal at the foot"))
-    end
+    _curved_gl_near_validate_target(g,t,kernel)
     fill!(row, 0.0)
     normal = t.normal_at_foot ? Val(true) : Val(false)
     return on ? _curved_gl_near_fan!(row,g,work,t,kernel,normal) :
-                _curved_gl_near_strips!(row,g,work,t,kernel,normal)
+                _curved_gl_near_strips!(row,g,work,t,kernel)
 end

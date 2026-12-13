@@ -112,6 +112,8 @@ and uses a Jacobi rule for any box that touches the weighted edge.
 function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                 order::Int=max(length(panel.ru.z0)+10,length(panel.rv.x)+12,24),
                                 estimate_tol::Real=4e-14,max_depth::Int=5)
+    _curved_surrogate_has_collapsed_edge(g) &&
+        throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
     is_gcq(panel.ru) && length(panel.rv.segs) == 1 && panel.rv.pw == 0 ||
         throw(ArgumentError("cached GCQ rows require a weighted or graded u rule and a GL v rule"))
     g.anchor == panel.anchor || throw(ArgumentError("GCQ cache needs a surrogate of the source panel"))
@@ -145,22 +147,16 @@ end
 function _CurvedGLNearTarget(g::_CurvedSurrogate,cache::_CurvedGCQNearCache,x,
                              n=(0.0,0.0,0.0);owner=nothing)
     g === cache.geometry || throw(ArgumentError("GCQ target needs the cache's surrogate"))
-    hi, lo = if owner === nothing
-        parts = _two_sum.(NTuple{3,Float64}(x),.-g.anchor)
-        map(first,parts), map(last,parts)
-    else
-        Q, j = owner
-        _side_point_dd(Q.anchor,Q.lpoints[j],-1.0,g.anchor)
-    end
+    hi, lo = _curved_gl_near_local_position(g,x,owner)
     w = (_CurvedCoeff(hi)-cache.origin)+_CurvedCoeff(lo)
     root = cache.boxes[1]::_CurvedGLBatchBox
     # The panel distance lower bound applies to every child. If it clears
     # the largest threshold at maximum depth, no exact tail needs a foot.
     depth_scale = ldexp(cache.global_scale,-cache.max_depth)
     if _curved_gl_batch_distance2(root,cache.origin+w) > max(cache.cutoff2*depth_scale^2,cache.min_gap^2)
-        return _CurvedGLNearTarget((0.0,0.0),Tuple(w),n)
+        return _CurvedGLNearTarget((0.0,0.0),Tuple(w),n;check_foot=false)
     end
-    return _CurvedGLNearTarget(g,x,n;owner)
+    return _curved_gl_near_physical_target(g,hi,lo,n)
 end
 
 function _curved_gcq_batch_add!(row, cache, rule, x, n, kernel)
@@ -251,8 +247,8 @@ function _curved_gcq_tail_kernel(cache,t,kernel)
     wn = _curved_gcq_dot(t.n,t.w)
     abs(wn) < 0.1gap*_norm3(t.n) && gap < 0.01cache.geometry.diameter || return kernel
     yu, yv = _tangents(cache.exact.P,t.c...)
-    nu = t.normal_at_foot ? 0.0 : _curved_gcq_dot(t.n,yu)
-    nv = t.normal_at_foot ? 0.0 : _curved_gcq_dot(t.n,yv)
+    nu = _curved_gcq_dot(t.n,yu)
+    nv = _curved_gcq_dot(t.n,yv)
     return _CurvedGCQTangentDT(cache.geometry,t.w,wn,nu,nv,(16gap)^2)
 end
 
@@ -307,7 +303,7 @@ function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurroga
     rule = cache.rules[1]::_CurvedBatchRule
     for j in eachindex(targets)
         t = targets[j]
-        kernel isa Val{:dt} && all(iszero,t.n) && throw(ArgumentError("GCQ Dᵀ requires a target normal"))
+        _curved_gl_near_validate_target(g,t,kernel)
         row = view(rows,:,j)
         fill!(row,0.0)
         tier = if all(iszero,t.w)

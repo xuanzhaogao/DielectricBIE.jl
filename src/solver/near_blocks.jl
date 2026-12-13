@@ -370,9 +370,35 @@ function _dt_node_terms_zero(P, ax::Int, X::Matrix{Float64}, Nrm::Matrix{Float64
     return true
 end
 
-# Test contacts only in a panel-sized neighborhood of the node cloud. Include
-# the center and edge midpoints so that an interior bulge can reach beyond the
-# corner diameter without losing an on-surface row.
+function _curved_node_cover(x)
+    # Distance in parameter space to the nearest node. At an endpoint the
+    # gap is one-sided, while gaps between nodes contribute half their width.
+    reach = max(first(x), 1 - last(x))
+    for j in 2:length(x)
+        reach = max(reach, (x[j] - x[j - 1]) / 2)
+    end
+    return reach
+end
+
+function _curved_contact_reach(P, g::_CurvedGeom, center, cloud_radius)
+    s = g.surrogate
+    if s !== nothing
+        # On the parameter square, each Chebyshev basis function is bounded
+        # by one. Integrate the tangent bounds from the nearest nodal pair.
+        fit_atol = 1e-15 * s.diameter + 2eps(Float64) * _norm3(s.anchor)
+        return cloud_radius + _curved_node_cover(P.ru.x) * sum(_norm3, s.cu) +
+               _curved_node_cover(P.rv.x) * sum(_norm3, s.cv) + 2fit_atol
+    end
+    # The exact chart fallback samples the center and edge midpoints for
+    # bulges that extend beyond the corner diameter.
+    reach = cloud_radius
+    for u in (0.0, 0.5, 1.0), v in (0.0, 0.5, 1.0)
+        reach = max(reach, _norm3(curved_lpoint(P, u, v) .- center))
+    end
+    return reach + g.diam
+end
+
+# Test contacts only in a panel-sized neighborhood of the node cloud.
 function _panel_list(ps, P::CurvedPanel, k::Int, sel::Union{_CurvedNearSel, _CurvedBernsteinSel}, (c, R), tree,
                      X::Matrix{Float64}, Nrm, owners,
                      kernel::Symbol, cf::_NearConfig, g::_CurvedGeom, hb::Float64, unowned = any(isempty, owners))
@@ -381,15 +407,19 @@ function _panel_list(ps, P::CurvedPanel, k::Int, sel::Union{_CurvedNearSel, _Cur
     ts = filter(t -> @inbounds(_isnear(legacy, (X[1, t], X[2, t], X[3, t]))), cand)
     cl = c .- P.anchor
     if sel isa _CurvedBernsteinSel
-        filter!(t -> _owns(owners[t], k) || _bernstein_keep(P, sel, cl, g.diam, _target_local(ps, P, X, owners[t], t)), ts)
+        cache = _curved_bernstein_cache()
+        filter!(ts) do t
+            _owns(owners[t], k) && return true
+            xl = _target_local(ps, P, X, owners[t], t)
+            x = (X[1, t], X[2, t], X[3, t])
+            n = kernel === :dt ? _near_nrm(Nrm, t) : nothing
+            return _bernstein_keep(cache, P, sel, cl, g.diam, xl, x, n, kernel)
+        end
     end
     unowned || return ts, falses(length(ts))
-    reach = R - legacy.R
-    for u in (0.0, 0.5, 1.0), v in (0.0, 0.5, 1.0)
-        reach = max(reach, _norm3(curved_lpoint(P, u, v) .- cl))
-    end
+    reach = _curved_contact_reach(P, g, cl, R - legacy.R)
     on = Int[]
-    for t in inrange(tree, collect(c), reach + g.diam + hb)
+    for t in inrange(tree, collect(c), reach + hb)
         (!isempty(owners[t]) || insorted(t, ts)) && continue
         x = _target_local(ps, P, X, owners[t], t)
         _norm3(_near_point(P, g, x)[3]) <= hb && push!(on, t)
@@ -538,8 +568,9 @@ end
 
 # A smooth contact uses its placed foot normal for the source row. At a crease
 # the input normal must identify a participating side. Its sign selects the
-# one-sided normal trace on each incident source. Node-rule subtraction still
-# uses the input normals, matching the far sum at the original coordinates.
+# one-sided normal trace on each incident source, assuming consistent
+# orientation across the incident charts at junctions. Node-rule subtraction
+# still uses the input normals, matching the far sum at the original coordinates.
 function _place_contact_normals!(Ts, ps, prod, tsl, rpos, owners, hb)
     seam_sign = zeros(Int8, length(owners))
     unmatched = Tuple{Int, Int, Int, NTuple{3, Float64}}[]
@@ -698,7 +729,7 @@ struct _SurrogateCurvedNear <: NearQuadrature
     gcq::Bool
     bernstein::Bool
 end
-_SurrogateCurvedNear(q::GCQNearQuad; gcq::Bool = false, bernstein::Bool = true) =
+_SurrogateCurvedNear(q::GCQNearQuad; gcq::Bool = false, bernstein::Bool = false) =
     _SurrogateCurvedNear(q, gcq, bernstein)
 _uses_bernstein(q::_SurrogateCurvedNear) = q.bernstein
 _strict_curved_walk(::_SurrogateCurvedNear) = true
@@ -707,7 +738,7 @@ struct _GLCurvedNear <: NearQuadrature
     quad::GCQNearQuad
     bernstein::Bool
 end
-_GLCurvedNear(q::GCQNearQuad; bernstein::Bool = true) = _GLCurvedNear(q, bernstein)
+_GLCurvedNear(q::GCQNearQuad; bernstein::Bool = false) = _GLCurvedNear(q, bernstein)
 _uses_bernstein(q::_GLCurvedNear) = q.bernstein
 _strict_curved_walk(::_GLCurvedNear) = true
 
@@ -731,7 +762,7 @@ _has_surrogate(g::_AffineGeom) = false
 # ---- the builder ----
 
 """
-    _near_panel_blocks(itf, kernel, X, Nrm, owners; sources = eachindex(itf.panels), q, policy, hbox = 0,
+    _near_panel_blocks(itf, kernel, X, Nrm, owners; sources = eachindex(itf.panels), q, policy, hbox = nothing,
                        node_rule = true, batch = NEAR_BATCH, contract = nothing) -> (tsl, blocks, stats)
 
 The one near builder [R3-7]: for every panel k of `sources` (indices; repeats and order ignored) its near targets
@@ -744,7 +775,7 @@ The builder uses their local_x in the anchor frame. Dᵀ normally takes targets 
 `_ExactCurvedNear` accepts unowned targets with normals against curved source charts.
 `q` can also be a `GCQNearQuad`, a `GCQPotential` or a resolved `_NearConfig`. For the single layer, a
 target within `hbox` of a TensorPanel or curved chart is placed on the surface (_place_points!).
-`hbox` defaults to zero here and is set to the mesh rounding floor by the potential builder.
+`hbox = nothing` uses the mesh rounding floor, as in the potential builder.
 `node_rule = false`: the blocks are the exact rows alone (potential_tensor's direct replacement sum). `batch`: the
 most targets of a panel's walk (≤ NEAR_BATCH; the rows do not depend on it). `contract = σ` (the one-shot potentials:
 the single layer without reuse): no block is kept, each batch
@@ -759,7 +790,7 @@ The blocks are the same on any number of threads; an ArgumentError of a stage on
 """
 function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::AbstractMatrix, Nrm,
                             owners::AbstractVector{Vector{_Owner}}; sources::AbstractVector{<:Integer} = eachindex(itf.panels),
-                            q, policy::_NodeRulePolicy, t_targets::Float64 = 0.0, hbox::Real = 0.0,
+                            q, policy::_NodeRulePolicy, t_targets::Float64 = 0.0, hbox::Union{Nothing, Real} = nothing,
                             node_rule::Bool = true, batch::Int = NEAR_BATCH,
                             contract::Union{Nothing, AbstractVector{<:Real}} = nothing)
     cf = _near_config(q, itf)
@@ -780,7 +811,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     isempty(srcs) || (1 <= first(srcs) && last(srcs) <= np) ||
         throw(ArgumentError("near builder: sources must be panel indices in 1:$np"))
     1 <= batch <= NEAR_BATCH || throw(ArgumentError("near builder: batch must be in 1:$NEAR_BATCH, got $batch"))
-    hbox >= 0 || throw(ArgumentError("near builder: hbox must be ≥ 0, got $hbox"))
+    hbox === nothing || hbox >= 0 || throw(ArgumentError("near builder: hbox must be ≥ 0, got $hbox"))
     cols = contract === nothing ? UnitRange{Int}[] : panel_column_ranges(itf)         # (contract's only)
     if contract !== nothing
         kernel === :sl || throw(ArgumentError("near builder: contract is the single layer's (the one-shot potentials)"))
@@ -824,7 +855,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     # the lists and the placed targets of each product panel, the largest enclosure first; hb the mesh's rounding floor
     # (the analytic zero rows' certificate)
     zero = Vector{BitVector}(undef, np)
-    hb = kernel in (:dt, :dl) ? _snap_floor(ps) : Float64(hbox)
+    hb = kernel in (:dt, :dl) || hbox === nothing ? _snap_floor(ps) : Float64(hbox)
     hon = kernel === :sl || unowned_dt ? hb : -1.0
     unowned = hon >= 0 && any(isempty, owners)
     TT = kernel in (:dt, :dl) ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}

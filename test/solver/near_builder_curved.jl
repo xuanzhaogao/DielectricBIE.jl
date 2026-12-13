@@ -1,8 +1,12 @@
 using DielectricBIE, LinearAlgebra, Test
 import DielectricBIE as BI
 
+include("../fixtures/curved_builder_contact_rows.jl")
+
 _cb_interface(panels) =
     DielectricInterface{eltype(panels), Float64}(panels, fill(4.0, length(panels)), ones(length(panels)))
+
+_cb_row_error(B, reference) = sum(abs, vec(B) - reference) / sum(abs, reference)
 
 function _cb_panel(order)
     r = BI.gl_tensor_rule(order)
@@ -207,6 +211,7 @@ end
         @test ts == [[1]] && st.self_rows == 1
         reference === nothing && (reference = B[1])
         @test norm(B[1] - reference, 1) <= 1e-12 * norm(reference, 1)
+        @test _cb_row_error(B[1], _CB_QUADRATIC_CONTACT_DT) <= 1e-12
         @test_throws ArgumentError rows(itf, X, (1.0, 0.0, 0.0))
     end
 
@@ -219,6 +224,9 @@ end
     ts, B, st = rows(itf, x, n)
     @test ts == [[1], [1]] && st.self_rows == 2
     @test norm(B[1] - B[2], 1) <= 1e-12 * norm(B[1], 1)
+    for row in B
+        @test _cb_row_error(row, _CB_CREASE_CONTACT_DT) <= 1e-12
+    end
     @test_throws ArgumentError rows(itf, x, (0.0, 1.0, 0.0))
 end
 
@@ -275,6 +283,7 @@ end
         sources = [1], q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = BI._snap_floor([W, R]))
     @test ts[1] == [1] && st.self_rows == 0
     @test all(isfinite, B[1])
+    @test _cb_row_error(B[1], _CB_WEIGHTED_GAP_SL) <= 1e-12
 
     V = CurvedPanel(P.anchor, P.lmap, P.ru, rule; kind = :edge, dmap = P.dmap)
     bad_v = _cb_interface([V])
