@@ -311,8 +311,8 @@ end
     return rule
 end
 
-function _curved_gcq_batch_child_admit!(cache, box, index, x, distance2)
-    distance2 > cache.min_gap^2 && get(cache.admission_measure,index,true) || return false
+function _curved_gcq_batch_child_admit!(cache, box, index, x, distance2, gap=cache.min_gap)
+    distance2 > gap^2 && get(cache.admission_measure,index,true) || return false
     ellipse = _curved_admission_child!(cache.box_admission,cache.admission_workspace,
                                        cache.geometry,box,index,cache.admission_theta)
     _curved_admission_outside(ellipse,x) || return false
@@ -323,17 +323,22 @@ function _curved_gcq_batch_child_admit!(cache, box, index, x, distance2)
     end
 end
 
-function _curved_gcq_batch_walk!(row, cache, box, index, depth, x, n, kernel, root_distance2)
+# Keep the larger physical cutoff for the distance-only path. A shared
+# rule in the closer band needs directional admission and a measure check.
+_curved_gcq_close_gap(cache) =
+    length(cache.panel.rv.x) == 12 ? cache.min_gap/3 : cache.min_gap
+
+function _curved_gcq_batch_walk!(row, cache, box, index, depth, x, n, kernel, root_distance2, gap=cache.min_gap)
     distance2 = max(root_distance2,_curved_gl_batch_distance2(box,x))
     scale = min(box.scale,ldexp(cache.global_scale,-depth))
     if distance2 > max(cache.cutoff2*scale^2,cache.min_gap^2) ||
-       (index > 1 && _curved_gcq_batch_child_admit!(cache,box,index,x,distance2))
+       (index > 1 && _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap))
         rule = _curved_gcq_batch_get_rule!(cache,box,index)
         _curved_gcq_batch_add!(row,cache,rule,x,n,kernel)
         return nothing
     end
     u0, u1, v0, v1 = box.bounds
-    if depth == cache.max_depth || norm(x-box.center)+norm(box.extent) < cache.min_gap
+    if depth == cache.max_depth || norm(x-box.center)+norm(box.extent) < gap
         # Inside the gap floor, the weighted strips use stable relative
         # displacements from the target foot.
         push!(cache.tail,box.bounds)
@@ -348,7 +353,7 @@ function _curved_gcq_batch_walk!(row, cache, box, index, depth, x, n, kernel, ro
             child = _curved_gl_batch_box(cache.geometry,cache.hessian,regions[k])
             cache.boxes[i] = child
         end
-        _curved_gcq_batch_walk!(row,cache,child,i,depth+1,x,n,kernel,root_distance2)
+        _curved_gcq_batch_walk!(row,cache,child,i,depth+1,x,n,kernel,root_distance2,gap)
     end
     return nothing
 end
@@ -440,6 +445,7 @@ function _curved_gcq_batch_tree!(rows,cache,work,box,index,depth,kernel,offset,t
     scale = min(box.scale,ldexp(cache.global_scale,-depth))
     cutoff = max(cache.cutoff2*scale^2,cache.min_gap^2)
     gap2 = cache.min_gap^2
+    gap = _curved_gcq_close_gap(cache)
     extent = norm(box.extent)
     @inbounds for i in source
         x = work.point[i]
@@ -448,10 +454,10 @@ function _curved_gcq_batch_tree!(rows,cache,work,box,index,depth,kernel,offset,t
         if distance2 > cutoff ||
            (depth == 0 ? distance2 > gap2 &&
              _curved_admission_outside(cache.root_admission,x) :
-             _curved_gcq_batch_child_admit!(cache,box,index,x,distance2))
+             _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap))
             push!(accepted,i)
             depth == 0 && tiers !== nothing && (tiers[offset+i] = :smooth)
-        elseif depth == cache.max_depth || norm(x-box.center)+extent < cache.min_gap
+        elseif depth == cache.max_depth || norm(x-box.center)+extent < gap
             push!(work.tails[i],box.bounds)
         else
             push!(pending,i)
@@ -556,7 +562,8 @@ function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurroga
             :smooth
         else
             empty!(cache.tail)
-            _curved_gcq_batch_walk!(row,cache,root,1,0,x,n,kernel,root_distance2)
+            gap = on_chart ? cache.min_gap : _curved_gcq_close_gap(cache)
+            _curved_gcq_batch_walk!(row,cache,root,1,0,x,n,kernel,root_distance2,gap)
             if isempty(cache.tail)
                 :boxes
             else

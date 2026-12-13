@@ -285,3 +285,31 @@ include("curved_surrogate_gcq_self.jl")
         @test rows == expected
     end
 end
+
+@testset "Certified close GCQ boxes preserve weighted rows" begin
+    z,w = gausslegendre(6)
+    u = vcat((1 .+ z)./4,(3 .+ z)./4)
+    power = -1/3
+    ru = DB.TensorRule1D(u,zeros(length(u)),[(0.0,0.5),(0.5,1.0)],z,w,
+                         Matrix(Diagonal(u.^(-power))),power)
+    rv = DB.gl_tensor_rule(12)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),(s,t) -> (s,t,zero(s)),ru,rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gcq_near_cache(panel,g)
+    c,n = (0.0,0.61),(0.0,0.0,1.0)
+    gaps = (0.01,-0.01)
+    targets = repeat([DB._CurvedGLNearTarget(c,(0.0,0.0,h),n) for h in gaps],16)
+    density = repeat(u.^power;inner=length(rv.x))
+    rows = zeros(length(panel.points),length(targets))
+    split = similar(rows)
+    for kernel in (:sl,:dt)
+        DB._curved_gcq_near_rows!(rows,g,cache,targets,Val(kernel))
+        for cols in (1:16,17:32)
+            DB._curved_gcq_near_rows!(view(split,:,cols),g,cache,view(targets,cols),Val(kernel))
+        end
+        @test reinterpret(UInt64,rows) == reinterpret(UInt64,split)
+        for (j,h) in enumerate(gaps)
+            @test dot(view(rows,:,j),density) ≈ weighted_flat_reference(c,h,power,kernel) rtol=1e-12
+        end
+    end
+end
