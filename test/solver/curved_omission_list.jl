@@ -22,7 +22,7 @@ import DielectricBIE as BI
         panel = CurvedPanel((2.0, -1.0, 0.0), chart, u_rule, gl; dmap = tangent, kind)
         interface = DielectricInterface([panel], [4.0], [1.0])
         node = length(panel.points) - 1
-        visited = [panel.points[node] .+ (0.0, 0.0, z) for z in (0.0, 0.10, 0.35, 0.85)]
+        visited = [panel.points[node] .+ (0.0, 0.0, z) for z in (0.0, 0.10, 0.35, 10.0)]
         targets = reduce(hcat, collect.(visited))
         owners = [t == 1 ? [BI._owner_of(panel, 1, node, 4)] : BI._Owner[] for t in 1:4]
         diameter = BI._curved_diam(panel, 0.0, 1.0, 0.0, 1.0)
@@ -32,14 +32,24 @@ import DielectricBIE as BI
         selected, _, _ = BI._near_panel_blocks(interface, :sl, targets, nothing, owners;
             q = BI._BatchCurvedNear(quad; list = selection), policy = node_rule, node_rule = false)
         @test only(selected) == expected
-        all_targets, _, _ = BI._near_panel_blocks(interface, :sl, targets, nothing, owners;
-            q = BI._BatchCurvedNear(quad; list = BI._CurvedOmissionList()), policy = node_rule, node_rule = false)
-        @test only(all_targets) == collect(eachindex(visited))
-        default, _, _ = BI._near_panel_blocks(interface, :sl, targets, nothing, owners;
-            q = BI._BatchCurvedNear(quad), policy = node_rule, node_rule = false)
-        legacy, _, _ = BI._near_panel_blocks(interface, :sl, targets, nothing, owners;
-            q = BI._ExactCurvedNear(quad), policy = node_rule, node_rule = false)
-        @test default == legacy
+        missing_order = BI._CurvedOmissionList(; gl = (8 => 1.45,), gcq = (8 => 0.80,))
+        infinite_radius = BI._CurvedOmissionList(; gl = (4 => Inf,), gcq = (4 => Inf,))
+        normal = reshape(collect(panel.normals[node]), 3, 1)
+        for kernel in (:sl, :dt), subtract_node in (false, true)
+            normals = kernel === :dt ? repeat(normal; outer = (1, length(visited))) : nothing
+            default, default_blocks, _ = BI._near_panel_blocks(interface, kernel, targets, normals, owners;
+                q = BI._BatchCurvedNear(quad), policy = node_rule, node_rule = subtract_node)
+            legacy, _, _ = BI._near_panel_blocks(interface, kernel, targets, normals, owners;
+                q = BI._ExactCurvedNear(quad), policy = node_rule, node_rule = subtract_node)
+            @test default == legacy
+            @test lastindex(visited) ∉ only(default)
+            for list in (missing_order, infinite_radius)
+                chosen, blocks, _ = BI._near_panel_blocks(interface, kernel, targets, normals, owners;
+                    q = BI._BatchCurvedNear(quad; list), policy = node_rule, node_rule = subtract_node)
+                @test chosen == default
+                @test reinterpret(UInt64, vec(only(blocks))) == reinterpret(UInt64, vec(only(default_blocks)))
+            end
+        end
     end
 end
 

@@ -59,48 +59,73 @@ import DielectricBIE as BI
 end
 
 @testset "Far anchor rows match direct chart quadrature" begin
-    r = BI.gl_tensor_rule(4)
-    chart(u, v) = (u, v, (u^2 + v^2) / 8)
-    tangents(u, v) = ((1.0, 0.0, u / 4), (0.0, 1.0, v / 4))
-    panel = CurvedPanel((0.0, 0.0, 0.0), chart, r, r; dmap = tangents)
-    probe = CurvedPanel((2.5, 0.3, 1.0), chart, r, r; dmap = tangents)
-    interface = DielectricInterface([panel, probe], [4.0], [1.0])
-    x = probe.points[1]
-    n = probe.normals[1]
-    X = reshape(collect(x), 3, 1)
-    normals = reshape(collect(n), 3, 1)
-    owners = [[BI._owner_of(probe, 2, 1, length(r.x))]]
-    q = BI._BatchCurvedNear(GCQNearQuad(; reuse = false, quad_tol = 1e-12))
-    cfg = BI._near_config(q, interface)
-    source = BI._fit_builder_surrogate(BI._builder_geom(panel, cfg), q)
-    geometry = [source, BI._builder_geom(probe, cfg)]
-    targets = BI._panel_targets(interface.panels, geometry, 1, [1], X, normals, owners, :dt;
-                                deferred_curved = true)
-    cache = BI._curved_gl_near_cache(panel, source.surrogate)
-    @test x[1] - 1 > source.diam
-    target, status = BI._curved_batch_target(source, cache, targets, 1, Val(:dt))
-    @test status === BI._BATCH_PLACED && !target.check_foot
+    for shift in ((0.0, 0.0, 0.0), (1000.0, 500.0, 1000.0 / 3))
+        r = BI.gl_tensor_rule(4)
+        chart(u, v) = (u, v, (u^2 + v^2) / 8)
+        tangents(u, v) = ((1.0, 0.0, u / 4), (0.0, 1.0, v / 4))
+        panel = CurvedPanel(shift, chart, r, r; dmap = tangents)
+        probe = CurvedPanel(shift .+ (2.5, 0.3, 1.0), chart, r, r; dmap = tangents)
+        interface = DielectricInterface([panel, probe], [4.0], [1.0])
+        x = probe.points[1]
+        n = probe.normals[1]
+        X = reshape(collect(x), 3, 1)
+        normals = reshape(collect(n), 3, 1)
+        owners = [[BI._owner_of(probe, 2, 1, length(r.x))]]
+        q = BI._BatchCurvedNear(GCQNearQuad(; reuse = false, quad_tol = 1e-12))
+        cfg = BI._near_config(q, interface)
+        source = BI._fit_builder_surrogate(BI._builder_geom(panel, cfg), q)
+        geometry = [source, BI._builder_geom(probe, cfg)]
+        targets = BI._panel_targets(interface.panels, geometry, 1, [1], X, normals, owners, :dt;
+                                    deferred_curved = true)
+        cache = BI._curved_gl_near_cache(panel, source.surrogate)
+        local_x = (probe.anchor .- panel.anchor) .+ probe.lpoints[1]
+        @test local_x[1] - 1 > source.diam
+        target, status = BI._curved_batch_target(source, cache, targets, 1, Val(:dt))
+        @test status === BI._BATCH_PLACED && !target.check_foot
 
-    z, w = gausslegendre(32)
-    nodes, weights = (1 .+ z) ./ 2, w ./ 2
-    cardinal(t, i) = prod((t - r.x[j]) / (r.x[i] - r.x[j]) for j in eachindex(r.x) if j != i)
-    basis = [cardinal(t, i) for t in nodes, i in eachindex(r.x)]
-    for kernel in (:dt, :sl)
-        N = kernel === :dt ? normals : nothing
-        _, blocks, stats = BI._near_panel_blocks(interface, kernel, X, N, owners; q, sources = [1],
-            listed_targets = [[1], Int[]], policy = BI._NodeRulePolicy(0.0), node_rule = false)
-        @test iszero(sum(values(stats.batch_walk)))
-        integrand = zeros(length(nodes), length(nodes))
-        for (j, v) in enumerate(nodes), (i, u) in enumerate(nodes)
-            d = x .- chart(u, v)
-            rnorm = norm(d)
-            kvalue = kernel === :dt ? dot(n, d) / rnorm^3 : inv(rnorm)
-            jac = sqrt(1 + (u^2 + v^2) / 16)
-            integrand[j, i] = weights[i] * weights[j] * jac * kvalue / (4π)
+        z, w = gausslegendre(32)
+        nodes, weights = (1 .+ z) ./ 2, w ./ 2
+        cardinal(t, i) = prod((t - r.x[j]) / (r.x[i] - r.x[j]) for j in eachindex(r.x) if j != i)
+        basis = [cardinal(t, i) for t in nodes, i in eachindex(r.x)]
+        for kernel in (:dt, :sl)
+            N = kernel === :dt ? normals : nothing
+            _, blocks, stats = BI._near_panel_blocks(interface, kernel, X, N, owners; q, sources = [1],
+                listed_targets = [[1], Int[]], policy = BI._NodeRulePolicy(0.0), node_rule = false)
+            @test iszero(sum(values(stats.batch_walk)))
+            integrand = zeros(length(nodes), length(nodes))
+            for (j, v) in enumerate(nodes), (i, u) in enumerate(nodes)
+                d = local_x .- chart(u, v)
+                rnorm = norm(d)
+                kvalue = kernel === :dt ? dot(n, d) / rnorm^3 : inv(rnorm)
+                jac = sqrt(1 + (u^2 + v^2) / 16)
+                integrand[j, i] = weights[i] * weights[j] * jac * kvalue / (4π)
+            end
+            reference = vec(transpose(basis) * integrand * basis)
+            @test sum(abs, vec(blocks[1]) - reference) <= 1e-14 * sum(abs, reference)
         end
-        reference = vec(transpose(basis) * integrand * basis)
-        @test sum(abs, vec(blocks[1]) - reference) <= 1e-14 * sum(abs, reference)
     end
+end
+
+@testset "Closest-point placement stops on floating-point stagnation" begin
+    rule = BI.gl_tensor_rule(8)
+    λ = log(6.0)
+    function flare(u, v)
+        scale = exp(λ * (0.5 - u))
+        return ((exp(λ / 2) - scale) / λ, (v - 0.5) / scale, zero(u))
+    end
+    chart(u, v) = flare(u, v) .- flare(zero(u), zero(v))
+    tangent_calls = Ref(0)
+    function counted_tangents(u, v)
+        tangent_calls[] += 1
+        return BI._map_tangents(chart, u, v)
+    end
+    panel = CurvedPanel(flare(0.0, 0.0), chart, rule, rule; dmap = counted_tangents)
+    x = (-0.021703877752515224, -0.14535797773257536, 0.0)
+    tangent_calls[] = 0
+    u, v, distance = BI._curved_closest(panel, x)
+    @test tangent_calls[] < 20
+    @test max(abs(u), abs(v)) <= 4eps(Float64)
+    @test isapprox(distance, norm(x); rtol = 4eps(Float64), atol = 0)
 end
 
 @testset "Weighted local patch trimming avoids boxed coefficients" begin

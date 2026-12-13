@@ -126,7 +126,7 @@ end
     root, limit2 = _curved_batch_root_limit(cache)
     # The enclosure bounds distance to every child. Inside the guard a
     # small normal error can dominate a grazing Dᵀ row.
-    guard = max(0.05 * g.diam, 8eps(Float64) / 1e-12 * _norm3(g.P.anchor))
+    guard = 0.05 * g.diam
     return _curved_gl_batch_distance2(root, _CurvedCoeff(_curved_gl_offset(T, t))) > max(limit2, guard^2)
 end
 

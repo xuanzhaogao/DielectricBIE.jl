@@ -77,6 +77,12 @@ function _curved_closest(P::Panel, x::Point, i = _curved_nearest_node(P, x)) whe
         # search, including tangential motion along a constrained edge.
         un, vn = _curved_gl_near_foot_step((u, v), d, yu, yv)
         (un, vn) == (u, v) && break
+        # A few ulps in the unit chart can leave the rounded distance
+        # unchanged while the projected parameters oscillate.
+        if max(abs(un - u), abs(vn - v)) <= 4eps(Float64) &&
+           sum(abs2, x .- curved_lpoint(P, un, vn)) >= sum(abs2, d)
+            break
+        end
         yun, yvn = _tangents(P, un, vn)
         all(isfinite, yun) && all(isfinite, yvn) || break
         u, v = un, vn

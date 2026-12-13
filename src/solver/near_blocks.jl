@@ -766,10 +766,12 @@ _strict_curved_walk(::_GLCurvedNear) = true
     _CurvedOmissionList(; gl = (), gcq = ())
 
 Opt in to a radius measured in corner diameters around the source nodes.
-Provide `order => radius` pairs from a calibrated node set. An unlisted
-order or an infinite radius keeps all targets for that source. GCQ × GL
-uses the tangential GL order, which sets the mesh order independently of
-the number of fine radial nodes per segment.
+Provide `order => radius` pairs for the mesh used in the calibration.
+GCQ radii calibrated on a solved density are specific to that density and
+carry no certified omission bound. An unlisted order or an infinite radius
+uses the legacy selector for that source. GL × GL uses the larger axis
+order. GCQ × GL uses the tangential GL order independently of the number
+of fine radial nodes per segment.
 """
 struct _CurvedOmissionList{G <: Tuple, C <: Tuple}
     gl::G
@@ -825,9 +827,10 @@ _strict_curved_walk(::_BatchCurvedNear) = true
 
 _builder_sel(P, c, g, q) = _builder_sel(P, c)
 function _builder_sel(P::CurvedPanel, c::_NearConfig, g, q::_BatchCurvedNear{<:_CurvedOmissionList})
-    diameter = g isa _CurvedGeom ? g.diam : _planar_diam(P)
     cutoff = _curved_omission_radius(q.list, P)
-    radius = isinf(cutoff) ? Inf : cutoff * diameter
+    isinf(cutoff) && return _builder_sel(P, c)
+    diameter = g isa _CurvedGeom ? g.diam : _planar_diam(P)
+    radius = cutoff * diameter
     sel = _CurvedNearSel(P.points, radius, radius, false)
     return sel, near_enclosure(sel)
 end
