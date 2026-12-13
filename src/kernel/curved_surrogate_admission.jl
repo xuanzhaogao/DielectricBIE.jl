@@ -81,8 +81,10 @@ const _CURVED_ADMISSION_DISABLED = let
     _CurvedAdmissionEllipse(origin,(direction,direction))
 end
 
-function _curved_admission_aspect_margin(g)
-    u,v = g.coeffs[2,1],g.coeffs[1,2]
+_curved_admission_aspect_margin(g::_CurvedSurrogate) = _curved_admission_aspect_margin(g.coeffs)
+
+function _curved_admission_aspect_margin(coeffs::AbstractMatrix)
+    u,v = coeffs[2,1],coeffs[1,2]
     a,b,d = dot(u,u),dot(u,v),dot(v,v)
     largest = (a+d+hypot(a-d,2b))/2
     area = norm(cross(u,v))

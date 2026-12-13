@@ -371,3 +371,63 @@ end
     @test low ≈ high rtol=2e-13
     @test dot(vec(scalar),repeat(ru.x.^power;inner=length(rv.x))) ≈ high rtol=1e-12
 end
+
+function anisotropic_flat_reference(c, h, scale, kernel)
+    f(s) = begin
+        u = s^3
+        q = (u-c[1])^2+h^2
+        a,b = scale*c[2],scale*(1-c[2])
+        factor = 3s/(4π)
+        kernel === :sl && return factor*(asinh(a/sqrt(q))+asinh(b/sqrt(q)))
+        return factor*h/q*(a/sqrt(q+a^2)+b/sqrt(q+b^2))
+    end
+    center = cbrt(c[1])
+    step = abs(h)/(3center^2)
+    cuts = sort!(unique!([0.,center,1.,[clamp(center+s*2^k*step,0.,1.)
+                                        for k in 0:24 for s in (-1,1)]...]))
+    z,w = gausslegendre(64)
+    return sum(zip(cuts[1:end-1],cuts[2:end])) do (a,b)
+        (b-a)/2*sum(w[i]*f((a+b)/2+(b-a)*z[i]/2) for i in eachindex(z))
+    end
+end
+
+@testset "Anisotropic GCQ tree and shared weighted-axis rules" begin
+    z,w = gausslegendre(6)
+    u = vcat((1 .+ z)./4,(3 .+ z)./4)
+    pw = -1/3
+    ru = DB.TensorRule1D(u,zeros(length(u)),[(0.,0.5),(0.5,1.)],z,w,
+                         Matrix(Diagonal(u.^(-pw))),pw)
+    rv = DB.gl_tensor_rule(12)
+    P = DB.CurvedPanel((0.,0.,0.),(s,t)->(s,8t,zero(s)),ru,rv;kind=:edge)
+    g = DB._fit_curved_surrogate(P)
+    c,n = (0.45,0.51),(0.,0.,1.)
+    targets = repeat([DB._CurvedGLNearTarget(c,(0.,0.,h),n) for h in (0.11,-0.19)],18)
+    density = repeat(u.^pw;inner=length(rv.x))
+    block = zeros(length(P.points),length(targets))
+    split = similar(block)
+    for kernel in (:sl,:dt)
+        cache = DB._curved_gcq_near_cache(P,g;anisotropic=true)
+        split_cache = DB._curved_gcq_near_cache(P,g;anisotropic=true,rule_store=cache.rule_store)
+        tiers = fill(:unset,length(targets))
+        split_tiers = similar(tiers)
+        DB._curved_gcq_near_rows!(block,g,cache,targets,Val(kernel);tiers)
+        for cols in (1:17,18:36)
+            DB._curved_gcq_near_rows!(view(split,:,cols),g,split_cache,view(targets,cols),Val(kernel);
+                                      tiers=view(split_tiers,cols))
+        end
+        @test reinterpret(UInt64,block) == reinterpret(UInt64,split)
+        @test tiers == split_tiers
+        @test cache.rules[1] === split_cache.rules[1]
+        @test cache.work !== split_cache.work
+        for i in findall(!isnothing,cache.rules)
+            @test cache.rules[i] === split_cache.rules[i]
+        end
+        for (j,h) in enumerate((0.11,-0.19))
+            @test dot(view(block,:,j),density) ≈ anisotropic_flat_reference(c,h,8,kernel) rtol=1e-12
+        end
+        left,right = cache.boxes[2:3]
+        @test left.bounds == (0.,1.,0.,0.5)
+        @test right.bounds == (0.,1.,0.5,1.)
+        @test DB._curved_gcq_batch_get_rule!(cache,left,2).u === DB._curved_gcq_batch_get_rule!(cache,right,3).u
+    end
+end
