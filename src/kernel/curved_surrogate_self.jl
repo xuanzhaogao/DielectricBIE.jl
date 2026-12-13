@@ -103,9 +103,14 @@ function _CurvedGLSelfWorkspace(s::_CurvedGLSelfStencils)
 end
 
 struct _CurvedGLSelfAngularEstimate end
+struct _CurvedGLSelfAngularRefinement
+    increment::Int
+end
 
 _curved_gl_self_angular_order(order::Int, p, span) = order
 _curved_gl_self_angular_order(::Nothing, p, span) = max(_CURVED_GL_SELF_ANGULAR_ORDER, ceil(Int, 7span + 12))
+_curved_gl_self_angular_order(order::_CurvedGLSelfAngularRefinement, p, span) =
+    _curved_gl_self_angular_order(nothing, p, span) + order.increment
 # The sinh coordinate places the affine denominator's poles a distance
 # π/2 from the real axis. Reserve extra Gauss points for the cardinal.
 _curved_gl_self_angular_order(::_CurvedGLSelfAngularEstimate, p, span) =
@@ -179,19 +184,25 @@ function _curved_gl_self_stencils(panel::CurvedPanel, g::_CurvedSurrogate, radia
         isone(panel.ru.P) && isone(panel.rv.P) && panel.ru.x == panel.rv.x == radial.density_nodes ||
         throw(ArgumentError("the Duffy stencils require the same Gauss–Legendre rule in both directions"))
     angular_order isa Int && angular_order <= 0 && throw(ArgumentError("angular_order must be positive"))
-    angular = Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
-    rules = Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}()
-    for (i, u) in enumerate(panel.ru.x), (j, v) in enumerate(panel.rv.x)
-        node = (i - 1)*p + j
-        yu, yv = _curved_surrogate_tangents(g, (u, v))
-        angular[1, node] = _curved_gl_self_angular(panel.ru, rules, angular_order, u, -v, yu, yv)
-        angular[2, node] = _curved_gl_self_angular(panel.rv, rules, angular_order, v, -u, yv, yu)
-        angular[3, node] = _curved_gl_self_angular(panel.ru, rules, angular_order, u, 1 - v, yu, yv)
-        angular[4, node] = _curved_gl_self_angular(panel.rv, rules, angular_order, v, 1 - u, yv, yu)
-    end
+    angular = _curved_gl_self_angular_tables(panel.ru, panel.rv, g, angular_order)
     slices = (_curved_gl_self_slices(permutedims(g.coeffs), permutedims(g.cv), panel.ru.x, radial),
               _curved_gl_self_slices(g.coeffs, g.cu, panel.ru.x, radial))
     return _CurvedGLSelfStencils(radial, angular, slices, panel.normals, maximum(t -> length(t.weights), angular))
+end
+
+function _curved_gl_self_angular_tables(ru, rv, g, angular_order,
+                                        rules=Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}())
+    p = length(ru.x)
+    angular = Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
+    for (i, u) in enumerate(ru.x), (j, v) in enumerate(rv.x)
+        node = (i - 1)*p + j
+        yu, yv = _curved_surrogate_tangents(g, (u, v))
+        angular[1, node] = _curved_gl_self_angular(ru, rules, angular_order, u, -v, yu, yv)
+        angular[2, node] = _curved_gl_self_angular(rv, rules, angular_order, v, -u, yv, yu)
+        angular[3, node] = _curved_gl_self_angular(ru, rules, angular_order, u, 1 - v, yu, yv)
+        angular[4, node] = _curved_gl_self_angular(rv, rules, angular_order, v, 1 - u, yv, yu)
+    end
+    return angular
 end
 
 # Synthetic division by (x - c) in the Chebyshev basis. The constant

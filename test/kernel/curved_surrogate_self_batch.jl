@@ -147,3 +147,36 @@ end
         @test_throws DimensionMismatch DB._curved_gl_self_rows!(zeros(p^2-1, p^2), s, w, Val(:sl))
     end
 end
+
+_review_angular_warp(t) = t + 0.9sinpi(2t)/(2π)
+_review_map(::Val{:gsin9thin}, u, v) =
+    _review_map(Val(:small_sphere), _review_angular_warp(u), 0.2 * _review_angular_warp(v))
+
+function _review_displacement(::Val{:gsin9thin}, (u,v), (du,dv), n)
+    warp_delta(t, d) = d + 0.9cospi(2t+d)*sinpi(d)/π
+    return _review_displacement(Val(:small_sphere),
+                                (_review_angular_warp(u), 0.2 * _review_angular_warp(v)),
+                                (warp_delta(u,du), 0.2warp_delta(v,dv)), n)
+end
+
+@testset "Curved GL self checks angular convergence on a thin warped chart" begin
+    DB = DielectricBIE
+    kind = Val(:gsin9thin)
+    panel = _review_panel(DB, kind, 12)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_self_batch_cache(panel, g)
+    n = length(panel.points)
+    rows = (zeros(n,n), zeros(n,n))
+    for (row,kernel) in zip(rows, (Val(:sl),Val(:dt)))
+        DB._curved_gl_self_rows!(row, cache, kernel)
+    end
+    for node in (101, 113)
+        low = _review_reference(kind, panel, node, 56)
+        ref = _review_reference(kind, panel, node, 72)
+        for i in eachindex(rows)
+            scale = sum(abs, ref[i])
+            @test sum(abs, low[i] .- ref[i]) <= 2e-13scale
+            @test sum(abs, view(rows[i],:,node) .- ref[i]) <= 1e-12scale
+        end
+    end
+end
