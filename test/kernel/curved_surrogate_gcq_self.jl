@@ -24,6 +24,33 @@ function gcq_cylinder_self_reference(c, order)
     return sl,dt
 end
 
+@testset "GCQ self resolves unsheared short-wide curved strips" begin
+    geometry = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
+    mesh = curved_gcq_mesh(geometry;nlev=1,n_quad=12,tol=1e-6)
+    template = first(P for P in mesh.interface.panels if !DB.is_gl_panel(P))
+    function chart(u,v)
+        angle = (2π/3)*v
+        return (0.2u,sin(angle),2sin(angle/2)^2)
+    end
+    panel = CurvedPanel((0.0,0.0,0.0),chart,template.ru,template.rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gcq_near_cache(panel,g)
+    refined = DB._curved_gcq_near_cache(panel,g;self_order=32,radial_order=40)
+    @test length(cache.self_work.nodes) >= 24
+    ids = ((6,1),(11,12),(15,1))
+    targets = [DB._CurvedGLNearTarget((panel.ru.x[i],panel.rv.x[j]),(0.0,0.0,0.0),
+        panel.normals[12(i-1)+j];normal_at_foot=true) for (i,j) in ids]
+    rows = zeros(length(panel.points),length(targets))
+    reference = similar(rows)
+    for kernel in (Val(:sl),Val(:dt))
+        DB._curved_gcq_near_rows!(rows,g,cache,targets,kernel)
+        DB._curved_gcq_near_rows!(reference,g,refined,targets,kernel)
+        for (row,ref) in zip(eachcol(rows),eachcol(reference))
+            @test sum(abs,row.-ref) <= 1e-12sum(abs,ref)
+        end
+    end
+end
+
 @testset "Weighted GCQ self rows on a sheared quarter cylinder" begin
     geom = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
     mesh = curved_gcq_mesh(geom;nlev=1,n_quad=12,tol=1e-6)
@@ -77,11 +104,50 @@ end
         @test all(isapprox.(coarse,refs[i];rtol=2e-13))
     end
     tiers = fill(:unset,length(targets))
+    split = similar(rows)
+    split_cache = DB._curved_gcq_near_cache(P,g)
     for (j,kernel) in enumerate((Val(:sl),Val(:dt)))
         DB._curved_gcq_near_rows!(rows,g,cache,targets,kernel;tiers)
         @test all(==(:self),tiers)
+        for ids in (1:2,3:4)
+            DB._curved_gcq_near_rows!(view(split,:,ids),g,split_cache,view(targets,ids),kernel)
+        end
+        @test reinterpret(UInt64,rows) == reinterpret(UInt64,split)
         for i in eachindex(targets)
             @test dot(view(rows,:,i),density) ≈ refs[i][j] rtol=1e-12
+        end
+    end
+end
+
+@testset "GCQ self strips resolve high-order graded stretching" begin
+    geometry = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
+    mesh = curved_gcq_mesh(geometry;nlev=1,n_quad=12,tol=1e-6)
+    template = first(P for P in mesh.interface.panels if !DB.is_gl_panel(P))
+    function chart(u,v)
+        x = 2u-1
+        t2 = 2x^2-1
+        t4 = 2t2^2-1
+        t8 = 2t4^2-1
+        a = π*v/2
+        return (sin(a),0.092*(u+(0.075/64)*(t8-1)),2sin(a/2)^2)
+    end
+    panel = CurvedPanel((0.0,0.0,0.0),chart,template.ru,template.rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gcq_near_cache(panel,g)
+    refined = DB._curved_gcq_near_cache(panel,g;self_order=32,radial_order=32)
+    p = length(panel.rv.x)
+    ids = (1,25,96,157,192)
+    targets = map(collect(ids)) do k
+        c = (panel.ru.x[cld(k,p)],panel.rv.x[mod1(k,p)])
+        DB._CurvedGLNearTarget(c,(0.0,0.0,0.0),panel.normals[k];normal_at_foot=true)
+    end
+    rows = zeros(length(panel.points),length(targets))
+    reference = similar(rows)
+    for kernel in (Val(:sl),Val(:dt))
+        DB._curved_gcq_near_rows!(rows,g,cache,targets,kernel)
+        DB._curved_gcq_near_rows!(reference,g,refined,targets,kernel)
+        for (actual,exact) in zip(eachcol(rows),eachcol(reference))
+            @test sum(abs,actual.-exact) <= 1e-12sum(abs,exact)
         end
     end
 end

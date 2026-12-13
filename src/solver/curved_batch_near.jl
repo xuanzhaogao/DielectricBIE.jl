@@ -209,11 +209,11 @@ function _curved_batch_shared_sources(gs, items, kinds)
     for (k, _, _, kind) in items
         (kind === :gl || kind === :gcq) && (stream_counts[k] += 1)
     end
-    sources = Vector{Union{Nothing,_CurvedGLNearRules,_CurvedGCQNearRules}}(nothing, length(gs))
+    sources = Vector{Union{Nothing,_CurvedGLNearRules,_CurvedGCQRuleStore}}(nothing, length(gs))
     _tforeach(findall(>(1), stream_counts)) do k
         P, s = gs[k].P, gs[k].surrogate
         sources[k] = kinds[k] === :gl ? _curved_gl_near_rules(P, s; shared=true) :
-                     _curved_gcq_near_rules(P, s; shared=true)
+                     _curved_gcq_rule_store(P, s)
     end
     return sources
 end
@@ -221,7 +221,8 @@ end
 _curved_batch_stream_cache(P, s, kind, ::Nothing) =
     kind === :gcq ? _curved_gcq_near_cache(P, s) : _curved_gl_near_cache(P, s)
 _curved_batch_stream_cache(P, s, kind, source::_CurvedGLNearRules) = _curved_gl_near_cache(P, source)
-_curved_batch_stream_cache(P, s, kind, source::_CurvedGCQNearRules) = _curved_gcq_near_cache(P, source)
+_curved_batch_stream_cache(P, s, kind, source::_CurvedGCQRuleStore) =
+    _curved_gcq_near_cache(P, s; rule_store = source)
 
 function _curved_batch_stream_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, kernel, ws, buf, source=nothing;
                                     η_leaf, max_depth, batch) where F

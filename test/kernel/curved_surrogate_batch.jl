@@ -334,6 +334,9 @@ end
                 q = size(rule.u,1)
                 legacy = (1.2sinh(-log(1e-11)/(2q-p+1)))^2
                 corrected = (1.2sinh(-log(4e-14)/(2q-p+1)))^2
+                if isfinite(cache.limits[side])
+                    corrected = cache.limits[side]
+                end
                 selection = isfinite(cache.limits[side]) ? label : :off
                 levs = ((legacy,:off),(corrected,selection))
                 for (level,selection) in levs
@@ -353,6 +356,8 @@ end
     panel = _review_panel(DB,Val(:rect4),p)
     g = DB._fit_curved_surrogate(panel)
     cache = DB._curved_gl_near_cache(panel,g;smooth_order=q,fine_order=q,box_order=q)
+    # Isolate the box route from the independently tested higher whole rules.
+    empty!(cache.higher_whole)
     low = _whole_panel_reference_data(panel,48)
     high = _whole_panel_reference_data(panel,62)
     legacy = (1.2sinh(-log(1e-11)/(2q-p+1)))^2
@@ -423,4 +428,27 @@ end
     check = _whole_panel_cutoff_errors(panel,g,cache,low,high,:local,legacy)
     @test check.expected
     @test check.worst <= 1e-12
+end
+
+@testset "GL groups their box rules without changing target order" begin
+    gl = DB.gl_tensor_rule(12)
+    P = DB.CurvedPanel((0.,0.,0.),(u,v)->(u,v,0.12u*v),gl,gl;kind=:face)
+    g = DB._fit_curved_surrogate(P)
+    cache = DB._curved_gl_near_cache(P,g;group_boxes=true)
+    scalar = DB._curved_gl_near_cache(P,g;group_boxes=false)
+    xyz = [(0.24+0.013i,0.13+0.02j,h) for (i,j,h) in
+           ((i,j,h) for i in 1:12 for j in 1:3 for h in (-0.13,0.08,0.14))]
+    targets = [DB._CurvedGLNearTarget(g,cache,x,(0.,0.,1.)) for x in xyz]
+    grouped = zeros(length(P.points),length(targets))
+    reference = similar(grouped)
+    tiers = fill(:unset,length(targets))
+    ref_tiers = similar(tiers)
+    for kernel in (Val(:sl),Val(:dt))
+        DB._curved_gl_near_rows!(reference,g,scalar,targets,kernel;tiers=ref_tiers)
+        DB._curved_gl_near_rows!(grouped,g,cache,targets,kernel;tiers)
+        @test cache.box_batch[] !== nothing
+        @test :boxes in tiers
+        @test tiers == ref_tiers
+        @test reinterpret(UInt64,grouped) == reinterpret(UInt64,reference)
+    end
 end

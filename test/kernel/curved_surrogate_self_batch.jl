@@ -90,6 +90,41 @@ end
     end
 end
 
+_review_p1_warp(t) = t - 0.7sinpi(2t)/(2π)
+
+_review_map(::Val{:gsinv1_7}, u, v) = _review_map(Val(:small_sphere), _review_p1_warp(u), v)
+
+function _review_displacement(::Val{:gsinv1_7}, (u,v), (du,dv), n)
+    warped_du = du - 0.7cospi(2u+du)*sinpi(du)/π
+    return _review_displacement(Val(:small_sphere), (_review_p1_warp(u),v), (warped_du,dv), n)
+end
+
+@testset "Curved GL self checks radial convergence on edge-dense charts" begin
+    DB = DielectricBIE
+    p = 16
+    kind = Val(:gsinv1_7)
+    panel = _review_panel(DB, kind, p)
+    g = DB._fit_curved_surrogate(panel)
+    radial = DB._curved_gl_self_radial(p, p + DB._CURVED_GL_SELF_RADIAL_PADDING)
+    # The assembly path supplies a shared starting radial table.
+    cache = DB._curved_gl_self_batch_cache(panel, g, radial)
+    @test cache.stencils.radial === radial
+    rows = ntuple(_ -> zeros(p^2,p^2), 2)
+    for (row,kernel) in zip(rows, (Val(:sl), Val(:dt)))
+        DB._curved_gl_self_rows!(row, cache, kernel)
+    end
+    @test length(cache.convergence.refinements) >= 2
+    for node in (1, 2, p^2)
+        low = _review_reference(kind, panel, node, 40)
+        ref = _review_reference(kind, panel, node, 52)
+        for i in eachindex(rows)
+            scale = sum(abs, ref[i])
+            @test sum(abs, low[i] .- ref[i]) <= 2e-13scale
+            @test sum(abs, view(rows[i],:,node) .- ref[i]) <= 1e-12scale
+        end
+    end
+end
+
 @testset "Curved GL own-node batches" begin
     DB = DielectricBIE
     @test isdefined(DB, :_curved_gl_self_rows!)

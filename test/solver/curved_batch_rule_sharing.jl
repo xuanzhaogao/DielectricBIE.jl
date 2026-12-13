@@ -2,7 +2,7 @@ using DielectricBIE, FastGaussQuadrature, LinearAlgebra, Test
 
 @noinline function weighted_child_admissions(cache::C, box, target) where C
     return sum(1:100; init = 0) do _
-        DielectricBIE._curved_gcq_batch_child_admit!(cache, box, 6, target, 1e4)
+        DielectricBIE._curved_gcq_batch_child_admit!(cache, box, 6, target, 1e4, cache.min_gap)
     end
 end
 
@@ -19,9 +19,10 @@ end
     for (rule, kind) in ((gl, :gl), (gcq, :gcq))
         P = CurvedPanel((0.0, 0.0, 0.0), chart, rule, gl; dmap = tangents, kind)
         geometry = DB._fit_curved_surrogate(P)
-        cache(seeds) = kind === :gl ? DB._curved_gl_near_cache(P, seeds) : DB._curved_gcq_near_cache(P, seeds)
+        cache(seeds) = kind === :gl ? DB._curved_gl_near_cache(P, seeds) :
+                                     DB._curved_gcq_near_cache(P, geometry; rule_store = seeds)
         rules(shared) = kind === :gl ? DB._curved_gl_near_rules(P, geometry; shared) :
-                                      DB._curved_gcq_near_rules(P, geometry; shared)
+                                      DB._curved_gcq_rule_store(P, geometry)
         function fill_rows!(Y, work, targets, key)
             if kind === :gl
                 DB._curved_gl_near_rows!(Y, geometry, work, targets, key)
@@ -30,7 +31,7 @@ end
             end
         end
         standalone_count(c) = kind === :gl ? count(b -> b !== nothing && b.rule !== nothing, c.boxes) :
-                                               count(!isnothing, c.rules) - 1
+                                               length(c.rule_store.rules) - 1
         if kind === :gcq
             stream = cache(rules(true))
             box = DB._curved_gl_batch_box(geometry, stream.hessian, (0.0, 0.25, 0.0, 0.25))
@@ -59,7 +60,9 @@ end
                     fill_rows!(view(rows, :, r), streams[i], targets[r], key)
                 end
                 @test reinterpret(UInt64, vec(rows)) == reinterpret(UInt64, vec(reference))
-                @test sum(t -> count(!isnothing, values(t)), seeds.shared.rules.tables) == standalone_count(single)
+                published = kind === :gl ? sum(t -> count(!isnothing, values(t)), seeds.shared.rules.tables) :
+                                           length(seeds.rules) - 1
+                @test published == standalone_count(single)
             end
         end
         itf = DielectricInterface([P], [4.0], [1.0])
