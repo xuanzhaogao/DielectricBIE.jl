@@ -139,9 +139,10 @@ struct _CurvedGCQLocalTarget
     metric::NTuple{7,Float64}
     xy::NTuple{2,Float64}
     normal::NTuple{3,Float64}
+    separation2::Float64
 end
 
-function _CurvedGCQLocalTarget(g,t,kernel)
+function _CurvedGCQLocalTarget(g,t,kernel,separation2=0.16)
     yu,yv = _curved_surrogate_tangents(g,t.c)
     a,b,d = _dot3(yu,yu),_dot3(yu,yv),_dot3(yv,yv)
     e,f = _dot3(yu,t.w),_dot3(yv,t.w)
@@ -152,7 +153,7 @@ function _CurvedGCQLocalTarget(g,t,kernel)
     linear = kernel isa Val{:dt} && !(t.normal_at_foot && all(iszero,t.w)) ?
         (_dot3(t.n,_surrogate_jet(g,t.c,(1.0,0.0)).linear),
          _dot3(t.n,_surrogate_jet(g,t.c,(0.0,1.0)).linear)) : (0.0,0.0)
-    return _CurvedGCQLocalTarget(t,metric,_surrogate_coordinate.(t.c),(_dot3(t.n,t.w),linear...))
+    return _CurvedGCQLocalTarget(t,metric,_surrogate_coordinate.(t.c),(_dot3(t.n,t.w),linear...),separation2)
 end
 
 function _curved_gcq_fine_axis!(work,c,u,k)
@@ -246,7 +247,7 @@ function _curved_gcq_local_partition!(work,eval,target,u,v,k,kernel,mapped=nothi
     du,dv = u[2]-u[1],v[2]-v[1]
     usq,vsq = a*du^2,d*dv^2
     diameter2 = usq + vsq + 2abs(b)*du*dv
-    if _curved_gl_strip_distance2(target.metric,u,v) >= 0.16diameter2
+    if _curved_gl_strip_distance2(target.metric,u,v) >= target.separation2*diameter2
         # A regular rule integrates the weight on intervals bounded away
         # from zero. Split an unbalanced remaining interval geometrically.
         c = target.t.c[1]
@@ -497,10 +498,20 @@ function _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart)
         a,b,c,d = bounds
         u0,v0 = target.t.c
         width = max(b-a,d-c)
-        expanded = (max(0.0,a-width),min(1.0,b+width),max(0.0,c-width),min(1.0,d+width))
-        if width <= 0.125 && expanded[1] <= u0 <= expanded[2] && expanded[3] <= v0 <= expanded[4]
-            patch = get!(() -> _curved_gcq_restrict(g,expanded),work.patches,expanded)
-            return _curved_gcq_local_box!(work,_CurvedGCQEval(patch,target),target,bounds,kernel,on_chart)
+        if width <= 0.125
+            ua,ub = max(0.0,a-width),min(1.0,b+width)
+            va,vb = max(0.0,c-width),min(1.0,d+width)
+            # A strip can stay local along one axis even if the target
+            # lies outside the other axis of the expanded tile.
+            local_u = ua <= u0 <= ub
+            local_v = va <= v0 <= vb
+            if local_u || local_v
+                u = local_u ? (ua,ub) : (0.0,1.0)
+                v = local_v ? (va,vb) : (0.0,1.0)
+                expanded = (u...,v...)
+                patch = get!(() -> _curved_gcq_restrict(g,expanded),work.patches,expanded)
+                return _curved_gcq_local_box!(work,_CurvedGCQEval(patch,target),target,bounds,kernel,on_chart)
+            end
         end
     end
     return _curved_gcq_local_box!(work,_CurvedGCQEval(work,target),target,bounds,kernel,on_chart)

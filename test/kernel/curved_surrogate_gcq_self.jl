@@ -104,9 +104,15 @@ end
         @test all(isapprox.(coarse,refs[i];rtol=2e-13))
     end
     tiers = fill(:unset,length(targets))
+    split = similar(rows)
+    split_cache = DB._curved_gcq_near_cache(P,g)
     for (j,kernel) in enumerate((Val(:sl),Val(:dt)))
         DB._curved_gcq_near_rows!(rows,g,cache,targets,kernel;tiers)
         @test all(==(:self),tiers)
+        for ids in (1:2,3:4)
+            DB._curved_gcq_near_rows!(view(split,:,ids),g,split_cache,view(targets,ids),kernel)
+        end
+        @test reinterpret(UInt64,rows) == reinterpret(UInt64,split)
         for i in eachindex(targets)
             @test dot(view(rows,:,i),density) ≈ refs[i][j] rtol=1e-12
         end
