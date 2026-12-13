@@ -26,6 +26,7 @@ struct _CurvedGLNearCache
     geometry::_CurvedSurrogate
     origin::_CurvedCoeff
     work::_CurvedGLNearWorkspace
+    close_work::_CurvedGLNearWorkspace
     root::_CurvedGLBatchBox
     smooth::_CurvedBatchRule
     fine::_CurvedBatchRule
@@ -42,8 +43,9 @@ struct _CurvedGLNearCache
     smooth_scratch::_CurvedGLBatchScratch
     fine_scratch::_CurvedGLBatchScratch
     projection::Array{Float64,3}
-    values::Vector{Float64}
+    values::Matrix{Float64}
     moment::Matrix{Float64}
+    box_projection::Matrix{Float64}
 end
 
 function _curved_gl_batch_box(g, hessian, bounds, gradient=(Inf,Inf))
@@ -155,17 +157,21 @@ end
 
 """
     _curved_gl_near_cache(panel, g; smooth_order, fine_order, box_order,
-                         estimate_tol=1e-11, max_depth=5, block_size=64)
+                         estimate_tol=1e-11, max_depth, block_size=64)
 
 Prepare two whole-panel tensor rules on the GL source and reserve batch
 buffers. Build panel-aligned child rules on demand. Use one cache for one
-source and one concurrent row stream.
+source and one concurrent row stream. The p12 defaults use order 16 and eight
+dyadic levels for adjacent targets.
 """
 function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                smooth_order::Int=max(length(panel.ru.x)+2,12),
                                fine_order::Int=max(length(panel.ru.x)+8,18),
-                               box_order::Int=max(cld(length(panel.ru.x),2)+4,10),
-                               estimate_tol::Real=1e-11, max_depth::Int=5, block_size::Int=64)
+                               box_order::Int=length(panel.ru.x) == 12 ? 16 :
+                                             max(cld(length(panel.ru.x),2)+4,10),
+                               estimate_tol::Real=1e-11,
+                               max_depth::Int=length(panel.ru.x) == 12 ? 8 : 5,
+                               block_size::Int=64)
     p = length(panel.ru.x)
     _curved_surrogate_has_collapsed_edge(g) &&
         throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
@@ -176,7 +182,10 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     yu, yv = _curved_surrogate_tangents(g,(0.5,0.5))
     skewed = abs(_dot3(yu,yv)) > 0.45*_norm3(yu)*_norm3(yv)
     strip_order = skewed ? max(24,p+18) : max(18,p+10)
-    work = _CurvedGLNearWorkspace(panel; order=strip_order, max_degree=max(size(g.coeffs)...)-1)
+    max_degree = max(size(g.coeffs)...)-1
+    work = _CurvedGLNearWorkspace(panel; order=strip_order,max_degree)
+    close_work = p == 12 && !skewed && max_depth > _CURVED_GL_CLOSE_DEPTH ?
+                 _CurvedGLNearWorkspace(panel;order=16,max_degree) : work
     hessian = map(C -> sum(norm,C), (g.cuu,g.cuv,g.cvv))
     gradient = map(C -> sum(norm,C), (g.cu,g.cv))
     root = _curved_gl_batch_box(g,hessian,(0.0,1.0,0.0,1.0),gradient)
@@ -198,13 +207,16 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     boxes[1] = root
     origin = _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.0)))
     targets = Vector{Tuple{Int,_CurvedCoeff,_CurvedCoeff}}(undef,2block_size)
-    min_gap = 0.06g.diameter
+    # Preserve the target-centered rule for close interior offsets. At
+    # larger gaps the root distance and deepest scale certify box placement.
+    min_gap = 0.02g.diameter
     deepest = box_limits[end]*(ldexp(root.scale,-max_depth))^2
     placement_limit2 = min(limits[2]*root.scale^2,max(deepest,min_gap^2))
-    return _CurvedGLNearCache(g,origin,work,root,small,fine,limits,box_limits,hessian,gradient,boxes,z,w,max_depth,
+    return _CurvedGLNearCache(g,origin,work,close_work,root,small,fine,limits,box_limits,hessian,gradient,boxes,z,w,max_depth,
                               placement_limit2,targets,_curved_gl_batch_scratch(p,smooth_order,block_size),
                               _curved_gl_batch_scratch(p,fine_order,block_size),
-                              zeros(p,p,block_size),zeros(box_order^2),zeros(p,box_order))
+                              zeros(p,p,block_size),zeros(box_order,box_order),
+                              zeros(p,box_order),zeros(p,p))
 end
 
 @inline function _curved_gl_batch_root_tier(cache, d2)
@@ -264,22 +276,12 @@ function _curved_gl_batch_flush!(rows, cache, rule, scratch, offset, count, kern
 end
 
 function _curved_gl_batch_add!(row, cache, rule, x, n, kernel)
-    q, p = size(rule.u)
     values = cache.values
     _curved_gl_batch_values!(values,rule.points,x,n,kernel,rule.jac)
-    moment = cache.moment
-    @inbounds for i in 1:q, b in 1:p
-        v = 0.0
-        @simd for j in 1:q
-            v += values[(i-1)*q+j]*rule.v[j,b]
-        end
-        moment[b,i] = v
-    end
-    @inbounds for a in 1:p, i in 1:q
-        u = rule.u[i,a]
-        @simd for b in 1:p
-            row[(a-1)*p+b] += u*moment[b,i]
-        end
+    mul!(cache.moment,transpose(rule.v),values)
+    mul!(cache.box_projection,cache.moment,rule.u)
+    @inbounds @simd for i in 1:length(row)
+        row[i] += cache.box_projection[i]
     end
     return nothing
 end
@@ -298,11 +300,23 @@ function _curved_gl_batch_local!(row, cache, box, target, kernel)
     return :local
 end
 
-function _curved_gl_batch_walk!(row, cache, box, index, depth, x, n, target, kernel, lower2)
+@inline _curved_gl_window_relation(box, ::Nothing) = :outside
+
+@inline function _curved_gl_window_relation(box, window)
+    u0,u1,v0,v1 = box
+    a,b,c,d = window
+    (u0 >= b || u1 <= a || v0 >= d || v1 <= c) && return :outside
+    return a <= u0 <= u1 <= b && c <= v0 <= v1 <= d ? :inside : :partial
+end
+
+function _curved_gl_batch_walk!(row, cache, box, index, depth, x, n, target, kernel, lower2,
+                                window=nothing)
+    relation = _curved_gl_window_relation(box.bounds,window)
+    relation === :inside && return :boxes
     # The parent's enclosure also bounds this patch, including when the
     # child's differently oriented enclosure extends outside the parent.
     distance2 = max(lower2,_curved_gl_batch_distance2(box,x))
-    if distance2 > cache.box_limits[depth+1]*box.scale^2
+    if relation === :outside && distance2 > cache.box_limits[depth+1]*box.scale^2
         rule = box.rule
         if rule === nothing
             w = cache.work
@@ -324,11 +338,33 @@ function _curved_gl_batch_walk!(row, cache, box, index, depth, x, n, target, ker
             child = _curved_gl_batch_box(cache.geometry,cache.hessian,regions[k],cache.gradient)
             cache.boxes[i] = child
         end
-        child_tier = _curved_gl_batch_walk!(row,cache,child,i,depth+1,x,n,target,kernel,distance2)
+        child_tier = _curved_gl_batch_walk!(row,cache,child,i,depth+1,x,n,target,kernel,
+                                           distance2,window)
         child_tier === :fallback && return :fallback
         child_tier === :local && (tier = :local)
     end
     return tier
+end
+
+const _CURVED_GL_CLOSE_DEPTH = 5
+
+function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2)
+    # Keep a one-cell collar around the cell containing the foot. Its
+    # boundaries lie on the cached dyadic tree. The strips cover the
+    # window once, including when the singularity straddles cell edges.
+    splits = 1 << _CURVED_GL_CLOSE_DEPTH
+    u,v = floor.(Int,splits .* t.c)
+    window = (max(0,u-1)/splits,min(splits,u+2)/splits,
+              max(0,v-1)/splits,min(splits,v+2)/splits)
+    tier = _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2,window)
+    tier === :fallback && return :fallback
+    work = cache.close_work
+    if work.nodes !== cache.work.nodes
+        yu,yv = _curved_surrogate_tangents(cache.geometry,t.c)
+        abs(_dot3(yu,yv)) > 0.45*_norm3(yu)*_norm3(yv) && (work = cache.work)
+    end
+    _curved_gl_near_strips!(row,cache.geometry,work,t,kernel,window,true)
+    return :close
 end
 
 """
@@ -336,8 +372,10 @@ end
 
 Write one raw cardinal row per column. The whole-panel rules use two
 factored matrix products for smooth targets. Nearer targets share dyadic tile
-rules, with stable strips inside unresolved tiles. An on-chart target uses
-the B2 Duffy row.
+rules, with stable strips inside unresolved tiles. Very close interior targets
+and close boundary double-layer targets use stable strips in a cached
+dyadic window (`:close`).
+An on-chart target uses the B2 Duffy row.
 """
 function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogate,
                                cache::_CurvedGLNearCache, targets::AbstractVector{_CurvedGLNearTarget},
@@ -378,9 +416,19 @@ function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogat
             # A close interior singularity reaches several leaf boxes.
             # A single target-centered rule avoids integrating each tail.
             interior = all(c -> 0 < c < 1,t.c)
-            close = _dot3(t.w,t.w) < (0.02g.diameter)^2
-            tier = all(iszero,t.w) || (interior && close) ? :fallback :
-                _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2)
+            gap2 = _dot3(t.w,t.w)
+            can_window = cache.max_depth > _CURVED_GL_CLOSE_DEPTH && sum(size(g.coeffs)) >= 8
+            # At grazing incidence even a well-resolved box can lose the
+            # small normal numerator when it subtracts cached positions.
+            close_edge_dt = can_window && !interior && kernel isa Val{:dt} &&
+                            gap2 < (0.008g.diameter)^2
+            if iszero(gap2) || close_edge_dt || (interior && gap2 < (0.02g.diameter)^2)
+                use_window = can_window && !iszero(gap2) &&
+                             (close_edge_dt || gap2 < (2e-3g.diameter)^2)
+                tier = use_window ? _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2) : :fallback
+            else
+                tier = _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2)
+            end
             tier === :fallback && _curved_gl_near_row!(row,g,cache.work,t,kernel)
         end
         tiers === nothing || (tiers[j] = tier)
