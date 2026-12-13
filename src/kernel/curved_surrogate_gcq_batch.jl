@@ -136,6 +136,7 @@ struct _CurvedGCQNearCache{P<:CurvedPanel}
     projected::Matrix{Float64}
     batch::Base.RefValue{Union{Nothing,_CurvedGCQBoxBatch}}
     own_tree::Base.RefValue{Union{Nothing,_CurvedGCQOwnTree}}
+    own_strips::Base.RefValue{Union{Nothing,_CurvedGCQOwnStrips}}
 end
 
 function _curved_gcq_batch_u(rule, legendre, jacobi, ua, ub)
@@ -388,7 +389,8 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
         Dict{Int,Bool}(),admission_theta,refs,max_depth,tree_depth,anisotropic,Float64(min_gap_ratio)*g.diameter,
         (zeros(v_order,order),zeros(refined_order,order)),zeros(pv,order),zeros(pv,pu),
         Ref{Union{Nothing,_CurvedGCQBoxBatch}}(nothing),
-        Ref{Union{Nothing,_CurvedGCQOwnTree}}(nothing))
+        Ref{Union{Nothing,_CurvedGCQOwnTree}}(nothing),
+        Ref{Union{Nothing,_CurvedGCQOwnStrips}}(nothing))
 end
 
 function _CurvedGLNearTarget(g::_CurvedSurrogate,cache::_CurvedGCQNearCache,x,
@@ -700,9 +702,7 @@ function _curved_gcq_own_rows!(rows,g,cache,targets,kernel,tiers)
             resize!(cache.tail,length(work.tails[i]))
             copyto!(cache.tail,work.tails[i])
             j = offset+i
-            # The rectangular tails can truncate a regular strip closer to
-            # the target. Refine the local partition before sampling it.
-            _curved_gcq_batch_local!(view(rows,:,j),cache,targets[j],kernel,true,0.25)
+            _curved_gcq_own_local!(view(rows,:,j),cache,targets[j],kernel)
         end
     end
     return rows
@@ -802,8 +802,13 @@ function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurroga
             if isempty(cache.tail)
                 :boxes
             else
-                _curved_gcq_batch_local!(row,cache,t,kernel,on_chart)
-                on_chart ? :self : :mixed
+                if on_chart
+                    _curved_gcq_own_local!(row,cache,t,kernel)
+                    :self
+                else
+                    _curved_gcq_batch_local!(row,cache,t,kernel,false)
+                    :mixed
+                end
             end
         end
         tiers === nothing || (tiers[j] = tier)

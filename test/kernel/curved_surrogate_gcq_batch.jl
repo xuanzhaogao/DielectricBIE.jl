@@ -256,6 +256,7 @@ end
 end
 
 include("curved_surrogate_gcq_self.jl")
+include("curved_surrogate_gcq_own_certified.jl")
 
 @testset "GCQ batched boxes preserve row and tier order" begin
     z,w = gausslegendre(6)
