@@ -752,14 +752,26 @@ end
 
 const _CURVED_GL_CLOSE_DEPTH = 5
 
+@inline function _curved_gl_close_interval(c,splits)
+    cell = min(floor(Int,splits*c),splits-1)
+    fraction = splits*c-cell
+    first = max(0,cell-(fraction < 0.25))
+    last = min(splits,cell+1+(fraction > 0.75))
+    return first/splits,last/splits
+end
+
 function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2)
-    # Keep a one-cell collar around the cell containing the foot. Its
-    # boundaries lie on the cached dyadic tree. The strips cover the
-    # window once, including when the singularity straddles cell edges.
     splits = 1 << _CURVED_GL_CLOSE_DEPTH
-    u,v = floor.(Int,splits .* t.c)
-    window = (max(0,u-1)/splits,min(splits,u+2)/splits,
-              max(0,v-1)/splits,min(splits,v+2)/splits)
+    window = if kernel isa Val{:dt}
+        # Extend the strip window across nearby cell boundaries. The
+        # complement still requires the same per-target box admission.
+        u,v = _curved_gl_close_interval.(t.c,splits)
+        (u...,v...)
+    else
+        u,v = floor.(Int,splits .* t.c)
+        (max(0,u-1)/splits,min(splits,u+2)/splits,
+         max(0,v-1)/splits,min(splits,v+2)/splits)
+    end
     tier = _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2,window)
     tier === :fallback && return :fallback
     work = cache.close_work
