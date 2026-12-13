@@ -1,34 +1,53 @@
 # The weighted u cardinal on each fine strip is u^pw times the strip's
 # polynomial interpolant. Compose its map to the GCQ nodes at cache setup.
-struct _CurvedGCQNearCache{P<:CurvedPanel}
+struct _CurvedGCQNearRules{P<:CurvedPanel}
     geometry::_CurvedSurrogate
     origin::_CurvedCoeff
     panel::P
-    work::_CurvedGCQLocalWork
-    self_work::_CurvedGCQLocalWork
+    root::_CurvedGLBatchBox
+    root_rule::_CurvedBatchRule
     monotone::Bool
-    tail::Vector{NTuple{4,Float64}}
     legendre::Tuple{Vector{Float64},Vector{Float64}}
     jacobi::Tuple{Vector{Float64},Vector{Float64}}
     transverse::Tuple{Vector{Float64},Vector{Float64}}
     transverse_reference::Tuple{Vector{Float64},Vector{Float64}}
-    boxes::Vector{Union{Nothing,_CurvedGLBatchBox}}
-    rules::Vector{Union{Nothing,_CurvedBatchRule}}
     hessian::NTuple{3,Float64}
     global_scale::Float64
     cutoff2::Float64
     root_admission::_CurvedAdmissionEllipse
-    box_admission::Dict{Int,_CurvedAdmissionEllipse}
-    admission_workspace::_CurvedGLBoxWorkspace
-    admission_measure::Dict{Int,Bool}
     admission_theta::NTuple{2,Float64}
     admission_ref::NTuple{4,NTuple{2,Vector{Float64}}}
     max_depth::Int
     min_gap::Float64
+    local_order::Int
+    self_order::Int
+    radial_order::Int
+    local_geometry::Bool
+    shared::Union{Nothing,_CurvedBatchSharedRules}
+end
+
+struct _CurvedGCQNearCache{P<:CurvedPanel}
+    source::_CurvedGCQNearRules{P}
+    work::_CurvedGCQLocalWork
+    self_work::_CurvedGCQLocalWork
+    tail::Vector{NTuple{4,Float64}}
+    boxes::Vector{Union{Nothing,_CurvedGLBatchBox}}
+    rules::Vector{Union{Nothing,_CurvedBatchRule}}
+    box_admission::Dict{Int,_CurvedAdmissionEllipse}
+    admission_workspace::_CurvedGLBoxWorkspace
+    admission_measure::Dict{Int,Bool}
     values::NTuple{2,Matrix{Float64}}
     moment::Matrix{Float64}
     projected::Matrix{Float64}
 end
+
+@inline function Base.getproperty(cache::_CurvedGCQNearCache, field::Symbol)
+    return field in fieldnames(typeof(cache)) ? getfield(cache, field) :
+           getfield(getfield(cache, :source), field)
+end
+
+Base.propertynames(cache::_CurvedGCQNearCache, private::Bool=false) =
+    (fieldnames(typeof(cache))..., fieldnames(typeof(getfield(cache, :source)))...)
 
 function _curved_gcq_batch_u(rule, legendre, jacobi, ua, ub)
     z, w = legendre
@@ -154,10 +173,15 @@ end
 Cache tensor-product rules on one curved panel with a GCQ u rule and
 an unweighted GL v rule. The u quadrature respects fine segment boundaries
 and uses a Jacobi rule for any box that touches the weighted edge.
-Use one cache per concurrent row stream. Each stream updates its own
-lazy rules, local geometry and quadrature workspace.
+For concurrent streams, give each cache the descriptor from
+`_curved_gcq_near_rules(panel, g; shared=true)`. The streams retain their
+local geometry and workspaces and share the published box rules.
 """
-function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
+function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate; kwargs...)
+    return _curved_gcq_near_cache(panel, _curved_gcq_near_rules(panel, g; kwargs...))
+end
+
+function _curved_gcq_near_rules(panel::CurvedPanel, g::_CurvedSurrogate;
                                 order::Int=max(length(panel.ru.z0)+10,length(panel.rv.x)+12,
                                                length(panel.rv.x)==12 ? 32 : 24),
                                 estimate_tol::Real=4e-14,max_depth::Int=5,
@@ -166,7 +190,8 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                 radial_order::Int=max(length(panel.ru.z0),length(panel.rv.x),
                                                       cld(length(panel.ru.z0)+length(panel.rv.x),2)+10,22),
                                 local_geometry::Bool=true,
-                                min_gap_ratio::Real=length(panel.rv.x)==12 ? 0.015 : 0.04)
+                                min_gap_ratio::Real=length(panel.rv.x)==12 ? 0.015 : 0.04,
+                                shared::Bool=false)
     _curved_surrogate_has_collapsed_edge(g) &&
         throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
     is_gcq(panel.ru) && length(panel.rv.segs) == 1 && panel.rv.pw == 0 ||
@@ -188,15 +213,11 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     refined_order = v_order == order ? order : max(order,v_order+10)
     transverse_reference = refined_order == order ? legendre : _curved_gl_near_gauss01(refined_order)
     hessian = map(C -> sum(norm,C),(g.cuu,g.cuv,g.cvv))
-    boxes = Vector{Union{Nothing,_CurvedGLBatchBox}}(nothing,(4^(max_depth+1)-1)÷3)
-    rules = Vector{Union{Nothing,_CurvedBatchRule}}(nothing,length(boxes))
     root = _curved_gcq_batch_root(g,hessian)
-    boxes[1] = root
     rule = _curved_gcq_batch_checked_rule(g,panel,legendre,jacobi,root,transverse,transverse_reference)
-    rules[1] = rule
     logtol = -Float64(log(estimate_tol))
     cutoff2 = (1.2sinh(logtol/order))^2
-    pu, pv = length(panel.ru.x), length(panel.rv.x)
+    pv = length(panel.rv.x)
     directional_logtol = max(logtol,32.0)
     admission_theta = (directional_logtol/order,directional_logtol/(2v_order-pv+1))
     refs = (_curved_gl_near_gauss01(order+10),_curved_gcq_jacobi01(order+10,panel.ru.pw),
@@ -206,16 +227,30 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
         _curved_admission_ellipse(g.coeffs,admission_theta) : _CURVED_ADMISSION_DISABLED
     origin = _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.0)))
     global_scale = max(sum(norm,g.cu),sum(norm,g.cv))/2
+    monotone = _curved_gcq_monotone_projection(g)
+    return _CurvedGCQNearRules(g,origin,panel,root,rule,monotone,legendre,jacobi,transverse,
+        transverse_reference,hessian,global_scale,cutoff2,root_admission,admission_theta,refs,
+        max_depth,Float64(min_gap_ratio)*g.diameter,local_order,self_order,radial_order,local_geometry,
+        shared ? _CurvedBatchSharedRules() : nothing)
+end
+
+function _curved_gcq_near_cache(panel::CurvedPanel, source::_CurvedGCQNearRules)
+    g, depth = source.geometry, source.max_depth
+    local_order, self_order, radial_order = source.local_order, source.self_order, source.radial_order
+    local_geometry = source.local_geometry
     work = _CurvedGCQLocalWork(panel.ru,panel.rv,g,local_order,radial_order,local_geometry)
     self_work = self_order == local_order ? work :
         _CurvedGCQLocalWork(panel.ru,panel.rv,g,self_order,radial_order,local_geometry)
     self_work.patches = work.patches
-    monotone = _curved_gcq_monotone_projection(g)
-    return _CurvedGCQNearCache(g,origin,panel,work,self_work,monotone,sizehint!(NTuple{4,Float64}[],64),
-        legendre,jacobi,transverse,transverse_reference,boxes,rules,hessian,global_scale,
-        cutoff2,root_admission,Dict{Int,_CurvedAdmissionEllipse}(),_CurvedGLBoxWorkspace(g),
-        Dict{Int,Bool}(),admission_theta,refs,max_depth,Float64(min_gap_ratio)*g.diameter,
-        (zeros(v_order,order),zeros(refined_order,order)),zeros(pv,order),zeros(pv,pu))
+    boxes = Vector{Union{Nothing,_CurvedGLBatchBox}}(nothing,(4^(depth+1)-1)÷3)
+    rules = Vector{Union{Nothing,_CurvedBatchRule}}(nothing,length(boxes))
+    boxes[1], rules[1] = _curved_batch_copy_box(source.root), source.root_rule
+    order = length(source.legendre[1])
+    v_order, ref_order = length(source.transverse[1]), length(source.transverse_reference[1])
+    pu, pv = length(panel.ru.x), length(panel.rv.x)
+    return _CurvedGCQNearCache(source,work,self_work,sizehint!(NTuple{4,Float64}[],64),boxes,rules,
+        Dict{Int,_CurvedAdmissionEllipse}(),_CurvedGLBoxWorkspace(g),Dict{Int,Bool}(),
+        (zeros(v_order,order),zeros(ref_order,order)),zeros(pv,order),zeros(pv,pu))
 end
 
 function _CurvedGLNearTarget(g::_CurvedSurrogate,cache::_CurvedGCQNearCache,x,
@@ -249,23 +284,39 @@ end
 @inline function _curved_gcq_batch_get_rule!(cache, box, index)
     rule = cache.rules[index]
     if rule === nothing
-        rule = _curved_gcq_batch_checked_rule(cache.geometry,cache.panel,cache.legendre,cache.jacobi,
-                            box,cache.transverse,cache.transverse_reference)
+        shared = cache.shared
+        shards = shared === nothing ? nothing : shared.rules
+        rule = _curved_batch_shared_get!(shards, index) do
+            _curved_gcq_batch_checked_rule(cache.geometry,cache.panel,cache.legendre,cache.jacobi,
+                                          box,cache.transverse,cache.transverse_reference)
+        end::_CurvedBatchRule
         cache.rules[index] = rule
     end
     return rule
 end
 
 function _curved_gcq_batch_child_admit!(cache, box, index, x, distance2)
-    distance2 > cache.min_gap^2 && get(cache.admission_measure,index,true) || return false
-    ellipse = _curved_admission_child!(cache.box_admission,cache.admission_workspace,
-                                       cache.geometry,box,index,cache.admission_theta)
-    _curved_admission_outside(ellipse,x) || return false
-    return get!(cache.admission_measure,index) do
-        rule = _curved_gcq_batch_get_rule!(cache,box,index)
-        _curved_gcq_admission_measure(cache.geometry,cache.panel,box,rule,cache.admission_ref,
+    distance2 > cache.min_gap^2 || return false
+    measured = get(cache.admission_measure, index, nothing)
+    measured === false && return false
+    shared = cache.shared
+    ellipse = _curved_batch_child_ellipse!(cache.box_admission, cache.admission_workspace, cache.geometry,
+                                          box, index, cache.admission_theta, shared)
+    _curved_admission_outside(ellipse, x) || return false
+    measured === true && return true
+    return _curved_gcq_batch_check_measure!(cache, box, index, shared)
+end
+
+@noinline function _curved_gcq_batch_check_measure!(cache, box, index, shared)
+    # Obtain the rule before acquiring the separate measure shard.
+    rule = _curved_gcq_batch_get_rule!(cache, box, index)
+    shards = shared === nothing ? nothing : shared.measure
+    measured = _curved_batch_shared_get!(shards, index) do
+        _curved_gcq_admission_measure(cache.geometry, cache.panel, box, rule, cache.admission_ref,
                                       length(cache.transverse[1]))
     end
+    cache.admission_measure[index] = measured
+    return measured
 end
 
 function _curved_gcq_batch_walk!(row, cache, box, index, depth, x, n, kernel, root_distance2)

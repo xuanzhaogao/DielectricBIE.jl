@@ -25,6 +25,21 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
     @test isapprox(dist, 1e-3; rtol = 1e-8)
 end
 
+@testset "Closest point on a skewed chart boundary" begin
+    r = BI.gl_tensor_rule(4)
+    chart(u, v) = (u + v / 2, v, zero(u))
+    panel = CurvedPanel((0.0, 0.0, 0.0), chart, r, r)
+    x = (1.5, 0.4, 0.1)
+    # The projection lies on u = 1. The tangential coordinate is obtained
+    # by projecting onto that edge, with direction (1/2, 1, 0).
+    foot = (1.0, 0.52)
+    u, v, distance, w = BI._curved_target(panel, x)
+    @test u == foot[1]
+    @test v ≈ foot[2] atol = 4eps(Float64)
+    @test distance ≈ norm(x .- chart(foot...))
+    @test norm(w .- (x .- chart(foot...))) <= 8eps(Float64)
+end
+
 @noinline function curved_tangent_checksum(P, u, v)
     yu, yv = BI._tangents(P, u, v)
     return yu[3] + yv[3]

@@ -175,9 +175,13 @@ end
     return all(d -> d.margin2 <= 1.2^2,ellipse.directions)
 end
 
+function _curved_admission_box_ellipse(workspace, g, box, theta)
+    C = _curved_gl_box_coefficients(workspace, g, box.bounds)
+    return _curved_admission_ellipse(C, theta)
+end
+
 function _curved_admission_child!(boxes, workspace, g, box, index, theta)
     return get!(boxes,index) do
-        C = _curved_gl_box_coefficients(workspace,g,box.bounds)
-        _curved_admission_ellipse(C,theta)
+        _curved_admission_box_ellipse(workspace, g, box, theta)
     end
 end

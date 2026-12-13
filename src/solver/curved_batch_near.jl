@@ -1,7 +1,6 @@
-# One stream owns a source's mutable caches. The existing builder still
-# selects the lists, places the chart contacts and subtracts the node rule.
-# A stream reuses its quadrature cache across multiple output batches;
-# large panels get multiple independently scheduled streams.
+# Streams own mutable workspaces and share read-only quadrature rules from
+# their source. The builder still selects the lists, places chart contacts
+# and subtracts the node rule.
 const _CURVED_BATCH_STREAM_ROWS = 8192
 
 const _CurvedBatchCounts = NamedTuple{
@@ -56,7 +55,7 @@ end
     _BATCH_UNPLACED_FOOT
 end
 
-function _curved_batch_target(g, T, t, kernel::Val{K}) where K
+@inline function _curved_batch_target(g::G, T::Targets, t::Int, kernel::Val{K}) where {G <: _CurvedGeom, Targets <: _NearTargets, K}
     s, P = g.surrogate, g.P
     c = (T.ur[t], T.vr[t])
     w = _curved_gl_offset(T, t)
@@ -77,8 +76,8 @@ function _curved_batch_target(g, T, t, kernel::Val{K}) where K
         return _CurvedGLNearTarget(c, w, n), _BATCH_PLACED
     end
 
-    # The exact chart's closest-point search can stop on a clamped step.
-    # Repair the foot from the same placed point, keeping the small offset
+    # Repair an exact-chart foot that does not meet the surrogate's step
+    # bound from the same placed point, keeping the small offset
     # through the conversion to the surrogate's anchor frame.
     parts = map(_two_sum, Tuple(_curved_surrogate_value(s, c)), w)
     foot = _curved_gl_near_physical_target(s, map(first, parts), map(last, parts), n).c
@@ -103,7 +102,8 @@ function _curved_batch_root_limit(cache::_CurvedGCQNearCache)
     return root, max(cache.cutoff2 * depth_scale^2, cache.min_gap^2)
 end
 
-function _curved_batch_target(g, cache, T, t, kernel::Val{K}) where K
+@inline function _curved_batch_target(g::G, cache::C, T::Targets, t::Int,
+                                      kernel::Val{K}) where {G <: _CurvedGeom, C, Targets <: _NearTargets, K}
     if T.deferred_curved && T.cell[t] == (0, 0)
         x = _curved_gl_offset(T, t)
         root, limit2 = _curved_batch_root_limit(cache)
@@ -129,8 +129,8 @@ _curved_batch_fill!(rows, s, cache::_CurvedGLNearCache, targets, kernel) =
 _curved_batch_fill!(rows, s, cache::_CurvedGCQNearCache, targets, kernel) =
     _curved_gcq_near_rows!(rows, s, cache, targets, kernel)
 
-function _curved_batch_nonself_rows!(sink!::F, g, cache, T, k, ix, kernel::Val{K}, ws, buf;
-                                     η_leaf, max_depth, batch) where {F, K}
+function _curved_batch_nonself_rows!(sink!::F, g::G, cache::C, T::Targets, k, ix, kernel::Val{K}, ws, buf;
+                                     η_leaf, max_depth, batch) where {F, G <: _CurvedGeom, C, Targets <: _NearTargets, K}
     P, s = g.P, g.surrogate
     nbu, nbv = size(P.ru.P, 2), size(P.rv.P, 2)
     nrow = min(batch, length(ix))
@@ -204,10 +204,29 @@ function _curved_batch_gl_self!(sink!::F, g, T, k, ix, nodes, kernel::Val{K}, bu
     return nothing
 end
 
-function _curved_batch_stream_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, kernel, ws, buf;
+function _curved_batch_shared_sources(gs, items, kinds)
+    stream_counts = zeros(Int, length(gs))
+    for (k, _, _, kind) in items
+        (kind === :gl || kind === :gcq) && (stream_counts[k] += 1)
+    end
+    sources = Vector{Union{Nothing,_CurvedGLNearRules,_CurvedGCQNearRules}}(nothing, length(gs))
+    _tforeach(findall(>(1), stream_counts)) do k
+        P, s = gs[k].P, gs[k].surrogate
+        sources[k] = kinds[k] === :gl ? _curved_gl_near_rules(P, s; shared=true) :
+                     _curved_gcq_near_rules(P, s; shared=true)
+    end
+    return sources
+end
+
+_curved_batch_stream_cache(P, s, kind, ::Nothing) =
+    kind === :gcq ? _curved_gcq_near_cache(P, s) : _curved_gl_near_cache(P, s)
+_curved_batch_stream_cache(P, s, kind, source::_CurvedGLNearRules) = _curved_gl_near_cache(P, source)
+_curved_batch_stream_cache(P, s, kind, source::_CurvedGCQNearRules) = _curved_gcq_near_cache(P, source)
+
+function _curved_batch_stream_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, kernel, ws, buf, source=nothing;
                                     η_leaf, max_depth, batch) where F
     P, s = g.P, g.surrogate
-    cache = kind === :gcq ? _curved_gcq_near_cache(P, s) : _curved_gl_near_cache(P, s)
+    cache = _curved_batch_stream_cache(P, s, kind, source)
     n, offset, foot = _curved_batch_nonself_rows!(sink!, g, cache, T, k, ix, kernel, ws, buf;
                                                   η_leaf, max_depth, batch)
     return _CurvedBatchCounts(kind === :gcq ? (0, n, offset, foot) : (n, 0, offset, foot))

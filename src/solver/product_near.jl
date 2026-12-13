@@ -1138,6 +1138,7 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
     counts = gl_near ? zeros(Int, length(items)) : Int[]
     batch_counts = batch_state === nothing ? _CurvedBatchCounts[] : fill(_EMPTY_CURVED_BATCH, length(items))
     radials = batch_state === nothing ? nothing : _curved_batch_self_radials(gs, items)
+    sources = batch_state === nothing ? nothing : _curved_batch_shared_sources(gs, items, batch_state.kinds)
     nt = min(_tforeach_nthreads(), length(items))
     pool = Channel{Tuple{_NearWS, Vector{Float64}}}(nt)
     foreach(_ -> put!(pool, (_NearWS(), Float64[])), 1:nt)
@@ -1147,8 +1148,8 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         try
             key = kernel === :dt ? Val(:dt) : Val(:sl)
             if kind === :gl || kind === :gcq
-                batch_counts[i] = _curved_batch_stream_rows!(sink!, gs[k], Ts[k], k, ix, kind, key, ws, buf;
-                                                             η_leaf, max_depth, batch)
+                batch_counts[i] = _curved_batch_stream_rows!(sink!, gs[k], Ts[k], k, ix, kind, key, ws, buf,
+                                                             sources[k]; η_leaf, max_depth, batch)
             elseif kind === :gl_self
                 nodes = [_gl_self_node(ps[k], Ts[k], t) for t in ix]
                 _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, buf, radials[k])

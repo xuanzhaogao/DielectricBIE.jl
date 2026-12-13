@@ -53,7 +53,7 @@ _pole_offset(x) = x < 0.5 ? 2.0^-40 : -2.0^-40
 _tangents_at(P, u, v) = P.dmap === nothing ? _map_tangents(P.lmap, u, v) : P.dmap(u, v)
 
 # the parameters (u, v) of the point of panel P closest to x (panel frame), and the distance: Gauss-Newton from the
-# nearest node, clamped to the parameter square (stopped where a map is singular, e.g. a polar chart's pole at a corner)
+# nearest node, constrained to the parameter square (stopped where a map is singular, e.g. a polar chart's pole).
 function _curved_nearest_node(P::Panel, x::Point) where {Panel, Point}
     indices = eachindex(P.lpoints)
     idx = first(indices)
@@ -73,14 +73,12 @@ function _curved_closest(P::Panel, x::Point, i = _curved_nearest_node(P, x)) whe
     yu, yv = _tangents(P, u, v)
     for _ in 1:50
         d = x .- curved_lpoint(P, u, v)
-        a, b, c = _dot3(yu, yu), _dot3(yu, yv), _dot3(yv, yv)
-        gu, gv = _dot3(yu, d), _dot3(yv, d)
-        det = a * c - b^2
-        un = clamp(u + (c * gu - b * gv) / det, 0.0, 1.0); vn = clamp(v + (a * gv - b * gu) / det, 0.0, 1.0)
-        isfinite(un) && isfinite(vn) || break
-        yun, yvn = _tangents(P, un, vn)
-        all(isfinite, yun) || break
+        # Minimize the same quadratic model as the surrogate's foot
+        # search, including tangential motion along a constrained edge.
+        un, vn = _curved_gl_near_foot_step((u, v), d, yu, yv)
         (un, vn) == (u, v) && break
+        yun, yvn = _tangents(P, un, vn)
+        all(isfinite, yun) && all(isfinite, yvn) || break
         u, v = un, vn
         yu, yv = yun, yvn
     end
@@ -93,13 +91,17 @@ end
 # node's chart evaluation. Else use the nearest node, whose local position is especially useful at a graded edge.
 function _curved_target(P::Panel, x::NTuple{3, Float64}) where Panel
     nv = length(P.rv.x)
-    i = _curved_nearest_node(P, x)
-    us, vs, dist = _curved_closest(P, x, i)
+    # Keep the concrete panel in these calls when a task first compiles
+    # the placement path concurrently with other builder tasks.
+    i = @inline _curved_nearest_node(P, x)
+    us, vs, dist = @inline _curved_closest(P, x, i)
     ui, vi = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     if i == 1 && is_gl_panel(P) && us^2 + vs^2 <= ui^2 + vi^2 && all(iszero, curved_lpoint(P, 0.0, 0.0))
-        w = x .- _curved_step(P, (0.0, 0.0), (us, vs))
+        step = @inline _curved_step(P, (0.0, 0.0), (us, vs))
+        w = x .- step
     else
-        w = (x .- P.lpoints[i]) .+ _curved_diff(P, (us, vs), (ui, vi))
+        step = @inline _curved_step(P, (us, vs), (ui - us, vi - vs))
+        w = (x .- P.lpoints[i]) .+ step
     end
     return us, vs, dist, w
 end

@@ -85,6 +85,7 @@ using Test
     include("solver/curved_gl_source_rows.jl")
     include("solver/curved_batch_source_rows.jl")
     include("solver/curved_batch_placement.jl")
+    include("solver/curved_batch_rule_sharing.jl")
     include("solver/curved_omission_list.jl")
     include("solver/curved_sl_contact.jl")
     include("solver/curved_gl_admission.jl")
