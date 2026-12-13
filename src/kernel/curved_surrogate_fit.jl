@@ -75,15 +75,93 @@ function _surrogate_hessian_coefficients(p, n, origin; mixed_for_v=false)
     return C
 end
 
-function _surrogate_hessian_resolved(g, checks, scale, geom_tol)
-    tol = max(96eps(Float64), 256geom_tol)
-    for (uv, exact) in checks
-        d = _curved_surrogate_derivatives(g,uv)
-        n = _cross3(d.yu,d.yv)
-        normal_scale = _norm3(n)
-        normal_scale > 0 || return false
-        for (actual, ref, s) in zip((d.yuu,d.yuv,d.yvv),exact,scale)
-            abs(_dot3(n,actual .- ref)) <= tol*s*normal_scale || return false
+# For maps that expose Float64 tangents only, sample the tangent derivative
+# on two local interpolation grids. The check includes their disagreement.
+function _surrogate_tangent_difference(p, uv, tangents, axis, nodes)
+    c = uv[axis]
+    du = dv = zero(_CurvedCoeff)
+    for (j,t) in enumerate(nodes)
+        # Differentiate the j-th Lagrange polynomial as a product so
+        # the weights are defined even if the check point is a sample.
+        value = denominator = 1.0
+        derivative = 0.0
+        for (k,x) in enumerate(nodes)
+            k == j && continue
+            derivative = muladd(derivative,c-x,value)
+            value *= c-x
+            denominator *= t-x
+        end
+        w = derivative/denominator
+        sample = axis == 1 ? _surrogate_fit_tangents(p,t,uv[2]) :
+                             _surrogate_fit_tangents(p,uv[1],t)
+        du += w*(_CurvedCoeff(sample[1]) - tangents[1])
+        dv += w*(_CurvedCoeff(sample[2]) - tangents[2])
+    end
+    return du,dv
+end
+
+function _surrogate_numerical_hessian(p, uv, tangents, nodes)
+    uu, vu = _surrogate_tangent_difference(p,uv,tangents,1,nodes)
+    uvderivative, vv = _surrogate_tangent_difference(p,uv,tangents,2,nodes)
+    return uu,(uvderivative+vu)/2,vv
+end
+
+function _surrogate_curvature_checks(p)
+    interior = ((0.0011,0.0027), (0.0013,0.9984), (0.9972,0.9981),
+                (0.9973,0.0019), (0.2491,0.8827), (0.6129,0.5431), (0.8117,0.2497))
+    ulo,uhi = extrema(p.ru.x)
+    vlo,vhi = extrema(p.rv.x)
+    uedge = (ulo/16,1-(1-uhi)/16)
+    vedge = (vlo/16,1-(1-vhi)/16)
+    coarse_roots = _surrogate_roots(16)
+    fine_roots = _surrogate_roots(20)
+    function sample(uv)
+        tu,tv = map(_CurvedCoeff,_surrogate_fit_tangents(p,uv...))
+        normal = _cross3(tu,tv)
+        a,b = _norm3(tu),_norm3(tv)
+        scale = (a*a,a*b,b*b)
+        hessian = try
+            _surrogate_fit_hessian(p,uv...)
+        catch err
+            _surrogate_chart_error(err) || rethrow()
+            nothing
+        end
+        if hessian === nothing
+            coarse = _surrogate_numerical_hessian(p,uv,(tu,tv),coarse_roots)
+            hessian = _surrogate_numerical_hessian(p,uv,(tu,tv),fine_roots)
+            return (;uv,normal,scale,hessian,increment=hessian.-coarse)
+        end
+        return (;uv,normal,scale,hessian,increment=(zero(_CurvedCoeff),zero(_CurvedCoeff),zero(_CurvedCoeff)))
+    end
+    points = (interior...,
+              ((u,v) for u in uedge for v in (0.25,0.5,0.75))...,
+              ((u,v) for v in vedge for u in (0.25,0.5,0.75))...)
+    return [sample(uv) for uv in points]
+end
+
+function _surrogate_curvature_resolved(g, checks, geom_tol)
+    original = view(checks,1:7)
+    global_scale = ntuple(k -> max(1e-3g.diameter,maximum(c -> _norm3(c.hessian[k]),original)),3)
+    tolerance = max(96eps(Float64),256geom_tol)
+    for (i,check) in enumerate(checks)
+        d = _curved_surrogate_derivatives(g,check.uv)
+        fitted_hessian = (d.yuu,d.yuv,d.yvv)
+        n = check.normal
+        nscale = _norm3(n)
+        nscale > 0 || return false
+        if i <= length(original)
+            fitted_normal = _cross3(d.yu,d.yv)
+            fitted_scale = _norm3(fitted_normal)
+            fitted_scale > 0 || return false
+            for (value,ref,scale) in zip(fitted_hessian,check.hessian,global_scale)
+                abs(_dot3(fitted_normal,value .- ref)) <= tolerance*scale*fitted_scale || return false
+            end
+        end
+        # At edges a small tangent can magnify the change in physical
+        # curvature even when the second-derivative error is small.
+        for (value,ref,increment,scale) in zip(fitted_hessian,check.hessian,check.increment,check.scale)
+            error = abs(_dot3(n,value .- ref)) + abs(_dot3(n,increment))
+            g.diameter*error <= 2tolerance*scale*nscale || return false
         end
     end
     return true
@@ -96,11 +174,7 @@ function _fit_surrogate_from_hessian(p, geom_tol, max_degree)
     isfinite(diam) && diam > 0 || return nothing
     positions = _surrogate_validation(p,Float64)
     node_tangents = _surrogate_node_tangents(p)
-    # Check the high-curvature region near edges and a few interior points.
-    points = ((0.0011,0.0027), (0.0013,0.9984), (0.9972,0.9981),
-              (0.9973,0.0019), (0.2491,0.8827), (0.6129,0.5431), (0.8117,0.2497))
-    checks = [(uv,_surrogate_fit_hessian(p,uv...)) for uv in points]
-    scale = ntuple(k -> max(1e-3diam,maximum(x -> _norm3(x[2][k]), checks)), 3)
+    curvature = nothing
     sample_atol = 2eps(Float64)*_norm3(p.anchor)
     n = min(8,max_degree)
     while true
@@ -115,8 +189,9 @@ function _fit_surrogate_from_hessian(p, geom_tol, max_degree)
             v = findlast(j -> any(!iszero,view(C,1:m,j)),1:m)
             g = _CurvedSurrogate(p,diam,C[1:something(u,1),1:something(v,1)])
             if _surrogate_resolved(g,positions,geom_tol;sample_atol) &&
-                    _surrogate_hessian_resolved(g,checks,scale,geom_tol) &&
                     _surrogate_nodes_resolved(g,p,node_tangents,geom_tol;sample_atol)
+                curvature === nothing && (curvature = _surrogate_curvature_checks(p))
+                _surrogate_curvature_resolved(g,curvature,geom_tol) || continue
                 # Confirm the alternative with the ordinary reconstruction
                 # on a finer grid, including the modes the fit omitted.
                 if !mixed_for_v && !_surrogate_needs_finer_grid(g,n,max_degree)
@@ -145,4 +220,28 @@ function _fit_surrogate_hessian_or_tangents(p, geom_tol, max_degree)
         _surrogate_chart_error(err) || rethrow()
         nothing
     end
+end
+
+# Reserve expensive sampling for candidates with spectral room at the
+# requested degree. Estimate the omitted derivative mass on an independent
+# grid. The exact chart remains available when the fit budget is exhausted.
+function _surrogate_degree_limited(p, geom_tol, max_degree)
+    C = try
+        origin = _CurvedCoeff(p.lmap(0.0,0.0))
+        _surrogate_hessian_coefficients(p,max_degree+8,origin)
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    C === nothing && return false
+    tangent_tol = max(16geom_tol,32eps(Float64))
+    omitted_u = omitted_v = 0.0
+    for j in axes(C,2), i in axes(C,1)
+        max(i,j) <= max_degree+1 && continue
+        magnitude = _norm3(C[i,j])
+        omitted_u += 2(i-1)^2*magnitude
+        omitted_v += 2(j-1)^2*magnitude
+    end
+    return omitted_u > tangent_tol/2*sum(_norm3,_surrogate_cheb_derivative(C)) ||
+           omitted_v > tangent_tol/2*sum(_norm3,_surrogate_v_derivative(C))
 end

@@ -143,6 +143,42 @@ end
     flare_panel = CurvedPanel(flare(0.0, 0.0), flare_local, rule, rule)
     @test DB._fit_curved_surrogate(thin_panel) !== nothing
     @test DB._fit_curved_surrogate(flare_panel) !== nothing
+
+    @testset "Surrogate fit checks curvature between GL nodes" begin
+        rule12 = DB.gl_tensor_rule(12)
+        panel12 = CurvedPanel(flare(0.0, 0.0), flare_local, rule12, rule12)
+        g = DB._fit_curved_surrogate(panel12)
+        @test g !== nothing
+        if g !== nothing
+            u = 1 - (1-last(rule12.x))/16
+            d = DB._curved_surrogate_derivatives(g,(u,0.5))
+            # At the centre of the flared cylinder, the exact u second
+            # derivative has zero projection onto the cylinder normal.
+            xu = exp(log(9.0)*(0.5-u))
+            @test g.diameter*abs(d.yuu[3])/xu^2 <= 512e-15
+        end
+    end
 end
 
 include("curved_surrogate_fit_edge.jl")
+
+@testset "Unresolved GL fit limits precise sampling" begin
+    DB = _SurrogateTestBIE
+    precise_samples = Ref(0)
+    modes = [besselj(k,5e-4) for k in -14:14]
+    function ripple(u, v)
+        u isa BigFloat && (precise_samples[] += 1)
+        x, z = modes[15]*u, zero(u)
+        for (k, mode) in zip(-14:14,modes)
+            iszero(k) && continue
+            ω = 32k
+            x += mode*sin(ω*u)/ω
+            z += mode*(1-cos(ω*u))/ω
+        end
+        return (x,v,z)
+    end
+    rule = DB.gl_tensor_rule(12)
+    panel = CurvedPanel((0.0,0.0,0.0),ripple,rule,rule)
+    @test DB._fit_curved_surrogate(panel) === nothing
+    @test precise_samples[] <= 1
+end
