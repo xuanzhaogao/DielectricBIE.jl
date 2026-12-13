@@ -278,16 +278,15 @@ function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state
         end
         isempty(near) && return _CurvedBatchSourcePlan(nothing, nothing, items, _CurvedBatchPositions(0))
         source = _curved_gl_near_rules(P, s; shared = true)
-        budget = _CURVED_GL_STREAM_POINTS
     else
         own = [t for t in ix if T.cell[t] != (0, 0)]
         near = isempty(own) ? ix : [t for t in ix if T.cell[t] == (0, 0)]
         source = _curved_gcq_rule_store(P, s)
-        budget = _CURVED_GCQ_STREAM_POINTS
     end
     # The first scheduled stream reuses the cache built for its hints.
     # Other streams use the same rule store and private workspaces.
     cache = _curved_batch_stream_cache(P, s, source)
+    budget = kind === :gl ? _CURVED_GL_STREAM_POINTS : _CURVED_GCQ_STREAM_POINTS
     positions = _CurvedBatchPositions(length(T.cell))
     first_stream = length(items) + 1
     if kind === :gcq

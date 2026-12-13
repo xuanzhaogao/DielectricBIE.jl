@@ -65,3 +65,27 @@ end
     @test only(state.max_stream_rows) <= 128
     @test only(state.max_stream_points) <= 12_000_000
 end
+
+@testset "Far target hints keep planning allocation bounded" begin
+    DB = DielectricBIE
+    gl = DB.gl_tensor_rule(12)
+    chart(u, v) = (u, v, (u^2 + v^2) / 8)
+    tangents(u, v) = ((one(u), zero(u), u / 4), (zero(v), one(v), v / 4))
+    panel = DB.CurvedPanel((0.0, 0.0, 0.0), chart, gl, gl; dmap = tangents)
+    itf = DielectricInterface([panel], [4.0], [1.0])
+    q = DB._BatchCurvedNear(GCQNearQuad(reuse = false))
+    geom = DB._fit_builder_surrogate(DB._builder_geom(panel, DB._near_config(q, itf)), q)
+    function planner_bytes(n)
+        w = repeat([0.4, 0.5, 0.4], 1, n)
+        targets = DB._NearTargets(zeros(n), zeros(n), w, nothing, fill((0, 0), n),
+                                  fill(DB._NO_EXCL, n), Float64[], true)
+        indices = collect(1:n)
+        state = (; stream_rows = q.stream_rows, streams = zeros(Int, 1),
+                 max_stream_rows = zeros(Int, 1), max_stream_points = zeros(Int, 1))
+        DB._curved_batch_source_plan(geom, targets, indices, 1, :gl, Val(:sl), state)
+        return @allocated DB._curved_batch_source_plan(geom, targets, indices, 1, :gl, Val(:sl), state)
+    end
+    small = planner_bytes(128)
+    large = planner_bytes(8192)
+    @test large - small <= 128 * (8192 - 128)
+end
