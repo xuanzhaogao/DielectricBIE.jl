@@ -66,7 +66,8 @@ function _curved_gl_box_coefficients(work, g, bounds)
     return C
 end
 
-function _curved_gl_box_series(work, g, bounds)
+function _curved_gl_box_series(work, g, bounds,
+    center = _CurvedCoeff(_curved_surrogate_value(g, ((bounds[1]+bounds[2])/2,(bounds[3]+bounds[4])/2))))
     a,b,c,d = bounds
     u,v = b-a,d-c
     C = _curved_gl_box_coefficients(work,g,bounds)
@@ -90,7 +91,12 @@ function _curved_gl_box_series(work, g, bounds)
         discarded += tail
         n = k-1
     end
-    coeffs = (m,n) == size(C) ? C : C[1:m,1:n]
+    coeffs = C[1:m,1:n]
+    # Recover the position at the box midpoint directly from the panel
+    # expansion. Restriction roundoff in the constant term can dominate
+    # a double-layer action using a nearly tangential target normal.
+    coeffs[1,1] = zero(_CurvedCoeff)
+    coeffs[1,1] = center - _surrogate_cheb_value(coeffs,0.0,0.0)
     return _CurvedGLBoxSeries(coeffs,_surrogate_cheb_derivative(coeffs)./u,
         _surrogate_v_derivative(coeffs)./v,2discarded/width)
 end

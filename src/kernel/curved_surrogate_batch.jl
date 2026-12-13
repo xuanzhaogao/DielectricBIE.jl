@@ -496,7 +496,7 @@ function _curved_gl_batch_prepare_box!(cache, box, index)
         box.rule = _CurvedBatchRule(points,jac,u,v)
         return box.rule
     end
-    series = _curved_gl_box_series(workspace,g,box.bounds)
+    series = _curved_gl_box_series(workspace,g,box.bounds,box.center)
     points,jac = _curved_batch_geometry(series,z,z)
     rule = _CurvedBatchRule(points,jac,u,v)
     if !_curved_gl_box_measure_resolved(series,size(u,2),size(v,2),cache.box_measure_weights)
