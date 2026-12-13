@@ -1,6 +1,6 @@
 using Test, LinearAlgebra, DielectricBIE
 import DielectricBIE as DB
-using FastGaussQuadrature: gausslegendre
+using FastGaussQuadrature: gaussjacobi, gausslegendre
 
 function gcq_smooth_allocations(rows,g,cache,targets,kernel)
     DB._curved_gcq_near_rows!(rows,g,cache,targets,kernel)
@@ -337,4 +337,37 @@ end
         DB._curved_gcq_near_rows!(batch,g,cache,repeat(targets,16),kernel)
         @test reinterpret(UInt64,batch) == reinterpret(UInt64,repeat(rows,1,16))
     end
+end
+
+@testset "GCQ smooth rules resolve the short-side double layer" begin
+    z,w = gausslegendre(6)
+    u = vcat((1 .+ z)./4,(3 .+ z)./4)
+    power = -1/3
+    ru = DB.TensorRule1D(u,zeros(length(u)),[(0.0,0.5),(0.5,1.0)],z,w,
+                         Matrix(Diagonal(u.^(-power))),power)
+    rv = DB.gl_tensor_rule(12)
+    panel = CurvedPanel((0.0,0.0,0.0),(u,v) -> (v,u/8,zero(u)),ru,rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gcq_near_cache(panel,g)
+    x,n = (-0.25433986891041616,0.0625,0.0),(0.0,1.0,0.0)
+    target = DB._CurvedGLNearTarget(g,cache,x,n)
+    rows = zeros(length(panel.points),32)
+    tiers = fill(:unset,size(rows,2))
+    DB._curved_gcq_near_rows!(rows,g,cache,fill(target,size(rows,2)),Val(:dt);tiers)
+    @test all(==(:boxes),tiers)
+    scalar = similar(rows,size(rows,1),1)
+    DB._curved_gcq_near_rows!(scalar,g,cache,[target],Val(:dt))
+    @test reinterpret(UInt64,rows) == reinterpret(UInt64,repeat(scalar,1,size(rows,2)))
+    function reference(q)
+        uu,wu = gaussjacobi(q,0.0,power)
+        vv,wv = gausslegendre(q)
+        return sum(Iterators.product(eachindex(uu),eachindex(vv))) do (i,j)
+            a = x[1]-(1+vv[j])/2
+            b = x[2]-(1+uu[i])/16
+            wu[i]*wv[j]*b/(64π*2^(1+power)*(a^2+b^2)^(3/2))
+        end
+    end
+    low,high = reference(48),reference(64)
+    @test low ≈ high rtol=2e-13
+    @test dot(vec(scalar),repeat(ru.x.^power;inner=length(rv.x))) ≈ high rtol=1e-12
 end

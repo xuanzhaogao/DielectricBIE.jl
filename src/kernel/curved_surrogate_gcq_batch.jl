@@ -63,6 +63,7 @@ struct _CurvedGCQNearCache{P<:CurvedPanel}
     hessian::NTuple{3,Float64}
     global_scale::Float64
     cutoff2::Float64
+    root_cutoff2::Float64
     root_legacy::Bool
     root_admission::_CurvedAdmissionEllipse
     box_admission::Dict{Int,_CurvedAdmissionEllipse}
@@ -268,11 +269,17 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     pu, pv = length(panel.ru.x), length(panel.rv.x)
     directional_logtol = max(logtol,32.0)
     admission_theta = (directional_logtol/order,directional_logtol/(2v_order-pv+1))
+    # The whole panel can be long in either coordinate, including the
+    # weighted direction. Include the same short-width margin as GL.
+    aspect_margin = _curved_admission_aspect_margin(g)
+    root_cutoff2 = (1.2sinh((logtol+aspect_margin)/order)*root.scale)^2
+    root_logtol = directional_logtol+aspect_margin
+    root_theta = (root_logtol/order,root_logtol/(2v_order-pv+1))
     refs = (_curved_gl_near_gauss01(order+10),_curved_gcq_jacobi01(order+10,panel.ru.pw),
             _curved_gl_near_gauss01(v_order+10),
             _curved_gl_near_gauss01(length(transverse_reference[1])+10))
     root_admission = _curved_gcq_admission_measure(g,panel,root,rule,refs,v_order,workspace) ?
-        _curved_admission_ellipse(g.coeffs,admission_theta) : _CURVED_ADMISSION_DISABLED
+        _curved_admission_ellipse(g.coeffs,root_theta) : _CURVED_ADMISSION_DISABLED
     root_legacy = _curved_admission_legacy_remainder(root_admission)
     origin = _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.0)))
     global_scale = max(sum(norm,g.cu),sum(norm,g.cv))/2
@@ -283,7 +290,7 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     monotone = _curved_gcq_monotone_projection(g)
     return _CurvedGCQNearCache(g,origin,panel,work,self_work,monotone,sizehint!(NTuple{4,Float64}[],64),
         legendre,jacobi,transverse,transverse_reference,boxes,rules,hessian,global_scale,
-        cutoff2,root_legacy,root_admission,Dict{Int,_CurvedAdmissionEllipse}(),workspace,
+        cutoff2,root_cutoff2,root_legacy,root_admission,Dict{Int,_CurvedAdmissionEllipse}(),workspace,
         Dict{Int,Bool}(),admission_theta,refs,max_depth,Float64(min_gap_ratio)*g.diameter,
         (zeros(v_order,order),zeros(refined_order,order)),zeros(pv,order),zeros(pv,pu),
         Ref{Union{Nothing,_CurvedGCQBoxBatch}}(nothing),
@@ -343,9 +350,9 @@ function _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap,cutoff,
     end
 end
 
-@inline function _curved_gcq_batch_root_admit(cache,x,distance2,cutoff)
+@inline function _curved_gcq_batch_root_admit(cache,x,distance2)
     return distance2 > cache.min_gap^2 &&
-           ((cache.root_legacy && distance2 > cutoff) ||
+           ((cache.root_legacy && distance2 > cache.root_cutoff2) ||
             _curved_admission_outside(cache.root_admission,x))
 end
 
@@ -358,7 +365,7 @@ function _curved_gcq_batch_walk!(row, cache, box, index, depth, x, n, kernel, ro
     distance2 = max(root_distance2,_curved_gl_batch_distance2(box,x))
     scale = min(box.scale,ldexp(cache.global_scale,-depth))
     cutoff = max(cache.cutoff2*scale^2,cache.min_gap^2)
-    if index == 1 ? _curved_gcq_batch_root_admit(cache,x,distance2,cutoff) :
+    if index == 1 ? _curved_gcq_batch_root_admit(cache,x,distance2) :
                     _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap,cutoff)
         rule = _curved_gcq_batch_get_rule!(cache,box,index)
         _curved_gcq_batch_add!(row,cache,rule,x,n,kernel)
@@ -477,7 +484,7 @@ function _curved_gcq_batch_tree!(rows,cache,work,box,index,depth,kernel,offset,t
         x = work.point[i]
         distance2 = depth == 0 ? work.rootdist[i] :
                     max(work.rootdist[i],_curved_gl_batch_distance2(box,x))
-        if depth == 0 ? _curved_gcq_batch_root_admit(cache,x,distance2,cutoff) :
+        if depth == 0 ? _curved_gcq_batch_root_admit(cache,x,distance2) :
                         _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap,cutoff)
             push!(accepted,i)
             depth == 0 && tiers !== nothing && (tiers[offset+i] = :smooth)
@@ -668,7 +675,7 @@ function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurroga
         x = origin+_CurvedCoeff(t.w)
         n = _CurvedCoeff(t.n)
         root_distance2 = _curved_gl_batch_distance2(root,x)
-        tier = if !on_chart && _curved_gcq_batch_root_admit(cache,x,root_distance2,cache.cutoff2*root.scale^2)
+        tier = if !on_chart && _curved_gcq_batch_root_admit(cache,x,root_distance2)
             _curved_gcq_batch_add!(row,cache,rule,x,n,kernel)
             :smooth
         else
