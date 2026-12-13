@@ -256,11 +256,15 @@ end
 
 """Fill one original-chart GCQ self row in the panel's v-fast density order."""
 function _curved_gcq_exact_self_row!(row,panel::CurvedPanel,node::Int,kernel::Val)
-    _curved_gcq_exact_check(row,panel,kernel)
     checkbounds(panel.points,node)
     nv = length(panel.rv.x)
     c = (panel.ru.x[cld(node,nv)],panel.rv.x[mod1(node,nv)])
-    target = _curved_exact_target(panel,c,nothing,panel.normals[node],Val(true))
+    return _curved_gcq_exact_self_row!(row,panel,c,panel.normals[node],kernel)
+end
+
+function _curved_gcq_exact_self_row!(row,panel::CurvedPanel,c::NTuple{2,Float64},n,kernel::Val)
+    _curved_gcq_exact_check(row,panel,kernel)
+    target = _curved_exact_target(panel,c,nothing,n,Val(true))
     segment = findfirst(b -> b[1] <= c[1] <= b[2],panel.ru.segs)
     left = first(panel.ru.segs[segment])
     # Keep the weight singularity in a separate Jacobi rectangle.

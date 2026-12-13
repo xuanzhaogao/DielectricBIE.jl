@@ -44,7 +44,7 @@ struct _CurvedGCQOwnAxis
     lower::Matrix{Float64}
 end
 
-_CurvedGCQOwnAxis(n,p) = _CurvedGCQOwnAxis(zeros(n,p),zeros(n,p))
+_CurvedGCQOwnAxis(n::Integer,p::Integer) = _CurvedGCQOwnAxis(zeros(n,p),zeros(n,p))
 
 const _CurvedGCQOwnAxisKey = Tuple{Int,NTuple{2,Float64}}
 
@@ -402,6 +402,13 @@ function _curved_gcq_own_certified!(row,cache,t,kernel,own)
     return true
 end
 
+const _CURVED_GCQ_OWN_FALLBACKS = Threads.Atomic{Int}(0)
+
+"""Number of GCQ own rows sent to checked original-chart quadrature."""
+_curved_gcq_own_fallbacks() = _CURVED_GCQ_OWN_FALLBACKS[]
+
+_curved_gcq_own_fallbacks(cache) = cache.own_fallbacks[]
+
 function _curved_gcq_own_local!(row,cache,t,kernel;max_depth=32)
     isempty(cache.tail) && return true
     if -1 < cache.panel.ru.pw <= 1
@@ -413,8 +420,10 @@ function _curved_gcq_own_local!(row,cache,t,kernel;max_depth=32)
         own = _CurvedGCQOwnBoxes(strips,max_depth)
         _curved_gcq_own_certified!(row,cache,t,kernel,own) && return true
     end
-    # The checked path accumulates separately. Retain the outer boxes
-    # and use the stable fine-cell evaluator if refinement is exhausted.
-    _curved_gcq_batch_local!(row,cache,t,kernel,true,0.25)
+    # The exact-chart checks cover the complete row. Replace the
+    # existing boxes as well as the unresolved local contribution.
+    cache.own_fallbacks[] += 1
+    Threads.atomic_add!(_CURVED_GCQ_OWN_FALLBACKS,1)
+    _curved_gcq_exact_self_row!(row,cache.panel,t.c,t.n,kernel)
     return false
 end
