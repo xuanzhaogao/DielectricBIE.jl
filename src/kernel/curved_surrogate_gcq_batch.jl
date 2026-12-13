@@ -187,8 +187,13 @@ end
 
 function _curved_gcq_self_order(panel,g,local_order)
     length(panel.rv.x) == 12 || return local_order
-    # Skewed charts need more resolution in the weighted strips next
-    # to the graded corners. Keep the shorter rule on aligned charts.
+    # High-degree changes in the graded tangent also need the longer
+    # strip rule, even when the chart's two tangents are orthogonal.
+    nu = size(g.cu,1)
+    if nu >= 6 && sum(_norm3,view(g.cu,6:nu,:)) > 0.005sum(_norm3,g.cu)
+        return max(length(panel.ru.z0),24)
+    end
+    # Skewed charts need more resolution next to the graded corners.
     for c in ((0.0,0.0),(0.0,0.5),(0.0,1.0),(0.5,0.5),(1.0,0.0),(1.0,1.0))
         yu,yv = _curved_surrogate_tangents(g,c)
         abs(_dot3(yu,yv)) > 0.125*_norm3(yu)*_norm3(yv) &&
