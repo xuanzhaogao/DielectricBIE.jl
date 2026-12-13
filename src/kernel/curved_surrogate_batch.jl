@@ -843,18 +843,29 @@ const _CURVED_GL_CLOSE_DEPTH = 5
     return first/splits,last/splits
 end
 
-function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2)
+function _curved_gl_close_bounds(t,kernel)
     splits = 1 << _CURVED_GL_CLOSE_DEPTH
-    window = if kernel isa Val{:dt}
+    if kernel isa Val{:dt}
         # Extend the strip window across nearby cell boundaries. The
         # complement still requires the same per-target box admission.
         u,v = _curved_gl_close_interval.(t.c,splits)
-        (u...,v...)
-    else
-        u,v = floor.(Int,splits .* t.c)
-        (max(0,u-1)/splits,min(splits,u+2)/splits,
-         max(0,v-1)/splits,min(splits,v+2)/splits)
+        return (u...,v...)
     end
+    u,v = floor.(Int,splits .* t.c)
+    return (max(0,u-1)/splits,min(splits,u+2)/splits,
+            max(0,v-1)/splits,min(splits,v+2)/splits)
+end
+
+function _curved_gl_strip_stats(cache::_CurvedGLNearCache)
+    stats = _curved_gl_strip_stats(cache.work)
+    cache.close_work === cache.work && return stats
+    close = _curved_gl_strip_stats(cache.close_work)
+    return (whole_strip_caps=stats.whole_strip_caps+close.whole_strip_caps,
+            close_strip_caps=stats.close_strip_caps+close.close_strip_caps)
+end
+
+function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2,
+                                window=_curved_gl_close_bounds(t,kernel);max_levels=3)
     tier = _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2,window)
     tier === :fallback && return :fallback
     work = cache.close_work
@@ -862,8 +873,7 @@ function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2)
         yu,yv = _curved_surrogate_tangents(cache.geometry,t.c)
         abs(_dot3(yu,yv)) > 0.45*_norm3(yu)*_norm3(yv) && (work = cache.work)
     end
-    _curved_gl_near_strips!(row,cache.geometry,work,t,kernel,window,true)
-    return :close
+    return _curved_gl_near_certified_window!(row,cache.geometry,work,t,kernel,window,max_levels) ? :close : :fallback
 end
 
 """

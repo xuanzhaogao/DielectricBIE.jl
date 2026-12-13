@@ -165,6 +165,49 @@ end
     @test size(cache.projected) == (32, 16)
 end
 
+@testset "Curved GCQ rows with order 40 in u and order 8 in v" begin
+    z, w = gausslegendre(40)
+    segments = [(0.0, 0.5), (0.5, 1.0)]
+    u = vcat((1 .+ z) ./ 4, (3 .+ z) ./ 4)
+    ru = BI.TensorRule1D(u, vcat(w, w) ./ 4, segments, z, w,
+                         Matrix{Float64}(I, length(u), length(u)), 0.0)
+    rv = BI.gl_tensor_rule(8)
+    P = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, zero(u)), ru, rv; kind = :edge)
+    itf = DielectricInterface([P], [4.0], [1.0])
+    x = (0.375, 0.625, 0.375)
+    X = reshape(collect(x), 3, 1)
+    normal = reshape([0.0, 0.0, 1.0], 3, 1)
+    opt = BI._BatchCurvedNear(GCQNearQuad(reuse = false))
+    # Direct tensor integration on each flat segment, with cardinal
+    # polynomials evaluated independently of the near engine.
+    cardinal(nodes, t, j) = prod((t - nodes[i]) / (nodes[j] - nodes[i])
+                                 for i in eachindex(nodes) if i != j)
+    function reference(order, kernel)
+        t, weights = gausslegendre(order)
+        U = [weights[i] * cardinal(z, t[i], j) for i in eachindex(t), j in eachindex(z)]
+        v = (1 .+ t) ./ 2
+        V = [weights[i] * cardinal(rv.x, v[i], j) / 2 for i in eachindex(v), j in eachindex(rv.x)]
+        rows = map(segments) do (a, b)
+            points = a .+ ((b - a) / 2) .* (1 .+ t)
+            K = map(Iterators.product(points, v)) do (u, v)
+                r = sqrt((u - x[1])^2 + (v - x[2])^2 + x[3]^2)
+                kernel === :sl ? inv(4π * r) : x[3] / (4π * r^3)
+            end
+            vec(transpose(((b - a) / 2) .* (transpose(U) * K * V)))
+        end
+        return vcat(rows...)
+    end
+    for kernel in (:sl, :dt)
+        N = kernel === :dt ? normal : nothing
+        ts, block, stats = BI._near_panel_blocks(itf, kernel, X, N, [BI._Owner[]];
+            q = opt, policy = BI._NodeRulePolicy(0.0), node_rule = false)
+        ref = reference(96, kernel)
+        @test ts == [[1]] && stats.gcq_near_rows == 1
+        @test sum(abs, ref - reference(72, kernel)) <= 2e-13 * sum(abs, ref)
+        @test sum(abs, vec(only(block)) - ref) <= 1e-12 * sum(abs, ref)
+    end
+end
+
 @testset "Curved batch streams respect the target budget" begin
     r = BI.gl_tensor_rule(4)
     chart(u, v) = (u + 2v, v, zero(u))

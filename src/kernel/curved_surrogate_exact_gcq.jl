@@ -1,0 +1,282 @@
+# Exact-chart fallback for a GCQ × GL source. Work in the fine
+# segment basis and assess convergence after projection to the
+# panel's own density cardinals.
+struct _CurvedGCQExactWork
+    fine::Matrix{Float64}
+    u_cardinals::Vector{Float64}
+    v_cardinals::Vector{Float64}
+    comparison::Vector{Float64}
+    rules::Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}
+    weighted_rules::Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}
+end
+
+const _CURVED_GCQ_EXACT_COMPOSITE_EXITS = Threads.Atomic{Int}(0)
+
+_curved_gcq_exact_composite_exits() = _CURVED_GCQ_EXACT_COMPOSITE_EXITS[]
+
+function _CurvedGCQExactWork(panel)
+    ru, rv = panel.ru, panel.rv
+    return _CurvedGCQExactWork(zeros(length(rv.x),size(ru.P,1)),
+        zeros(length(ru.z0)),zeros(length(rv.x)),zeros(length(panel.points)),Dict(),Dict())
+end
+
+@inline function _curved_gcq_exact_accumulate!(work,panel,k,u,v,weight)
+    ru,rv = panel.ru,panel.rv
+    left,right = ru.segs[k]
+    L,M = work.u_cardinals,work.v_cardinals
+    s = _barycentric!(L,ru.z0,ru.bw,2(u-left)/(right-left)-1)
+    t = _barycentric!(M,rv.x,rv.bw,v)
+    start = (k-1)*length(L)
+    factor = weight/(s*t)
+    @inbounds for i in eachindex(L)
+        value = factor*L[i]
+        @simd for j in eachindex(M)
+            work.fine[j,start+i] = muladd(value,M[j],work.fine[j,start+i])
+        end
+    end
+    return nothing
+end
+
+function _curved_gcq_exact_project!(row,work,panel)
+    mul!(reshape(row,length(panel.rv.x),length(panel.ru.x)),work.fine,panel.ru.P)
+    return row
+end
+
+function _curved_gcq_exact_axis_cuts(center,step,lo,hi)
+    cuts = [lo,hi]
+    lo < center < hi && push!(cuts,center)
+    h = max(step,eps(Float64))
+    while h < 1
+        for t in (center-h,center+h)
+            lo < t < hi && push!(cuts,t)
+        end
+        h *= 2
+    end
+    return sort!(unique!(cuts))
+end
+
+# Use the actual tangent metric to seed graded cells. The cell-order and
+# cell-width comparisons are independent of this choice.
+function _curved_gcq_exact_rectangles(panel,c,gap,own_cell)
+    yu,yv = _surrogate_fit_tangents(panel,c...)
+    a,b = _norm3(yu),_norm3(yv)
+    angle = _norm3(_cross3(yu,yv))/max(a*b,floatmin(Float64))
+    du = max(a*angle,eps(Float64)*a,floatmin(Float64))
+    dv = max(b*angle,eps(Float64)*b,floatmin(Float64))
+    rectangles = Tuple{Int,NTuple{4,Float64}}[]
+    for (k,(left,right)) in enumerate(panel.ru.segs)
+        if own_cell !== nothing && k == own_cell[1]
+            right = own_cell[2]
+        end
+        right > left || continue
+        distance = max(left-c[1],c[1]-right,0.0)*du
+        scale = hypot(gap,distance)
+        uc = _curved_gcq_exact_axis_cuts(c[1],scale/du,left,right)
+        vc = _curved_gcq_exact_axis_cuts(c[2],scale/dv,0.0,1.0)
+        for i in 1:length(uc)-1
+            l,r = uc[i],uc[i+1]
+            # Away from zero, bound the relative width for u^pw.
+            while panel.ru.pw != 0 && 0 < l < r/2
+                for j in 1:length(vc)-1
+                    push!(rectangles,(k,(l,2l,vc[j],vc[j+1])))
+                end
+                l *= 2
+            end
+            for j in 1:length(vc)-1
+                push!(rectangles,(k,(l,r,vc[j],vc[j+1])))
+            end
+        end
+    end
+    return rectangles
+end
+
+function _curved_gcq_exact_product!(row,work,panel,target,c,rectangles,kernel,order,pieces)
+    fill!(work.fine,0.0)
+    z,w = get!(() -> _curved_gl_near_gauss01(order),work.rules,order)
+    power = panel.ru.pw
+    zj,wj = iszero(power) ? (z,w) :
+        get!(() -> _curved_gcq_jacobi01(order,power),work.weighted_rules,order)
+    for (segment,(l,r,b,t)) in rectangles
+        du,dv = (r-l)/pieces,(t-b)/pieces
+        for iu in 0:pieces-1, iv in 0:pieces-1
+            ua,va = muladd(iu,du,l),muladd(iv,dv,b)
+            edge = iszero(ua) && !iszero(power)
+            x,wx = edge ? (zj,wj) : (z,w)
+            scale_u = edge ? du^(1+power) : du
+            for j in eachindex(z), i in eachindex(x)
+                u,v = muladd(du,x[i],ua),muladd(dv,z[j],va)
+                offset = (muladd(du,x[i],ua-c[1]),muladd(dv,z[j],va-c[2]))
+                rho = edge || iszero(power) ? 1.0 : u^power
+                value = _curved_exact_value(panel,target,c,offset,kernel)
+                weight = scale_u*dv*wx[i]*w[j]*rho*value
+                _curved_gcq_exact_accumulate!(work,panel,segment,u,v,weight)
+            end
+        end
+    end
+    return _curved_gcq_exact_project!(row,work,panel)
+end
+
+function _curved_gcq_exact_fan!(row,work,panel,target,c,cell,kernel,radial,angular,radial_parts,angular_parts)
+    segment,left = cell
+    _,right = panel.ru.segs[segment]
+    corners = ((left,0.0),(right,0.0),(right,1.0),(left,1.0))
+    yu,yv = _surrogate_fit_tangents(panel,c...)
+    zr,wr = get!(() -> _curved_gl_near_gauss01(radial),work.rules,radial)
+    za,wa = get!(() -> _curved_gl_near_gauss01(angular),work.rules,angular)
+    fill!(work.fine,0.0)
+    for k in eachindex(corners)
+        a,b = corners[k].-c,corners[mod1(k+1,4)].-c
+        edge = b.-a
+        area = abs(a[1]*b[2]-a[2]*b[1])
+        iszero(area) && continue
+        a_phys = a[1].*yu .+ a[2].*yv
+        edge_phys = edge[1].*yu .+ edge[2].*yv
+        speed2 = _dot3(edge_phys,edge_phys)
+        center = speed2 > 0 ? clamp(-_dot3(a_phys,edge_phys)/speed2,0.0,1.0) : 0.0
+        scale = speed2 > 0 ? _norm3(a_phys .+ center.*edge_phys)/sqrt(speed2) : 0.0
+        lo,hi = scale > 0 ? (asinh(-center/scale),asinh((1-center)/scale)) : (0.0,1.0)
+        parts = max(1,ceil(Int,(hi-lo)/1.5))*angular_parts
+        angle_width = (hi-lo)/parts
+        for it in 0:parts-1, ir in 0:radial_parts-1
+            for j in eachindex(za), i in eachindex(zr)
+                τ = muladd(angle_width,it+za[j],lo)
+                t,dt = scale > 0 ? (muladd(scale,sinh(τ),center),scale*cosh(τ)) : (τ,1.0)
+                r = (ir+zr[i])/radial_parts
+                offset = (r*muladd(t,edge[1],a[1]),r*muladd(t,edge[2],a[2]))
+                u,v = c.+offset
+                value = _curved_exact_value(panel,target,c,offset,kernel)
+                weight = area*r*dt*angle_width*wr[i]*wa[j]*u^panel.ru.pw*value/radial_parts
+                _curved_gcq_exact_accumulate!(work,panel,segment,u,v,weight)
+            end
+        end
+    end
+    return _curved_gcq_exact_project!(row,work,panel)
+end
+
+@inline function _curved_gcq_exact_difference(row,compare)
+    return sum(i -> abs(row[i]-compare[i]),eachindex(row))
+end
+
+_curved_gcq_exact_norm(row,::Nothing) = sum(abs,row)
+_curved_gcq_exact_norm(row,companion) = sum(i -> abs(row[i]+companion[i]),eachindex(row))
+
+# The common rule is compared against a different order at the same
+# widths and against finer widths at the same order.
+function _curved_gcq_exact_products!(row,work,panel,target,c,rectangles,kernel,
+                                    relative=1.25e-13,companion=nothing)
+    comparison = work.comparison
+    order = max(20,length(panel.rv.x)+4)
+    parts = 1
+    _curved_gcq_exact_product!(row,work,panel,target,c,rectangles,kernel,order,parts)
+    for _ in 1:3
+        order += 8
+        _curved_gcq_exact_product!(comparison,work,panel,target,c,rectangles,kernel,order,parts)
+        order_error = _curved_gcq_exact_difference(row,comparison)
+        parts *= 2
+        _curved_gcq_exact_product!(row,work,panel,target,c,rectangles,kernel,order,parts)
+        width_error = _curved_gcq_exact_difference(row,comparison)
+        error = order_error+width_error
+        error <= relative*_curved_gcq_exact_norm(row,companion) && return error
+    end
+    return Inf
+end
+
+function _curved_gcq_exact_fan_rows!(row,work,panel,target,c,cell,kernel,relative,regular)
+    comparison = work.comparison
+    p = length(panel.rv.x)
+    radial,angular = p+12,p+12
+    order_limit = p+36
+    radial_parts = angular_parts = 1
+    # The caller evaluated the starting rule to set the product budget.
+    for level in 1:8
+        if level > 1
+            _curved_gcq_exact_fan!(row,work,panel,target,c,cell,kernel,radial,angular,radial_parts,angular_parts)
+        end
+        budget = relative*_curved_gcq_exact_norm(row,regular)
+        allowance = budget/4
+        _curved_gcq_exact_fan!(comparison,work,panel,target,c,cell,kernel,radial-6,angular,radial_parts,angular_parts)
+        radial_error = _curved_gcq_exact_difference(row,comparison)
+        _curved_gcq_exact_fan!(comparison,work,panel,target,c,cell,kernel,radial,angular-6,radial_parts,angular_parts)
+        angular_error = _curved_gcq_exact_difference(row,comparison)
+        if !(radial_error <= allowance && angular_error <= allowance)
+            # Split the failing direction once a single interval has
+            # reached its order limit. The new layout gets all four checks.
+            if !(radial_error <= allowance)
+                radial,radial_parts = radial < order_limit ? (radial+8,radial_parts) : (radial,2radial_parts)
+            end
+            if !(angular_error <= allowance)
+                angular,angular_parts = angular < order_limit ? (angular+8,angular_parts) : (angular,2angular_parts)
+            end
+            max(radial_parts,angular_parts) > 4 && break
+            continue
+        end
+        _curved_gcq_exact_fan!(comparison,work,panel,target,c,cell,kernel,radial,angular,2radial_parts,angular_parts)
+        radial_width_error = _curved_gcq_exact_difference(row,comparison)
+        _curved_gcq_exact_fan!(comparison,work,panel,target,c,cell,kernel,radial,angular,radial_parts,2angular_parts)
+        angular_width_error = _curved_gcq_exact_difference(row,comparison)
+        if radial_width_error <= allowance && angular_width_error <= allowance
+            return radial_error+angular_error+radial_width_error+angular_width_error
+        end
+        radial_width_error <= allowance || (radial_parts *= 2)
+        angular_width_error <= allowance || (angular_parts *= 2)
+        max(radial_parts,angular_parts) > 4 && break
+    end
+    _curved_gcq_exact_fan!(row,work,panel,target,c,cell,kernel,radial,angular,max(2,radial_parts),max(2,angular_parts))
+    return Inf
+end
+
+function _curved_gcq_exact_check(row,panel,kernel::Val{K}) where K
+    Base.require_one_based_indexing(row)
+    length(row) == length(panel.points) || throw(DimensionMismatch("a curved GCQ row must contain every cardinal"))
+    K in (:sl,:dt) || throw(ArgumentError("kernel must be :sl or :dt"))
+    iszero(panel.rv.pw) && panel.rv.segs == [(0.0,1.0)] ||
+        throw(ArgumentError("the exact curved GCQ row needs an unweighted GL rule in v"))
+    return nothing
+end
+
+"""Fill one original-chart GCQ self row in the panel's v-fast density order."""
+function _curved_gcq_exact_self_row!(row,panel::CurvedPanel,node::Int,kernel::Val)
+    _curved_gcq_exact_check(row,panel,kernel)
+    checkbounds(panel.points,node)
+    nv = length(panel.rv.x)
+    c = (panel.ru.x[cld(node,nv)],panel.rv.x[mod1(node,nv)])
+    target = _curved_exact_target(panel,c,nothing,panel.normals[node],Val(true))
+    segment = findfirst(b -> b[1] <= c[1] <= b[2],panel.ru.segs)
+    left = first(panel.ru.segs[segment])
+    # Keep the weight singularity in a separate Jacobi rectangle.
+    if iszero(left) && panel.ru.pw != 0
+        left = c[1]/2
+    end
+    cell = (segment,left)
+    work = _CurvedGCQExactWork(panel)
+    regular = similar(row)
+    rectangles = _curved_gcq_exact_rectangles(panel,c,0.0,cell)
+    p = length(panel.rv.x)
+    for relative in (1.25e-13,3e-14)
+        # Check each contribution on the scale of the sum and recheck
+        # the accumulated error against the completed row below.
+        _curved_gcq_exact_fan!(row,work,panel,target,c,cell,kernel,p+12,p+12,1,1)
+        product_error = _curved_gcq_exact_products!(regular,work,panel,target,c,rectangles,kernel,relative,row)
+        fan_error = _curved_gcq_exact_fan_rows!(row,work,panel,target,c,cell,kernel,relative,regular)
+        row .+= regular
+        error = fan_error+product_error
+        error <= 2.5e-13sum(abs,row) && return row
+        isfinite(error) || break
+    end
+    Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS,1)
+    return row
+end
+
+"""Fill an off-chart GCQ row for a target in the panel's anchor frame."""
+function _curved_gcq_exact_near_row!(row,panel::CurvedPanel,x,n,kernel::Val; xlow=(0.0,0.0,0.0))
+    _curved_gcq_exact_check(row,panel,kernel)
+    xh,xl = Tuple(Float64.(x)),Tuple(Float64.(xlow))
+    u,v,_ = _curved_closest(panel,xh .+ xl)
+    c = (u,v)
+    target = _curved_exact_target(panel,c,xh,Tuple(Float64.(n)),Val(false);xlow=xl)
+    gap = _norm3(Float64.(target.w))
+    rectangles = _curved_gcq_exact_rectangles(panel,c,gap,nothing)
+    error = _curved_gcq_exact_products!(row,_CurvedGCQExactWork(panel),panel,target,c,rectangles,kernel)
+    isfinite(error) || Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS,1)
+    return row
+end

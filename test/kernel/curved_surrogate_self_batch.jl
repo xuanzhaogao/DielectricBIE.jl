@@ -17,9 +17,13 @@ end
         P = _review_panel(DB, kind, p)
         g = DB._fit_curved_surrogate(P)
         cache = DB._curved_gl_self_batch_cache(P, g)
+        @test cache.embedded !== nothing
         rows = zeros(p^2, p^2)
         for (i, k) in enumerate((Val(:sl), Val(:dt)))
             @test _self_batch_cache_allocations(rows, cache, k) == 0
+            if cache.embedded !== nothing
+                @test count(!, cache.embedded.rejected) > 0
+            end
             for j in (1, p, p^2-p+1, p^2, 6p+7)
                 ref = _review_reference(kind, P, j, 36)[i]
                 @test sum(abs, rows[:,j] .- ref) <= 1e-12sum(abs, ref)
@@ -205,6 +209,19 @@ end
     for i in (1, 2, 3, 2, 1, 3), kernel in (Val(:sl), Val(:dt))
         check_source(i, kernel)
     end
+    panel, g = first(panels), first(maps)
+    explicit = DB._curved_gl_self_radial(8, copy(radial.nodes), copy(radial.weights))
+    short = DB._curved_gl_self_radial(8, 14)
+    for table in (short, explicit)
+        cache = DB._curved_gl_self_batch_cache(panel, g, table)
+        @test cache.embedded === nothing
+        rows, reference = zeros(64, 64), zeros(64, 64)
+        for kernel in (Val(:sl), Val(:dt))
+            DB._curved_gl_self_rows!(reference, cache, kernel)
+            DB._curved_gl_self_rows!(rows, panel, g, table, scratch, kernel)
+            @test reinterpret(UInt64, vec(rows)) == reinterpret(UInt64, vec(reference))
+        end
+    end
 end
 
 struct _ReviewTiltedSelfQuad
@@ -286,4 +303,79 @@ end
         DB._curved_gl_self_rows!(rows, cache, Val(:dt))
         @test sum(abs, view(rows,:,node)) <= 1e-15scale
     end
+end
+
+@testset "GL self streams write mapped target columns" begin
+    DB = DielectricBIE
+    p = 8
+    n = p^2
+    radial = DB._curved_gl_self_radial(p, p + DB._CURVED_GL_SELF_RADIAL_PADDING)
+    explicit = DB._curved_gl_self_radial(p, copy(radial.nodes), copy(radial.weights))
+    sphere = _review_panel(DB, Val(:small_sphere), p)
+    plane = _review_panel(DB, _ReviewTiltedSelfQuad(0.0), p)
+    scratch = DB._CurvedGLSelfScratch()
+    targets = Int32[n, 7, 42, 7, 1]
+    for (panel, table) in ((sphere, radial), (sphere, explicit), (plane, radial))
+        g = DB._fit_curved_surrogate(panel)
+        cache = DB._curved_gl_self_batch_cache(panel, g, table)
+        @test (cache.embedded !== nothing) == (table !== explicit)
+        full = zeros(n, n)
+        for kernel in (Val(:sl), Val(:dt))
+            DB._curved_gl_self_rows!(full, cache, kernel)
+            if table === radial && panel === sphere
+                @test count(cache.embedded.rejected) < n
+            elseif panel === plane && kernel === Val(:dt)
+                @test any(cache.embedded.rejected)
+            end
+            # The backing block includes other target rows and columns.
+            # Transposing its view presents the cardinal-major destination.
+            parent = fill(NaN, 2length(targets), n + 2)
+            dest = transpose(view(parent, 2:2:size(parent, 1), 2:n+1))
+            for nodes in (targets, view(targets, length(targets):-1:1))
+                @test DB._curved_gl_self_rows!(dest, panel, g, table, scratch, nodes, kernel) === dest
+                @test reinterpret(UInt64, vec(collect(dest))) == reinterpret(UInt64, vec(full[:, nodes]))
+            end
+            @test all(isnan, view(parent, 1:2:size(parent, 1), :))
+            @test all(isnan, view(parent, :, [1, n+2]))
+        end
+    end
+
+    g = DB._fit_curved_surrogate(sphere)
+    dest = fill(NaN, n, 2)
+    kernel = Val(:sl)
+    @test_throws DimensionMismatch DB._curved_gl_self_rows!(dest, sphere, g, radial, scratch, 1:1, kernel)
+    @test_throws DimensionMismatch DB._curved_gl_self_rows!(view(dest, 1:n-1, :), sphere, g, radial, scratch, 1:2, kernel)
+    @test_throws BoundsError DB._curved_gl_self_rows!(dest, sphere, g, radial, scratch, [1, 0], kernel)
+    @test_throws BoundsError DB._curved_gl_self_rows!(dest, sphere, g, radial, scratch, [1, n+1], kernel)
+    @test all(isnan, dest)
+    empty_dest = view(dest, :, 1:0)
+    @test DB._curved_gl_self_rows!(empty_dest, sphere, g, radial, scratch, 1:0, kernel) === empty_dest
+end
+
+@testset "Direct exact-chart GL self and off-panel rows" begin
+    DB = DielectricBIE
+    p = 8
+    n = p^2
+    kind = Val(:small_sphere)
+    sphere = _review_panel(DB, kind, p; flip=true)
+    ids = [n, 1]
+    rows = zeros(n, length(ids))
+    for (k,kernel) in enumerate((Val(:sl),Val(:dt)))
+        @test DB._curved_gl_exact_self_rows!(rows,sphere,ids,kernel) === rows
+        for (column,node) in enumerate(ids)
+            reference = _review_reference(kind,sphere,node,40)[k]
+            @test sum(abs,view(rows,:,column).-reference) <= 1e-12sum(abs,reference)
+        end
+    end
+    rule = DB.gl_tensor_rule(p)
+    map(u::Float64,v::Float64) = (u,v,0.0)
+    tangents(u,v) = ((1.0,0.0,0.0),(0.0,1.0,0.0))
+    plane = DB.CurvedPanel((0.0,0.0,0.0),map,rule,rule;dmap=tangents)
+    row = zeros(n)
+    DB._curved_gl_exact_self_row!(row,plane,1,Val(:dt))
+    @test all(iszero,row)
+    h = 1e-3
+    DB._curved_gl_exact_near_row!(row,plane,(0.5,0.5,h),(0.0,0.0,1.0),Val(:dt))
+    solid_angle = atan(0.25/(h*sqrt(0.5+h^2)))/π
+    @test sum(row) ≈ solid_angle rtol=1e-12
 end

@@ -9,16 +9,20 @@ struct _CurvedGLSelfRadial
     across::Array{Float64, 4}
     # [density node, edge node, radial node, target index]
     along::Array{Float64, 4}
+    gaussian::Bool
 end
+
+_CurvedGLSelfRadial(x, nodes, weights, across, along) =
+    _CurvedGLSelfRadial(x, nodes, weights, across, along, false)
 
 function _curved_gl_self_radial(p::Int, nr::Int)
     p > 0 || throw(ArgumentError("density order must be positive"))
     nr >= p || throw(ArgumentError("the Duffy radial order must be at least the density order"))
     z, w = gausslegendre(nr)
-    return _curved_gl_self_radial(p, (z .+ 1) ./ 2, w ./ 2)
+    return _curved_gl_self_radial(p, (z .+ 1) ./ 2, w ./ 2; gaussian=true)
 end
 
-function _curved_gl_self_radial(p::Int, nodes, weights)
+function _curved_gl_self_radial(p::Int, nodes, weights; gaussian=false)
     rule = gl_tensor_rule(p)
     nr = length(nodes)
     along = Array{Float64}(undef, p, p, nr, p)
@@ -35,7 +39,7 @@ function _curved_gl_self_radial(p::Int, nodes, weights)
             L ./= _barycentric!(L, rule.x, rule.bw, t)
         end
     end
-    return _CurvedGLSelfRadial(rule.x, nodes, weights, across, along)
+    return _CurvedGLSelfRadial(rule.x, nodes, weights, across, along, gaussian)
 end
 
 struct _CurvedGLSelfTriangle
@@ -113,7 +117,12 @@ struct _CurvedGLSelfScratch
     angular::Dict{Tuple{Int,Int},Matrix{_CurvedGLSelfTriangle}}
     slices::Dict{NTuple{3,Int},_CurvedGLSelfSlices}
     measure_slices::Dict{NTuple{3,Int},_CurvedGLSelfJacobianSlices}
+    embedded_radial::Dict{Tuple{Int,Int},Tuple{_CurvedGLSelfRadial,Vector{Float64}}}
+    embedded_angular::Dict{Int,NTuple{3,Vector{Float64}}}
 end
+
+_CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices) =
+    _CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices, Dict(), Dict())
 
 _CurvedGLSelfScratch() = _CurvedGLSelfScratch(Dict(), Dict(), Dict(), Dict(), Dict())
 
@@ -138,8 +147,7 @@ _curved_gl_self_angular_order(order::_CurvedGLSelfAngularRefinement, p, span) =
 _curved_gl_self_angular_order(::_CurvedGLSelfAngularEstimate, p, span) =
     max(2p, ceil(Int, 37/(2asinh(π/span))) + p÷2)
 
-function _curved_gl_self_angular(rule, rules, angular_order, alpha0, beta_step, ya, yb,
-                                 previous=nothing, L=Vector{Float64}(undef, length(rule.x)))
+function _curved_gl_self_angular_metric(alpha0, beta_step, ya, yb)
     # A line in the target's tangent plane spans the edge. Cluster
     # angular samples near the closest point of this line segment.
     center = clamp(alpha0 - beta_step * _dot3(ya, yb) / _dot3(ya, ya), 0.0, 1.0)
@@ -147,15 +155,27 @@ function _curved_gl_self_angular(rule, rules, angular_order, alpha0, beta_step, 
     scale = _norm3(closest) / _norm3(ya)
     isfinite(scale) && scale > 0 || throw(ArgumentError("singular chart metric at a GL self node"))
     lo, hi = asinh(-center / scale), asinh((1 - center) / scale)
+    return (; center, scale, lo, hi)
+end
+
+function _curved_gl_self_angular(rule, rules, angular_order, alpha0, beta_step, ya, yb,
+                                 previous=nothing, L=Vector{Float64}(undef, length(rule.x)))
+    metric = _curved_gl_self_angular_metric(alpha0, beta_step, ya, yb)
     # Dᵀ still has complex poles after the sinh change of variables.
     # Increase the order when the transformed interval is long.
     p = length(rule.x)
-    order = _curved_gl_self_angular_order(angular_order, p, hi-lo)
+    order = _curved_gl_self_angular_order(angular_order, p, metric.hi - metric.lo)
     z, w = get!(rules, order) do
         abscissae, weights = gausslegendre(order)
         pad = mod(-order, _CURVED_SELF_LANES)
         return append!(abscissae, fill(abscissae[1], pad)), append!(weights, zeros(pad))
     end
+    return _curved_gl_self_angular_values(rule, z, w, alpha0, beta_step, metric, previous, L)
+end
+
+function _curved_gl_self_angular_values(rule, z, w, alpha0, beta_step, metric, previous, L)
+    (; center, scale, lo, hi) = metric
+    p = length(rule.x)
     half = (hi - lo) / 2
     weight_scale = abs(beta_step) * scale * half
     angular, weight = if previous === nothing
@@ -208,14 +228,18 @@ function _curved_gl_self_stencils(panel::CurvedPanel, g::_CurvedSurrogate, radia
                                  angular_order::Union{Nothing,Int,_CurvedGLSelfAngularEstimate} = nothing,
                                  scratch::Union{Nothing,_CurvedGLSelfScratch} = nothing)
     p = length(panel.ru.x)
-    is_gl_panel(panel) && panel.ru.pw == panel.rv.pw == 0 &&
-        isone(panel.ru.P) && isone(panel.rv.P) && panel.ru.x == panel.rv.x == radial.density_nodes ||
+    _curved_gl_self_matches_rules(panel, radial) ||
         throw(ArgumentError("the Duffy stencils require the same Gauss–Legendre rule in both directions"))
     angular_order isa Int && angular_order <= 0 && throw(ArgumentError("angular_order must be positive"))
     rules = scratch === nothing ? Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}() : scratch.gauss
     angular = _curved_gl_self_angular_tables(panel.ru, panel.rv, g, angular_order, rules, scratch, 0)
     slices = _curved_gl_self_panel_slices(g, radial, scratch)
     return _CurvedGLSelfStencils(radial, angular, slices, panel.normals, maximum(t -> length(t.weights), angular))
+end
+
+function _curved_gl_self_matches_rules(panel, radial)
+    return is_gl_panel(panel) && panel.ru.pw == panel.rv.pw == 0 &&
+           isone(panel.ru.P) && isone(panel.rv.P) && panel.ru.x == panel.rv.x == radial.density_nodes
 end
 
 function _curved_gl_self_angular_tables(ru, rv, g, angular_order, rules, scratch, level)
@@ -311,14 +335,15 @@ end
     return (b .* w .- c .* v, c .* u .- a .* w, a .* v .- b .* u)
 end
 
-@inline function _curved_gl_self_triangle!(row, s, work, n, c, ia, ib, tri, side, ::Val{Swap}, ::Val{K}, jacobian) where {Swap, K}
+@inline function _curved_gl_self_point_weights!(s, work, n, c, ib, tri, side,
+                                                ::Val{Swap}, ::Val{K}, jacobian, q) where {Swap,K}
     radial = s.radial
     p = length(work.along)
     nr = length(radial.nodes)
     slices = s.slices[Swap ? 2 : 1]
     m = size(slices.y, 1)
     x0 = _surrogate_coordinate(c[Swap ? 2 : 1])
-    @inbounds for q in eachindex(radial.nodes)
+    @inbounds begin
         r = radial.nodes[q]
         kslice = q + nr*((ib - 1) + p*(side - 1))
         jac_degree = jacobian === nothing ? 0 : jacobian.degree[kslice]
@@ -356,6 +381,15 @@ end
                 work.kernel[k+i-1] = sl[i]
             end
         end
+    end
+    return nothing
+end
+
+@inline function _curved_gl_self_triangle!(row, s, work, n, c, ia, ib, tri, side, swap::Val{Swap}, kernel, jacobian) where Swap
+    radial = s.radial
+    p = length(work.along)
+    @inbounds for q in eachindex(radial.nodes)
+        _curved_gl_self_point_weights!(s, work, n, c, ib, tri, side, swap, kernel, jacobian, q)
         for j in 1:p
             acc = 0.0
             @simd for k in eachindex(tri.weights)

@@ -1,0 +1,420 @@
+# Regular, on-chart GCQ tails. The fine and lower rules use the same
+# kernel points. Integrate the interpolating polynomials against every
+# intersected density segment, then compare the projected cardinal rows
+# with each quadrature direction lowered separately and both lowered.
+struct _CurvedGCQOwnProfile
+    nodes::Vector{Float64}
+    weights::Vector{Float64}
+    bary::Vector{Float64}
+    lower::Vector{Int}
+    added::Vector{Int}
+    transfer::Matrix{Float64}
+end
+
+function _curved_gcq_own_bary(nodes)
+    weights = similar(nodes)
+    @inbounds for i in eachindex(nodes)
+        product = 1.0
+        for j in eachindex(nodes)
+            i == j || (product *= nodes[i]-nodes[j])
+        end
+        weights[i] = inv(product)
+    end
+    weights ./= maximum(abs,weights)
+    return weights
+end
+
+function _CurvedGCQOwnProfile(q::Int)
+    nodes,weights = _curved_gl_near_gauss01(q)
+    lower = round.(Int,range(1,q;length=q-4))
+    added = setdiff(1:q,lower)
+    lower_nodes = nodes[lower]
+    lower_bary = _curved_gcq_own_bary(lower_nodes)
+    transfer = zeros(length(lower),length(added))
+    for (i,j) in enumerate(added)
+        col = view(transfer,:,i)
+        s = _barycentric!(col,lower_nodes,lower_bary,nodes[j])
+        col ./= s
+    end
+    return _CurvedGCQOwnProfile(nodes,weights,_curved_gcq_own_bary(nodes),lower,added,transfer)
+end
+
+struct _CurvedGCQOwnAxis
+    fine::Matrix{Float64}
+    lower::Matrix{Float64}
+end
+
+_CurvedGCQOwnAxis(n,p) = _CurvedGCQOwnAxis(zeros(n,p),zeros(n,p))
+
+const _CurvedGCQOwnAxisKey = Tuple{Int,NTuple{2,Float64}}
+
+struct _CurvedGCQOwnMoments
+    u::Vector{_CurvedGCQOwnAxis}
+    v::Vector{_CurvedGCQOwnAxis}
+    weighted::Dict{_CurvedGCQOwnAxisKey,_CurvedGCQOwnAxis}
+    unweighted::Dict{_CurvedGCQOwnAxisKey,_CurvedGCQOwnAxis}
+    gl::Tuple{Vector{Float64},Vector{Float64}}
+    gj::Tuple{Vector{Float64},Vector{Float64}}
+    basis::Matrix{Float64}
+    transfer::Matrix{Float64}
+    product::Matrix{Float64}
+    cardinals::Vector{Float64}
+end
+
+function _CurvedGCQOwnMoments(profiles,ru,rv)
+    q = length(last(profiles).nodes)
+    m = max(length(ru.z0),length(rv.x))
+    qmoment = cld(q+m-1,2)+20
+    u = [_CurvedGCQOwnAxis(length(s.nodes),length(ru.x)) for s in profiles]
+    v = [_CurvedGCQOwnAxis(length(s.nodes),length(rv.x)) for s in profiles]
+    return _CurvedGCQOwnMoments(u,v,Dict{_CurvedGCQOwnAxisKey,_CurvedGCQOwnAxis}(),
+        Dict{_CurvedGCQOwnAxisKey,_CurvedGCQOwnAxis}(),_curved_gl_near_gauss01(qmoment),
+        _curved_gcq_jacobi01(qmoment,ru.pw),zeros(qmoment,m),zeros(q,qmoment),zeros(q,m),zeros(m))
+end
+
+mutable struct _CurvedGCQOwnStrips
+    profiles::Vector{_CurvedGCQOwnProfile}
+    slices::_CurvedGCQLocalWork
+    moments::_CurvedGCQOwnMoments
+    values::Matrix{Float64}
+    fine_v::Matrix{Float64}
+    lower_v::Matrix{Float64}
+    fine::Matrix{Float64}
+    lower::Matrix{Float64}
+    local_tol::Float64
+    local_floor::Float64
+    remaining::Float64
+    estimate::Float64
+    strip_norm::Float64
+    accepted::Int
+end
+
+function _CurvedGCQOwnStrips(cache)
+    panel,g = cache.panel,cache.geometry
+    q = max(24,length(cache.self_work.nodes))
+    profiles = [_CurvedGCQOwnProfile(n) for n in 8:4:q-1]
+    push!(profiles,_CurvedGCQOwnProfile(q))
+    slices = _CurvedGCQLocalWork(panel.ru,panel.rv,g,q,length(cache.self_work.radial[1]),true)
+    pv,pu = size(cache.projected)
+    return _CurvedGCQOwnStrips(profiles,slices,_CurvedGCQOwnMoments(profiles,panel.ru,panel.rv),
+        zeros(q,q),zeros(pv,q),zeros(pv,q),zeros(pv,pu),zeros(pv,pu),0.0,0.0,0.0,0.0,0.0,0)
+end
+
+function _curved_gcq_own_transfer!(dest,profile,nodes,scale,shift)
+    @inbounds for j in eachindex(nodes)
+        col = view(dest,:,j)
+        s = _barycentric!(col,profile.nodes,profile.bary,muladd(scale,nodes[j],shift))
+        col ./= s
+    end
+    return nothing
+end
+
+function _curved_gcq_own_weighted!(fine,work,profile,rule,a,b)
+    nu,nz = length(profile.nodes),length(rule.z0)
+    basis = view(work.basis,:,1:nz)
+    transfer = view(work.transfer,1:nu,:)
+    product = view(work.product,1:nu,1:nz)
+    cardinals = view(work.cardinals,1:nz)
+    fill!(fine,0)
+    for (k,(sa,sb)) in enumerate(rule.segs)
+        l,r = max(a,sa),min(b,sb)
+        l < r || continue
+        segment = view(rule.P,(k-1)*nz+1:k*nz,:)
+        while l < r
+            edge = iszero(l) && !iszero(rule.pw)
+            # The moment rule has 40 spare polynomial degrees. On
+            # the positive pieces r/l <= 2, so expansion about the
+            # midpoint bounds the weighted tail by sum(3^-k,k >= 41)
+            # for -1 < pw <= 1. The edge piece is exactly Jacobi weighted.
+            upper = !iszero(rule.pw) && 0 < l < r/2 ? 2l : r
+            width = upper-l
+            z,w = edge ? work.gj : work.gl
+            weight_scale = edge ? width^(1+rule.pw) : width
+            @inbounds for i in eachindex(z)
+                local_u = muladd(width,z[i],l-sa)
+                s = _barycentric!(cardinals,rule.z0,rule.bw,2local_u/(sb-sa)-1)
+                weight = weight_scale*w[i]/s
+                edge || iszero(rule.pw) || (weight *= muladd(width,z[i],l)^rule.pw)
+                for j in 1:nz
+                    basis[i,j] = weight*cardinals[j]
+                end
+            end
+            _curved_gcq_own_transfer!(transfer,profile,z,width/(b-a),(l-a)/(b-a))
+            mul!(product,transfer,basis)
+            mul!(fine,product,segment,1.0,1.0)
+            l = upper
+        end
+    end
+    return nothing
+end
+
+function _curved_gcq_own_unweighted!(fine,work,profile,rule,a,b)
+    q,p = length(profile.nodes),length(rule.x)
+    # A q-point Gauss rule integrates the product of the two cardinal
+    # polynomials directly once the density order fits its exactness.
+    direct = q >= p
+    z,w = direct ? (profile.nodes,profile.weights) : work.gl
+    basis = direct ? fine : view(work.basis,:,1:p)
+    cardinals = view(work.cardinals,1:p)
+    @inbounds for i in eachindex(z)
+        x = muladd(b-a,z[i],a)
+        s = _barycentric!(cardinals,rule.x,rule.bw,x)
+        weight = (b-a)*w[i]/s
+        for j in 1:p
+            basis[i,j] = weight*cardinals[j]
+        end
+    end
+    if !direct
+        transfer = view(work.transfer,1:q,:)
+        _curved_gcq_own_transfer!(transfer,profile,z,1.0,0.0)
+        mul!(fine,transfer,basis)
+    end
+    return nothing
+end
+
+function _curved_gcq_own_embed!(lower,profile,fine)
+    fill!(lower,0)
+    # The lower cardinal's values at the added nodes are its fine-grid
+    # coefficients. The representation is an exact polynomial identity.
+    @inbounds for j in axes(fine,2), (index,i) in enumerate(profile.lower)
+        value = fine[i,j]
+        for (k,added) in enumerate(profile.added)
+            value = muladd(profile.transfer[index,k],fine[added,j],value)
+        end
+        lower[i,j] = value
+    end
+    return nothing
+end
+
+function _curved_gcq_own_axis(work,profile,index,rule,interval,weighted)
+    cache,buffer,keep = weighted ? (work.weighted,work.u,1400) : (work.unweighted,work.v,256)
+    key = (index,interval)
+    saved = get(cache,key,nothing)
+    saved === nothing || return saved
+    axis = buffer[index]
+    if weighted
+        _curved_gcq_own_weighted!(axis.fine,work,profile,rule,interval...)
+    else
+        _curved_gcq_own_unweighted!(axis.fine,work,profile,rule,interval...)
+    end
+    _curved_gcq_own_embed!(axis.lower,profile,axis.fine)
+    if length(cache) < keep
+        axis = _CurvedGCQOwnAxis(copy(axis.fine),copy(axis.lower))
+        cache[key] = axis
+    end
+    return axis
+end
+
+function _curved_gcq_own_offsets!(dest,nodes,interval,foot,inverse_width)
+    a,b = interval
+    @inbounds for i in eachindex(nodes)
+        dest[i] = muladd(b-a,nodes[i],a-foot)*inverse_width
+    end
+    @inbounds for i in length(nodes)+1:length(dest)
+        dest[i] = dest[length(nodes)]
+    end
+    return nothing
+end
+
+function _curved_gcq_own_values!(strips,up,vp,eval,target,u,v,kernel)
+    work = strips.slices
+    x,y = eval.xy
+    wn,normal_u,normal_v = eval.normal
+    nu,nv = length(up.nodes),length(vp.nodes)
+    lanes = _CURVED_SELF_LANES
+    key = (nu,u...)
+    if key != work.last_u
+        resize!(work.du,lanes*cld(nu,lanes))
+        _curved_gcq_own_offsets!(work.du,up.nodes,u,target.t.c[1],eval.inverse_widths[1])
+        _curved_gl_near_slices_u!(work,eval.geometry,eval.t,x,kernel)
+        work.last_u = key
+    end
+    resize!(work.dv,lanes*cld(nv,lanes))
+    _curved_gcq_own_offsets!(work.dv,vp.nodes,v,target.t.c[2],eval.inverse_widths[2])
+    @inbounds for i in 1:nu
+        _curved_gl_near_kernel_column!(work,eval.geometry,eval.t,i,y,wn,normal_u,normal_v,kernel)
+        for j in 1:nv
+            strips.values[j,i] = eval.inverse_area*work.kernel[j]
+        end
+    end
+    return nothing
+end
+
+function _curved_gcq_own_profile(strips,ratio)
+    log_rho = asinh(2sqrt(ratio))
+    for (i,profile) in enumerate(strips.profiles)
+        (length(profile.lower)-1)*log_rho >= 24 && return i
+    end
+    return lastindex(strips.profiles)
+end
+
+function _curved_gcq_own_rectangle!(work,strips,eval,target,u,v,kernel,ratios)
+    ui,vi = map(ratio -> _curved_gcq_own_profile(strips,ratio),ratios)
+    up,vp = strips.profiles[ui],strips.profiles[vi]
+    _curved_gcq_own_values!(strips,up,vp,eval,target,u,v,kernel)
+    bu = _curved_gcq_own_axis(strips.moments,up,ui,work.ru,u,true)
+    bv = _curved_gcq_own_axis(strips.moments,vp,vi,work.rv,v,false)
+    nu,nv = length(up.nodes),length(vp.nodes)
+    values = view(strips.values,1:nv,1:nu)
+    fine_v = view(strips.fine_v,:,1:nu)
+    lower_v = view(strips.lower_v,:,1:nu)
+    fine,lower = strips.fine,strips.lower
+    mul!(fine_v,transpose(bv.fine),values)
+    mul!(fine,fine_v,bu.fine)
+    scale = sum(abs,fine)
+    mul!(lower_v,transpose(bv.lower),values)
+    mul!(lower,fine_v,bu.lower)
+    du = sum(i -> abs(fine[i]-lower[i]),eachindex(fine))
+    mul!(lower,lower_v,bu.fine)
+    dv = sum(i -> abs(fine[i]-lower[i]),eachindex(fine))
+    mul!(lower,lower_v,bu.lower)
+    joint = sum(i -> abs(fine[i]-lower[i]),eachindex(fine))
+    error = max(du+dv,joint)
+    debit = max(0.0,error-strips.local_tol*scale-strips.local_floor)
+    if isfinite(scale) && debit <= strips.remaining
+        work.grouped .+= fine
+        strips.remaining -= debit
+        strips.estimate += error
+        strips.strip_norm += scale
+        strips.accepted += 1
+        return true,false
+    end
+    return false,du>dv
+end
+
+function _curved_gcq_own_split(interval,center,gap)
+    a,b = interval
+    width = b-a
+    if a < center < b
+        return clamp(center,a+width/32,b-width/32)
+    end
+    # Seed subdivisions geometrically near a weighted edge. Accepting
+    # a rectangle always requires the projected directional checks.
+    ratio = sqrt(gap/(gap+width))
+    fraction = ratio/(1+ratio)
+    fraction > 0 && (fraction = ldexp(1.0,exponent(fraction)))
+    step = width*fraction
+    m = center <= a ? a+step : b-step
+    return a < m < b ? m : a+width/2
+end
+
+function _curved_gcq_own_partition!(work,strips,eval,target,u,v,kernel,depth)
+    a,b,d = target.metric
+    du,dv = u[2]-u[1],v[2]-v[1]
+    usq,vsq = a*du^2,d*dv^2
+    size2 = usq+vsq+2abs(b)*du*dv
+    c = target.t.c
+    ur,vr = (u[1]-c[1],u[2]-c[1]),(v[1]-c[2],v[2]-c[2])
+    gap2 = _curved_gl_strip_distance2(target.metric,ur,vr)
+    split_u = usq > vsq
+    sampled = gap2 >= 0.17size2
+    if sampled
+        pass,split_u = _curved_gcq_own_rectangle!(work,strips,eval,target,u,v,kernel,(gap2/usq,gap2/vsq))
+        pass && return true
+    end
+    depth > 0 || return false
+    if split_u
+        m = sampled ? u[1]+du/2 : _curved_gcq_own_split(u,c[1]+target.metric[5],sqrt(gap2/a))
+        u[1] < m < u[2] || return false
+        return _curved_gcq_own_partition!(work,strips,eval,target,(u[1],m),v,kernel,depth-1) &&
+            _curved_gcq_own_partition!(work,strips,eval,target,(m,u[2]),v,kernel,depth-1)
+    end
+    m = sampled ? v[1]+dv/2 : _curved_gcq_own_split(v,c[2]+target.metric[6],sqrt(gap2/d))
+    v[1] < m < v[2] || return false
+    return _curved_gcq_own_partition!(work,strips,eval,target,u,(v[1],m),kernel,depth-1) &&
+        _curved_gcq_own_partition!(work,strips,eval,target,u,(m,v[2]),kernel,depth-1)
+end
+
+struct _CurvedGCQOwnBoxes
+    strips::_CurvedGCQOwnStrips
+    max_depth::Int
+end
+
+function _curved_gcq_local_box!(work,eval::_CurvedGCQEval,target,bounds,kernel,on_chart,own::_CurvedGCQOwnBoxes)
+    strips = own.strips
+    strips.slices.last_u = (0,NaN,NaN)
+    a,b,c,d = bounds
+    u0,v0 = target.t.c
+    v = (c,d)
+    cursor = a
+    if on_chart && a <= u0 <= b && c <= v0 <= d
+        for (k,(sa,sb)) in enumerate(work.ru.segs)
+            left,right = max(sa,a),min(sb,b)
+            left < right && left <= u0 <= right || continue
+            if work.ru.pw != 0
+                left = max(left,u0/2)
+                iszero(sa) && u0 > 0 && (right = min(right,1.5u0))
+            end
+            if cursor < left
+                _curved_gcq_own_partition!(work,strips,eval,target,(cursor,left),v,kernel,own.max_depth) || return false
+            end
+            _curved_gcq_local_fan!(work,eval,target,(left-u0,right-u0),(c-v0,d-v0),k,kernel)
+            cursor = right
+        end
+    end
+    return cursor >= b || _curved_gcq_own_partition!(work,strips,eval,target,(cursor,b),v,kernel,own.max_depth)
+end
+
+function _curved_gcq_own_pass!(row,cache,t,kernel,own,remaining,tol,floor)
+    strips = own.strips
+    strips.remaining = remaining
+    strips.local_tol = tol
+    strips.local_floor = floor
+    strips.estimate = strips.strip_norm = 0.0
+    strips.accepted = 0
+    work = cache.self_work
+    fill!(work.fine,0.0)
+    fill!(work.grouped,0.0)
+    g = cache.geometry
+    if cache.monotone
+        target = _CurvedGCQLocalTarget(g,t,kernel)
+        for bounds in cache.tail
+            _curved_gcq_local_box!(work,g,target,bounds,kernel,true,own) || return false
+        end
+    else
+        xh,xl = _curved_gcq_dd_target(g,t)
+        for bounds in cache.tail
+            _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,cache.hessian,kernel,true,own) || return false
+        end
+    end
+    mul!(cache.projected,work.fine,work.ru.P)
+    @inbounds @simd for i in eachindex(row)
+        strips.fine[i] = row[i]+(cache.projected[i]+work.grouped[i])
+    end
+    return true
+end
+
+function _curved_gcq_own_certified!(row,cache,t,kernel,own)
+    strips = own.strips
+    norm = sum(abs,row)
+    budget = 1.2e-13
+    _curved_gcq_own_pass!(row,cache,t,kernel,own,budget*norm,4e-14,eps(Float64)*norm) || return false
+    limit = budget*sum(abs,strips.fine)
+    for _ in 1:3
+        strips.estimate <= limit && break
+        tightened = min(strips.local_tol/2,limit/(4strips.strip_norm))
+        floor = limit/(4max(1,strips.accepted))
+        _curved_gcq_own_pass!(row,cache,t,kernel,own,0.0,tightened,floor) || return false
+        limit = budget*sum(abs,strips.fine)
+    end
+    isfinite(limit) && strips.estimate <= limit || return false
+    copyto!(row,strips.fine)
+    return true
+end
+
+function _curved_gcq_own_local!(row,cache,t,kernel;max_depth=32)
+    isempty(cache.tail) && return true
+    if -1 < cache.panel.ru.pw <= 1
+        strips = cache.own_strips[]
+        if strips === nothing
+            strips = _CurvedGCQOwnStrips(cache)
+            cache.own_strips[] = strips
+        end
+        own = _CurvedGCQOwnBoxes(strips,max_depth)
+        _curved_gcq_own_certified!(row,cache,t,kernel,own) && return true
+    end
+    # The checked path accumulates separately. Retain the outer boxes
+    # and use the stable fine-cell evaluator if refinement is exhausted.
+    _curved_gcq_batch_local!(row,cache,t,kernel,true,0.25)
+    return false
+end

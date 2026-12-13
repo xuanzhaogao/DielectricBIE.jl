@@ -464,7 +464,7 @@ function _curved_gcq_box_foot(g,t,xh,xl,bounds)
     return _CurvedGLNearTarget(point,w,t.n)
 end
 
-function _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,hessian,kernel,on_chart)
+function _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,hessian,kernel,on_chart,own=nothing)
     a,b,c,d = bounds
     hu,hv = (b-a)/2,(d-c)/2
     u,v = a+hu,c+hv
@@ -476,23 +476,31 @@ function _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,hessian,kernel,on_ch
     # found in that tile even when it lies across a fold from the target.
     if hypot(du,dv) > 0.25sigma
         if du >= dv
-            a < u < b || throw(ArgumentError("unresolved curved GCQ chart tile"))
-            _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,u,c,d),hessian,kernel,on_chart)
-            return _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(u,b,c,d),hessian,kernel,on_chart)
+            if !(a < u < b)
+                own === nothing && throw(ArgumentError("unresolved curved GCQ chart tile"))
+                return false
+            end
+            first = _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,u,c,d),hessian,kernel,on_chart,own)
+            first === false && return false
+            return _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(u,b,c,d),hessian,kernel,on_chart,own)
         end
-        c < v < d || throw(ArgumentError("unresolved curved GCQ chart tile"))
-        _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,b,c,v),hessian,kernel,on_chart)
-        return _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,b,v,d),hessian,kernel,on_chart)
+        if !(c < v < d)
+            own === nothing && throw(ArgumentError("unresolved curved GCQ chart tile"))
+            return false
+        end
+        first = _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,b,c,v),hessian,kernel,on_chart,own)
+        first === false && return false
+        return _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,b,v,d),hessian,kernel,on_chart,own)
     end
     same_foot = a <= t.c[1] <= b && c <= t.c[2] <= d
     placed = same_foot ? t : _curved_gcq_box_foot(g,t,xh,xl,bounds)
     !same_foot && all(iszero,placed.w) &&
         throw(ArgumentError("curved GCQ target has coincident chart branches"))
     target = _CurvedGCQLocalTarget(g,placed,kernel)
-    return _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart && same_foot)
+    return _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart && same_foot,own)
 end
 
-function _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart)
+function _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart,own=nothing)
     if work.local_geometry && max(size(g.coeffs)...) > 8
         a,b,c,d = bounds
         u0,v0 = target.t.c
@@ -515,14 +523,14 @@ function _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart)
                     work.restriction === nothing && (work.restriction = _CurvedGLBoxWorkspace(g))
                     _curved_gcq_restrict(g,expanded,work.restriction)
                 end
-                return _curved_gcq_local_box!(work,_CurvedGCQEval(patch,target),target,bounds,kernel,on_chart)
+                return _curved_gcq_local_box!(work,_CurvedGCQEval(patch,target),target,bounds,kernel,on_chart,own)
             end
         end
     end
-    return _curved_gcq_local_box!(work,_CurvedGCQEval(work,target),target,bounds,kernel,on_chart)
+    return _curved_gcq_local_box!(work,_CurvedGCQEval(work,target),target,bounds,kernel,on_chart,own)
 end
 
-function _curved_gcq_local_box!(work,eval::_CurvedGCQEval,target,bounds,kernel,on_chart)
+function _curved_gcq_local_box!(work,eval::_CurvedGCQEval,target,bounds,kernel,on_chart,::Nothing=nothing)
     a,b,c,d = bounds
     work.last_u = (0,NaN,NaN)
     work.last_v = (NaN,NaN)

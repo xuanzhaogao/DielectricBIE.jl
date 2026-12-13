@@ -36,3 +36,21 @@ using SpecialFunctions: besselj
         @test error <= 1e-15
     end
 end
+
+@testset "Graded lens resolves from Float64 curvature" begin
+    DB = _SurrogateTestBIE
+    θ = π/3
+    patches = lens_patches(1.0, θ, θ, 4.0, 4.0, 1.0)
+    mesh = curved_gcq_mesh(CurvedGeometry(patches); nlev = 4, n_quad = 12, tol = 1e-12)
+    panels = filter(p -> p.kind === :edge, mesh.interface.panels)
+    @test length(panels) == 16
+    for panel in panels[1:2]
+        g = DB._fit_surrogate_from_hessian(panel, 1e-15, 64)
+        @test g !== nothing
+        if g !== nothing
+            tangents = DB._surrogate_node_tangents(panel)
+            @test DB._surrogate_nodes_resolved(g, panel, tangents, 1e-15;
+                                               sample_atol = 2eps(Float64)*norm(panel.anchor))
+        end
+    end
+end
