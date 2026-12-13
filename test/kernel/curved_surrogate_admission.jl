@@ -152,7 +152,7 @@ end
     cache = DB._curved_gl_near_cache(panel,g)
     bounds = (0.75,1.0,0.75,1.0)
     box = DB._curved_gl_batch_box(g,cache.hessian,bounds,cache.gradient)
-    h = 0.66
+    h = 0.82
     x,n = DB._CurvedCoeff(4,1,h),DB._CurvedCoeff(0,0,1)
     distance2 = DB._curved_gl_batch_distance2(box,x)
     @test distance2 < cache.box_limits[3]*box.scale^2
@@ -204,4 +204,20 @@ end
         bits = reinterpret(UInt64,vec(rows))
         @test all(col -> reinterpret(UInt64,col) == bits,eachcol(grouped))
     end
+end
+
+@testset "GL child boxes certify their own affine aspect" begin
+    r = DB.gl_tensor_rule(8)
+    P = DB.CurvedPanel((0.,0.,0.),(u,v)->(4u,0.5v,zero(u)),r,r;kind=:face)
+    g = DB._fit_curved_surrogate(P)
+    cache = DB._curved_gl_near_cache(P,g)
+    bounds = (0.,0.125,0.5,0.625)
+    box = DB._curved_gl_batch_box(g,cache.hessian,bounds,cache.gradient)
+    x = DB._CurvedCoeff(-0.5719277532847516,0.3125,0.)
+    d2 = DB._curved_gl_batch_distance2(box,x)
+    @test !DB._curved_gl_batch_child_admit!(cache,box,22,3,x,d2)
+    children = DB._curved_gl_batch_children!(cache,cache.root,1)
+    @test length(children) == 2
+    @test cache.boxes[first(children)].bounds == (0.,0.5,0.,1.)
+    @test cache.boxes[last(children)].bounds == (0.5,1.,0.,1.)
 end

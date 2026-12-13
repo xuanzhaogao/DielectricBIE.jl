@@ -135,12 +135,56 @@ function _curved_gl_near_physical_target(g,xh,xl,n)
     # coarse line search can stop when its objective rounds to a tie.
     for _ in 1:6
         next, shift = _curved_gl_near_projected_step(g,c,w)
-        shift <= _curved_gl_near_foot_tolerance(g,_norm3(w)) && break
+        shift <= _curved_gl_near_foot_tolerance(g,_norm3(w)) &&
+            return _CurvedGLNearTarget(c,w,n)
         trial = _curved_gl_near_offset(g,next,xh,xl)
         _dot3(trial,trial) <= (1+8eps(Float64))*_dot3(w,w) || break
         c, w = next, trial
     end
+    c, w = _curved_gl_near_recover_foot(g,c,w,xh,xl)
     return _CurvedGLNearTarget(c,w,n)
+end
+
+function _curved_gl_near_recover_foot(g,c,w,xh,xl)
+    for _ in 1:64
+        next, shift = _curved_gl_near_projected_step(g,c,w)
+        shift <= _curved_gl_near_foot_tolerance(g,_norm3(w)) && break
+        du,dv = next .- c
+        d = _curved_surrogate_derivatives(g,c)
+        tangent = du .* d.yu .+ dv .* d.yv
+        curvature = du^2 .* d.yuu .+ (2du*dv) .* d.yuv .+ dv^2 .* d.yvv
+
+        # Include chart curvature along the feasible projected direction.
+        # This gives a Newton step along a free edge even when the full
+        # distance Hessian is indefinite.
+        slope = _dot3(w,tangent)
+        hessian = _dot3(tangent,tangent) - _dot3(w,curvature)
+        scale = 1.0
+        if slope > 0 && hessian > 0
+            u_edge = du > 0 ? 1.0 : 0.0
+            v_edge = dv > 0 ? 1.0 : 0.0
+            max_u = iszero(du) ? Inf : (u_edge - c[1])/du
+            max_v = iszero(dv) ? Inf : (v_edge - c[2])/dv
+            scale = min(slope/hessian,max_u,max_v)
+        end
+        accepted = false
+        for _ in 1:20
+            trial = clamp.(muladd.(scale,(du,dv),c),0.0,1.0)
+            trial == c && break
+            # The change of the objective can be resolved after the two
+            # squared residuals have rounded to the same value.
+            step, _ = _curved_surrogate_step(g,c,trial .- c)
+            if _dot3(step,step .- 2 .* w) <= 0
+                c = trial
+                w = _curved_gl_near_offset(g,c,xh,xl)
+                accepted = true
+                break
+            end
+            scale = scale > 1 ? max(1.0,scale/2) : scale/2
+        end
+        accepted || break
+    end
+    return c, w
 end
 
 function _curved_gl_near_local_position(g, x, ::Nothing)

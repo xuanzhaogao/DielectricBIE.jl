@@ -105,3 +105,28 @@ end
     end
     @test_throws ArgumentError DB._curved_gl_near_cache(panel,g)
 end
+
+@testset "Constrained feet on curved planar edges" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(8)
+    λ = log(6.0)
+    flare(u,v) = ((exp(oftype(u,λ)/2) - exp(oftype(u,λ)*(1/2-u)))/oftype(u,λ),
+                  (v-1/2)*exp(-oftype(u,λ)*(1/2-u)), zero(u))
+    square(u,v) = (u + 0.8*(u-0.5)^2, (v-0.5)*(1-0.8*(2u-1)), zero(u))
+    cases = ((flare, (0.5311165981943033,-0.8101521550208215,0.0), (0.5,0.0)),
+             (square, (0.4794010400418555,-0.9698502600104641,0.0), (0.0,0.0)))
+    for (chart, x, foot) in cases
+        local_map(u,v) = chart(u,v) .- chart(zero(u),zero(u))
+        panel = CurvedPanel(chart(0.0,0.0), local_map, rule, rule)
+        g = DB._fit_curved_surrogate(panel)
+        cache = DB._curved_gl_near_cache(panel,g)
+        t = DB._CurvedGLNearTarget(g,cache,x)
+        _, shift = DB._curved_gl_near_projected_step(g,t.c,t.w)
+        @test shift <= DB._curved_gl_near_foot_tolerance(g,norm(t.w))
+        @test t.c[2] == foot[2]
+        @test t.c[1] ≈ foot[1] atol=5e-9
+        rows = zeros(64,1)
+        @test_nowarn DB._curved_gl_near_rows!(rows,g,cache,[t],Val(:sl))
+        @test all(isfinite,rows)
+    end
+end

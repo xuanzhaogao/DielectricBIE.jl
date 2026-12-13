@@ -286,7 +286,7 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                 self_order::Int=_curved_gcq_self_order(panel,g,local_order),
                                 radial_order::Int=max(cld(length(panel.ru.z0)+length(panel.rv.x),2)+10,22),
                                 local_geometry::Bool=true,
-                                anisotropic::Bool=length(panel.rv.x)==12,
+                                anisotropic::Bool=length(panel.rv.x)==12 || _curved_admission_aspect_margin(g)>2log(2),
                                 rule_store::_CurvedGCQRuleStore=_curved_gcq_rule_store(panel,g),
                                 min_gap_ratio::Real=length(panel.rv.x)==12 ? 0.015 : 0.04)
     _curved_surrogate_has_collapsed_edge(g) &&
@@ -398,24 +398,19 @@ end
     return rule
 end
 
-function _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap,cutoff,
+function _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap,
                                         admission=cache.box_admission,measure=cache.admission_measure,
                                         rules=cache.rules)
-    distance2 > gap^2 || return false
-    anisotropic = cache.anisotropic && rules === cache.rules
+    distance2 > gap^2 && get(measure,index,true) || return false
     ellipse = get!(admission,index) do
         C = _curved_gl_box_coefficients(cache.admission_workspace,cache.geometry,box.bounds)
-        theta = cache.admission_theta
-        if anisotropic
-            margin = _curved_admission_aspect_margin(C)
-            q,pv = length(cache.legendre[1]),size(cache.projected,1)
-            qv = length(cache.transverse[1])
-            theta = (theta[1]+margin/q,theta[2]+margin/(2qv-pv+1))
-        end
-        _curved_admission_ellipse(C,theta)
+        margin = _curved_admission_aspect_margin(C)
+        q,pv = length(cache.legendre[1]),size(cache.projected,1)
+        qv = length(cache.transverse[1])
+        a,b = cache.admission_theta
+        _curved_admission_ellipse(C,(a+margin/q,b+margin/(2qv-pv+1)))
     end
-    !anisotropic && distance2 > cutoff && _curved_admission_legacy_remainder(ellipse) && return true
-    get(measure,index,true) && _curved_admission_outside(ellipse,x) || return false
+    _curved_admission_outside(ellipse,x) || return false
     return get!(measure,index) do
         rule = _curved_gcq_batch_get_rule!(cache,box,index,rules)
         _curved_gcq_admission_measure(cache.geometry,cache.panel,box,rule,cache.admission_ref,
@@ -429,8 +424,7 @@ end
             _curved_admission_outside(cache.root_admission,x))
 end
 
-# Keep the larger physical cutoff for the distance-only path. A shared
-# rule in the closer band needs directional admission and a measure check.
+# A shared child rule in the closer band must pass both certificates.
 _curved_gcq_close_gap(cache) =
     length(cache.panel.rv.x) == 12 ? cache.min_gap/3 : cache.min_gap
 
@@ -460,10 +454,8 @@ end
 
 function _curved_gcq_batch_walk!(row, cache, box, index, depth, x, n, kernel, root_distance2, gap=cache.min_gap)
     distance2 = max(root_distance2,_curved_gl_batch_distance2(box,x))
-    scale = min(box.scale,ldexp(cache.global_scale,-depth))
-    cutoff = max(cache.cutoff2*scale^2,cache.min_gap^2)
     if index == 1 ? _curved_gcq_batch_root_admit(cache,x,distance2) :
-                    _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap,cutoff)
+                    _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap)
         rule = _curved_gcq_batch_get_rule!(cache,box,index)
         _curved_gcq_batch_add!(row,cache,rule,x,n,kernel)
         return nothing
@@ -569,8 +561,6 @@ function _curved_gcq_batch_tree!(rows,cache,work,box,index,depth,kernel,offset,t
     source = work.pending[depth+1]
     pending = empty!(work.pending[depth+2])
     accepted = empty!(work.accepted)
-    scale = min(box.scale,ldexp(cache.global_scale,-depth))
-    cutoff = max(cache.cutoff2*scale^2,cache.min_gap^2)
     gap = _curved_gcq_close_gap(cache)
     extent = norm(box.extent)
     @inbounds for i in source
@@ -578,7 +568,7 @@ function _curved_gcq_batch_tree!(rows,cache,work,box,index,depth,kernel,offset,t
         distance2 = depth == 0 ? work.rootdist[i] :
                     max(work.rootdist[i],_curved_gl_batch_distance2(box,x))
         if depth == 0 ? _curved_gcq_batch_root_admit(cache,x,distance2) :
-                        _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap,cutoff)
+                        _curved_gcq_batch_child_admit!(cache,box,index,x,distance2,gap)
             push!(accepted,i)
             depth == 0 && tiers !== nothing && (tiers[offset+i] = :smooth)
         elseif depth == cache.tree_depth || norm(x-box.center)+extent < gap
@@ -608,7 +598,7 @@ function _curved_gcq_own_tree_walk!(rows,cache,tree,box,index,depth,kernel,offse
     @inbounds for i in source
         x = work.point[i]
         d2 = max(work.rootdist[i],_curved_gl_batch_distance2(box,x))
-        if _curved_gcq_batch_child_admit!(cache,box,index,x,d2,cache.min_gap,Inf,tree.admission,tree.measure,tree.rules)
+        if _curved_gcq_batch_child_admit!(cache,box,index,x,d2,cache.min_gap,tree.admission,tree.measure,tree.rules)
             push!(accepted,i)
         elseif depth == _CURVED_GCQ_OWN_DEPTH || norm(x-box.center)+extent < cache.min_gap
             push!(work.tails[i],box.bounds)

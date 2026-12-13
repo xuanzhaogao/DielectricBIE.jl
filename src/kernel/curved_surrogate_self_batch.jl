@@ -21,11 +21,28 @@ function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, stencils::_CurvedG
     return rows
 end
 
+struct _CurvedGLSelfRefinement
+    stencils::_CurvedGLSelfStencils
+    jacobians::Union{Nothing,NTuple{2,_CurvedGLSelfJacobianSlices}}
+end
+
+struct _CurvedGLSelfConvergence
+    surrogate::_CurvedSurrogate
+    measure::Union{Nothing,Tuple{Matrix{Float64},Float64}}
+    refinements::Vector{_CurvedGLSelfRefinement}
+    comparison::Vector{Float64}
+end
+
 struct _CurvedGLSelfBatchCache
     stencils::_CurvedGLSelfStencils
     work::_CurvedGLSelfWorkspace
     jacobians::Union{Nothing,NTuple{2,_CurvedGLSelfJacobianSlices}}
+    convergence::Union{Nothing,_CurvedGLSelfConvergence}
 end
+
+# A prepared fixed rule remains available for diagnostics.
+_CurvedGLSelfBatchCache(stencils, work, jacobians) =
+    _CurvedGLSelfBatchCache(stencils, work, jacobians, nothing)
 
 # A constant tangent matrix bounds the metric variation only on smooth
 # charts. Use the full Duffy rule when the two tangent fields vary enough
@@ -142,12 +159,53 @@ function _curved_gl_self_measure_slices(A, scale, radial)
     return _CurvedGLSelfJacobianSlices(C,degree)
 end
 
+_curved_gl_self_jacobians(::Nothing, radial) = nothing
+
+function _curved_gl_self_jacobians(measure, radial)
+    coefficients, scale = measure
+    return (_curved_gl_self_measure_slices(permutedims(coefficients), scale, radial),
+            _curved_gl_self_measure_slices(coefficients, scale, radial))
+end
+
+const _CURVED_GL_SELF_RADIAL_INCREMENT = 8
+# Reserve most of the 1e-12 action tolerance for geometry and angular errors.
+const _CURVED_GL_SELF_RADIAL_AGREEMENT = 2.5e-13
+const _CURVED_GL_SELF_MAX_RADIAL_REFINEMENTS = 12
+
+function _curved_gl_self_refinement(stencils, g, measure, level)
+    nodes = stencils.radial.density_nodes
+    nr = length(stencils.radial.nodes) + level * _CURVED_GL_SELF_RADIAL_INCREMENT
+    radial = _curved_gl_self_radial(length(nodes), nr)
+    # The physical angular transform is independent of the radial order.
+    slices = (_curved_gl_self_slices(permutedims(g.coeffs), permutedims(g.cv), nodes, radial),
+              _curved_gl_self_slices(g.coeffs, g.cu, nodes, radial))
+    refined = _CurvedGLSelfStencils(radial, stencils.angular, slices, stencils.normals, stencils.max_angular)
+    return _CurvedGLSelfRefinement(refined, _curved_gl_self_jacobians(measure, radial))
+end
+
+function _curved_gl_self_refinement!(state, stencils, level)
+    if level > length(state.refinements)
+        push!(state.refinements, _curved_gl_self_refinement(stencils, state.surrogate, state.measure, level))
+    end
+    return state.refinements[level]
+end
+
+function _curved_gl_self_radial_agrees(coarse, fine)
+    difference, scale = 0.0, 0.0
+    @inbounds @simd for j in eachindex(coarse, fine)
+        difference += abs(coarse[j] - fine[j])
+        scale += abs(fine[j])
+    end
+    return isfinite(scale) && difference <= _CURVED_GL_SELF_RADIAL_AGREEMENT * scale
+end
+
 """
     _curved_gl_self_batch_cache(panel, g[, radial])
 
 Cache radial and angular data and the Jacobian measure for a stream of
-own-node rows. The radial table can be shared by panels that select the
-same order. Use the full radial and angular rules for every row.
+own-node rows. Use the supplied radial table as the starting order, with
+a minimum of p+16. Refine each row until successive orders agree and
+report an unresolved row if the refinement limit is reached.
 Use one cache per concurrent caller.
 """
 function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
@@ -156,21 +214,34 @@ function _curved_gl_self_batch_cache(panel::CurvedPanel, g::_CurvedSurrogate,
                                                                 _curved_gl_self_batch_radial_order(panel,g)))
     p = length(panel.ru.x)
     full_order = p + _CURVED_GL_SELF_RADIAL_PADDING
-    # Use the verified full rule directly. This avoids building two sets
-    # of stencils and integrating the boundary ring during cache setup.
     length(radial.nodes) < full_order && (radial = _curved_gl_self_radial(p,full_order))
     stencils = _curved_gl_self_stencils(panel,g,radial)
     work = _CurvedGLSelfWorkspace(stencils)
-    jacobians = if p >= 8 && max(size(g.coeffs)...) <= 20
-        A, scale = _curved_gl_self_measure_coefficients(g)
-        (_curved_gl_self_measure_slices(permutedims(A),scale,radial),
-         _curved_gl_self_measure_slices(A,scale,radial))
-    else
-        nothing
-    end
-    return _CurvedGLSelfBatchCache(stencils,work,jacobians)
+    measure = p >= 8 && max(size(g.coeffs)...) <= 20 ? _curved_gl_self_measure_coefficients(g) : nothing
+    jacobians = _curved_gl_self_jacobians(measure, radial)
+    refined = _curved_gl_self_refinement(stencils, g, measure, 1)
+    convergence = _CurvedGLSelfConvergence(g, measure, [refined], zeros(p^2))
+    return _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence)
 end
 
-function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSelfBatchCache, kernel::Val)
-    return _curved_gl_self_rows!(rows,cache.stencils,cache.work,kernel,cache.jacobians)
+function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSelfBatchCache,
+                               kernel::Val{K}) where K
+    _curved_gl_self_rows!(rows, cache.stencils, cache.work, kernel, cache.jacobians)
+    state = cache.convergence
+    state === nothing && return rows
+    for node in axes(rows, 2)
+        row = view(rows, :, node)
+        for level in 1:_CURVED_GL_SELF_MAX_RADIAL_REFINEMENTS
+            refined = _curved_gl_self_refinement!(state, cache.stencils, level)
+            _curved_gl_self_row!(state.comparison, refined.stencils, cache.work, node, kernel, refined.jacobians)
+            converged = _curved_gl_self_radial_agrees(row, state.comparison)
+            copyto!(row, state.comparison)
+            converged && break
+            if level == _CURVED_GL_SELF_MAX_RADIAL_REFINEMENTS
+                order = length(refined.stencils.radial.nodes)
+                error("curved GL self $K row $node did not converge through radial order $order")
+            end
+        end
+    end
+    return rows
 end

@@ -52,7 +52,8 @@ struct _CurvedGLNearCache
     higher_whole::Vector{_CurvedGLHigherWhole}
     higher_area::Base.RefValue{Matrix{Float64}}
     box_limits::Vector{Float64}
-    box_admission::Dict{Int,_CurvedAdmissionEllipse}
+    box_admission::Dict{Int,Tuple{Float64,_CurvedAdmissionEllipse}}
+    box_logtol::Float64
     box_theta::Vector{Float64}
     hessian::NTuple{3,Float64}
     gradient::NTuple{2,Float64}
@@ -290,8 +291,9 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     work = _CurvedGLNearWorkspace(panel; order=strip_order,max_degree)
     close_work = p == 12 && !skewed && max_depth > _CURVED_GL_CLOSE_DEPTH ?
                  _CurvedGLNearWorkspace(panel;order=16,max_degree) : work
-    verified_order = isfinite(limits[1]) ? smooth_order : isfinite(limits[2]) ? fine_order : typemax(Int)
-    box_measure_rule = box_order < verified_order ? _curved_gl_near_gauss01(box_order+10) : nothing
+    # A curved child has its own weighted area integral. For an affine
+    # chart the constant Jacobian makes that integral polynomial.
+    box_measure_rule = _curved_gl_self_batch_affine(g) ? nothing : _curved_gl_near_gauss01(box_order+10)
     box_measure_weights = box_measure_rule === nothing ? nothing :
         _curved_gl_box_measure_weights(size(g.coeffs),p,p,box_order)
     # The real-distance shortcut must retain the same error exponent as
@@ -321,7 +323,8 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     box_workspace = _CurvedGLBoxWorkspace(g)
     higher_whole = _curved_gl_higher_whole(g,p,fine_order,box_order,directional_logtol)
     return _CurvedGLNearCache(g,origin,work,close_work,root,small,fine,limits,whole_admission,
-                              higher_whole,Ref(zeros(0,0)),box_limits,Dict{Int,_CurvedAdmissionEllipse}(),box_theta,hessian,gradient,boxes,z,w,box_workspace,
+                              higher_whole,Ref(zeros(0,0)),box_limits,Dict{Int,Tuple{Float64,_CurvedAdmissionEllipse}}(),
+                              box_logtol,box_theta,hessian,gradient,boxes,z,w,box_workspace,
                               box_measure_rule,box_measure_weights,rejected_boxes,min_box_depth,max_depth,placement_limit2,
                               targets,_curved_gl_batch_scratch(p,smooth_order,block_size),
                               _curved_gl_batch_scratch(p,fine_order,block_size),
@@ -519,15 +522,56 @@ end
     return a <= u0 <= u1 <= b && c <= v0 <= v1 <= d ? :inside : :partial
 end
 
+function _curved_gl_batch_child_certificate(cache,box,depth)
+    C = _curved_gl_box_coefficients(cache.box_workspace,cache.geometry,box.bounds)
+    margin = _curved_admission_aspect_margin(C)
+    a,b,c,d = box.bounds
+    wu,wv = b-a,d-c
+    if margin == 0 && wu == wv == exp2(-depth)
+        theta = cache.box_theta[depth+1]
+        return cache.box_limits[depth+1]*box.scale^2,_curved_admission_ellipse(C,theta)
+    end
+    p,q = length(cache.work.ru.x),length(cache.box_nodes)
+    logtol = cache.box_logtol+margin
+    # Bisection can leave different widths in the two parameter axes.
+    # The affine aspect and density growth are for this actual box.
+    theta = (_curved_admission_gl_theta(logtol,p,q,wu),
+             _curved_admission_gl_theta(logtol,p,q,wv))
+    cutoff = (1.2box.scale*sinh(maximum(theta)))^2
+    return cutoff,_curved_admission_ellipse(C,theta)
+end
+
 @inline function _curved_gl_batch_child_admit!(cache, box, index, depth, x, distance2)
-    cutoff = cache.box_limits[depth+1]*box.scale^2
     # Cache setup already checks the whole-panel remainder at depth zero.
-    depth == 0 && return distance2 > cutoff
+    depth == 0 && return distance2 > cache.box_limits[1]*box.scale^2
     distance2 > 0 || return false
-    ellipse = _curved_admission_child!(cache.box_admission,cache.box_workspace,
-                                       cache.geometry,box,index,cache.box_theta[depth+1])
+    cutoff,ellipse = get!(cache.box_admission,index) do
+        _curved_gl_batch_child_certificate(cache,box,depth)
+    end
     return (distance2 > cutoff && _curved_admission_legacy_remainder(ellipse)) ||
            _curved_admission_outside(ellipse,x)
+end
+
+function _curved_gl_batch_children!(cache,box,index)
+    first = 4(index-1)+2
+    if cache.boxes[first] === nothing
+        a,b,c,d = box.bounds
+        u,v = (a+b)/2,(c+d)/2
+        yu,yv = _curved_surrogate_tangents(cache.geometry,(u,v))
+        lu,lv = (b-a)*_norm3(yu),(d-c)*_norm3(yv)
+        # Bisect the long physical direction of an elongated tile.
+        regions = if lu > 2lv
+            ((a,u,c,d),(u,b,c,d))
+        elseif lv > 2lu
+            ((a,b,c,v),(a,b,v,d))
+        else
+            ((a,u,c,v),(u,b,c,v),(a,u,v,d),(u,b,v,d))
+        end
+        for (k,bounds) in enumerate(regions)
+            cache.boxes[first+k-1] = _curved_gl_batch_box(cache.geometry,cache.hessian,bounds,cache.gradient)
+        end
+    end
+    return first:(cache.boxes[first+2] === nothing ? first+1 : first+3)
 end
 
 function _curved_gl_batch_walk!(row, cache, box, index, depth, x, n, target, kernel, lower2,
@@ -546,18 +590,15 @@ function _curved_gl_batch_walk!(row, cache, box, index, depth, x, n, target, ker
             return :boxes
         end
     end
-    depth == cache.max_depth && return _curved_gl_batch_local!(row,cache,box,target,kernel)
-    u0, u1, v0, v1 = box.bounds
-    u, v = (u0+u1)/2, (v0+v1)/2
-    regions = ((u0,u,v0,v),(u,u1,v0,v),(u0,u,v,v1),(u,u1,v,v1))
+    if depth == cache.max_depth
+        # An elongated leaf can straddle the close window. A full stable
+        # row covers the window and its complement exactly once.
+        relation === :partial && return :fallback
+        return _curved_gl_batch_local!(row,cache,box,target,kernel)
+    end
     tier = :boxes
-    for k in 1:4
-        i = 4(index-1)+k+1
-        child = cache.boxes[i]
-        if child === nothing
-            child = _curved_gl_batch_box(cache.geometry,cache.hessian,regions[k],cache.gradient)
-            cache.boxes[i] = child
-        end
+    for i in _curved_gl_batch_children!(cache,box,index)
+        child = cache.boxes[i]::_CurvedGLBatchBox
         child_tier = _curved_gl_batch_walk!(row,cache,child,i,depth+1,x,n,target,kernel,
                                            distance2,window)
         child_tier === :fallback && return :fallback
@@ -635,16 +676,8 @@ function _curved_gl_box_group_walk!(rows,cache,work,box,index,depth,targets,kern
     end
     isempty(accepted) || _curved_gl_box_group_add!(rows,cache,work,rule,kernel)
     isempty(pending) && return nothing
-    a,b,c,d = box.bounds
-    u,v = (a+b)/2,(c+d)/2
-    regions = ((a,u,c,v),(u,b,c,v),(a,u,v,d),(u,b,v,d))
-    for k in 1:4
-        i = 4(index-1)+k+1
-        child = cache.boxes[i]
-        if child === nothing
-            child = _curved_gl_batch_box(cache.geometry,cache.hessian,regions[k],cache.gradient)
-            cache.boxes[i] = child
-        end
+    for i in _curved_gl_batch_children!(cache,box,index)
+        child = cache.boxes[i]::_CurvedGLBatchBox
         _curved_gl_box_group_walk!(rows,cache,work,child,i,depth+1,targets,kernel)
     end
     return nothing
