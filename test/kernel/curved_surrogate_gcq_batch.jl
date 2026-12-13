@@ -256,3 +256,32 @@ end
 end
 
 include("curved_surrogate_gcq_self.jl")
+
+@testset "GCQ batched boxes preserve row and tier order" begin
+    z,w = gausslegendre(6)
+    x = vcat((1 .+ z)./4,(3 .+ z)./4)
+    power = -1/3
+    ru = DB.TensorRule1D(x,zeros(length(x)),[(0.0,0.5),(0.5,1.0)],z,w,
+                         Matrix(Diagonal(x.^(-power))),power)
+    rv = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.,0.,0.),(u,v) -> (u,v,zero(u)),ru,rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    target(gap) = DB._CurvedGLNearTarget((0.37,0.61),(0.0,0.0,gap),(0.0,0.0,1.0))
+    targets = repeat([target(1.9),target(-0.16),target(1e-3)],24)
+    rows = zeros(length(panel.points),length(targets))
+    expected = similar(rows)
+    tiers = fill(:unset,length(targets))
+    scalar_tiers = similar(tiers)
+    for kernel in (Val(:sl),Val(:dt))
+        cache = DB._curved_gcq_near_cache(panel,g)
+        scalar_cache = DB._curved_gcq_near_cache(panel,g)
+        for ids in (1:19,20:48,49:72)
+            DB._curved_gcq_near_rows!(view(expected,:,ids),g,scalar_cache,view(targets,ids),
+                                     kernel;tiers=view(scalar_tiers,ids))
+        end
+        DB._curved_gcq_near_rows!(rows,g,cache,targets,kernel;tiers)
+        @test cache.batch[] !== nothing
+        @test tiers == scalar_tiers
+        @test rows == expected
+    end
+end
