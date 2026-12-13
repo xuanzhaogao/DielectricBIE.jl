@@ -348,5 +348,8 @@ end
 
 include("curved_surrogate_fit.jl")
 include("curved_surrogate_self.jl")
+include("curved_surrogate_self_batch.jl")
 
 include("curved_surrogate_near.jl")
+include("curved_surrogate_batch.jl")
+include("curved_surrogate_gcq_batch.jl")

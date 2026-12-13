@@ -361,7 +361,8 @@ function _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,
     return nothing
 end
 
-function _curved_gl_near_strips!(row, g, work, t, kernel, normal)
+function _curved_gl_near_strips!(row, g, work, t, kernel, normal,
+                                 bounds=(0.0,1.0,0.0,1.0))
     yu, yv = _curved_surrogate_tangents(g,t.c)
     x, y = _surrogate_coordinate.(t.c)
     wn = _dot3(t.n,t.w)
@@ -377,7 +378,8 @@ function _curved_gl_near_strips!(row, g, work, t, kernel, normal)
     sv = max(_norm3(yv), g.diameter/4)
     gap = _norm3(t.w)
     prev_u = prev_v = (NaN, NaN)
-    for us in (-t.c[1], 1-t.c[1]), vs in (-t.c[2], 1-t.c[2])
+    u0, u1, v0, v1 = bounds
+    for us in (u0-t.c[1], u1-t.c[1]), vs in (v0-t.c[2], v1-t.c[2])
         (iszero(us) || iszero(vs)) && continue
         u, v = us, vs
         # Peel the outer half of the longer metric side. The two directions

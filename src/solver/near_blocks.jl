@@ -703,19 +703,28 @@ _SurrogateCurvedNear(q::GCQNearQuad; gcq::Bool = false, bernstein::Bool = true) 
 _uses_bernstein(q::_SurrogateCurvedNear) = q.bernstein
 _strict_curved_walk(::_SurrogateCurvedNear) = true
 
+struct _GLCurvedNear <: NearQuadrature
+    quad::GCQNearQuad
+    bernstein::Bool
+end
+_GLCurvedNear(q::GCQNearQuad; bernstein::Bool = true) = _GLCurvedNear(q, bernstein)
+_uses_bernstein(q::_GLCurvedNear) = q.bernstein
+_strict_curved_walk(::_GLCurvedNear) = true
+
 struct _ExactCurvedPotential{F} <: PotentialEvaluator
     quad::GCQPotential{F}
 end
 
-const _PrivateCurvedNear = Union{_ExactCurvedNear, _BernsteinCurvedNear, _SurrogateCurvedNear}
+const _FittedCurvedNear = Union{_SurrogateCurvedNear, _GLCurvedNear}
+const _PrivateCurvedNear = Union{_ExactCurvedNear, _BernsteinCurvedNear, _FittedCurvedNear}
 _near_config(q::_PrivateCurvedNear, itf::DielectricInterface) = _near_config(q.quad, itf)
 
-function _fit_builder_surrogate(g::_CurvedGeom, q::_SurrogateCurvedNear)
-    (is_gl_panel(g.P) || q.gcq) || return g
+function _fit_builder_surrogate(g::_CurvedGeom, q::_FittedCurvedNear)
+    (is_gl_panel(g.P) || (q isa _SurrogateCurvedNear && q.gcq)) || return g
     s = _fit_curved_surrogate(g.P)
     return s === nothing ? g : _CurvedGeom(g.P, g.diam, g.η, g.strict, s)
 end
-_fit_builder_surrogate(g::_AffineGeom, ::_SurrogateCurvedNear) = g
+_fit_builder_surrogate(g::_AffineGeom, ::_FittedCurvedNear) = g
 _has_surrogate(g::_CurvedGeom) = g.surrogate !== nothing
 _has_surrogate(g::_AffineGeom) = false
 
@@ -793,7 +802,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         gs[k] = g isa _CurvedGeom && _strict_curved_walk(q) ? _CurvedGeom(g.P, g.diam, g.η, true) : g
     end
     t_fit = 0.0
-    if q isa _SurrogateCurvedNear
+    if q isa _FittedCurvedNear
         tfit = time()
         _tforeach_checked(prod) do k
             gs[k] = _fit_builder_surrogate(gs[k], q)
@@ -855,9 +864,11 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     end
     # BLAS at one thread while the rows run on Julia's tasks: several tasks calling a threaded BLAS at once oversubscribe
     # the cores, and the leaf maps' products (mul!) are then the same whatever BLAS thread count the caller set
+    gl_near_rows = 0
     if plan !== nothing
-        _blas_single() do
-            _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch) do i, ix, R
+        gl_near_rows = _blas_single() do
+            _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch,
+                             gl_near = q isa _GLCurvedNear) do i, ix, R
                 k = prod[i]
                 contract === nothing ? _put_rows!(blocks[k], rpos[i], ix, R) :
                     _contract_rows!(vals[k], ps[k], view(rpos[i], ix), tsl[k], R, X, policy, node_rule,
@@ -889,7 +900,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
              entries = sum(k -> length(tsl[k]) * num_points(ps[k]), eachindex(ps); init = 0),
              t_lists = t_lists, t_keys = t_keys, t_rows = t_rows, t_assembly = t_asm,
              t_total = time() - tstart + t_targets)
-    if q isa _SurrogateCurvedNear
+    if q isa _FittedCurvedNear
         fitted = filter(k -> _has_surrogate(gs[k]), prod)
         stencil_rows = sum(eachindex(Ts); init = 0) do i
             k = prod[i]; T = Ts[i]
@@ -901,6 +912,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             surrogate_bytes = sum(k -> Base.summarysize(gs[k].surrogate), fitted; init = 0),
             stencil_rows))
     end
+    q isa _GLCurvedNear && (stats = merge(stats, (; gl_near_rows)))
     # (the planar quadrature's log keys, which the study harness reads: near_rows, in_plane, distinct, ...)
     cf.verbose && @info "near builder" kernel near_rows = nrows in_plane = nzero distinct = pc.computed exact = pc.exact gated = pc.gated uncertified = pc.uncertified keys = pc.keys entries = stats.entries t_lists t_keys t_rows t_assembly = t_asm t_total = stats.t_total
     return tsl, contract === nothing ? blocks : vals, stats

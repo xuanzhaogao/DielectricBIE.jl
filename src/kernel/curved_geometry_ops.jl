@@ -54,20 +54,24 @@ _tangents_at(P, u, v) = P.dmap === nothing ? _map_tangents(P.lmap, u, v) : P.dma
 
 # the parameters (u, v) of the point of panel P closest to x (panel frame), and the distance: Gauss-Newton from the
 # nearest node, clamped to the parameter square (stopped where a map is singular, e.g. a polar chart's pole at a corner)
-function _curved_closest(P, x)
+_curved_nearest_node(P, x) = argmin(k -> sum(abs2, x .- P.lpoints[k]), eachindex(P.lpoints))
+
+function _curved_closest(P, x, i = _curved_nearest_node(P, x))
     nv = length(P.rv.x)
-    i = argmin(k -> sum(abs2, x .- P.lpoints[k]), eachindex(P.lpoints))
     u, v = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
+    yu, yv = _tangents(P, u, v)
     for _ in 1:50
-        yu, yv = _tangents(P, u, v)
         d = x .- curved_lpoint(P, u, v)
         a, b, c = _dot3(yu, yu), _dot3(yu, yv), _dot3(yv, yv)
         gu, gv = _dot3(yu, d), _dot3(yv, d)
         det = a * c - b^2
         un = clamp(u + (c * gu - b * gv) / det, 0.0, 1.0); vn = clamp(v + (a * gv - b * gu) / det, 0.0, 1.0)
-        (isfinite(un) && isfinite(vn) && all(isfinite, _tangents(P, un, vn)[1])) || break
+        isfinite(un) && isfinite(vn) || break
+        yun, yvn = _tangents(P, un, vn)
+        all(isfinite, yun) || break
         (un, vn) == (u, v) && break
         u, v = un, vn
+        yu, yv = yun, yvn
     end
     return u, v, sqrt(sum(abs2, x .- curved_lpoint(P, u, v)))
 end
@@ -78,8 +82,8 @@ end
 # node's chart evaluation. Else use the nearest node, whose local position is especially useful at a graded edge.
 function _curved_target(P, x::NTuple{3, Float64})
     nv = length(P.rv.x)
-    i = argmin(k -> sum(abs2, x .- P.lpoints[k]), eachindex(P.lpoints))
-    us, vs, dist = _curved_closest(P, x)
+    i = _curved_nearest_node(P, x)
+    us, vs, dist = _curved_closest(P, x, i)
     ui, vi = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     if i == 1 && is_gl_panel(P) && us^2 + vs^2 <= ui^2 + vi^2 && all(iszero, curved_lpoint(P, 0.0, 0.0))
         w = x .- _curved_step(P, (0.0, 0.0), (us, vs))

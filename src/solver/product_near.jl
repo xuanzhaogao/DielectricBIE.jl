@@ -1055,7 +1055,7 @@ returns, from plan.src as it then stands. A plan's rows computed once more find 
 """
 function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                           plan::_ReusePlan, kernel::Symbol; η_leaf::Real = 1.0, max_depth::Int = 120,
-                          batch::Int = NEAR_BATCH) where F
+                          batch::Int = NEAR_BATCH, gl_near::Bool = false) where F
     kernel in (:dt, :sl, :dl) || throw(ArgumentError("_near_pair_rows!: kernel must be :dt, :sl or :dl, got :$kernel"))
     for k in eachindex(ps), t in eachindex(plan.tier[k])          # the panels of gated representatives record
         plan.tier[k][t] == 0x02 || continue
@@ -1064,8 +1064,8 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
         isempty(plan.gap[k2]) && (plan.gap[k2] = fill(NaN, nt2); plan.nleaf[k2] = zeros(Int, nt2);
                                   plan.scale[k2] = fill(NaN, nt2))
     end
-    _pair_batches!(sink!, ps, gs, Ts, plan, [findall(==((0, 0)), s) for s in plan.src], kernel, true; η_leaf, max_depth,
-                   batch)
+    gl_rows = _pair_batches!(sink!, ps, gs, Ts, plan, [findall(==((0, 0)), s) for s in plan.src], kernel, true;
+                             η_leaf, max_depth, batch, gl_near)
     redo = [Int[] for _ in ps]
     for k in eachindex(ps), t in eachindex(plan.tier[k])
         plan.tier[k][t] == 0x02 || continue
@@ -1076,10 +1076,10 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
     end
     nr = sum(length, redo)
     if nr > 0
-        _pair_batches!(sink!, ps, gs, Ts, plan, redo, kernel, false; η_leaf, max_depth, batch)
+        gl_rows += _pair_batches!(sink!, ps, gs, Ts, plan, redo, kernel, false; η_leaf, max_depth, batch, gl_near)
         plan.computed += nr; plan.gated -= nr; plan.uncertified += nr
     end
-    return nothing
+    return gl_rows
 end
 
 # The batches of the pairs sel[k] of every panel k (sorted), on the threads (see _near_pair_rows!); with `record`, the
@@ -1087,9 +1087,16 @@ end
 # plan.nleaf[k], plan.scale[k]
 function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                         plan::_ReusePlan, sel::Vector{Vector{Int}}, kernel::Symbol, record::Bool; η_leaf,
-                        max_depth, batch::Int = NEAR_BATCH) where F
+                        max_depth, batch::Int = NEAR_BATCH, gl_near::Bool = false) where F
+    source_stream = gl_near && kernel !== :dl
+    gl_sources = source_stream ? map(_supports_curved_stencils, gs) : falses(0)
+    counts = source_stream ? zeros(Int, length(ps)) : Int[]
     items = Tuple{Int, Vector{Int}, Bool}[]                     # (panel, targets, owned)
     for k in eachindex(ps)
+        if source_stream && gl_sources[k]
+            isempty(sel[k]) || push!(items, (k, sel[k], false))
+            continue
+        end
         cell = Ts[k].cell
         own = [t for t in sel[k] if cell[t] != (0, 0)]
         rest = [t for t in sel[k] if cell[t] == (0, 0)]
@@ -1101,7 +1108,7 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         foreach(c -> push!(items, (k, collect(c), true)), Iterators.partition(own, SELF_BATCH))
         foreach(c -> push!(items, (k, collect(c), false)), Iterators.partition(rest, batch))
     end
-    isempty(items) && return nothing
+    isempty(items) && return 0
     order = sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)])
     nt = Threads.nthreads()
     pool = Channel{Tuple{_NearWS, Vector{Float64}}}(nt)
@@ -1110,14 +1117,19 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         k, ix, own = items[i]
         ws, buf = take!(pool)
         try
-            rec = record && !own && !isempty(plan.gap[k])
-            _pair_batch!(sink!, ps[k], gs[k], plan.geom[k], plan.perm[k], Ts[k], k, ix, own, kernel, ws, buf,
-                         rec ? (plan.gap[k], plan.nleaf[k], plan.scale[k]) : nothing; η_leaf, max_depth)
+            if source_stream && gl_sources[k]
+                key = kernel === :dt ? Val(:dt) : Val(:sl)
+                counts[k] = _curved_gl_source_rows!(sink!, gs[k], Ts[k], k, ix, key, ws, buf; η_leaf, max_depth, batch)
+            else
+                rec = record && !own && !isempty(plan.gap[k])
+                _pair_batch!(sink!, ps[k], gs[k], plan.geom[k], plan.perm[k], Ts[k], k, ix, own, kernel, ws, buf,
+                             rec ? (plan.gap[k], plan.nleaf[k], plan.scale[k]) : nothing; η_leaf, max_depth)
+            end
         finally
             put!(pool, (ws, buf))
         end
     end
-    return nothing
+    return sum(counts)
 end
 
 # A panel's own-node rows share transient stencils. Arbitrary surface feet
@@ -1161,6 +1173,81 @@ function _surrogate_gl_self!(R, g, T, kernel)
         end
     end
     return true
+end
+
+function _curved_gl_prepared_target(c, w, n, on_chart::Bool)
+    on_chart == all(iszero, w) || throw(ArgumentError("GL near target contact certificate disagrees with its offset"))
+    return _CurvedGLNearTarget(c, w, n; normal_at_foot = on_chart)
+end
+
+@inline _curved_gl_offset(T, t) = (T.w[1, t], T.w[2, t], T.w[3, t])
+
+function _curved_gl_off_chart_walk(g, c, w)
+    gap2 = _dot3(w, w)
+    iszero(gap2) && return false  # the prepared target will require a certificate
+    gap2 <= (64eps(Float64) * g.diam)^2 && return true
+    yu, yv = _geom_tangents(g, c...)
+    # A close oblique chart can need finer quadrature even at the true foot.
+    if gap2 <= (0.2g.diam)^2 && abs(_dot3(yu, yv)) > 0.45 * _norm3(yu) * _norm3(yv)
+        return true
+    end
+    # The strips size their innermost box from the supplied gap. A clamped
+    # projection can overestimate it when there is descent along the edge.
+    u, v = _curved_gl_near_foot_step(c, w, yu, yv)
+    trial = w .- (u - c[1]) .* yu .- (v - c[2]) .* yv
+    return _dot3(trial, trial) < 0.9999gap2
+end
+
+# One source owns the row workspace and the self stencils. Stream row batches to
+# the sink so the intermediate buffer is bounded by the regular walk's batch size.
+function _curved_gl_source_rows!(sink!::F, g::_CurvedGeom, T::_NearTargets, k, ix, kernel::Val{K}, ws, buf;
+                                 η_leaf, max_depth, batch) where {F, K}
+    P = g.P
+    own = Int[]
+    strips = Int[]
+    fallback = Int[]
+    for t in ix
+        on_chart = T.cell[t] != (0, 0)
+        w = _curved_gl_offset(T, t)
+        if on_chart && _gl_self_node(P, T, t) != 0
+            all(iszero, w) || throw(ArgumentError("GL self node has a nonzero target offset"))
+            push!(own, t)
+        elseif !on_chart && _curved_gl_off_chart_walk(g, (T.ur[t], T.vr[t]), w)
+            push!(fallback, t)
+        else
+            push!(strips, t)
+        end
+    end
+    perm = UInt8[]
+    isempty(own) || _pair_batch!(sink!, P, g, nothing, perm, T, k, own, true, K, ws, buf, nothing; η_leaf, max_depth)
+    for ids in Iterators.partition(fallback, batch)
+        _pair_batch!(sink!, P, g, nothing, perm, T, k, collect(ids), false, K, ws, buf, nothing; η_leaf, max_depth)
+    end
+    isempty(strips) && return length(own)
+    s = g.surrogate
+    degree = max(size(s.coeffs)..., size(s.cu, 2), size(s.cv, 2)) - 1
+    work = _CurvedGLNearWorkspace(P; max_degree = degree)
+    p = length(P.ru.x)
+    row = Vector{Float64}(undef, p^2)
+    for ids in Iterators.partition(strips, batch)
+        R = _near_buf(buf, p, length(ids), p)
+        for (b, t) in enumerate(ids)
+            c = (T.ur[t], T.vr[t])
+            w = _curved_gl_offset(T, t)
+            n = K === :dt ? _near_nrm(T.nrm, t) : (0.0, 0.0, 0.0)
+            on_chart = T.cell[t] != (0, 0)
+            target = _curved_gl_prepared_target(c, w, n, on_chart)
+            if K === :dt && on_chart
+                _curved_check_normal(P, c, n, "GL near rows (target $t on the panel)")
+            end
+            _curved_gl_near_row!(row, s, work, target, kernel)
+            @inbounds for i in 1:p, j in 1:p
+                R[i, b, j] = row[(i - 1) * p + j]
+            end
+        end
+        sink!(k, ids, R)
+    end
+    return length(own) + length(strips)
 end
 
 # One batch of _near_pair_rows! (behind this function barrier the panel's, geometry's and targets' types are concrete):
