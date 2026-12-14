@@ -338,7 +338,12 @@ function _curved_gl_exact_near_row!(row,panel::CurvedPanel,x,normal,kernel::Val;
     return _curved_gl_exact_near_row!(row,panel,_CurvedGLExactWork(panel),nothing,x,normal,kernel;xlow)
 end
 
-"""Reuse one GL workspace and an original-chart foot. Pass `nothing` to find the foot."""
+"""
+Reuse one GL workspace and an original-chart foot. Pass `nothing` to find
+the foot. If the repaired foot fails the stationarity check, the checked
+quadrature fallback uses the clamped foot returned by the closest-point
+routine and verifies its own quadrature estimates.
+"""
 function _curved_gl_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGLExactWork,foot,x,normal,
                                    kernel::Val; xlow=(0.0,0.0,0.0))
     work.ru === panel.ru && work.rv === panel.rv ||

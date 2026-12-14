@@ -111,16 +111,23 @@ end
     @test first_rule !== nothing
     @test first_rule === second_rule
     @test caches[1].box_workspace !== caches[2].box_workspace
+    certificate_tasks = ntuple(i -> Threads.@spawn(
+        DB._curved_gl_batch_child_certificate(caches[i],boxes[i],1,store)),2)
+    first_certificate,second_certificate = map(fetch,certificate_tasks)
+    @test first_certificate === second_certificate
+    other = DB._curved_gl_batch_box(g,caches[1].hessian,(0.5,1.0,0.0,0.5),caches[1].gradient)
+    @test DB._curved_gl_batch_prepare_box!(caches[1],other,3) !== first_rule
     first_points,first_jac = DB._curved_gl_batch_tile_geometry!(caches[1],boxes[1],2)
     second_points,second_jac = DB._curved_gl_batch_tile_geometry!(caches[2],boxes[2],2)
     @test first_points !== second_points && first_jac !== second_jac
     @test isequal(first_points,second_points) && isequal(first_jac,second_jac)
-    other = DB._curved_gl_batch_box(g,caches[1].hessian,(0.5,1.0,0.0,0.5),caches[1].gradient)
-    @test DB._curved_gl_batch_prepare_box!(caches[1],other,3) !== first_rule
-    # Force a collision and check that both leased arrays are reused.
-    @test DB._curved_gl_batch_tile_geometry!(caches[1],other,2) === (first_points,first_jac)
-    @test first_points != second_points
+    # Force three boxes into the same set. The latest lookup preserves
+    # the first box and the third box borrows the second box's storage.
+    other_points,other_jac = DB._curved_gl_batch_tile_geometry!(caches[1],other,2)
+    @test other_points !== first_points && other_jac !== first_jac
     @test DB._curved_gl_batch_tile_geometry!(caches[1],boxes[1],2) === (first_points,first_jac)
+    third = DB._curved_gl_batch_box(g,caches[1].hessian,(0.0,0.5,0.5,1.0),caches[1].gradient)
+    @test DB._curved_gl_batch_tile_geometry!(caches[1],third,2) === (other_points,other_jac)
     @test isequal(first_points,second_points) && isequal(first_jac,second_jac)
 end
 

@@ -181,6 +181,15 @@ end
         distant = DB._CurvedGLNearTarget(g,cache,(0.0,0.0,10g.diameter),n)
         @test !distant.chart_anchored && DB._curved_gl_near_anchor_ready(distant)
     end
+    float_chart(u::Float64,v::Float64) = chart(u,v)
+    panel = CurvedPanel(anchor,float_chart,rule,rule;dmap=tangents)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    x = (0.0,0.0,1e-5g.diameter)
+    hi,lo = DB._curved_gl_near_local_position(g,x,nothing)
+    target = DB._CurvedGLNearTarget(g,cache,x,n)
+    expected = DB._curved_exact_target(panel,target.c,hi,n,Val(false);xlow=lo)
+    @test target.w == expected.w
 end
 
 @testset "Cached curved rows resolve the skew chart measure" begin
@@ -606,6 +615,23 @@ end
     @test trial == wide
     @test DB._curved_gl_close_window_retries(cache) == 1
     @test DB._curved_gl_close_window_retries() == before+1
+
+    # Exercise both the batched complement and the counted wider retry.
+    # Interleave regular boxes so the window belongs to the target index.
+    ordinary = DB._CurvedGLNearTarget(g,cache,(0.7,0.07,0.12),(0.0,0.0,1.0))
+    targets = repeat([target,target,ordinary],11)
+    scalar_cache = DB._curved_gl_near_cache(panel,g;max_depth=7,group_boxes=false)
+    grouped = zeros(length(panel.points),length(targets))
+    scalar = similar(grouped)
+    tiers = fill(:unset,length(targets))
+    expected = similar(tiers)
+    DB._curved_gl_near_rows!(scalar,g,scalar_cache,targets,Val(:dt);tiers=expected)
+    DB._curved_gl_near_rows!(grouped,g,cache,targets,Val(:dt);tiers)
+    @test cache.box_batch[] !== nothing
+    @test count(==(:close),tiers) == 22
+    @test tiers == expected
+    @test isequal(grouped,scalar)
+    @test DB._curved_gl_close_window_retries(cache) == 1 + DB._curved_gl_close_window_retries(scalar_cache)
 end
 
 @testset "A recovered GL strip trial counts only a retry" begin

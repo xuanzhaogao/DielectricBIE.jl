@@ -296,7 +296,12 @@ function _curved_gcq_exact_near_row!(row,panel::CurvedPanel,x,n,kernel::Val; xlo
     return _curved_gcq_exact_near_row!(row,panel,_CurvedGCQExactWork(panel),nothing,x,n,kernel;xlow)
 end
 
-"""Reuse one GCQ workspace and an original-chart foot. Pass `nothing` to find the foot."""
+"""
+Reuse one GCQ workspace and an original-chart foot. Pass `nothing` to find
+the foot. If the repaired foot fails the stationarity check, the checked
+quadrature fallback uses the clamped foot returned by the closest-point
+routine and verifies its own quadrature estimates.
+"""
 function _curved_gcq_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGCQExactWork,foot,x,n,
                                     kernel::Val; xlow=(0.0,0.0,0.0))
     _curved_gcq_exact_check(row,panel,kernel)

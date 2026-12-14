@@ -52,11 +52,12 @@ const _CurvedGLTileGeometry = Tuple{Matrix{Float64},Vector{Float64}}
 struct _CurvedGLTileBuffers
     bounds::Vector{NTuple{4,Float64}}
     geometry::Vector{_CurvedGLTileGeometry}
+    recent_second::BitVector
     owner::Base.RefValue{Union{Nothing,_CurvedSurrogate}}
 end
 
 _CurvedGLTileBuffers() = _CurvedGLTileBuffers(fill((NaN,NaN,NaN,NaN),_CURVED_GL_TILE_SLOTS),
-    Vector{_CurvedGLTileGeometry}(undef,_CURVED_GL_TILE_SLOTS),
+    Vector{_CurvedGLTileGeometry}(undef,_CURVED_GL_TILE_SLOTS),falses(_CURVED_GL_TILE_SLOTS÷2),
     Ref{Union{Nothing,_CurvedSurrogate}}(nothing))
 
 # Publish one immutable value with identity so per-stream dictionaries
@@ -128,6 +129,7 @@ end
 
 struct _CurvedGLBoxBatch
     targets::Vector{Tuple{Int,_CurvedCoeff,_CurvedCoeff}}
+    windows::Vector{Union{Nothing,NTuple{4,Float64}}}
     distance2::Matrix{Float64}
     pending::Vector{Vector{Int}}
     accepted::Vector{Int}
@@ -673,7 +675,19 @@ function _curved_gl_batch_tile_geometry!(cache,box,index,series=nothing)
         fill!(buffers.bounds,(NaN,NaN,NaN,NaN))
         buffers.owner[] = cache.geometry
     end
-    slot = Int(hash(index) & (_CURVED_GL_TILE_SLOTS-1))+1
+    # Close rows revisit neighboring tiles. Keep the two most recent
+    # tiles in each set without increasing the stream's geometry budget.
+    sets = _CURVED_GL_TILE_SLOTS÷2
+    first_slot = Int(hash(index) & (sets-1))+1
+    second_slot = first_slot+sets
+    slot = if buffers.bounds[first_slot] == box.bounds
+        first_slot
+    elseif buffers.bounds[second_slot] == box.bounds || !buffers.recent_second[first_slot]
+        second_slot
+    else
+        first_slot
+    end
+    buffers.recent_second[first_slot] = slot == second_slot
     if buffers.bounds[slot] != box.bounds
         workspace,g,z = cache.box_workspace,cache.geometry,cache.box_nodes
         if !isassigned(buffers.geometry,slot)
@@ -727,13 +741,15 @@ end
 end
 
 function _curved_gl_batch_child_certificate(cache,box,depth)
-    C = _curved_gl_box_coefficients!(cache.box_workspace,cache.geometry,box.bounds)
+    work = cache.box_workspace
+    C = _curved_gl_box_coefficients!(work,cache.geometry,box.bounds)
     margin = _curved_admission_aspect_margin(C)
     a,b,c,d = box.bounds
     wu,wv = b-a,d-c
     if margin == 0 && wu == wv == exp2(-depth)
         theta = cache.box_theta[depth+1]
-        return _CurvedGLChildAdmission(cache.box_limits[depth+1]*box.scale^2,_curved_admission_ellipse(C,theta))
+        return _CurvedGLChildAdmission(cache.box_limits[depth+1]*box.scale^2,
+                                       _curved_admission_ellipse(C,theta,work.admission_weights))
     end
     p,q = length(cache.work.ru.x),length(cache.box_nodes)
     logtol = cache.box_logtol+margin
@@ -742,18 +758,15 @@ function _curved_gl_batch_child_certificate(cache,box,depth)
     theta = (_curved_admission_gl_theta(logtol,p,q,wu),
              _curved_admission_gl_theta(logtol,p,q,wv))
     cutoff = (1.2box.scale*sinh(maximum(theta)))^2
-    return _CurvedGLChildAdmission(cutoff,_curved_admission_ellipse(C,theta))
+    return _CurvedGLChildAdmission(cutoff,_curved_admission_ellipse(C,theta,work.admission_weights))
 end
 
 function _curved_gl_batch_child_certificate(cache,box,depth,store::_CurvedGLRuleStore)
     key = (box.bounds,length(cache.box_nodes),depth,cache.box_logtol)
-    saved = lock(store.lock) do
-        get(store.admission,key,nothing)
-    end
-    saved === nothing || return saved
-    candidate = _curved_gl_batch_child_certificate(cache,box,depth)
     return lock(store.lock) do
-        get!(store.admission,key,candidate)
+        get!(store.admission,key) do
+            _curved_gl_batch_child_certificate(cache,box,depth)
+        end
     end
 end
 
@@ -835,6 +848,7 @@ function _CurvedGLBoxBatch(cache)
     p = size(cache.box_projection,1)
     depth = cache.max_depth
     return _CurvedGLBoxBatch(sizehint!(Tuple{Int,_CurvedCoeff,_CurvedCoeff}[],block),
+        sizehint!(Union{Nothing,NTuple{4,Float64}}[],block),
         zeros(block,depth+2),[sizehint!(Int[],block) for _ in 1:depth+2],
         sizehint!(Int[],block),fill(:boxes,block),_curved_gl_batch_scratch(cache.scratch,p,q,q,block))
 end
@@ -870,7 +884,7 @@ function _curved_gl_box_group_add!(rows,cache,work,rule,kernel,points,jac)
     return nothing
 end
 
-function _curved_gl_box_group_walk!(rows,cache,work,box,index,depth,targets,kernel)
+function _curved_gl_box_group_walk!(rows,cache,work,box,index,depth,targets,kernel,windows=nothing)
     source = work.pending[depth+1]
     pending = empty!(work.pending[depth+2])
     accepted = empty!(work.accepted)
@@ -878,8 +892,11 @@ function _curved_gl_box_group_walk!(rows,cache,work,box,index,depth,targets,kern
     @inbounds for i in source
         work.tiers[i] === :fallback && continue
         j,x,_ = work.targets[i]
+        window = windows === nothing ? nothing : windows[i]
+        relation = _curved_gl_window_relation(box.bounds,window)
+        relation === :inside && continue
         d2 = max(work.distance2[i,depth+1],_curved_gl_batch_distance2(box,x))
-        if depth >= cache.min_box_depth && !cache.rejected_boxes[index] &&
+        if relation === :outside && depth >= cache.min_box_depth && !cache.rejected_boxes[index] &&
            _curved_gl_batch_child_admit!(cache,box,index,depth,x,d2)
             rule === nothing && (rule = _curved_gl_batch_prepare_box!(cache,box,index))
             if rule !== nothing
@@ -888,7 +905,8 @@ function _curved_gl_box_group_walk!(rows,cache,work,box,index,depth,targets,kern
             end
         end
         if depth == cache.max_depth
-            work.tiers[i] = _curved_gl_batch_local!(view(rows,:,j),cache,box,targets[j],kernel)
+            work.tiers[i] = relation === :partial ? :fallback :
+                _curved_gl_batch_local!(view(rows,:,j),cache,box,targets[j],kernel)
         else
             push!(pending,i)
             work.distance2[i,depth+2] = d2
@@ -901,7 +919,7 @@ function _curved_gl_box_group_walk!(rows,cache,work,box,index,depth,targets,kern
     isempty(pending) && return nothing
     for i in _curved_gl_batch_children!(cache,box,index)
         child = cache.boxes[i]::_CurvedGLBatchBox
-        _curved_gl_box_group_walk!(rows,cache,work,child,i,depth+1,targets,kernel)
+        _curved_gl_box_group_walk!(rows,cache,work,child,i,depth+1,targets,kernel,windows)
     end
     return nothing
 end
@@ -914,9 +932,14 @@ function _curved_gl_box_group_flush!(rows,cache,work,targets,kernel,tiers)
         work.distance2[i,1] = 0.0
         work.tiers[i] = :boxes
     end
-    _curved_gl_box_group_walk!(rows,cache,work,cache.root,1,0,targets,kernel)
-    for (i,(j,_,_)) in enumerate(work.targets)
+    windows = all(isnothing,work.windows) ? nothing : work.windows
+    _curved_gl_box_group_walk!(rows,cache,work,cache.root,1,0,targets,kernel,windows)
+    for (i,(j,x,n)) in enumerate(work.targets)
         tier = work.tiers[i]
+        window = work.windows[i]
+        if window !== nothing
+            tier = _curved_gl_finish_group_close!(view(rows,:,j),cache,x,n,targets[j],kernel,window,tier)
+        end
         if tier === :fallback
             t = _curved_gl_near_recover_anchor(cache,targets[j])
             _curved_gl_near_row!(view(rows,:,j),cache.geometry,cache.work,t,kernel)
@@ -924,6 +947,7 @@ function _curved_gl_box_group_flush!(rows,cache,work,targets,kernel,tiers)
         tiers === nothing || (tiers[j] = tier)
     end
     empty!(work.targets)
+    empty!(work.windows)
     return nothing
 end
 
@@ -963,10 +987,19 @@ const _CURVED_GL_CLOSE_WINDOW_RETRIES = Threads.Atomic{Int}(0)
 _curved_gl_close_window_retries() = _CURVED_GL_CLOSE_WINDOW_RETRIES[]
 _curved_gl_close_window_retries(cache::_CurvedGLNearCache) = cache.close_retries[]
 
+_curved_gl_try_narrow_window(cache,t,kernel) =
+    kernel isa Val{:dt} && cache.max_depth >= _CURVED_GL_CLOSE_DEPTH+2 &&
+    any(u -> u == 0.0 || u == 1.0,t.c)
+
+function _curved_gl_close_retry!(cache)
+    cache.close_retries[] += 1
+    Threads.atomic_add!(_CURVED_GL_CLOSE_WINDOW_RETRIES,1)
+    return nothing
+end
+
 function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2;max_levels=3,trial_levels=max_levels)
-    boundary = any(u -> u == 0.0 || u == 1.0,t.c)
     depth = _CURVED_GL_CLOSE_DEPTH
-    if max_levels > 0 && boundary && kernel isa Val{:dt} && cache.max_depth >= depth+2
+    if max_levels > 0 && _curved_gl_try_narrow_window(cache,t,kernel)
         # Try leaving more of the adjacent row to the shared boxes.
         # A failed exterior walk or strip check keeps the original row
         # intact for the wider window.
@@ -977,8 +1010,7 @@ function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2;max_levels=3,t
             copyto!(row,trial)
             return :close
         end
-        cache.close_retries[] += 1
-        Threads.atomic_add!(_CURVED_GL_CLOSE_WINDOW_RETRIES,1)
+        _curved_gl_close_retry!(cache)
     end
     return _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2,
                                   _curved_gl_close_bounds(t,kernel);max_levels)
@@ -987,6 +1019,10 @@ end
 function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2,window;max_levels=3,count_cap=true)
     tier = _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2,window)
     tier === :fallback && return :fallback
+    return _curved_gl_batch_close_strips!(row,cache,t,kernel,window,max_levels,count_cap)
+end
+
+function _curved_gl_batch_close_strips!(row,cache,t,kernel,window,max_levels,count_cap)
     work = cache.close_work
     if work.nodes !== cache.work.nodes
         yu,yv = _curved_surrogate_tangents(cache.geometry,t.c)
@@ -994,6 +1030,20 @@ function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2,window;max_lev
     end
     accepted = _curved_gl_near_certified_window!(row,cache.geometry,work,t,kernel,window,max_levels;count_cap)
     return accepted ? :close : :fallback
+end
+
+function _curved_gl_finish_group_close!(row,cache,x,n,t,kernel,window,tier)
+    narrow = _curved_gl_try_narrow_window(cache,t,kernel)
+    if tier !== :fallback
+        tier = _curved_gl_batch_close_strips!(row,cache,t,kernel,window,3,!narrow)
+    end
+    if tier === :fallback && narrow
+        _curved_gl_close_retry!(cache)
+        fill!(row,0.0)
+        return _curved_gl_batch_close!(row,cache,x,n,t,kernel,_curved_gl_batch_distance2(cache.root,x),
+                                      _curved_gl_close_bounds(t,kernel))
+    end
+    return tier
 end
 
 """
@@ -1031,7 +1081,10 @@ function _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
     ns = nf = 0
     grouped = cache.group_boxes && length(targets) >= _CURVED_GL_BOX_BLOCK
     box_batch = grouped ? cache.box_batch[] : nothing
-    box_batch === nothing || empty!(box_batch.targets)
+    if box_batch !== nothing
+        empty!(box_batch.targets)
+        empty!(box_batch.windows)
+    end
     @inbounds for j in eachindex(targets)
         t = targets[j]
         _curved_gl_near_validate_target(g,t,kernel)
@@ -1067,20 +1120,24 @@ function _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
             # small normal numerator when it subtracts cached positions.
             close_edge_dt = can_window && !interior && kernel isa Val{:dt} &&
                             gap2 < (0.008g.diameter)^2
-            if iszero(gap2) || close_edge_dt || (interior && gap2 < (0.02g.diameter)^2)
-                use_window = can_window && !iszero(gap2) &&
-                             (close_edge_dt || gap2 < (2e-3g.diameter)^2)
-                tier = use_window ? _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2) : :fallback
-            elseif grouped
+            close = iszero(gap2) || close_edge_dt || (interior && gap2 < (0.02g.diameter)^2)
+            use_window = close && can_window && !iszero(gap2) &&
+                         (close_edge_dt || gap2 < (2e-3g.diameter)^2)
+            if grouped && (!close || use_window)
                 if box_batch === nothing
                     box_batch = _CurvedGLBoxBatch(cache)
                     cache.box_batch[] = box_batch
                 end
+                window = use_window ? _curved_gl_close_bounds(t,kernel,
+                    _CURVED_GL_CLOSE_DEPTH + _curved_gl_try_narrow_window(cache,t,kernel)) : nothing
                 push!(box_batch.targets,(j,x,n))
+                push!(box_batch.windows,window)
                 if length(box_batch.targets) == _CURVED_GL_BOX_BLOCK
                     _curved_gl_box_group_flush!(rows,cache,box_batch,targets,kernel,tiers)
                 end
                 continue
+            elseif close
+                tier = use_window ? _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2) : :fallback
             else
                 tier = _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2)
             end

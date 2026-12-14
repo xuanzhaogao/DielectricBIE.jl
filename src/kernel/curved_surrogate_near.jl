@@ -176,8 +176,23 @@ end
 end
 
 @noinline function _curved_gl_near_reanchor_close(panel,t,xh,xl)
-    exact = _curved_exact_target(panel,t.c,xh,t.n,Val(false);xlow=xl)
-    w = Tuple(Float64.(exact.w))
+    c = t.c
+    # The needed foot evaluation also tests whether the chart supports
+    # lifted coordinates. A separate probe would evaluate the chart twice.
+    lifted = try
+        panel.lmap(BigFloat(c[1]),BigFloat(c[2]))
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    w = if lifted !== nothing && any(x -> x isa BigFloat,lifted)
+        ntuple(Val(3)) do i
+            Float64((BigFloat(xh[i])-BigFloat(lifted[i]))+BigFloat(xl[i]))
+        end
+    else
+        foot = panel.lmap(c...)
+        ntuple(i -> (xh[i]-Float64(foot[i]))+xl[i],Val(3))
+    end
     # On-chart rows use their own normal and displacement certificate.
     all(iszero,w) && return _curved_gl_near_chart_target(t,t.w)
     return _curved_gl_near_chart_target(t,w)
