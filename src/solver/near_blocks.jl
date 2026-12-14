@@ -1057,10 +1057,10 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     plan = isempty(prod) ? nothing :
            _reuse_plan(psub, gsub, Ts, kernel; reuse = cf.reuse, η_leaf = cf.η_leaf, max_depth = cf.max_depth)
     t_keys = time() - t2
-    # the blocks (contract: the pairs' values): allocated here, then filled on the threads (hundreds of large
-    # allocations from all threads at once set off one stop-the-world collection after another)
+    # Allocate independent blocks in parallel. Row writers first touch
+    # the payload as they fill it.
     t3 = time_ns()
-    for k in prod
+    _tforeach(prod) do k
         if contract === nothing
             blocks[k] = Matrix{Float64}(undef, length(tsl[k]), num_points(ps[k]))
         else
@@ -1231,11 +1231,13 @@ end
 # _tforeach for the builder's stages whose work checks its arguments (a panel's geometry, rule, a target's placement):
 # an ArgumentError of f is thrown as it is, the first in the order of `order` (after every task has finished), rather
 # than wrapped by the tasks (any other exception is rethrown by them, wrapped)
-function _tforeach_checked(f, order)
+_tforeach_checked(f, order) = _tforeach_checked((k, _) -> f(k), order, () -> nothing)
+
+function _tforeach_checked(f::F, order, make_workspace::G) where {F, G}
     errs = Vector{Union{Nothing, ArgumentError}}(nothing, length(order))
-    _tforeach(eachindex(order)) do j
+    _tforeach(eachindex(order), make_workspace) do j, work
         try
-            f(order[j])
+            f(order[j], work)
         catch e
             e isa ArgumentError || rethrow()
             errs[j] = e

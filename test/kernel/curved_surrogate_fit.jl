@@ -209,3 +209,14 @@ include("curved_surrogate_fit_edge.jl")
     @test DB._fit_curved_surrogate(panel) === nothing
     @test precise_samples[] <= 1
 end
+
+@testset "Small root transforms use the same DCT convention as FFTW" begin
+    DB = _SurrogateTestBIE
+    for n in (8, 16)
+        values = [sinpi((i * j + k) / (2n)) for k in 1:3, i in 1:n, j in 1:n]
+        reference = DB.FFTW.r2r!(copy(values), DB.FFTW.REDFT10, (2, 3))
+        actual = DB._surrogate_roots_transform!(values)
+        @test sum(abs, actual - reference) <= 8eps(Float64) * sum(abs, reference)
+        @test actual === values
+    end
+end

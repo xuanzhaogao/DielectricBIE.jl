@@ -20,9 +20,41 @@ function _surrogate_fit_hessian(p, u, v)
     return uu, uv, vv
 end
 
+# The common fit grids are small. Store their DCT-II matrices once
+# and apply each axis in a fixed order without a shared FFTW planner.
+const _SURROGATE_DCT_MATRICES = ntuple(2) do size_index
+    n = 8size_index
+    [2cospi((2j-1)*(k-1)/(2n)) for j in 1:n, k in 1:n]
+end
+
+function _surrogate_roots_transform!(A)
+    n = size(A, 2)
+    if n != 8 && n != 16
+        FFTW.r2r!(A, FFTW.REDFT10, (2, 3))
+        return A
+    end
+    C = _SURROGATE_DCT_MATRICES[n ÷ 8]
+    scratch = similar(A)
+    @inbounds for j in 1:n, i in 1:n, k in 1:3
+        s = 0.0
+        for p in 1:n
+            s = muladd(C[p, i], A[k, p, j], s)
+        end
+        scratch[k, i, j] = s
+    end
+    @inbounds for j in 1:n, i in 1:n, k in 1:3
+        s = 0.0
+        for p in 1:n
+            s = muladd(C[p, j], scratch[k, i, p], s)
+        end
+        A[k, i, j] = s
+    end
+    return A
+end
+
 function _surrogate_roots_coefficients!(A)
     n = size(A,2)
-    FFTW.r2r!(A, FFTW.REDFT10, (2,3))
+    _surrogate_roots_transform!(A)
     # The advanced samples are arranged in increasing panel coordinate.
     # REDFT10 returns twice each cosine sum, with the opposite parity
     # convention and a doubled constant coefficient.

@@ -391,7 +391,8 @@ function _curved_batch_count_streams!(state, k, items)
     return nothing
 end
 
-function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state, exact_inputs = nothing) where {G <: _CurvedGeom, Targets <: _NearTargets}
+function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state, exact_inputs = nothing;
+                                   work = nothing) where {G <: _CurvedGeom, Targets <: _NearTargets}
     P, s = g.P, g.surrogate
     items = _CurvedBatchItem[]
     if kind === :gl
@@ -414,7 +415,8 @@ function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state,
     end
     # Scheduling needs the admission parameters. Working streams use
     # the same published source rules and their own scratch leases.
-    cache = _curved_batch_stream_cache(P, s, source)
+    scratch = work === nothing ? nothing : _curved_batch_lease!(work, source, state.own_rule_store)
+    cache = _curved_batch_stream_cache(P, s, source; scratch)
     budget = kind === :gl ? _CURVED_GL_STREAM_POINTS : _CURVED_GCQ_STREAM_POINTS
     positions = _CurvedBatchPositions(length(T.cell))
     placement_counts = get(state, :placement_counts, nothing)

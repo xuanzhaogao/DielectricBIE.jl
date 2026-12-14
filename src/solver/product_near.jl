@@ -1109,10 +1109,11 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
     key = kernel === :dt ? Val(:dt) : Val(:sl)
     plans = Vector{Union{Nothing, _CurvedBatchSourcePlan}}(nothing, length(ps))
     if batch_state !== nothing
-        _tforeach_checked(eachindex(ps)) do k
+        planning_order = sortperm(eachindex(ps); by = k -> (batch_state.kinds[k] === :gcq, length(sel[k])), rev = true)
+        _tforeach_checked(planning_order, _CurvedBatchWorkspace) do k, work
             kind = batch_state.kinds[k]
             if (kind === :gl || kind === :gcq) && !isempty(sel[k])
-                plans[k] = _curved_batch_source_plan(gs[k], Ts[k], sel[k], k, kind, key, batch_state, exact_inputs)
+                plans[k] = _curved_batch_source_plan(gs[k], Ts[k], sel[k], k, kind, key, batch_state, exact_inputs; work)
             end
         end
     end
