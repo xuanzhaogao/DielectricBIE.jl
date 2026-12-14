@@ -107,6 +107,38 @@ assumes one potential), with one row for their total. Boxes touching only at a v
 conductors, each neutral: a point contact does not fix their potentials, and a row on their sum alone
 would leave the system singular.
 
+**Block GMRES for charge excitations.** Use [`solve_dielectric_box3d_gcq_block_constrained`](@ref)
+when several charge excitations share an operator and constraint rows. It normalizes each
+weighted right-hand side and checks its residual after the solve. Build the
+[`build_dielectric_box3d_gcq_preconditioner`](@ref) result once and reuse it for solves with the
+same operator and charge rows. The following example assumes `mesh` has three isolated
+conductors in a unit-permittivity host and uses the last conductor as ground.
+
+```julia
+interface = mesh.interface
+A = dielectric_operator(interface; far = SCTLFarField(tol = 1e-8),
+                        near = GCQNearQuad(quad_tol = 1e-6, η_gcq = 0.35, gcq_far = :direction, reuse = false))
+rows = box_charge_constraints(mesh, [])
+Q = zeros(length(rows), 2)
+Q[end-2:end, :] .= [1.0 0.0; 0.0 1.0; -1.0 -1.0]
+M = build_dielectric_box3d_gcq_preconditioner(A, interface; constraints = rows)
+sol = solve_dielectric_box3d_gcq_block_constrained(A, zeros(size(A, 1), 2), interface;
+                                                  constraints = rows, charges = Q, preconditioner = M, rtol = 1e-6)
+sol.sigma, sol.residuals, dielectric_preconditioner_stats(M)
+```
+
+The capped RAS smoother resolves nearby interactions and the panel coarse solve handles
+corrections across the mesh. Use `smoother = :diag` to reduce local factor storage. The coarse
+LU still needs about `8 * panels^2` bytes in either case, and its work grows cubically in the
+panel count. The default RAS overlap of `0.02` is in geometry units and assumes micrometer-scale
+coordinates. At the same thread counts on Sky130, the all-column block, two-level
+preconditioner and relaxed solver tolerances reduced end-to-end times as follows.
+
+| Window | Threads | Archived block-4 solve (s) | Normalized preconditioned block (s) |
+|---|---:|---:|---:|
+| W100 | 16 | 7,145 | 915 |
+| W1052 | 24 | 17,315 | 1,902 |
+
 **Touching boxes.** Where two boxes share an edge, that edge is a junction of four sectors and
 needs its own rule, e.g. for two boxes of permittivity R meeting along the z-axis edge with
 vacuum in the other two quadrants (p₁ = (4/π) atan(1/√R) − 1 → −1 as R grows):

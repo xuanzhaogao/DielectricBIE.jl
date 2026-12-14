@@ -31,6 +31,29 @@ import DielectricBIE as DB
     @test_throws ErrorException solve_dielectric_box3d_gcq_block_constrained(A, B, itf; constraints = rows, charges = Q,
                                                                             rtol = tol, itmax = 1)
 
+    threads = BLAS.get_num_threads()
+    for smoother in (:ras, :diag)
+        M = build_dielectric_box3d_gcq_preconditioner(A, itf; constraints = rows, smoother)
+        @test BLAS.get_num_threads() == threads
+        computed = solve_dielectric_box3d_gcq_block_constrained(A, B, itf; constraints = rows, charges = Q,
+                                                                rtol = tol, preconditioner = M)
+        @test maximum(computed.residuals) <= tol
+        for j in 1:2
+            @test norm(d .* (computed.sigma[:, j] - x.sigma[:, j])) <= 10tol * norm(d .* x.sigma[:, j])
+        end
+        if smoother == :ras
+            @test computed.iterations < x.iterations
+        end
+        stats = dielectric_preconditioner_stats(M)
+        @test stats.coarse_dimension == length(itf.panels)
+        @test stats.bytes >= sizeof(Float64) * stats.coarse_dimension^2
+        @test stats.build_seconds >= stats.coarse_assembly_seconds + stats.coarse_factor_seconds
+        @test smoother == :ras ? 0 < stats.max_domain_nodes <= 512 : stats.domains == 0
+    end
+    uncorrected = DB.DielectricOperator(A.far, nothing, A.diag, size(A, 1))
+    @test_throws ArgumentError build_dielectric_box3d_gcq_preconditioner(uncorrected, itf)
+    @test_throws ArgumentError build_dielectric_box3d_gcq_preconditioner(A, itf; smoother = :cluster)
+
     # Freeze the default unconstrained arithmetic and return type independently of the new API.
     diagonal = Diagonal(2.0 .+ sin.(d))
     old_rhs = hcat(sin.(eachindex(d)), cos.(eachindex(d)))
@@ -42,4 +65,43 @@ import DielectricBIE as DB
     old = solve_dielectric_box3d_gcq_block(diagonal, old_rhs, itf)
     @test old isa Tuple{Matrix{Float64}, Int}
     @test isequal(old, (p .* (Z ./ d), old_stats.niter))
+end
+
+@testset "Panel projection with resolved near pairs and a charge row" begin
+    sources = [0.0 0.2 0.0 0.3; 0 0 0 0; 0 0 0.1 0.1]
+    norms = repeat([0.0, 0.0, 1.0], 1, 4)
+    weights = [0.3, 0.5, 0.2, -0.4]
+    d = sqrt.(abs.(weights))
+    ranges = [1:2, 3:4]
+    far = (; sources, weights, norms)
+    points = [Tuple(x) for x in eachcol(sources)]
+    direct = zeros(4, 4)
+    DB._sub_node_rule!(direct, points, weights, 1:4, sources, norms, :dt, DB.node_rule_policy(far))
+    correction = [0.0 0.0 1.0 0.3; 0.0 0.0 -0.2 0.5; 0.6 0.3 0.0 0.0; 0.4 -0.2 0.0 0.0]
+    corrections = (; cols = ranges, rows = [collect(1:4), collect(1:4)], blocks = [correction[:, r] for r in ranges])
+    diagonal = [1.1, 1.1, 1.4, 1.4]
+    charge = ChargeConstraint([1, 2, 4], [0.2, 0.1, 0.3], [1.0, 1.0, 1.0], 0.0)
+    A = (; n = 4, diag = diagonal, far, corrections)
+    C, basis = DB._gcq_panel_coarse_matrix(A, ranges, d, [charge])
+    P = [i in r ? basis[i] : 0.0 for i in 1:4, r in ranges]
+    full = Diagonal(diagonal) - direct + correction
+    full[charge.nodes, charge.nodes] += DB._CHARGE_SHIFT .* (charge.u * charge.g')
+    @test P' * P ≈ Matrix{Float64}(I, 2, 2)
+    @test C ≈ P' * (d .* full ./ d') * P rtol = 1e-12
+
+    # Empty source panels are dropped by BlockCorrection, so a block's index is not a panel ID.
+    c22 = [0.2 0.1; -0.4 0.7]
+    compressed = (; cols = [3:4], rows = [[3, 4]], blocks = [c22])
+    before, _ = DB._gcq_panel_coarse_matrix(merge(A, (; corrections = nothing)), ranges, d, [charge])
+    after, _ = DB._gcq_panel_coarse_matrix(merge(A, (; corrections = compressed)), ranges, d, [charge])
+    @test after - before ≈ [0.0 0.0; 0.0 dot(abs.(weights[3:4]), c22 * ones(2)) / sum(abs, weights[3:4])]
+end
+
+@testset "Bounded closest-node overlap and BLAS restoration" begin
+    points = [0.0 0.02 -0.01 0.14 0.121; 0 0 0 0 0; 0 0 0 0 0]
+    @test DB._gcq_overlapping_domains(points, [[2, 5]], 0.05, 2) == [[1, 2, 4, 5]]
+    @test DB._gcq_overlapping_domains(points, [[2, 5]], 0.05, 0) == [[2, 5]]
+    threads = BLAS.get_num_threads()
+    @test_throws SingularException DB._gcq_coarse_lu!(zeros(2, 2))
+    @test BLAS.get_num_threads() == threads
 end
