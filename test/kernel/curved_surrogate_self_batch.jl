@@ -8,6 +8,32 @@ function _self_batch_cache_allocations(rows, cache, kernel)
     return @allocated DielectricBIE._curved_gl_self_rows!(rows, cache, kernel)
 end
 
+@testset "GL self stream reuses slices across polynomial degrees" begin
+    DB = DielectricBIE
+    p = 12
+    rule = DB.gl_tensor_rule(p)
+    radial = DB._curved_gl_self_radial(p,p+DB._CURVED_GL_SELF_RADIAL_PADDING)
+    lease = DB._CurvedGLSelfScratch()
+    nodes = [p^2,p+2,1]
+    rows = zeros(p^2,length(nodes))
+    reference = similar(rows)
+    for degree in (7,2,7)
+        chart(u,v) = (u,v,0.09u^degree+0.07v^degree)
+        panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+        g = DB._fit_curved_surrogate(panel)
+        for kernel in (Val(:dt),Val(:sl))
+            DB._curved_gl_self_rows!(rows,panel,g,radial,lease,nodes,kernel)
+            DB._curved_gl_self_rows!(reference,panel,g,radial,DB._CurvedGLSelfScratch(),nodes,kernel)
+            @test isequal(rows,reference)
+        end
+        fallback = DB._curved_gl_self_batch_cache(panel,g,radial,lease;embedded=false)
+        independent = DB._curved_gl_self_batch_cache(panel,g,radial,nothing;embedded=false)
+        DB._curved_gl_self_gauss_rows!(rows,fallback,Val(:dt),nothing,nodes)
+        DB._curved_gl_self_gauss_rows!(reference,independent,Val(:dt),nothing,nodes)
+        @test isequal(rows,reference)
+    end
+end
+
 @testset "Cached curved GL own-node measures" begin
     DB = DielectricBIE
     @test isdefined(DB, :_curved_gl_self_batch_cache)

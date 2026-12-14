@@ -440,7 +440,7 @@ function _curved_gl_self_stream_plan(panel,g,radial,scratch)
     end
     measure = maximum(size(g.coeffs)) <= 20 ? _curved_gl_self_measure_coefficients(g) : nothing
     interpolate = _curved_gl_self_try_interpolation(panel,g)
-    first = _curved_gl_self_embedded_cache(panel,g,scratch,measure;interpolate)
+    first = _curved_gl_self_embedded_cache(panel,g,scratch,measure;interpolate,stream=true)
     return _CurvedGLSelfStreamPlan(panel,g,radial,scratch,measure,first,interpolate)
 end
 
