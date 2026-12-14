@@ -46,6 +46,18 @@ function _curved_exact_target(panel, c, x, xlow, n, ::Val{On}, ::Type{T}) where 
     return _CurvedExactTarget(foot, xh .+ xl, (xh .- origin) .+ xl, Tuple(T.(n)), false)
 end
 
+function _curved_exact_near_target(panel,foot,x,n,xlow)
+    xh,xl = Tuple(Float64.(x)),Tuple(Float64.(xlow))
+    c = if foot === nothing
+        u,v,_ = _curved_closest(panel,xh .+ xl)
+        (u,v)
+    else
+        Tuple(Float64.(foot))
+    end
+    all(t -> 0.0 <= t <= 1.0,c) || throw(ArgumentError("exact near foot must be inside the parameter square"))
+    return _curved_exact_target(panel,c,xh,Tuple(Float64.(n)),Val(false);xlow=xl)
+end
+
 @inline function _curved_exact_displacement(panel, target::_CurvedExactTarget{BigFloat}, Δ, ::Val{K}) where K
     y = panel.lmap(target.c[1]+Δ[1],target.c[2]+Δ[2])
     d = target.x .- y
@@ -93,6 +105,8 @@ function _curved_exact_float_normal_step(panel,c,Δ,n)
 end
 
 struct _CurvedGLExactWork
+    ru::TensorRule1D
+    rv::TensorRule1D
     along::Vector{Float64}
     across::Vector{Float64}
     edge::Vector{Float64}
@@ -103,7 +117,7 @@ end
 function _CurvedGLExactWork(panel)
     pu,pv = length(panel.ru.x),length(panel.rv.x)
     p = max(pu,pv)
-    return _CurvedGLExactWork(zeros(p),zeros(p),zeros(p),zeros(pu*pv),Dict())
+    return _CurvedGLExactWork(panel.ru,panel.rv,zeros(p),zeros(p),zeros(p),zeros(pu*pv),Dict())
 end
 
 # Peel expanding radial intervals from the target-distance scale. Each
@@ -293,12 +307,18 @@ end
 
 """Fill a raw GL row for an anchor-relative target given as `x + xlow`."""
 function _curved_gl_exact_near_row!(row,panel::CurvedPanel,x,normal,kernel::Val; xlow=(0.0,0.0,0.0))
-    xh,xl = Tuple(Float64.(x)),Tuple(Float64.(xlow))
-    u,v,_ = _curved_closest(panel,xh .+ xl)
-    c = (u,v)
-    target = _curved_exact_target(panel,c,xh,Tuple(Float64.(normal)),Val(false);xlow=xl)
+    return _curved_gl_exact_near_row!(row,panel,_CurvedGLExactWork(panel),nothing,x,normal,kernel;xlow)
+end
+
+"""Reuse one GL workspace and an original-chart foot. Pass `nothing` to find the foot."""
+function _curved_gl_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGLExactWork,foot,x,normal,
+                                   kernel::Val; xlow=(0.0,0.0,0.0))
+    work.ru === panel.ru && work.rv === panel.rv ||
+        throw(ArgumentError("exact GL workspace needs the source density rules"))
+    target = _curved_exact_near_target(panel,foot,x,normal,xlow)
     if all(iszero,target.w)
+        c = Tuple(Float64.(target.c))
         target = _curved_exact_target(panel,c,nothing,Tuple(Float64.(normal)),Val(true))
     end
-    return _curved_gl_exact_row!(row,panel,target,kernel,_CurvedGLExactWork(panel))
+    return _curved_gl_exact_row!(row,panel,target,kernel,work)
 end

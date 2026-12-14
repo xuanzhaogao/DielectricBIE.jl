@@ -379,3 +379,20 @@ end
     solid_angle = atan(0.25/(h*sqrt(0.5+h^2)))/π
     @test sum(row) ≈ solid_angle rtol=1e-12
 end
+
+@testset "Placed exact GL near rows reuse work" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(8)
+    plane = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),rule,rule)
+    work = DB._CurvedGLExactWork(plane)
+    row,reference = zeros(length(plane.points)),zeros(length(plane.points))
+    normal = (0.0,0.0,1.0)
+    for (c,h) in (((0.5,0.5),1e-3),((0.3,0.6),-0.04))
+        x,xlow = (c...,0.0),(0.0,0.0,h)
+        u,v,_ = DB._curved_closest(plane,x .+ xlow)
+        DB._curved_gl_exact_near_row!(reference,plane,x,normal,Val(:dt);xlow)
+        @test DB._curved_gl_exact_near_row!(row,plane,work,(u,v),x,normal,Val(:dt);xlow) === row
+        @test isequal(row,reference)
+        @test sign(sum(row)) == sign(h)
+    end
+end

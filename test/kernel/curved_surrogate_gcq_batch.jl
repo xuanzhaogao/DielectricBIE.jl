@@ -60,6 +60,76 @@ end
     end
 end
 
+@testset "Compensated exact GCQ near products" begin
+    z,w = gausslegendre(6)
+    cuts = [0.0,0.02,0.08,0.25,0.5,0.75,0.92,0.98,1.0]
+    segments = collect(zip(cuts[1:end-1],cuts[2:end]))
+    u = reduce(vcat,[a .+ (b-a)/2 .* (1 .+ z) for (a,b) in segments])
+    ru = DB.TensorRule1D(u,zeros(length(u)),segments,z,w,Matrix{Float64}(I,length(u),length(u)),0.0)
+    rv = DB.gl_tensor_rule(8)
+    warp(s) = s+0.95s*(1-s)*(2s-1)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),(s,t) -> (warp(s),warp(t),zero(s)),ru,rv;kind=:edge)
+    x,y,h = 0.501,0.499,1e-4
+    a,b,_ = DB._curved_closest(panel,(x,y,h))
+    c = (a,b)
+    target = DB._curved_exact_target(panel,c,(x,y,h),(1.0,0.0,0.0),Val(false))
+    rectangles = DB._curved_gcq_exact_rectangles(panel,c,h,nothing)
+    work = DB._CurvedGCQExactWork(panel)
+    low,high = zeros(length(panel.points)),zeros(length(panel.points))
+    refined = similar(high)
+    DB._curved_gcq_exact_product!(low,work,panel,target,c,rectangles,Val(:dt),20,1)
+    DB._curved_gcq_exact_product!(high,work,panel,target,c,rectangles,Val(:dt),28,1)
+    DB._curved_gcq_exact_product!(refined,work,panel,target,c,rectangles,Val(:dt),28,2)
+    edge(d) = asinh(y/hypot(d,h))+asinh((1-y)/hypot(d,h))
+    @test sum(high) ≈ (edge(1-x)-edge(x))/(4π) atol=1e-13
+    @test sum(abs,high.-low) <= 5e-15sum(abs,high)
+    @test sum(abs,refined.-high) <= 8e-15sum(abs,refined)
+end
+
+@testset "Placed exact GCQ near rows reuse work" begin
+    z,w = gausslegendre(6)
+    u = vcat((1 .+ z)./4,(3 .+ z)./4)
+    power = -1/3
+    ru = DB.TensorRule1D(u,zeros(length(u)),[(0.0,0.5),(0.5,1.0)],z,w,
+                         Matrix(Diagonal(u.^(-power))),power)
+    rv = DB.gl_tensor_rule(6)
+    plane = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),ru,rv;kind=:edge)
+    c,h = (0.02,0.41),0.07
+    x,xlow = (c...,0.0),(0.0,0.0,h)
+    normal = (0.0,0.0,1.0)
+    ufoot,vfoot,_ = DB._curved_closest(plane,x .+ xlow)
+    work = DB._CurvedGCQExactWork(plane)
+    row,reference = zeros(length(plane.points)),zeros(length(plane.points))
+    density = repeat(u.^power;inner=length(rv.x))
+    for kernel in (:sl,:dt)
+        DB._curved_gcq_exact_near_row!(reference,plane,x,normal,Val(kernel);xlow)
+        @test DB._curved_gcq_exact_near_row!(row,plane,work,(ufoot,vfoot),x,normal,Val(kernel);xlow) === row
+        @test isequal(row,reference)
+        @test dot(row,density) ≈ weighted_flat_reference(c,h,power,kernel) rtol=1e-12
+    end
+end
+
+@testset "GCQ default radial order covers mismatched axes" begin
+    z,w = gausslegendre(40)
+    u = vcat((1 .+ z)./4,(3 .+ z)./4)
+    power = -1/3
+    ru = DB.TensorRule1D(u,zeros(length(u)),[(0.0,0.5),(0.5,1.0)],z,w,
+                         Matrix(Diagonal(u.^(-power))),power)
+    rv = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),ru,rv;kind=:edge)
+    geometry = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gcq_near_cache(panel,geometry)
+    @test length(cache.work.radial[1]) == 40
+    c,h,normal = (0.02,0.41),0.07,(0.0,0.0,1.0)
+    target = DB._CurvedGLNearTarget(c,(0.0,0.0,h),normal)
+    row = zeros(length(panel.points),1)
+    density = repeat(u.^power;inner=length(rv.x))
+    for kernel in (:sl,:dt)
+        DB._curved_gcq_near_rows!(row,geometry,cache,[target],Val(kernel))
+        @test dot(view(row,:,1),density) ≈ weighted_flat_reference(c,h,power,kernel) rtol=1e-12
+    end
+end
+
 @testset "Surrogate-only GCQ edge and on-chart rows" begin
     z, wz = gausslegendre(6)
     x = vcat((1 .+ z)./4,(3 .+ z)./4)

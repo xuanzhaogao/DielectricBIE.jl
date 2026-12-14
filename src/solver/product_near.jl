@@ -1124,8 +1124,11 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         rest = [t for t in sel[k] if cell[t] == (0, 0)]
         exact_kind = exact_inputs === nothing ? :walk : _curved_exact_kind(ps[k])
         if exact_kind !== :walk
-            foreach(c -> push!(items, (k, collect(c), true, exact_kind, 4096length(c))), Iterators.partition(own, SELF_BATCH))
-            foreach(c -> push!(items, (k, collect(c), false, exact_kind, 4096length(c))), Iterators.partition(rest, batch))
+            # Exact row entries adapt one target at a time. Keep chunks
+            # small enough that a source with many close rows can use the pool.
+            width = min(batch, 8)
+            foreach(c -> push!(items, (k, collect(c), true, exact_kind, 4096length(c))), Iterators.partition(own, width))
+            foreach(c -> push!(items, (k, collect(c), false, exact_kind, 4096length(c))), Iterators.partition(rest, width))
             continue
         end
         if !isempty(own) && _supports_curved_stencils(gs[k])

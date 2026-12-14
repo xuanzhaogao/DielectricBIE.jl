@@ -85,6 +85,10 @@ function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K}
                               row_buffer, inputs, kind, own) where {F, K}
     rows = _near_buf(row_buffer, length(P.points), length(ix))
     nodes = own ? [_gl_self_node(P, T, t) for t in ix] : Int[]
+    # The exact work is source-specific and shared by this batch's rows.
+    # Near targets already carry an original-chart foot in T, including
+    # the targets refused after their surrogate placement check.
+    near_work = own ? nothing : kind === :exact_gl ? _CurvedGLExactWork(P) : _CurvedGCQExactWork(P)
     self_rows = 0
     if kind === :exact_gl && own && all(!iszero, nodes)
         if K === :dt
@@ -122,10 +126,11 @@ function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K}
                 self_rows += 1
             else
                 x, xlow = _curved_exact_offset(P, inputs, k, t)
+                foot = (T.ur[t], T.vr[t])
                 if kind === :exact_gl
-                    _curved_gl_exact_near_row!(row, P, x, n, kernel; xlow)
+                    _curved_gl_exact_near_row!(row, P, near_work::_CurvedGLExactWork, foot, x, n, kernel; xlow)
                 else
-                    _curved_gcq_exact_near_row!(row, P, x, n, kernel; xlow)
+                    _curved_gcq_exact_near_row!(row, P, near_work::_CurvedGCQExactWork, foot, x, n, kernel; xlow)
                 end
             end
         end
