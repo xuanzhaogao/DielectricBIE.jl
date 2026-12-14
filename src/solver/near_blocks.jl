@@ -684,7 +684,8 @@ end
 # engine integrated such targets: finite only where the density's factor is integrable around the target
 # (_endpoint_check, an ArgumentError otherwise), its tail below the last box limitation L3.
 function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P::TensorPanel, g::_AffineGeom, X::Matrix{Float64},
-                        ts::Vector{Int}, hon::Float64)
+                        ts::Vector{Int}, hon::Float64, _placement = nothing, _placement_audit = nothing,
+                        _placement_iterations::Int = _CURVED_CLOSEST_ITERATIONS)
     @inbounds for r in rr
         t = ts[r]
         x = (X[1, t] - P.anchor[1], X[2, t] - P.anchor[2], X[3, t] - P.anchor[3])
