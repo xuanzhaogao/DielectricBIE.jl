@@ -390,7 +390,7 @@ function _curved_gl_self_batch_cache(panel, g, radial, scratch; embedded=true)
         embedded_scratch = scratch === nothing ? _CurvedGLSelfScratch() : scratch
         embedded_cache = _curved_gl_self_embedded_cache(panel,g,embedded_scratch,measure)
         interpolated_cache = _curved_gl_self_try_interpolation(panel,g) ?
-            _curved_gl_self_embedded_cache(panel,g,embedded_scratch,measure;interpolate=true) : nothing
+            _curved_gl_self_embedded_cache(panel,g,embedded_scratch,measure;interpolate=true,angular_source=embedded_cache) : nothing
         return _CurvedGLSelfBatchCache(stencils,work,jacobians,convergence,embedded_cache,interpolated_cache)
     end
     return _CurvedGLSelfBatchCache(stencils,work,jacobians,convergence)

@@ -200,6 +200,8 @@ end
     @test only(tiers) === :boxes
     @test reinterpret(UInt64,vec(replay)) == reinterpret(UInt64,vec(rows))
     @test (length(store.admission),length(store.boxes)) == (certificates,rules)
+    @test keys(cache.box_admission) == keys(second.box_admission)
+    @test all(i -> cache.box_admission[i] === second.box_admission[i],keys(cache.box_admission))
 end
 
 @testset "Cached curved GL rows" begin

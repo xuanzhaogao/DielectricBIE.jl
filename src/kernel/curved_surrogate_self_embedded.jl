@@ -115,7 +115,7 @@ _curved_gl_self_try_interpolation(panel,g) =
 function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
                                         measure=maximum(size(g.coeffs)) <= 20 ?
                                             _curved_gl_self_measure_coefficients(g) : nothing;
-                                       interpolate=false)
+                                       interpolate=false,angular_source=nothing)
     p = length(panel.ru.x)
     m = maximum(size(g.coeffs))
     order = p + (m <= 15 ? 4 : m <= 20 ? 8 : 10)
@@ -124,11 +124,17 @@ function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
     transfer = interpolate ? _curved_gl_self_radial_transfer(p,sample_order,sample_order-4,scratch) : nothing
     radial, radial_weights = transfer === nothing ? _curved_gl_self_embedded_radial(p,order,scratch) :
                                                     (transfer.samples,Float64[])
-    angular = get!(scratch.angular, (p, -1)) do
-        Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
+    angular,angular_weights = if angular_source === nothing
+        triangles = get!(scratch.angular, (p, -1)) do
+            Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
+        end
+        weights = Matrix{Vector{Float64}}(undef, 4, p^2)
+        _curved_gl_self_embedded_angular!(triangles, weights, panel.ru, g, margin, scratch.embedded_angular)
+        triangles,weights
+    else
+        # The companion for this panel changes only the radial rule.
+        angular_source.stencils.angular,angular_source.angular_weights
     end
-    angular_weights = Matrix{Vector{Float64}}(undef, 4, p^2)
-    _curved_gl_self_embedded_angular!(angular, angular_weights, panel.ru, g, margin, scratch.embedded_angular)
     slices = _curved_gl_self_panel_slices(g, radial, scratch)
     stencils = _CurvedGLSelfStencils(radial, angular, slices, panel.normals,
                                      maximum(t -> length(t.weights), angular))

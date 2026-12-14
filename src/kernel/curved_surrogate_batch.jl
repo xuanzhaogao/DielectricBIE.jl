@@ -8,19 +8,26 @@ struct _CurvedBatchRule
     v::Matrix{Float64}
 end
 
+# Publish one immutable value with identity so per-stream dictionaries
+# can retain a pointer into the store instead of copying the whole ellipse.
+mutable struct _CurvedGLChildAdmission
+    const cutoff::Float64
+    const ellipse::_CurvedAdmissionEllipse
+end
+
 struct _CurvedGLRuleStore
     geometry::_CurvedSurrogate
     ru::TensorRule1D
     rv::TensorRule1D
     lock::ReentrantLock
     boxes::Dict{Tuple{NTuple{4,Float64},Int},Union{Nothing,_CurvedBatchRule}}
-    admission::Dict{Tuple{NTuple{4,Float64},Int,Int,Float64},Tuple{Float64,_CurvedAdmissionEllipse}}
+    admission::Dict{Tuple{NTuple{4,Float64},Int,Int,Float64},_CurvedGLChildAdmission}
 end
 
 function _curved_gl_rule_store(panel,g)
     return _CurvedGLRuleStore(g,panel.ru,panel.rv,ReentrantLock(),
         Dict{Tuple{NTuple{4,Float64},Int},Union{Nothing,_CurvedBatchRule}}(),
-        Dict{Tuple{NTuple{4,Float64},Int,Int,Float64},Tuple{Float64,_CurvedAdmissionEllipse}}())
+        Dict{Tuple{NTuple{4,Float64},Int,Int,Float64},_CurvedGLChildAdmission}())
 end
 
 struct _CurvedGLBatchScratch
@@ -67,7 +74,7 @@ struct _CurvedGLNearCache
     higher_whole::Vector{_CurvedGLHigherWhole}
     higher_area::Base.RefValue{Matrix{Float64}}
     box_limits::Vector{Float64}
-    box_admission::Dict{Int,Tuple{Float64,_CurvedAdmissionEllipse}}
+    box_admission::Dict{Int,_CurvedGLChildAdmission}
     box_logtol::Float64
     box_theta::Vector{Float64}
     hessian::NTuple{3,Float64}
@@ -376,7 +383,7 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     box_workspace = _CurvedGLBoxWorkspace(g)
     higher_whole = _curved_gl_higher_whole(g,p,fine_order,box_order,directional_logtol)
     return _CurvedGLNearCache(g,origin,work,close_work,root,small,fine,limits,whole_admission,
-                              higher_whole,Ref(zeros(0,0)),box_limits,Dict{Int,Tuple{Float64,_CurvedAdmissionEllipse}}(),
+                              higher_whole,Ref(zeros(0,0)),box_limits,Dict{Int,_CurvedGLChildAdmission}(),
                               box_logtol,box_theta,hessian,gradient,boxes,z,w,box_workspace,rule_store,
                               box_measure_rule,box_measure_weights,rejected_boxes,min_box_depth,max_depth,placement_limit2,
                               targets,_curved_gl_batch_scratch(p,smooth_order,block_size),
@@ -603,7 +610,7 @@ function _curved_gl_batch_child_certificate(cache,box,depth)
     wu,wv = b-a,d-c
     if margin == 0 && wu == wv == exp2(-depth)
         theta = cache.box_theta[depth+1]
-        return cache.box_limits[depth+1]*box.scale^2,_curved_admission_ellipse(C,theta)
+        return _CurvedGLChildAdmission(cache.box_limits[depth+1]*box.scale^2,_curved_admission_ellipse(C,theta))
     end
     p,q = length(cache.work.ru.x),length(cache.box_nodes)
     logtol = cache.box_logtol+margin
@@ -612,7 +619,7 @@ function _curved_gl_batch_child_certificate(cache,box,depth)
     theta = (_curved_admission_gl_theta(logtol,p,q,wu),
              _curved_admission_gl_theta(logtol,p,q,wv))
     cutoff = (1.2box.scale*sinh(maximum(theta)))^2
-    return cutoff,_curved_admission_ellipse(C,theta)
+    return _CurvedGLChildAdmission(cutoff,_curved_admission_ellipse(C,theta))
 end
 
 function _curved_gl_batch_child_certificate(cache,box,depth,store::_CurvedGLRuleStore)
@@ -631,12 +638,13 @@ end
     # Cache setup already checks the whole-panel remainder at depth zero.
     depth == 0 && return distance2 > cache.box_limits[1]*box.scale^2
     distance2 > 0 || return false
-    cutoff,ellipse = get!(cache.box_admission,index) do
+    certificate = get!(cache.box_admission,index) do
         store = cache.rule_store
         store === nothing ? _curved_gl_batch_child_certificate(cache,box,depth) :
                             _curved_gl_batch_child_certificate(cache,box,depth,store)
     end
-    return (distance2 > cutoff && _curved_admission_legacy_remainder(ellipse)) ||
+    ellipse = certificate.ellipse
+    return (distance2 > certificate.cutoff && _curved_admission_legacy_remainder(ellipse)) ||
            _curved_admission_outside(ellipse,x)
 end
 

@@ -363,6 +363,7 @@ end
     cache = DB._curved_gl_self_batch_cache(panel,g,radial)
     trial = cache.interpolated
     @test trial !== nothing
+    @test trial.angular_weights === cache.embedded.angular_weights
     @test length(trial.stencils.radial.nodes) < length(cache.embedded.stencils.radial.nodes)
     rows = zeros(n,n)
     nodes = Int32[n,19,87,19,1]
