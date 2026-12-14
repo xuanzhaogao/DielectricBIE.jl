@@ -35,6 +35,8 @@
         @test stats.curved_certificate_work == (gcq_own_fallbacks = 0,
             gl_self_interpolated_retries = 0, gl_self_embedded_retries = 0,
             gl_close_window_retries = 0, gl_unanchored_rejections = 0,
+            gl_near_lease_rejections = 0, gcq_near_lease_rejections = 0,
+            gl_self_local_frame_rows = 0, gl_self_local_frame_rejections = 0, gl_self_planar_rows = 0,
             gl_self_original_chart_rows = 0, gl_self_original_chart_failures = 0, exact_foot_repairs = 0)
         @test stats.t_curved_exact_rows > 0
         @test stats.t_curved_gcq_own_fallbacks == 0

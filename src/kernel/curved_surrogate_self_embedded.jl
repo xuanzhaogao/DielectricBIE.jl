@@ -30,6 +30,8 @@ struct _CurvedGLSelfEmbeddedCache
     rejected::BitVector
     interpolation::Union{Nothing,_CurvedGLSelfRadialInterpWork}
     panel::CurvedPanel
+    surrogate::_CurvedSurrogate
+    local_frame::_CurvedGLSelfLocalCache
     stream_angular::Union{Nothing,_CurvedGLSelfEmbeddedAngular}
 end
 
@@ -166,7 +168,7 @@ function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
     interp = transfer === nothing ? nothing : _CurvedGLSelfRadialInterpWork(transfer,p)
     return _CurvedGLSelfEmbeddedCache(stencils, work, jacobians, radial_weights, angular_weights,
                                      zeros(p^2), zeros(p^2), zeros(p), zeros(p), falses(p^2),interp,
-                                     panel,angular_state)
+                                     panel,g,scratch.local_frame,angular_state)
 end
 
 @inline function _curved_gl_self_embedded_angular_column!(cache,node,c)
@@ -308,20 +310,26 @@ end
 
 function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,interp::I,jac_u::J,jac_v::J) where {K,I,J}
     fill!(cache.rejected,false)
+    local_first = K === :dt && _curved_gl_self_local_first(cache.surrogate)
     for (column,index) in enumerate(nodes)
         node = Int(index)
         pending === nothing || pending[node] || continue
         row = view(rows,:,column)
-        _curved_gl_self_embedded_node!(row,cache,node,kernel,interp,jac_u,jac_v)
-        scale = sum(abs,row)
-        if K === :dt && _curved_gl_self_weak(scale) &&
-           _curved_gl_self_original_chart!(row,cache.panel,node)
+        if local_first &&
+           _curved_gl_self_recover_weak!(row,cache.panel,cache.surrogate,node,cache.local_frame,false,false)
             continue
         end
+        _curved_gl_self_embedded_node!(row,cache,node,kernel,interp,jac_u,jac_v)
+        scale = sum(abs,row)
         allowed = _CURVED_GL_SELF_AGREEMENT*scale
-        cache.rejected[node] = !(isfinite(scale) && (K !== :dt || scale > 64eps(Float64)) &&
-                                 sum(abs,cache.radial_error) <= allowed &&
-                                 sum(abs,cache.angular_error) <= allowed)
+        checked = isfinite(scale) && (K !== :dt || scale > 64eps(Float64)) &&
+                  sum(abs,cache.radial_error) <= allowed && sum(abs,cache.angular_error) <= allowed
+        if K === :dt && _curved_gl_self_weak(scale)
+            recovered = local_first ? _curved_gl_self_original_chart!(row,cache.panel,node) :
+                _curved_gl_self_recover_weak!(row,cache.panel,cache.surrogate,node,cache.local_frame,checked)
+            recovered && continue
+        end
+        cache.rejected[node] = !checked
     end
     return cache.rejected
 end

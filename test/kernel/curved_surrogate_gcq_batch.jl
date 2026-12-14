@@ -652,3 +652,52 @@ end
         @test count(!isnothing,cache.boxes) == boxes_before
     end
 end
+
+@testset "GCQ near leases reject overlapping use" begin
+    u = DB.gcq_tensor_rule(DB.edge_gcq_rule([0.5];tol=1e-6))
+    v = DB.gl_tensor_rule(8)
+    panels = map((0.12,0.24)) do a
+        DB.CurvedPanel((0.0,0.0,0.0),(s,t) -> (s,t,a*s*t),u,v;kind=:edge)
+    end
+    fits = map(DB._fit_curved_surrogate,panels)
+    scratch = DB._CurvedGCQNearScratch()
+    caches = map((panel,g) -> DB._curved_gcq_near_cache(panel,g;scratch),panels,fits)
+    fresh = map(DB._curved_gcq_near_cache,panels,fits)
+    targets = map(fits,caches) do g,cache
+        [DB._CurvedGLNearTarget(g,cache,(1.08,t,0.3)) for t in range(0.1,0.9;length=36)]
+    end
+    reference = map(fits,fresh,targets) do g,cache,ts
+        rows = zeros(length(panels[1].points),length(ts))
+        DB._curved_gcq_near_rows!(rows,g,cache,ts,Val(:sl))
+    end
+    function attempt(i,cache)
+        rows = similar(reference[i])
+        try
+            DB._curved_gcq_near_rows!(rows,fits[i],cache,targets[i],Val(:sl))
+            return isequal(rows,reference[i]) ? :passed : :changed
+        catch err
+            err isa ArgumentError && occursin("lease is already in use",err.msg) || rethrow()
+            return :rejected
+        end
+    end
+    rejected = DB._curved_gcq_near_lease_rejections()
+    DB._curved_gcq_acquire_lease(scratch.in_use)
+    try
+        @test attempt(1,caches[1]) === :rejected
+        @test attempt(2,caches[2]) === :rejected
+        @test_throws ArgumentError DB._curved_gcq_near_cache(panels[1],fits[1];scratch)
+    finally
+        scratch.in_use[] = false
+    end
+    @test DB._curved_gcq_near_lease_rejections() == rejected+3
+    @test_throws DimensionMismatch DB._curved_gcq_near_rows!(zeros(1,1),fits[1],caches[1],targets[1],Val(:sl))
+    for (i,j,cache1,cache2) in ((1,1,fresh[1],fresh[1]),(1,2,caches...))
+        rejected = DB._curved_gcq_near_lease_rejections()
+        first = Threads.@spawn [attempt(i,cache1) for _ in 1:4]
+        second = Threads.@spawn [attempt(j,cache2) for _ in 1:4]
+        results = [fetch(first); fetch(second)]
+        @test all(r -> r in (:passed,:rejected),results)
+        @test :passed in results
+        @test DB._curved_gcq_near_lease_rejections() == rejected+count(==(:rejected),results)
+    end
+end

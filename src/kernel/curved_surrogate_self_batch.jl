@@ -46,6 +46,14 @@ struct _CurvedGLSelfConvergence
     angular_rules::Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}
     angular_refinements::Vector{Tuple{Matrix{_CurvedGLSelfTriangle},Int}}
     fallback::Ref{Union{Nothing,_CurvedGLSelfStencils}}
+    local_frame::_CurvedGLSelfLocalCache
+end
+
+function _CurvedGLSelfConvergence(panel,g,measure,refinements,comparison,scratch,angular_rules,
+                                  angular_refinements,fallback)
+    frame = scratch === nothing ? _CurvedGLSelfLocalCache() : scratch.local_frame
+    return _CurvedGLSelfConvergence(panel,g,measure,refinements,comparison,scratch,angular_rules,
+                                    angular_refinements,fallback,frame)
 end
 
 struct _CurvedGLSelfBatchCache
@@ -499,7 +507,7 @@ function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected,
             low_radial = _curved_gl_self_with_angular(coarser.stencils, high_angles)
             _curved_gl_self_row!(row, high, work, node, kernel, finer.jacobians)
             if K === :dt && radial == 1 && angular == 1 && _curved_gl_self_weak(sum(abs,row))
-                _curved_gl_self_original_chart!(row,state.panel,node) && break
+                _curved_gl_self_recover_weak!(row,state.panel,state.surrogate,node,state.local_frame) && break
             end
             _curved_gl_self_row!(state.comparison, low_radial, work, node, kernel, coarser.jacobians)
             excess = _curved_gl_self_excess(state.comparison, row)
@@ -521,7 +529,7 @@ function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected,
             end
             if excess <= something(floor, 0.0)
                 if K === :dt && floor !== nothing && !iszero(sum(abs,row))
-                    if !_curved_gl_self_original_chart!(row,state.panel,node)
+                    if !_curved_gl_self_recover_weak!(row,state.panel,state.surrogate,node,state.local_frame)
                         _curved_gl_self_fallback!(row,state,base,work,node,kernel)
                     end
                 end

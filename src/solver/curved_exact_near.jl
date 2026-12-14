@@ -20,11 +20,17 @@ end
 function _curved_certificate_work()
     retries = _curved_gl_self_rule_retries()
     original = _curved_gl_self_original_chart_rows()
+    local_frame = _curved_gl_self_local_frame_rows()
     return (; gcq_own_fallbacks = _curved_gcq_own_fallbacks(),
             gl_self_interpolated_retries = retries.interpolated,
             gl_self_embedded_retries = retries.embedded,
             gl_close_window_retries = _curved_gl_close_window_retries(),
             gl_unanchored_rejections = _curved_gl_unanchored_rejections(),
+            gl_near_lease_rejections = _curved_gl_near_lease_rejections(),
+            gcq_near_lease_rejections = _curved_gcq_near_lease_rejections(),
+            gl_self_local_frame_rows = local_frame.rows,
+            gl_self_local_frame_rejections = local_frame.rejected,
+            gl_self_planar_rows = local_frame.planar,
             gl_self_original_chart_rows = original.rows,
             gl_self_original_chart_failures = original.failures,
             exact_foot_repairs = _curved_exact_foot_repairs())

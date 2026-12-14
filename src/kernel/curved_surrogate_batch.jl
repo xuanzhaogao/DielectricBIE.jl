@@ -1046,6 +1046,9 @@ function _curved_gl_finish_group_close!(row,cache,x,n,t,kernel,window,tier)
     return tier
 end
 
+const _CURVED_GL_NEAR_LEASE_REJECTIONS = Threads.Atomic{Int}(0)
+_curved_gl_near_lease_rejections() = _CURVED_GL_NEAR_LEASE_REJECTIONS[]
+
 """
     _curved_gl_near_rows!(rows, g, cache, targets, Val(kernel); tiers=nothing)
 
@@ -1055,12 +1058,17 @@ rules, with stable strips inside unresolved tiles. Very close interior targets
 and close boundary double-layer targets use stable strips in a cached
 dyadic window (`:close`).
 An on-chart target uses the B2 Duffy row.
+
+Use a cache and its optional scratch in one active row call at a time.
+Overlapping calls that share either object throw `ArgumentError`.
 """
 function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogate,
                                cache::_CurvedGLNearCache, targets::AbstractVector{_CurvedGLNearTarget},
                                kernel::Union{Val{:sl},Val{:dt}}; tiers=nothing)
-    Threads.atomic_cas!(cache.in_use,false,true) &&
+    if Threads.atomic_cas!(cache.in_use,false,true)
+        Threads.atomic_add!(_CURVED_GL_NEAR_LEASE_REJECTIONS,1)
         throw(ArgumentError("GL near cache or scratch lease is already in use"))
+    end
     try
         return _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
     finally

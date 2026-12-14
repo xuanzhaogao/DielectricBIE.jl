@@ -130,6 +130,16 @@ end
 
 _CurvedGLSelfRuleStore() = _CurvedGLSelfRuleStore(ReentrantLock(),Dict(),Dict())
 
+abstract type _CurvedGLSelfFrameRules end
+
+mutable struct _CurvedGLSelfLocalCache
+    source::Union{Nothing,_CurvedSurrogate}
+    rules::Union{Nothing,_CurvedGLSelfFrameRules}
+    planar::Bool
+end
+
+_CurvedGLSelfLocalCache() = _CurvedGLSelfLocalCache(nothing,nothing,false)
+
 # A stream takes temporary ownership of these mutable tables for one
 # source at a time. The rule tables can be shared as read-only data.
 struct _CurvedGLSelfScratch
@@ -144,6 +154,7 @@ struct _CurvedGLSelfScratch
     interpolated_retries::Base.RefValue{Int}
     embedded_retries::Base.RefValue{Int}
     rule_store::Union{Nothing,_CurvedGLSelfRuleStore}
+    local_frame::_CurvedGLSelfLocalCache
 end
 
 _CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices) =
@@ -156,6 +167,11 @@ _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,
                     radial_transfer,interpolated_retries,embedded_retries) =
     _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,embedded_angular,
                          radial_transfer,interpolated_retries,embedded_retries,nothing)
+
+_CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,embedded_angular,
+                    radial_transfer,interpolated_retries,embedded_retries,rule_store) =
+    _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,embedded_angular,
+                         radial_transfer,interpolated_retries,embedded_retries,rule_store,_CurvedGLSelfLocalCache())
 
 """
     _CurvedGLSelfScratch(; rule_store=nothing)
@@ -276,7 +292,7 @@ const _CURVED_SELF_LANES = 8
 const _CurvedSelfLane = SVector{_CURVED_SELF_LANES, Float64}
 
 function _curved_gl_self_stencils(panel::CurvedPanel, g::_CurvedSurrogate, radial::_CurvedGLSelfRadial;
-                                 angular_order::Union{Nothing,Int,_CurvedGLSelfAngularEstimate} = nothing,
+                                 angular_order::Union{Nothing,Int,_CurvedGLSelfAngularEstimate,_CurvedGLSelfAngularRefinement} = nothing,
                                  scratch::Union{Nothing,_CurvedGLSelfScratch} = nothing)
     p = length(panel.ru.x)
     _curved_gl_self_matches_rules(panel, radial) ||
@@ -486,7 +502,7 @@ using the existing Laplace SL or Dᵀ sign convention. The caller owns the
 workspace and may share the stencils across threads.
 """
 function _curved_gl_self_row!(row, s::_CurvedGLSelfStencils, work::_CurvedGLSelfWorkspace,
-                              node::Int, kernel::Val{K}, jacobians=nothing) where K
+                              node::Int, kernel::Val{K}, jacobians=nothing; angular_column::Int=node) where K
     K in (:sl, :dt) || throw(ArgumentError("kernel must be :sl or :dt"))
     x = s.radial.density_nodes
     p = length(x)
@@ -502,8 +518,8 @@ function _curved_gl_self_row!(row, s::_CurvedGLSelfStencils, work::_CurvedGLSelf
     jac_u, jac_v = jacobians === nothing ? (nothing,nothing) : jacobians
     fill!(row, 0.0)
     for side in 1:2
-        _curved_gl_self_triangle!(row, s, work, n, c, i, j, s.angular[2side-1, node], side, Val(false), kernel, jac_u)
-        _curved_gl_self_triangle!(row, s, work, n, c, j, i, s.angular[2side, node], side, Val(true), kernel, jac_v)
+        _curved_gl_self_triangle!(row, s, work, n, c, i, j, s.angular[2side-1, angular_column], side, Val(false), kernel, jac_u)
+        _curved_gl_self_triangle!(row, s, work, n, c, j, i, s.angular[2side, angular_column], side, Val(true), kernel, jac_v)
     end
     return row
 end
