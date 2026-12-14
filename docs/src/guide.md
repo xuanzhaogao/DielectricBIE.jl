@@ -109,7 +109,9 @@ would leave the system singular.
 
 **Block GMRES for charge excitations.** Use [`solve_dielectric_box3d_gcq_block_constrained`](@ref)
 when several charge excitations share an operator and constraint rows. It normalizes each
-weighted right-hand side and checks its residual after the solve. Build the
+weighted right-hand side and checks its residual after the solve. The default
+`preconditioner = nothing` applies the inverse contrast diagonal. Pass
+`preconditioner = LinearAlgebra.I` for an unpreconditioned solve. Build the
 [`build_dielectric_box3d_gcq_preconditioner`](@ref) result once and reuse it for solves with the
 same operator and charge rows. The following example assumes `mesh` has three isolated
 conductors in a unit-permittivity host and uses the last conductor as ground.

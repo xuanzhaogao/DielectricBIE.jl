@@ -18,7 +18,15 @@ import DielectricBIE as DB
     @test iszero(x.sigma[:, 3]) && iszero(x.residuals[3])
     @test iszero(B)
     d = sqrt.(abs.(DB.all_weights(itf)))
+    inverse_tau = Diagonal(1 ./ DB._tensor_tau(itf))
+    scaled = solve_dielectric_box3d_gcq_block_constrained(A, B, itf; constraints = rows, charges = Q,
+                                                               rtol = tol, preconditioner = inverse_tau)
+    unscaled = solve_dielectric_box3d_gcq_block_constrained(A, B, itf; constraints = rows, charges = Q,
+                                                                 rtol = tol, preconditioner = I)
+    @test x.iterations == scaled.iterations
+    @test x.iterations <= unscaled.iterations
     for j in 1:2
+        @test norm(d .* (x.sigma[:, j] - scaled.sigma[:, j])) <= tol * norm(d .* scaled.sigma[:, j])
         cs = [ChargeConstraint(c.nodes, c.g, c.u, Q[i, j]) for (i, c) in enumerate(rows)]
         ref, stats = solve_dielectric_box3d_gcq(A, B[:, j], itf; rtol = tol / 10, constraints = cs)
         @test stats.solved
@@ -42,7 +50,7 @@ import DielectricBIE as DB
             @test norm(d .* (computed.sigma[:, j] - x.sigma[:, j])) <= 10tol * norm(d .* x.sigma[:, j])
         end
         if smoother == :ras
-            @test computed.iterations < x.iterations
+            @test computed.iterations < unscaled.iterations
         end
         stats = dielectric_preconditioner_stats(M)
         @test stats.coarse_dimension == length(itf.panels)

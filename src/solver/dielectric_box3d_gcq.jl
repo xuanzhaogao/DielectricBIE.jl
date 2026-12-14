@@ -195,7 +195,7 @@ end
 
 """
     solve_dielectric_box3d_gcq_block_constrained(A, B, interface;
-        constraints=nothing, charges=nothing, preconditioner=I, rtol=1e-12, itmax=500)
+        constraints=nothing, charges=nothing, preconditioner=nothing, rtol=1e-12, itmax=500)
 
 Solve all columns of the real RHS matrix `B` in one unrestarted block GMRES, with optional
 [`ChargeConstraint`](@ref) rows shared by every column. Use the same rows as in
@@ -206,8 +206,9 @@ zero `B`. The RHS and density follow the charge convention of the scalar solver.
 The method normalizes each nonzero `W^(1/2)`-weighted constrained RHS to unit norm, and
 rescales the solution afterwards. A zero constrained RHS has zero solution and residual.
 `preconditioner` acts from the right in the weighted coordinates and must support multiplication
-by a matrix via `mul!`. The default is the identity. `A * X` must apply the unconstrained
-operator to all columns of `X`, as [`dielectric_operator`](@ref) does.
+by a matrix via `mul!`. The default (`nothing`) applies the inverse contrast diagonal `1/τ`,
+as in the scalar solver. Pass `LinearAlgebra.I` for an unpreconditioned solve. `A * X` must apply
+the unconstrained operator to all columns of `X`, as [`dielectric_operator`](@ref) does.
 
 Return `(; sigma, iterations, residuals)`. Each residual is the norm of the weighted
 constrained-system residual divided by the norm of its weighted constrained RHS. Throw an
@@ -216,7 +217,7 @@ For the original unconstrained API and return type, see [`solve_dielectric_box3d
 """
 function solve_dielectric_box3d_gcq_block_constrained(A, B::AbstractMatrix, interface::DielectricInterface;
                                                      constraints = nothing, charges = nothing,
-                                                     preconditioner = I, rtol::Real = 1e-12, itmax::Int = 500)
+                                                     preconditioner = nothing, rtol::Real = 1e-12, itmax::Int = 500)
     isfinite(rtol) && rtol > 0 || throw(ArgumentError("rtol must be finite and positive"))
     itmax > 0 || throw(ArgumentError("itmax must be positive"))
     w = all_weights(interface)
@@ -246,8 +247,9 @@ function solve_dielectric_box3d_gcq_block_constrained(A, B::AbstractMatrix, inte
     normalized ./= scale'
     op = _ConstrainedGCQOperator(A, rows)
     scaled = _GCQScaledOp(op, d, 1 ./ d, n)
+    right_preconditioner = preconditioner === nothing ? Diagonal(1 ./ _tensor_tau(interface)) : preconditioner
     # The Frobenius tolerance of rtol bounds each normalized column's residual.
-    Z, stats = Krylov.block_gmres(scaled, normalized; N = preconditioner, ldiv = false,
+    Z, stats = Krylov.block_gmres(scaled, normalized; N = right_preconditioner, ldiv = false,
                                  rtol = rtol / norm(normalized), atol = 0.0, itmax, memory = 20, restart = false)
     sigma[:, keep] .= Z .* scale' ./ d
     residual = op * sigma .- rhs
