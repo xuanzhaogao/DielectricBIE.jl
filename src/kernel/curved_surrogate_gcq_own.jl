@@ -111,6 +111,8 @@ end
 
 function _curved_gcq_own_weighted!(fine,work,profile,rule,a,b)
     nu,nz = length(profile.nodes),length(rule.z0)
+    power = rule.pw
+    ratio = power > 2 ? 1+inv(power) : 2.0
     basis = view(work.basis,:,1:nz)
     transfer = view(work.transfer,1:nu,:)
     product = view(work.product,1:nu,1:nz)
@@ -121,20 +123,26 @@ function _curved_gcq_own_weighted!(fine,work,profile,rule,a,b)
         l < r || continue
         segment = view(rule.P,(k-1)*nz+1:k*nz,:)
         while l < r
-            edge = iszero(l) && !iszero(rule.pw)
-            # The moment rule has 40 spare polynomial degrees. On
-            # the positive pieces r/l <= 2, so expansion about the
-            # midpoint bounds the weighted tail by sum(3^-k,k >= 41)
-            # for -1 < pw <= 1. The edge piece is exactly Jacobi weighted.
-            upper = !iszero(rule.pw) && 0 < l < r/2 ? 2l : r
+            edge = iszero(l) && !iszero(power)
+            # The moment rule has 40 spare polynomial degrees. For
+            # -1 < pw <= 2 and r/l <= 2, the midpoint binomial tail
+            # is bounded by sum(3^-k,k >= 41). At larger powers, keep
+            # the midpoint-relative half-width below 2/(3pw). The
+            # second weighted coefficient is then <= 2/9 and later
+            # coefficients decay at least geometrically by 1/3.
+            # The piece starting at zero is exactly Jacobi weighted.
+            upper = !iszero(power) && 0 < l < r/ratio ? ratio*l : r
+            if power > 2 && !edge
+                upper > l && power*((upper-l)/(upper+l)) <= 2/3 || return false
+            end
             width = upper-l
             z,w = edge ? work.gj : work.gl
-            weight_scale = edge ? width^(1+rule.pw) : width
+            weight_scale = edge ? width^(1+power) : width
             @inbounds for i in eachindex(z)
                 local_u = muladd(width,z[i],l-sa)
                 s = _barycentric!(cardinals,rule.z0,rule.bw,2local_u/(sb-sa)-1)
                 weight = weight_scale*w[i]/s
-                edge || iszero(rule.pw) || (weight *= muladd(width,z[i],l)^rule.pw)
+                edge || iszero(power) || (weight *= muladd(width,z[i],l)^power)
                 for j in 1:nz
                     basis[i,j] = weight*cardinals[j]
                 end
@@ -145,7 +153,7 @@ function _curved_gcq_own_weighted!(fine,work,profile,rule,a,b)
             l = upper
         end
     end
-    return nothing
+    return true
 end
 
 function _curved_gcq_own_unweighted!(fine,work,profile,rule,a,b)
@@ -193,7 +201,7 @@ function _curved_gcq_own_axis(work,profile,index,rule,interval,weighted)
     saved === nothing || return saved
     axis = buffer[index]
     if weighted
-        _curved_gcq_own_weighted!(axis.fine,work,profile,rule,interval...)
+        _curved_gcq_own_weighted!(axis.fine,work,profile,rule,interval...) || return nothing
     else
         _curved_gcq_own_unweighted!(axis.fine,work,profile,rule,interval...)
     end
@@ -251,9 +259,10 @@ end
 function _curved_gcq_own_rectangle!(work,strips,eval,target,u,v,kernel,ratios)
     ui,vi = map(ratio -> _curved_gcq_own_profile(strips,ratio),ratios)
     up,vp = strips.profiles[ui],strips.profiles[vi]
-    _curved_gcq_own_values!(strips,up,vp,eval,target,u,v,kernel)
     bu = _curved_gcq_own_axis(strips.moments,up,ui,work.ru,u,true)
+    bu === nothing && return false,true
     bv = _curved_gcq_own_axis(strips.moments,vp,vi,work.rv,v,false)
+    _curved_gcq_own_values!(strips,up,vp,eval,target,u,v,kernel)
     nu,nv = length(up.nodes),length(vp.nodes)
     values = view(strips.values,1:nv,1:nu)
     fine_v = view(strips.fine_v,:,1:nu)
@@ -411,7 +420,7 @@ _curved_gcq_own_fallbacks(cache) = cache.own_fallbacks[]
 
 function _curved_gcq_own_local!(row,cache,t,kernel;max_depth=32)
     isempty(cache.tail) && return true
-    if -1 < cache.panel.ru.pw <= 1
+    if isfinite(cache.panel.ru.pw) && cache.panel.ru.pw > -1
         strips = cache.own_strips[]
         if strips === nothing
             strips = _CurvedGCQOwnStrips(cache)

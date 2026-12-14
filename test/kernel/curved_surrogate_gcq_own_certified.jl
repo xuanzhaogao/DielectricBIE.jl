@@ -74,7 +74,7 @@ end
     target = DB._CurvedGLNearTarget(c,(0.0,0.0,0.0),normal;normal_at_foot=true)
     process_before = DB._curved_gcq_own_fallbacks()
     forced = 0
-    for power in (-1/3,2.0)
+    for power in (-1/3,1.4,2.0,3.25)
         ru = DB.TensorRule1D(u,zeros(length(u)),[(0.0,0.5),(0.5,1.0)],z,w,
                              Matrix(Diagonal(u.^(-power))),power)
         panel = DB.CurvedPanel((0.0,0.0,0.0),chart,ru,rv;kind=:edge)
@@ -87,7 +87,7 @@ end
             @test sum(abs,coarse[k]-ref) <= 2e-13sum(abs,ref)
             rows = zeros(length(panel.points),1)
             tiers = [:unset]
-            depths = power <= 1 ? (0,1) : (32,)
+            depths = power < 0 ? (0,1) : ()
             for depth in depths
                 before = DB._curved_gcq_own_fallbacks(cache)
                 DB._curved_gcq_own_rows!(rows,g,cache,[target],kernel,tiers;max_depth=depth)
@@ -96,20 +96,17 @@ end
                 @test sum(abs,vec(rows)-ref) <= 1e-12sum(abs,ref)
                 forced += 1
             end
-            if power <= 1
-                DB._curved_gcq_near_rows!(rows,g,cache,[target],kernel;tiers)
+            before = DB._curved_gcq_own_fallbacks()
+            # A nondefault tree depth uses the scalar walk in the
+            # other caller of the checked own-strip routine.
+            for walk in (cache,DB._curved_gcq_near_cache(panel,g;max_depth=4))
+                stream_before = DB._curved_gcq_own_fallbacks(walk)
+                DB._curved_gcq_near_rows!(rows,g,walk,[target],kernel;tiers)
                 @test only(tiers) === :self
+                @test DB._curved_gcq_own_fallbacks(walk) == stream_before
                 @test sum(abs,vec(rows)-ref) <= 1e-12sum(abs,ref)
-            else
-                # A nondefault tree depth uses the scalar walk in the
-                # other caller of the checked own-strip routine.
-                scalar = DB._curved_gcq_near_cache(panel,g;max_depth=4)
-                DB._curved_gcq_near_rows!(rows,g,scalar,[target],kernel;tiers)
-                @test only(tiers) === :exact_self
-                @test DB._curved_gcq_own_fallbacks(scalar) == 1
-                @test sum(abs,vec(rows)-ref) <= 1e-12sum(abs,ref)
-                forced += 1
             end
+            @test DB._curved_gcq_own_fallbacks() == before
         end
     end
     @test DB._curved_gcq_own_fallbacks() == process_before+forced
