@@ -93,7 +93,7 @@ end
 end
 
 
-@testset "Curved batch counts unsupported tensor rules on the walk" begin
+@testset "Curved batch counts exact fallback for unequal GL rules" begin
     r, v = BI.gl_tensor_rule(4), BI.gl_tensor_rule(5)
     chart(u, v) = (u, v, (u^2 + v^2) / 8)
     tangents(u, v) = ((one(u), zero(u), u / 4), (zero(v), one(v), v / 4))
@@ -105,12 +105,13 @@ end
     p = BI._NodeRulePolicy(0.0)
     ts, rows, stats = BI._near_panel_blocks(itf, :sl, X, nothing, owners;
         q = BI._BatchCurvedNear(q), policy = p, node_rule = false)
-    sel = BI._SurrogateCurvedNear(q)
+    sel = BI._ExactCurvedNear(q)
     expected_ts, expected, _ = BI._near_panel_blocks(itf, :sl, X, nothing, owners;
         q = sel, policy = p, node_rule = false)
     @test ts == expected_ts == [[1]]
     @test rows == expected
     @test stats.batch_walk.unsupported_rule == 1
+    @test stats.curved_exact_rows.gl_self == 1
     @test sum(values(stats.batch_walk)) == stats.computed == 1
 end
 

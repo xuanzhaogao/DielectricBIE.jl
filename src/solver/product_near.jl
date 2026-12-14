@@ -1056,7 +1056,8 @@ returns, from plan.src as it then stands. A plan's rows computed once more find 
 """
 function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                           plan::_ReusePlan, kernel::Symbol; η_leaf::Real = 1.0, max_depth::Int = 120,
-                          batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing) where F
+                          batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing,
+                          exact_inputs = nothing) where F
     kernel in (:dt, :sl, :dl) || throw(ArgumentError("_near_pair_rows!: kernel must be :dt, :sl or :dl, got :$kernel"))
     for k in eachindex(ps), t in eachindex(plan.tier[k])          # the panels of gated representatives record
         plan.tier[k][t] == 0x02 || continue
@@ -1066,7 +1067,7 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
                                   plan.scale[k2] = fill(NaN, nt2))
     end
     gl_rows = _pair_batches!(sink!, ps, gs, Ts, plan, [findall(==((0, 0)), s) for s in plan.src], kernel, true;
-                             η_leaf, max_depth, batch, gl_near, batch_state)
+                             η_leaf, max_depth, batch, gl_near, batch_state, exact_inputs)
     redo = [Int[] for _ in ps]
     for k in eachindex(ps), t in eachindex(plan.tier[k])
         plan.tier[k][t] == 0x02 || continue
@@ -1077,7 +1078,8 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
     end
     nr = sum(length, redo)
     if nr > 0
-        gl_rows += _pair_batches!(sink!, ps, gs, Ts, plan, redo, kernel, false; η_leaf, max_depth, batch, gl_near, batch_state)
+        gl_rows += _pair_batches!(sink!, ps, gs, Ts, plan, redo, kernel, false;
+                                  η_leaf, max_depth, batch, gl_near, batch_state, exact_inputs)
         plan.computed += nr; plan.gated -= nr; plan.uncertified += nr
     end
     return gl_rows
@@ -1088,7 +1090,8 @@ end
 # plan.nleaf[k], plan.scale[k]
 function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                         plan::_ReusePlan, sel::Vector{Vector{Int}}, kernel::Symbol, record::Bool; η_leaf,
-                        max_depth, batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing) where F
+                        max_depth, batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing,
+                        exact_inputs = nothing) where F
     items = _CurvedBatchItem[]                                 # panel, target indices, own, route, predicted work
     key = kernel === :dt ? Val(:dt) : Val(:sl)
     plans = Vector{Union{Nothing, _CurvedBatchSourcePlan}}(nothing, length(ps))
@@ -1119,6 +1122,12 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         cell = Ts[k].cell
         own = [t for t in sel[k] if cell[t] != (0, 0)]
         rest = [t for t in sel[k] if cell[t] == (0, 0)]
+        exact_kind = exact_inputs === nothing ? :walk : _curved_exact_kind(ps[k])
+        if exact_kind !== :walk
+            foreach(c -> push!(items, (k, collect(c), true, exact_kind, 4096length(c))), Iterators.partition(own, SELF_BATCH))
+            foreach(c -> push!(items, (k, collect(c), false, exact_kind, 4096length(c))), Iterators.partition(rest, batch))
+            continue
+        end
         if !isempty(own) && _supports_curved_stencils(gs[k])
             node_rows = [t for t in own if _gl_self_node(ps[k], Ts[k], t) != 0]
             isempty(node_rows) || push!(items, (k, node_rows, true, :walk, 4096length(node_rows)))
@@ -1139,6 +1148,7 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
     end
     counts = gl_near ? zeros(Int, length(items)) : Int[]
     batch_counts = batch_state === nothing ? _CurvedBatchCounts[] : fill(_EMPTY_CURVED_BATCH, length(items))
+    exact_counts = exact_inputs === nothing ? _CurvedExactCounts[] : fill(_EMPTY_CURVED_EXACT, length(items))
     radials = batch_state === nothing ? nothing : _curved_batch_self_radials(gs, items)
     nt = min(_tforeach_nthreads(), length(items))
     pool = Channel{Tuple{_NearWS, Vector{Float64}, _CurvedBatchWorkspace}}(nt)
@@ -1150,7 +1160,19 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
             if kind === :gl || kind === :gcq
                 batch_counts[i] = _curved_batch_stream_rows!(sink!, gs[k], Ts[k], k, ix, kind, key, ws, buf,
                                                              work, plans[k]::_CurvedBatchSourcePlan, i == first_stream[k];
-                                                             η_leaf, max_depth, batch)
+                                                             η_leaf, max_depth, batch, exact_inputs)
+                if exact_inputs !== nothing
+                    c = batch_counts[i]
+                    near = c.unresolved_offset + c.unplaced_foot
+                    shape = iszero(near) ? :walk : _curved_exact_kind(ps[k])
+                    if shape === :exact_gl
+                        exact_counts[i] = _CurvedExactCounts((0, near, 0, 0))
+                    elseif shape === :exact_gcq
+                        exact_counts[i] = _CurvedExactCounts((0, 0, 0, near))
+                    end
+                end
+            elseif kind === :exact_gl || kind === :exact_gcq
+                exact_counts[i] = _curved_exact_batch!(sink!, ps[k], Ts[k], k, ix, key, work.rows, exact_inputs, kind, own)
             elseif kind === :gl_self
                 nodes = [_gl_self_node(ps[k], Ts[k], t) for t in ix]
                 _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, buf, work, radials[k])
@@ -1170,6 +1192,11 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         for (i, c) in enumerate(batch_counts)
             k = items[i][1]
             batch_state.counts[k] = _CurvedBatchCounts(map(+, values(batch_state.counts[k]), values(c)))
+        end
+    end
+    if exact_inputs !== nothing
+        for counts in exact_counts
+            exact_inputs.counts[] = _CurvedExactCounts(map(+, values(exact_inputs.counts[]), values(counts)))
         end
     end
     return sum(counts)

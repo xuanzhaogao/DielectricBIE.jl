@@ -84,6 +84,7 @@ using Test
     include("solver/near_builder_curved.jl")
     include("solver/curved_gl_source_rows.jl")
     include("solver/curved_batch_source_rows.jl")
+    include("solver/curved_exact_builder.jl")
     include("solver/curved_batch_placement.jl")
     include("solver/curved_batch_rule_sharing.jl")
     include("solver/curved_batch_schedule.jl")

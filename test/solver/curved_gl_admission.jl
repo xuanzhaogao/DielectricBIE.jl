@@ -25,7 +25,7 @@ end
         ts, B, _ = admission_rows(P, exact, X)
         new, Bnew, _ = admission_rows(P, candidate, X)
         @test ts == [[1, 2]] && new == [[1]]
-        @test Bnew[1][1, :] == B[1][1, :]
+        @test norm(Bnew[1][1, :] - B[1][1, :], 1) <= 1e-12 * norm(B[1][1, :], 1)
         node_error = copy(B[1])
         BI._sub_node_rule!(node_error, P.points, P.weights, ts[1], X, nothing, :sl, policy)
         @test norm(node_error[2, :], 1) <= 1e-12 * norm(B[1][2, :], 1)

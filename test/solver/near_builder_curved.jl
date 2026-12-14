@@ -291,6 +291,7 @@ end
 end
 
 include("../fixtures/curved_near_rows.jl")
+include("../fixtures/curved_near_stored_rows.jl")
 isdefined(@__MODULE__, :lens_patches) || include("../shape/lens_patches.jl")
 
 function _cb_oracle_groups()
@@ -330,7 +331,9 @@ end
         tsl, blocks, _ = _cb_oracle_blocks(itf, cases, kernel)
         for (i, case) in enumerate(cases)
             @testset "$(case.label), p$(case.p), h/D=$(case.height_ratio), $kernel" begin
-                oracle = case.positioned === nothing ? case : case.positioned
+                # Exact B10 rows integrate the stored source-relative target.
+                oracle = case.positioned === nothing ? case :
+                         getproperty(CURVED_NEAR_STORED_TARGET_ROWS, case.label).stored
                 @test getproperty(oracle.order_delta, kernel) <= 2e-13
                 k = case.source
                 row = findfirst(==(i), tsl[k])

@@ -1,0 +1,137 @@
+# The exact entries take the original chart and the source-local target.
+# Keep the inputs to that subtraction until a pair actually needs it.
+const _CurvedExactCounts = NamedTuple{
+    (:gl_self, :gl_near, :gcq_self, :gcq_near), NTuple{4, Int}}
+const _EMPTY_CURVED_EXACT = _CurvedExactCounts((0, 0, 0, 0))
+
+_exact_gl_rule(r) = !is_gcq(r) && iszero(r.pw) && isone(r.P)
+_curved_exact_kind(P) = :walk
+function _curved_exact_kind(P::CurvedPanel)
+    _exact_gl_rule(P.rv) || return :walk
+    _exact_gl_rule(P.ru) && return :exact_gl
+    return is_gcq(P.ru) ? :exact_gcq : :walk
+end
+
+function _curved_certificate_exits()
+    return (; gl_composite = _curved_gl_exact_composite_exits(),
+            gcq_composite = _curved_gcq_exact_composite_exits(), _curved_gl_strip_stats()...)
+end
+
+function _curved_exact_offset(P, inputs, k, row)
+    source = inputs.sources[k]
+    t = inputs.targets[source][inputs.row_positions[k][row]]
+    owners = inputs.owners[t]
+    if isempty(owners)
+        parts = ntuple(i -> _two_sum(inputs.coordinates[i, t], -P.anchor[i]), Val(3))
+    else
+        o = _placing_owner(owners, source)
+        anchor = inputs.panels[o.panel].anchor
+        parts = ntuple(Val(3)) do i
+            hi, lo = _two_sum(anchor[i], -P.anchor[i])
+            x, xlo = _two_sum(hi, o.local_x[i])
+            _two_sum(x, lo + xlo)
+        end
+    end
+    return map(first, parts), map(last, parts)
+end
+
+_curved_exact_normal(T, t, ::Val{:sl}) = (0.0, 0.0, 0.0)
+_curved_exact_normal(T, t, ::Val{:dt}) = _near_nrm(T.nrm, t)
+
+_curved_exact_scale!(row, n, n0, ::Val{:sl}) = nothing
+function _curved_exact_scale!(row, n, n0, ::Val{:dt})
+    if n != n0
+        row .*= _dot3(n, n0) / _dot3(n0, n0)
+    end
+    return nothing
+end
+
+# The B self interface uses node indices. For an explicit GL contact off
+# the nodes use the same certified rule, centered at the already placed foot.
+function _curved_exact_gl_contact!(row, P, c, n, kernel::Val{K}) where K
+    target = _curved_exact_target(P, c, nothing, n, Val(true))
+    _curved_gl_exact_row!(row, P, target, kernel, _CurvedGLExactWork(P))
+    K === :dt && (row .*= _norm3(n))
+    return nothing
+end
+
+# A contact away from the GCQ nodes uses the same exact-chart subdivision
+# as an own node, with the contact's parameters in the regular Duffy cell.
+function _curved_exact_gcq_contact!(row, P, c, n, cell, kernel::Val{K}) where K
+    target = _curved_exact_target(P, c, nothing, n, Val(true))
+    work = _CurvedGCQExactWork(P)
+    regular = similar(row)
+    segment = (cell[1], first(P.ru.segs[cell[1]]))
+    rectangles = _curved_gcq_exact_rectangles(P, c, 0.0, segment)
+    p = length(P.rv.x)
+    for relative in (1.25e-13, 3e-14)
+        _curved_gcq_exact_fan!(row, work, P, target, c, segment, kernel, p + 12, p + 12, 1, 1)
+        product_error = _curved_gcq_exact_products!(regular, work, P, target, c, rectangles, kernel, relative, row)
+        fan_error = _curved_gcq_exact_fan_rows!(row, work, P, target, c, segment, kernel, relative, regular)
+        row .+= regular
+        error = fan_error + product_error
+        if error <= 2.5e-13sum(abs, row)
+            K === :dt && (row .*= _norm3(n))
+            return nothing
+        end
+        isfinite(error) || break
+    end
+    Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS, 1)
+    K === :dt && (row .*= _norm3(n))
+    return nothing
+end
+
+function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K},
+                              row_buffer, inputs, kind, own) where {F, K}
+    rows = _near_buf(row_buffer, length(P.points), length(ix))
+    nodes = own ? [_gl_self_node(P, T, t) for t in ix] : Int[]
+    self_rows = 0
+    if kind === :exact_gl && own && all(!iszero, nodes)
+        if K === :dt
+            for t in ix
+                _curved_check_normal(P, (T.ur[t], T.vr[t]), _curved_exact_normal(T, t, kernel),
+                                     "curved exact GL self rows"; target = t)
+            end
+        end
+        _curved_gl_exact_self_rows!(rows, P, nodes, kernel)
+        for (b, t) in enumerate(ix)
+            _curved_exact_scale!(view(rows, :, b), _curved_exact_normal(T, t, kernel), P.normals[nodes[b]], kernel)
+        end
+        self_rows = length(ix)
+    else
+        for (b, t) in enumerate(ix)
+            row = view(rows, :, b)
+            n = _curved_exact_normal(T, t, kernel)
+            if own
+                c, node = (T.ur[t], T.vr[t]), nodes[b]
+                K === :dt && _curved_check_normal(P, c, n, "curved exact self row"; target = t)
+                if iszero(node)
+                    if kind === :exact_gl
+                        _curved_exact_gl_contact!(row, P, c, n, kernel)
+                    else
+                        _curved_exact_gcq_contact!(row, P, c, n, T.cell[t], kernel)
+                    end
+                else
+                    if kind === :exact_gl
+                        _curved_gl_exact_self_rows!(view(rows, :, b:b), P, view(nodes, b:b), kernel)
+                    else
+                        _curved_gcq_exact_self_row!(row, P, node, kernel)
+                    end
+                    _curved_exact_scale!(row, n, P.normals[node], kernel)
+                end
+                self_rows += 1
+            else
+                x, xlow = _curved_exact_offset(P, inputs, k, t)
+                if kind === :exact_gl
+                    _curved_gl_exact_near_row!(row, P, x, n, kernel; xlow)
+                else
+                    _curved_gcq_exact_near_row!(row, P, x, n, kernel; xlow)
+                end
+            end
+        end
+    end
+    sink!(k, ix, rows)
+    near_rows = length(ix) - self_rows
+    return _CurvedExactCounts(kind === :exact_gl ? (self_rows, near_rows, 0, 0) :
+                                                    (0, 0, self_rows, near_rows))
+end

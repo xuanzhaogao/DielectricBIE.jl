@@ -161,6 +161,7 @@ include("utils/xsf_reader.jl")
 
 # # solvers
 include("solver/backends.jl") # operator backends: far field x near quadrature
+include("solver/curved_exact_near.jl")
 include("solver/curved_batch_near.jl")
 include("solver/product_near.jl") # the near builder's pairs: guarded reuse of rows (above kernel/product_near.jl)
 include("solver/curved_gl_admission.jl")

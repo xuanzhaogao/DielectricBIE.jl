@@ -2,6 +2,8 @@ using DielectricBIE, LinearAlgebra, Test
 import DielectricBIE as BI
 
 isdefined(@__MODULE__, :curved_near_polynomial_panel) || include("../fixtures/curved_near_rows.jl")
+isdefined(@__MODULE__, :CURVED_NEAR_STORED_TARGET_ROWS) ||
+    include("../fixtures/curved_near_stored_rows.jl")
 
 @testset "Surrogate curved builder produces GL self and offset rows" begin
     P = curved_near_polynomial_panel(4)
@@ -47,5 +49,8 @@ isdefined(@__MODULE__, :lens_patches) || include("../shape/lens_patches.jl")
                                       q = approx, policy, node_rule = false)
     @test te == ts && ts[3] == [1]
     @test st.surrogate_rows == 1
-    @test norm(A[3] - B[3], 1) <= 1e-12 * norm(B[3], 1)
+    ref = CURVED_NEAR_STORED_TARGET_ROWS.cross_panel
+    @test max(ref.placed.order_delta.dt, ref.stored.order_delta.dt) <= 2e-13
+    @test norm(vec(A[3]) - ref.placed.dt, 1) <= 1e-12 * norm(ref.placed.dt, 1)
+    @test norm(vec(B[3]) - ref.stored.dt, 1) <= 1e-12 * norm(ref.stored.dt, 1)
 end

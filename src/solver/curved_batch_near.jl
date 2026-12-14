@@ -184,7 +184,7 @@ _CurvedBatchWorkspace() = _CurvedBatchWorkspace(Float64[], _CurvedGLNearTarget[]
 
 function _curved_batch_nonself_rows!(sink!::F, g::G, cache::C, T::Targets, k, ix, kernel::Val{K}, ws, buf,
                                      work::_CurvedBatchWorkspace, positions::_CurvedBatchPositions;
-                                     η_leaf, max_depth, batch) where {F, G <: _CurvedGeom, C, Targets <: _NearTargets, K}
+                                     η_leaf, max_depth, batch, exact_inputs = nothing) where {F, G <: _CurvedGeom, C, Targets <: _NearTargets, K}
     P, s = g.P, g.surrogate
     nbu, nbv = size(P.ru.P, 2), size(P.rv.P, 2)
     nrow = min(batch, length(ix))
@@ -211,8 +211,15 @@ function _curved_batch_nonself_rows!(sink!::F, g::G, cache::C, T::Targets, k, ix
             sink!(k, prepared, rows)
             nprepared += n
         end
-        isempty(walk) || _pair_batch!(sink!, P, g, nothing, perm, T, k, walk, false, K, ws, buf, nothing;
-                                      η_leaf, max_depth)
+        if !isempty(walk)
+            exact_kind = _curved_exact_kind(P)
+            if exact_inputs === nothing || exact_kind === :walk
+                _pair_batch!(sink!, P, g, nothing, perm, T, k, walk, false, K, ws, buf, nothing;
+                             η_leaf, max_depth)
+            else
+                _curved_exact_batch!(sink!, P, T, k, walk, kernel, work.rows, exact_inputs, exact_kind, false)
+            end
+        end
     end
     return nprepared, unresolved_offset, unplaced_foot
 end
@@ -312,11 +319,11 @@ end
 
 function _curved_batch_stream_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, kernel, ws, buf,
                                     work::_CurvedBatchWorkspace, plan::_CurvedBatchSourcePlan, first::Bool;
-                                    η_leaf, max_depth, batch) where F
+                                    η_leaf, max_depth, batch, exact_inputs) where F
     P, s = g.P, g.surrogate
     cache = first ? plan.cache : _curved_batch_stream_cache(P, s, plan.source)
     n, offset, foot = _curved_batch_nonself_rows!(sink!, g, cache, T, k, ix, kernel, ws, buf, work,
-                                                  plan.positions; η_leaf, max_depth, batch)
+                                                  plan.positions; η_leaf, max_depth, batch, exact_inputs)
     return _CurvedBatchCounts(kind === :gcq ? (0, n, offset, foot) : (n, 0, offset, foot))
 end
 
