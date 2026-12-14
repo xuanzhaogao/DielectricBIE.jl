@@ -111,8 +111,15 @@ end
     @test first_rule !== nothing
     @test first_rule === second_rule
     @test caches[1].box_workspace !== caches[2].box_workspace
-    saved = copy(first_rule.points)
+    first_points,first_jac = DB._curved_gl_batch_tile_geometry!(caches[1],boxes[1],2)
+    second_points,second_jac = DB._curved_gl_batch_tile_geometry!(caches[2],boxes[2],2)
+    @test first_points !== second_points && first_jac !== second_jac
+    @test isequal(first_points,second_points) && isequal(first_jac,second_jac)
     other = DB._curved_gl_batch_box(g,caches[1].hessian,(0.5,1.0,0.0,0.5),caches[1].gradient)
     @test DB._curved_gl_batch_prepare_box!(caches[1],other,3) !== first_rule
-    @test first_rule.points == saved
+    # Force a collision and check that both leased arrays are reused.
+    @test DB._curved_gl_batch_tile_geometry!(caches[1],other,2) === (first_points,first_jac)
+    @test first_points != second_points
+    @test DB._curved_gl_batch_tile_geometry!(caches[1],boxes[1],2) === (first_points,first_jac)
+    @test isequal(first_points,second_points) && isequal(first_jac,second_jac)
 end

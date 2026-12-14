@@ -117,6 +117,14 @@ struct _CurvedGLSelfRadialTransfer
     weighted_across::Array{Float64,4}
 end
 
+struct _CurvedGLSelfRuleStore
+    lock::ReentrantLock
+    embedded_radial::Dict{Tuple{Int,Int},Tuple{_CurvedGLSelfRadial,Vector{Float64}}}
+    radial_transfer::Dict{Tuple{Int,Int,Int},_CurvedGLSelfRadialTransfer}
+end
+
+_CurvedGLSelfRuleStore() = _CurvedGLSelfRuleStore(ReentrantLock(),Dict(),Dict())
+
 # A stream takes temporary ownership of these mutable tables for one
 # source at a time. The rule tables can be shared as read-only data.
 struct _CurvedGLSelfScratch
@@ -130,6 +138,7 @@ struct _CurvedGLSelfScratch
     radial_transfer::Dict{Tuple{Int,Int,Int},_CurvedGLSelfRadialTransfer}
     interpolated_retries::Base.RefValue{Int}
     embedded_retries::Base.RefValue{Int}
+    rule_store::Union{Nothing,_CurvedGLSelfRuleStore}
 end
 
 _CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices) =
@@ -138,7 +147,30 @@ _CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices, embedded_ra
     _CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices, embedded_radial, embedded_angular,
                         Dict(), Ref(0), Ref(0))
 
-_CurvedGLSelfScratch() = _CurvedGLSelfScratch(Dict(), Dict(), Dict(), Dict(), Dict())
+_CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,embedded_angular,
+                    radial_transfer,interpolated_retries,embedded_retries) =
+    _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,embedded_angular,
+                         radial_transfer,interpolated_retries,embedded_retries,nothing)
+
+"""
+    _CurvedGLSelfScratch(; rule_store=nothing)
+
+Lease one scratch to each active GL self stream. Multiple leases can
+share a rule store for density-only embedded points and radial transfers.
+"""
+function _CurvedGLSelfScratch(;rule_store::Union{Nothing,_CurvedGLSelfRuleStore}=nothing)
+    rule_store === nothing && return _CurvedGLSelfScratch(Dict(),Dict(),Dict(),Dict(),Dict())
+    return _CurvedGLSelfScratch(Dict(),Dict(),Dict(),Dict(),Dict(),rule_store.embedded_radial,Dict(),
+                               rule_store.radial_transfer,Ref(0),Ref(0),rule_store)
+end
+
+function _curved_gl_self_radial_table!(build,scratch,table,key)
+    store = scratch.rule_store
+    store === nothing && return get!(build,table,key)
+    return lock(store.lock) do
+        get!(build,table,key)
+    end
+end
 
 function _CurvedGLSelfWorkspace(s::_CurvedGLSelfStencils)
     p = size(s.radial.across, 1)

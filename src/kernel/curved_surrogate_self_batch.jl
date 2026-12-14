@@ -420,22 +420,47 @@ function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, panel::CurvedPanel
         1 <= node <= n || throw(BoundsError(Base.OneTo(n), node))
     end
     isempty(nodes) && return rows
-    rejected = nothing
-    if _curved_gl_self_uses_embedded(panel, g, radial)
-        measure = maximum(size(g.coeffs)) <= 20 ? _curved_gl_self_measure_coefficients(g) : nothing
-        if _curved_gl_self_try_interpolation(panel,g)
-            trial = _curved_gl_self_embedded_cache(panel,g,scratch,measure;interpolate=true)
-            rejected = _curved_gl_self_embedded_rows!(rows,trial,kernel,nodes)
-            _curved_gl_self_rule_retry!(rejected,nodes,scratch.interpolated_retries,
-                                       _CURVED_GL_SELF_INTERPOLATED_RETRIES) || return rows
-        end
-        fine = _curved_gl_self_embedded_cache(panel,g,scratch,measure)
-        rejected = _curved_gl_self_embedded_rows!(rows,fine,kernel,nodes,rejected)
-        _curved_gl_self_rule_retry!(rejected,nodes,scratch.embedded_retries,
-                                   _CURVED_GL_SELF_EMBEDDED_RETRIES) || return rows
+    plan = _curved_gl_self_stream_plan(panel,g,radial,scratch)
+    return _curved_gl_self_stream_rows!(rows,plan,nodes,kernel)
+end
+
+struct _CurvedGLSelfStreamPlan
+    panel::CurvedPanel
+    geometry::_CurvedSurrogate
+    radial::_CurvedGLSelfRadial
+    scratch::_CurvedGLSelfScratch
+    measure::Union{Nothing,Tuple{Matrix{Float64},Float64}}
+    first::_CurvedGLSelfEmbeddedCache
+    interpolate::Bool
+end
+
+function _curved_gl_self_stream_plan(panel,g,radial,scratch)
+    if !_curved_gl_self_uses_embedded(panel,g,radial)
+        return _curved_gl_self_batch_cache(panel,g,radial,scratch;embedded=false)
     end
-    cache = _curved_gl_self_batch_cache(panel, g, radial, scratch; embedded=false)
-    return _curved_gl_self_gauss_rows!(rows, cache, kernel, rejected, nodes)
+    measure = maximum(size(g.coeffs)) <= 20 ? _curved_gl_self_measure_coefficients(g) : nothing
+    interpolate = _curved_gl_self_try_interpolation(panel,g)
+    first = _curved_gl_self_embedded_cache(panel,g,scratch,measure;interpolate)
+    return _CurvedGLSelfStreamPlan(panel,g,radial,scratch,measure,first,interpolate)
+end
+
+function _curved_gl_self_stream_rows!(rows,cache::_CurvedGLSelfBatchCache,nodes,kernel)
+    return _curved_gl_self_gauss_rows!(rows,cache,kernel,nothing,nodes)
+end
+
+function _curved_gl_self_stream_rows!(rows,plan::_CurvedGLSelfStreamPlan,nodes,kernel)
+    (;panel,geometry,radial,scratch,measure) = plan
+    rejected = _curved_gl_self_embedded_rows!(rows,plan.first,kernel,nodes)
+    if plan.interpolate
+        _curved_gl_self_rule_retry!(rejected,nodes,scratch.interpolated_retries,
+                                   _CURVED_GL_SELF_INTERPOLATED_RETRIES) || return rows
+        fine = _curved_gl_self_embedded_cache(panel,geometry,scratch,measure;angular_source=plan.first)
+        rejected = _curved_gl_self_embedded_rows!(rows,fine,kernel,nodes,rejected)
+    end
+    _curved_gl_self_rule_retry!(rejected,nodes,scratch.embedded_retries,
+                               _CURVED_GL_SELF_EMBEDDED_RETRIES) || return rows
+    cache = _curved_gl_self_batch_cache(panel,geometry,radial,scratch;embedded=false)
+    return _curved_gl_self_gauss_rows!(rows,cache,kernel,rejected,nodes)
 end
 
 function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSelfBatchCache,

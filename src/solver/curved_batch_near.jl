@@ -173,16 +173,20 @@ end
 
 @inline function _curved_batch_target(g::G, cache::C, T::Targets, t::Int, kernel::Val{K};
                                       placement = nothing, placement_audit = nothing,
-                                      placement_iterations = _CURVED_CLOSEST_ITERATIONS
+                                      placement_iterations = _CURVED_CLOSEST_ITERATIONS, position = nothing
                                       ) where {G <: _CurvedGeom, C, Targets <: _NearTargets, K}
     if T.deferred_curved && T.cell[t] == (0, 0)
         _curved_batch_far(g, cache, T, t) && return _curved_batch_anchor(cache, T, t, kernel), _BATCH_PLACED
-        x = _curved_gl_offset(T, t)
+        x = position === nothing ? _curved_gl_offset(T, t) : position[1]
         u, v, w = _recorded_curved_point(g.P, x, placement, placement_audit, placement_iterations)
         T.ur[t], T.vr[t] = u, v
         T.w[1, t], T.w[2, t], T.w[3, t] = w
     end
-    return _curved_batch_target(g, T, t, kernel)
+    target, status = _curved_batch_target(g, T, t, kernel)
+    if status === _BATCH_PLACED && position !== nothing && T.cell[t] == (0, 0)
+        target = _curved_gl_near_reanchor_target(g.P, g.surrogate, target, position...)
+    end
+    return target, status
 end
 
 struct _CurvedBatchPositions
@@ -194,14 +198,17 @@ _CurvedBatchPositions(n::Int) = _CurvedBatchPositions(zeros(Int, n), Tuple{_Curv
 
 function _curved_batch_record_target!(positions, g::G, cache::C, T::Targets, t, kernel, budget;
                                       placement = nothing, placement_audit = nothing,
-                                      placement_iterations = _CURVED_CLOSEST_ITERATIONS) where {G <: _CurvedGeom, C, Targets <: _NearTargets}
+                                      placement_iterations = _CURVED_CLOSEST_ITERATIONS,
+                                      exact_inputs = nothing, k = 0) where {G <: _CurvedGeom, C, Targets <: _NearTargets}
     if T.deferred_curved && T.cell[t] == (0, 0) && _curved_batch_far(g, cache, T, t)
         target = _curved_batch_anchor(cache, T, t, kernel)
         placement === nothing || (placement.anchor.rows += 1)
     else
         exact_band = placement === nothing ? nothing : placement.exact_band
+        position = exact_inputs === nothing || T.cell[t] != (0, 0) ? nothing :
+                   _curved_exact_offset(g.P, exact_inputs, k, t)
         target, status = _curved_batch_target(g, cache, T, t, kernel; placement = exact_band,
-                                                placement_audit, placement_iterations)
+                                                placement_audit, placement_iterations, position)
         push!(positions.values, (target, status))
         positions.close[t] = length(positions.values)
         status === _BATCH_PLACED || return budget ÷ 4
@@ -227,12 +234,15 @@ mutable struct _CurvedBatchWorkspace
     walk::Vector{Int}
     perm::Vector{UInt8}
     self::Union{Nothing, _CurvedGLSelfScratch}
+    gl::Union{Nothing, _CurvedGLNearScratch}
+    gcq::Union{Nothing, _CurvedGCQNearScratch}
     near::Union{Nothing, _NearWS}
     walk_rows::Vector{Float64}
 end
 
 _CurvedBatchWorkspace() =
-    _CurvedBatchWorkspace(Float64[], _CurvedGLNearTarget[], Int[], Int[], UInt8[], nothing, nothing, Float64[])
+    _CurvedBatchWorkspace(Float64[], _CurvedGLNearTarget[], Int[], Int[], UInt8[], nothing, nothing, nothing,
+                          nothing, Float64[])
 
 function _curved_batch_walk_workspace!(work::_CurvedBatchWorkspace)
     near = work.near
@@ -302,14 +312,14 @@ function _curved_batch_self_radials(gs, items)
 end
 
 function _curved_batch_gl_self!(sink!::F, g, T, k, ix, nodes, kernel::Val{K},
-                                work::_CurvedBatchWorkspace, radial = nothing) where {F, K}
+                                work::_CurvedBatchWorkspace, radial = nothing, rule_store = nothing) where {F, K}
     P, s = g.P, g.surrogate
     p = length(P.ru.x)
     K === :dt && _curved_check_normals(g, T, ix; who = "curved GL self batch")
     rows = _near_buf(work.rows, p^2, length(ix))
     scratch = work.self
     if scratch === nothing
-        scratch = _CurvedGLSelfScratch()
+        scratch = _CurvedGLSelfScratch(; rule_store)
         work.self = scratch
     end
     if radial === nothing
@@ -326,14 +336,33 @@ function _curved_batch_gl_self!(sink!::F, g, T, k, ix, nodes, kernel::Val{K},
 end
 
 struct _CurvedBatchSourcePlan
-    source::Union{Nothing, _CurvedGLNearRules, _CurvedGCQRuleStore}
-    cache::Union{Nothing, _CurvedGLNearCache, _CurvedGCQNearCache}
+    source::Union{Nothing, _CurvedGLRuleStore, _CurvedGCQRuleStore}
     items::Vector{_CurvedBatchItem}
     positions::_CurvedBatchPositions
 end
 
-_curved_batch_stream_cache(P, s, source::_CurvedGLNearRules) = _curved_gl_near_cache(P, source)
-_curved_batch_stream_cache(P, s, source::_CurvedGCQRuleStore) = _curved_gcq_near_cache(P, s; rule_store = source)
+_curved_batch_stream_cache(P, s, rule_store::_CurvedGLRuleStore; scratch = nothing) =
+    _curved_gl_near_cache(P, s; rule_store, scratch)
+_curved_batch_stream_cache(P, s, rule_store::_CurvedGCQRuleStore; scratch = nothing) =
+    _curved_gcq_near_cache(P, s; rule_store, scratch)
+
+function _curved_batch_lease!(work::_CurvedBatchWorkspace, ::_CurvedGLRuleStore)
+    scratch = work.gl
+    if scratch === nothing
+        scratch = _CurvedGLNearScratch()
+        work.gl = scratch
+    end
+    return scratch
+end
+
+function _curved_batch_lease!(work::_CurvedBatchWorkspace, ::_CurvedGCQRuleStore)
+    scratch = work.gcq
+    if scratch === nothing
+        scratch = _CurvedGCQNearScratch()
+        work.gcq = scratch
+    end
+    return scratch
+end
 
 function _curved_batch_count_streams!(state, k, items)
     state.streams[k] += length(items)
@@ -344,8 +373,7 @@ function _curved_batch_count_streams!(state, k, items)
     return nothing
 end
 
-function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state
-                                   ) where {G <: _CurvedGeom, Targets <: _NearTargets}
+function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state, exact_inputs = nothing) where {G <: _CurvedGeom, Targets <: _NearTargets}
     P, s = g.P, g.surrogate
     items = _CurvedBatchItem[]
     if kind === :gl
@@ -358,16 +386,16 @@ function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state
         end
         if isempty(near)
             _curved_batch_count_streams!(state, k, items)
-            return _CurvedBatchSourcePlan(nothing, nothing, items, _CurvedBatchPositions(0))
+            return _CurvedBatchSourcePlan(nothing, items, _CurvedBatchPositions(0))
         end
-        source = _curved_gl_near_rules(P, s; shared = true)
+        source = _curved_gl_rule_store(P, s)
     else
         own = [t for t in ix if T.cell[t] != (0, 0)]
         near = isempty(own) ? ix : [t for t in ix if T.cell[t] == (0, 0)]
         source = _curved_gcq_rule_store(P, s)
     end
-    # The first scheduled stream reuses the cache built for its hints.
-    # Other streams use the same rule store and private workspaces.
+    # Scheduling needs the admission parameters. Working streams use
+    # the same published source rules and their own scratch leases.
     cache = _curved_batch_stream_cache(P, s, source)
     budget = kind === :gl ? _CURVED_GL_STREAM_POINTS : _CURVED_GCQ_STREAM_POINTS
     positions = _CurvedBatchPositions(length(T.cell))
@@ -382,22 +410,23 @@ function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state
         own_width = min(state.stream_rows, 2 * SELF_BATCH)
         _push_curved_streams!(items, k, own, kind, true, own_width, own_budget) do t
             _curved_batch_record_target!(positions, g, cache, T, t, kernel, own_budget;
-                                         placement, placement_audit, placement_iterations)
+                                         placement, placement_audit, placement_iterations, exact_inputs, k)
         end
     end
     _push_curved_streams!(items, k, near, kind, false, state.stream_rows, budget) do t
         _curved_batch_record_target!(positions, g, cache, T, t, kernel, budget;
-                                         placement, placement_audit, placement_iterations)
+                                         placement, placement_audit, placement_iterations, exact_inputs, k)
     end
     _curved_batch_count_streams!(state, k, items)
-    return _CurvedBatchSourcePlan(source, cache, items, positions)
+    return _CurvedBatchSourcePlan(source, items, positions)
 end
 
 function _curved_batch_stream_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, kernel,
-                                    work::_CurvedBatchWorkspace, plan::_CurvedBatchSourcePlan, first::Bool;
+                                    work::_CurvedBatchWorkspace, plan::_CurvedBatchSourcePlan;
                                     η_leaf, max_depth, batch, exact_inputs) where F
     P, s = g.P, g.surrogate
-    cache = first ? plan.cache : _curved_batch_stream_cache(P, s, plan.source)
+    scratch = _curved_batch_lease!(work, plan.source)
+    cache = _curved_batch_stream_cache(P, s, plan.source; scratch)
     n, offset, foot = _curved_batch_nonself_rows!(sink!, g, cache, T, k, ix, kernel, work,
                                                   plan.positions; η_leaf, max_depth, batch, exact_inputs)
     return _CurvedBatchCounts(kind === :gcq ? (0, n, offset, foot) : (n, 0, offset, foot))

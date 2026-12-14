@@ -19,10 +19,9 @@ end
     for (rule, kind) in ((gl, :gl), (gcq, :gcq))
         P = CurvedPanel((0.0, 0.0, 0.0), chart, rule, gl; dmap = tangents, kind)
         geometry = DB._fit_curved_surrogate(P)
-        cache(seeds) = kind === :gl ? DB._curved_gl_near_cache(P, seeds) :
+        cache(seeds) = kind === :gl ? DB._curved_gl_near_cache(P, geometry; rule_store = seeds) :
                                      DB._curved_gcq_near_cache(P, geometry; rule_store = seeds)
-        rules(shared) = kind === :gl ? DB._curved_gl_near_rules(P, geometry; shared) :
-                                      DB._curved_gcq_rule_store(P, geometry)
+        rules() = kind === :gl ? DB._curved_gl_rule_store(P, geometry) : DB._curved_gcq_rule_store(P, geometry)
         function fill_rows!(Y, work, targets, key)
             if kind === :gl
                 DB._curved_gl_near_rows!(Y, geometry, work, targets, key)
@@ -33,7 +32,7 @@ end
         standalone_count(c) = kind === :gl ? count(b -> b !== nothing && b.rule !== nothing, c.boxes) :
                                                length(c.rule_store.rules) - 1
         if kind === :gcq
-            stream = cache(rules(true))
+            stream = cache(rules())
             box = DB._curved_gl_batch_box(geometry, stream.hessian, (0.0, 0.25, 0.0, 0.25))
             target = DB._CurvedCoeff(100.0, 100.0, 100.0)
             @test weighted_child_admissions(stream, box, target) == 100
@@ -43,13 +42,13 @@ end
              for (a, b, h) in Iterators.product((0.22, 0.49, 0.76), (0.26, 0.63), (0.03, 0.12))]
         n = (0.0, 0.0, 1.0)
         for key in (Val(:dt), Val(:sl))
-            single = cache(rules(false))
+            single = cache(kind === :gl ? nothing : rules())
             targets = [DB._CurvedGLNearTarget(geometry, single, t, n) for t in vec(x)]
             reference = zeros(length(P.points), length(targets))
             fill_rows!(reference, single, targets, key)
             @test standalone_count(single) > 0
             for cap in (3, 7)
-                seeds = rules(true)
+                seeds = rules()
                 ranges = collect(Iterators.partition(eachindex(targets), cap))
                 streams = [cache(seeds) for _ in ranges]
                 @test streams[1].work !== streams[2].work
@@ -60,7 +59,7 @@ end
                     fill_rows!(view(rows, :, r), streams[i], targets[r], key)
                 end
                 @test reinterpret(UInt64, vec(rows)) == reinterpret(UInt64, vec(reference))
-                published = kind === :gl ? sum(t -> count(!isnothing, values(t)), seeds.shared.rules.tables) :
+                published = kind === :gl ? count(!isnothing, values(seeds.boxes)) :
                                            length(seeds.rules) - 1
                 @test published == standalone_count(single)
             end

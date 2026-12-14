@@ -56,11 +56,13 @@ mutable struct _CurvedGLBoxWorkspace
     geometry_slices::NTuple{3,Vector{_CurvedCoeff}}
 end
 
-function _CurvedGLBoxWorkspace(g)
+function _CurvedGLBoxWorkspace(g;
+    u_basis=Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),
+    v_basis=Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),
+    v_transform=Dict{_CurvedBoxInterval,Matrix{Float64}}())
     components = ntuple(k -> map(c -> c[k],g.coeffs),Val(3))
     return _CurvedGLBoxWorkspace(components,Dict{_CurvedBoxInterval,typeof(components)}(),
-        Dict{_CurvedBoxInterval,Matrix{Float64}}(),Dict{_CurvedBoxRuleInterval,NTuple{3,Matrix{_CurvedCoeff}}}(),
-        Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),
+        v_transform,Dict{_CurvedBoxRuleInterval,NTuple{3,Matrix{_CurvedCoeff}}}(),u_basis,v_basis,
         (NaN,NaN,NaN,NaN),Matrix{_CurvedCoeff}(undef,0,0),nothing,
         Float64[],Float64[],Float64[],Float64[],Float64[],Float64[],
         ntuple(_ -> _CurvedCoeff[],Val(3)))

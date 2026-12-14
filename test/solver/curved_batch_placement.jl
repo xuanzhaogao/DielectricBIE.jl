@@ -215,3 +215,29 @@ BI._fit_builder_surrogate(g::BI._CurvedGeom{<:CurvedPanel{_PlacementNoFitChart}}
         (rows = 1, cap_hits = 1, stagnations = 0, audited = 1, non_global = 0)
     @test stats.batch_placement.exact_band.rows == 0
 end
+
+@testset "Curved owner target retains both source-local parts" begin
+    r = BI.gl_tensor_rule(4)
+    P = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, zero(u)), r, r)
+    Q = CurvedPanel((0.39, 0.6, 1e-4), (u, v) -> (0.1u, 0.1v, 1e-4u), r, r)
+    panels = CurvedPanel[P, Q]
+    itf = DielectricInterface(panels, [4.0], [1.0])
+    coordinates = reshape(collect(Q.points[1]), 3, 1)
+    owners = [[BI._owner_of(Q, 2, 1, length(r.x))]]
+    q = BI._BatchCurvedNear(GCQNearQuad(reuse = false))
+    cfg = BI._near_config(q, itf)
+    g = BI._fit_builder_surrogate(BI._builder_geom(P, cfg), q)
+    gs = [g, BI._builder_geom(Q, cfg)]
+    T = BI._panel_targets(panels, gs, 1, [1], coordinates, nothing, owners, :sl; deferred_curved = true)
+    inputs = (; panels, coordinates, owners, sources = [1], targets = [[1], Int[]], row_positions = [[1]])
+    high, low = BI._curved_exact_offset(P, inputs, 1, 1)
+    @test !iszero(low[1])
+    cache = BI._curved_gl_near_cache(P, g.surrogate)
+    positions = BI._CurvedBatchPositions(1)
+    BI._curved_batch_record_target!(positions, g, cache, T, 1, Val(:sl), 12_000_000; exact_inputs = inputs, k = 1)
+    target, status = only(positions.values)
+    @test status === BI._BATCH_PLACED
+    expected = map((hi, lo, y) -> Float64((BigFloat(hi) - y) + BigFloat(lo)), high, low, P.lmap(BigFloat.(target.c)...))
+    @test target.w === expected
+    @test target.w[1] != high[1] - target.c[1]
+end

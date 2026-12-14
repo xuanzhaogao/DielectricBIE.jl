@@ -74,6 +74,7 @@ end
     target = DB._CurvedGLNearTarget(c,(0.0,0.0,0.0),normal;normal_at_foot=true)
     process_before = DB._curved_gcq_own_fallbacks()
     forced = 0
+    scratch = DB._CurvedGCQNearScratch()
     for power in (-1/3,1.4,2.0,3.25)
         ru = DB.TensorRule1D(u,zeros(length(u)),[(0.0,0.5),(0.5,1.0)],z,w,
                              Matrix(Diagonal(u.^(-power))),power)
@@ -99,7 +100,7 @@ end
             before = DB._curved_gcq_own_fallbacks()
             # A nondefault tree depth uses the scalar walk in the
             # other caller of the checked own-strip routine.
-            for walk in (cache,DB._curved_gcq_near_cache(panel,g;max_depth=4))
+            for walk in (cache,DB._curved_gcq_near_cache(panel,g;max_depth=4,scratch))
                 stream_before = DB._curved_gcq_own_fallbacks(walk)
                 DB._curved_gcq_near_rows!(rows,g,walk,[target],kernel;tiers)
                 @test only(tiers) === :self

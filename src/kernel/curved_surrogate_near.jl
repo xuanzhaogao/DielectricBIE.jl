@@ -152,6 +152,23 @@ function _curved_gl_near_physical_target(g,xh,xl,n)
     return _CurvedGLNearTarget(c,w,n;check_foot=verified)
 end
 
+@inline function _curved_gl_near_reanchor_target(panel,g,t,xh,xl)
+    # At the scale of the centered strip rule, absolute fit roundoff can
+    # be significant relative to the gap. Anchor the divided differences
+    # at the original chart, keeping the low part of the target position.
+    gap2 = _dot3(t.w,t.w)
+    0 < gap2 < (2e-3g.diameter)^2 || return t
+    return _curved_gl_near_reanchor_close(panel,t,xh,xl)
+end
+
+@noinline function _curved_gl_near_reanchor_close(panel,t,xh,xl)
+    exact = _curved_exact_target(panel,t.c,xh,t.n,Val(false);xlow=xl)
+    w = Tuple(Float64.(exact.w))
+    # On-chart rows use their own normal and displacement certificate.
+    all(iszero,w) && return t
+    return _CurvedGLNearTarget(t.c,w,t.n;normal_at_foot=t.normal_at_foot,check_foot=t.check_foot)
+end
+
 function _curved_gl_near_descend(g,c,w,direction,scale)
     for _ in 1:20
         trial = clamp.(muladd.(scale,direction,c),0.0,1.0)

@@ -244,6 +244,23 @@ function _review_displacement(chart::_ReviewTiltedSelfQuad, (u,v), (du,dv), n)
     return (dx,dy,dz), -nd
 end
 
+@testset "Weak normal GL self rows use an SL-scaled noise floor" begin
+    DB = DielectricBIE
+    p = 12
+    kind = _ReviewTiltedSelfQuad(1e-4)
+    panel = _review_panel(DB,kind,p)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_self_batch_cache(panel,g)
+    trial = cache.interpolated
+    rows = zeros(p^2,p^2)
+    DB._curved_gl_self_rows!(rows,cache,Val(:dt))
+    @test trial.noise[] !== nothing
+    for node in (1,12,49,76,109,144)
+        reference = _review_reference(kind,panel,node,40)[2]
+        @test sum(abs,view(rows,:,node)-reference) <= 1e-12sum(abs,reference)
+    end
+end
+
 @testset "Curved GL self on a tilted non-affine plane" begin
     DB = DielectricBIE
     kind = _ReviewTiltedSelfQuad(0.0)
@@ -368,7 +385,15 @@ end
     rows = zeros(n,n)
     nodes = Int32[n,19,87,19,1]
     dest = transpose(zeros(length(nodes),n))
-    scratch = DB._CurvedGLSelfScratch()
+    rules = DB._CurvedGLSelfRuleStore()
+    leases = ntuple(_ -> DB._CurvedGLSelfScratch(;rule_store=rules),2)
+    tasks = map(leases) do lease
+        Threads.@spawn (DB._curved_gl_self_embedded_radial(p,16,lease),
+                        DB._curved_gl_self_radial_transfer(p,17,13,lease))
+    end
+    @test fetch(tasks[1]) === fetch(tasks[2])
+    @test leases[1].slices !== leases[2].slices
+    scratch = first(leases)
     for (k,kernel) in enumerate((Val(:sl),Val(:dt)))
         DB._curved_gl_self_rows!(rows,cache,kernel)
         @test count(trial.rejected) < n
@@ -527,4 +552,28 @@ end
             @test DB._curved_gl_exact_composite_exits() == exits
         end
     end
+end
+
+
+@testset "Nonstationary repaired exact GL foot uses scalar quadrature" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(4)
+    # At the active u=1 side the projected step in v contracts slowly.
+    # This Float64-only map leaves the lifted recovery unavailable.
+    chart(u::Float64, v::Float64) = (u, v, (v - 0.5)^2 / 2)
+    tangents(u, v) = ((1.0, 0.0, 0.0), (0.0, 1.0, v - 0.5))
+    panel = DB.CurvedPanel((0.0, 0.0, 0.0), chart, rule, rule; dmap = tangents)
+    x, n = (1.2, 0.5, 0.95), (0.0, 0.0, 1.0)
+    foot = (0.0, 0.95)
+    scalar, stream = zeros(length(panel.points)), zeros(length(panel.points))
+    work = DB._CurvedGLExactWork(panel)
+    failures = DB._curved_exact_foot_repair_failures()
+    repairs = DB._curved_exact_foot_repairs()
+    exits = DB._curved_gl_exact_composite_exits()
+    DB._curved_gl_exact_near_row!(scalar, panel, x, n, Val(:sl))
+    DB._curved_gl_exact_near_row!(stream, panel, work, foot, x, n, Val(:sl))
+    @test isequal(stream, scalar)
+    @test DB._curved_exact_foot_repairs() == repairs + 1
+    @test DB._curved_exact_foot_repair_failures() == failures + 1
+    @test DB._curved_gl_exact_composite_exits() == exits
 end

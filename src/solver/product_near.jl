@@ -1112,7 +1112,7 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         _tforeach_checked(eachindex(ps)) do k
             kind = batch_state.kinds[k]
             if (kind === :gl || kind === :gcq) && !isempty(sel[k])
-                plans[k] = _curved_batch_source_plan(gs[k], Ts[k], sel[k], k, kind, key, batch_state)
+                plans[k] = _curved_batch_source_plan(gs[k], Ts[k], sel[k], k, kind, key, batch_state, exact_inputs)
             end
         end
     end
@@ -1158,13 +1158,6 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
     end
     order = batch_state === nothing ? sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)]) :
             sortperm([(-it[5], i) for (i, it) in enumerate(items)])
-    first_stream = zeros(Int, length(ps))
-    for i in order
-        k, _, _, kind, _ = items[i]
-        if (kind === :gl || kind === :gcq) && first_stream[k] == 0
-            first_stream[k] = i
-        end
-    end
     counts = gl_near ? zeros(Int, length(items)) : Int[]
     batch_counts = batch_state === nothing ? _CurvedBatchCounts[] : fill(_EMPTY_CURVED_BATCH, length(items))
     exact_counts = exact_inputs === nothing ? _CurvedExactCounts[] : fill(_EMPTY_CURVED_EXACT, length(items))
@@ -1174,7 +1167,7 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         k, ix, own, kind, _ = items[i]
         if kind === :gl || kind === :gcq
             batch_counts[i] = _curved_batch_stream_rows!(sink!, gs[k], Ts[k], k, ix, kind, key,
-                                                         work, plans[k]::_CurvedBatchSourcePlan, i == first_stream[k];
+                                                         work, plans[k]::_CurvedBatchSourcePlan;
                                                          η_leaf, max_depth, batch, exact_inputs)
             if exact_inputs !== nothing
                 c = batch_counts[i]
@@ -1193,7 +1186,8 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
             for (b, t) in enumerate(ix)
                 nodes[b] = _gl_self_node(ps[k], Ts[k], t)
             end
-            _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, work, radials[k])
+            _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, work, radials[k],
+                                    batch_state.self_rule_store)
             batch_counts[i] = _CurvedBatchCounts((length(ix), 0, 0, 0))
         elseif kind === :strip
             counts[i] = _curved_gl_source_rows!(sink!, gs[k], Ts[k], k, ix, key, _curved_batch_walk_workspace!(work), work.walk_rows; η_leaf, max_depth, batch)
