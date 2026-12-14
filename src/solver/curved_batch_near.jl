@@ -42,16 +42,18 @@ end
 mutable struct _CurvedPlacementCounts
     rows::Int
     cap_hits::Int
+    stagnations::Int
     audited::Int
     non_global::Int
 end
 
-_CurvedPlacementCounts() = _CurvedPlacementCounts(0, 0, 0, 0)
+_CurvedPlacementCounts() = _CurvedPlacementCounts(0, 0, 0, 0, 0)
 
 function _curved_placement_summary(counts, tier)
     return (;
         rows = sum(c -> getproperty(c, tier).rows, counts; init = 0),
         cap_hits = sum(c -> getproperty(c, tier).cap_hits, counts; init = 0),
+        stagnations = sum(c -> getproperty(c, tier).stagnations, counts; init = 0),
         audited = sum(c -> getproperty(c, tier).audited, counts; init = 0),
         non_global = sum(c -> getproperty(c, tier).non_global, counts; init = 0))
 end
@@ -155,15 +157,22 @@ end
     if T.deferred_curved && T.cell[t] == (0, 0)
         _curved_batch_far(g, cache, T, t) && return _curved_batch_anchor(cache, T, t, kernel), _BATCH_PLACED
         x = _curved_gl_offset(T, t)
-        u, v, distance, w, capped = _curved_target_status(g.P, x)
+        u, v, distance, w, capped, stagnated = _curved_target_status(g.P, x)
         T.ur[t], T.vr[t] = u, v
         T.w[1, t], T.w[2, t], T.w[3, t] = w
         if placement !== nothing
             placement.rows += 1
             placement.cap_hits += capped
+            placement.stagnations += stagnated
             if placement_audit !== nothing
-                placement.audited += 1
-                placement.non_global += !placement_audit(g.P, x, (u, v), distance)
+                status = capped ? :cap : stagnated ? :stagnated : :converged
+                args = (g.P, x, (u, v), distance)
+                result = applicable(placement_audit, args..., status) ?
+                         placement_audit(args..., status) : placement_audit(args...)
+                if result !== nothing
+                    placement.audited += 1
+                    placement.non_global += !result
+                end
             end
         end
     end

@@ -72,30 +72,77 @@ function _curved_closest(P::Panel, x::Point, i = _curved_nearest_node(P, x)) whe
     return u, v, distance
 end
 
+# Work in physical coordinates: the tangent metric can magnify a small
+# coordinate rounding into many parameter ulps on an elongated panel.
+function _curved_placement_rounding2(anchor, y, trial)
+    absolute = anchor .+ y
+    next_absolute = anchor .+ trial
+    # Each endpoint can be rounded when represented in both frames.
+    radius = map(absolute, next_absolute, y, trial) do a, b, p, q
+        (eps(a) + eps(b) + eps(p) + eps(q)) / 2
+    end
+    return _dot3(radius, radius)
+end
+
+# At a residual plateau, a chart that supports BigFloat can resolve a
+# correction smaller than the Float64 map evaluation. Bound the work
+# even when the projected iteration does not converge.
+function _curved_placement_refine(P, x, u, v)
+    c = (BigFloat(u), BigFloat(v))
+    target = BigFloat.(x)
+    try
+        for _ in 1:12
+            y = P.lmap(c...)
+            yu, yv = _tangents_at(P, c...)
+            all(isfinite, y) && all(isfinite, yu) && all(isfinite, yv) || return nothing
+            trial = _curved_gl_near_foot_step(c, target .- y, yu, yv)
+            rounded = Float64.(c)
+            # A step inside the half-spacing leaves no resolved update
+            # in the returned parameter type. Use the smaller spacing
+            # at a power-of-two boundary.
+            radius = map(t -> min(t - prevfloat(t), nextfloat(t) - t), rounded)
+            all(i -> 2abs(trial[i] - c[i]) <= radius[i], 1:2) && return rounded
+            c = BigFloat.(trial)
+        end
+    catch err
+        # A valid Float64 chart may not implement higher precision.
+        err isa MethodError || err isa InexactError || rethrow()
+    end
+    return nothing
+end
+
 function _curved_closest_status(P::Panel, x::Point, i) where {Panel, Point}
     nv = length(P.rv.x)
     u, v = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     yu, yv = _tangents(P, u, v)
-    updates = 0
+    y = curved_lpoint(P, u, v)
     for iteration in 1:50
-        d = x .- curved_lpoint(P, u, v)
-        # Minimize the same quadratic model as the surrogate's foot
-        # search, including tangential motion along a constrained edge.
+        d = x .- y
         un, vn = _curved_gl_near_foot_step((u, v), d, yu, yv)
-        (un, vn) == (u, v) && break
-        # A few ulps in the unit chart can leave the rounded distance
-        # unchanged while the projected parameters oscillate.
-        if max(abs(un - u), abs(vn - v)) <= 4eps(Float64) &&
-           sum(abs2, x .- curved_lpoint(P, un, vn)) >= sum(abs2, d)
-            break
+        (un, vn) == (u, v) && return u, v, sqrt(sum(abs2, d)), false, false
+        du, dv = un - u, vn - v
+        motion = du .* yu .+ dv .* yv
+        # Only inspect the rounding floor when the linearized change in
+        # squared distance is at the resolution of the residual.
+        distance2 = _dot3(d, d)
+        small = _dot3(motion, motion) <= eps(distance2)
+        yn = curved_lpoint(P, un, vn)
+        if small && sum(abs2, x .- yn) >= sum(abs2, d) &&
+                    _dot3(motion, motion) <= _curved_placement_rounding2(P.anchor, y, yn)
+            return u, v, sqrt(sum(abs2, d)), false, true
         end
         yun, yvn = _tangents(P, un, vn)
-        all(isfinite, yun) && all(isfinite, yvn) || break
-        u, v = un, vn
+        all(isfinite, yun) && all(isfinite, yvn) || return u, v, sqrt(sum(abs2, d)), false, false
+        if iteration == 50
+            foot = small ? _curved_placement_refine(P, x, un, vn) : nothing
+            if foot !== nothing
+                return foot..., sqrt(sum(abs2, x .- curved_lpoint(P, foot...))), false, true
+            end
+            return un, vn, sqrt(sum(abs2, x .- yn)), true, false
+        end
+        u, v, y = un, vn, yn
         yu, yv = yun, yvn
-        updates = iteration
     end
-    return u, v, sqrt(sum(abs2, x .- curved_lpoint(P, u, v))), updates == 50
 end
 
 # A point x (P's anchor frame) as a target of the curved panel P: its closest point (u*, v*) of P (the foot), its
@@ -112,7 +159,7 @@ function _curved_target_status(P::Panel, x::NTuple{3, Float64}) where Panel
     # Keep the concrete panel in these calls when a task first compiles
     # the placement path concurrently with other builder tasks.
     i = @inline _curved_nearest_node(P, x)
-    us, vs, dist, capped = @inline _curved_closest_status(P, x, i)
+    us, vs, dist, capped, stagnated = @inline _curved_closest_status(P, x, i)
     ui, vi = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     if i == 1 && is_gl_panel(P) && us^2 + vs^2 <= ui^2 + vi^2 && all(iszero, curved_lpoint(P, 0.0, 0.0))
         step = @inline _curved_step(P, (0.0, 0.0), (us, vs))
@@ -121,7 +168,7 @@ function _curved_target_status(P::Panel, x::NTuple{3, Float64}) where Panel
         step = @inline _curved_step(P, (us, vs), (ui - us, vi - vs))
         w = (x .- P.lpoints[i]) .+ step
     end
-    return us, vs, dist, w, capped
+    return us, vs, dist, w, capped, stagnated
 end
 
 # y(b) - y(a) for parameter points a, b of panel P: ∫ of the tangents along the straight segment, so accurate

@@ -177,7 +177,7 @@ end
         return stats.batch_placement.exact_band
     end
     @test band((_, x, _, d) -> abs(d - abs(x[3])) <= 32eps()) ==
-        (rows = 1, cap_hits = 0, audited = 1, non_global = 0)
+        (rows = 1, cap_hits = 0, stagnations = 0, audited = 1, non_global = 0)
     @test band((args...) -> false).non_global == 1
     @test band(nothing).audited == 0
 end
