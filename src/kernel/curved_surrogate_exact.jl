@@ -47,8 +47,10 @@ function _curved_exact_target(panel, c, x, xlow, n, ::Val{On}, ::Type{T}) where 
 end
 
 const _CURVED_EXACT_FOOT_REPAIRS = Threads.Atomic{Int}(0)
+const _CURVED_EXACT_FOOT_REPAIR_FAILURES = Threads.Atomic{Int}(0)
 
 _curved_exact_foot_repairs() = _CURVED_EXACT_FOOT_REPAIRS[]
+_curved_exact_foot_repair_failures() = _CURVED_EXACT_FOOT_REPAIR_FAILURES[]
 
 @inline function _curved_exact_foot_stationary(u,w,tangent,tol)
     e = _dot3(w,tangent)
@@ -57,23 +59,31 @@ _curved_exact_foot_repairs() = _CURVED_EXACT_FOOT_REPAIRS[]
     return u == 0 ? e <= allowed : u == 1 ? e >= -allowed : abs(e) <= allowed
 end
 
-function _curved_exact_near_target(panel,foot,x,n,xlow)
+function _curved_exact_foot_stationary(panel,target)
+    c = Tuple(Float64.(target.c))
+    yu,yv = _surrogate_fit_tangents(panel,c...)
+    tol = 1e-6*_norm3(target.w)
+    return _curved_exact_foot_stationary(c[1],target.w,yu,tol) &&
+           _curved_exact_foot_stationary(c[2],target.w,yv,tol)
+end
+
+function _curved_exact_near_target(panel,foot,x,n,xlow;verify_repair=false)
     xh,xl = Tuple(Float64.(x)),Tuple(Float64.(xlow))
     normal = Tuple(Float64.(n))
     if foot !== nothing
         c = Tuple(Float64.(foot))
         all(t -> 0.0 <= t <= 1.0,c) || throw(ArgumentError("exact near foot must be inside the parameter square"))
         target = _curved_exact_target(panel,c,xh,normal,Val(false);xlow=xl)
-        yu,yv = _surrogate_fit_tangents(panel,c...)
-        tol = 1e-6*_norm3(target.w)
-        if _curved_exact_foot_stationary(c[1],target.w,yu,tol) &&
-           _curved_exact_foot_stationary(c[2],target.w,yv,tol)
-            return target
-        end
+        _curved_exact_foot_stationary(panel,target) && return target
         Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIRS,1)
     end
     u,v,_ = _curved_closest(panel,xh .+ xl)
-    return _curved_exact_target(panel,(u,v),xh,normal,Val(false);xlow=xl)
+    target = _curved_exact_target(panel,(u,v),xh,normal,Val(false);xlow=xl)
+    if verify_repair && foot !== nothing && !_curved_exact_foot_stationary(panel,target)
+        Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIR_FAILURES,1)
+        return nothing
+    end
+    return target
 end
 
 @inline function _curved_exact_displacement(panel, target::_CurvedExactTarget{BigFloat}, Δ, ::Val{K}) where K
@@ -333,7 +343,8 @@ function _curved_gl_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGLExactW
                                    kernel::Val; xlow=(0.0,0.0,0.0))
     work.ru === panel.ru && work.rv === panel.rv ||
         throw(ArgumentError("exact GL workspace needs the source density rules"))
-    target = _curved_exact_near_target(panel,foot,x,normal,xlow)
+    target = _curved_exact_near_target(panel,foot,x,normal,xlow;verify_repair=true)
+    target === nothing && return _curved_gl_exact_near_row!(row,panel,x,normal,kernel;xlow)
     if all(iszero,target.w)
         c = Tuple(Float64.(target.c))
         target = _curved_exact_target(panel,c,nothing,Tuple(Float64.(normal)),Val(true))

@@ -244,6 +244,23 @@ function _review_displacement(chart::_ReviewTiltedSelfQuad, (u,v), (du,dv), n)
     return (dx,dy,dz), -nd
 end
 
+@testset "Weak normal GL self rows use an SL-scaled noise floor" begin
+    DB = DielectricBIE
+    p = 12
+    kind = _ReviewTiltedSelfQuad(1e-4)
+    panel = _review_panel(DB,kind,p)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_self_batch_cache(panel,g)
+    trial = cache.interpolated
+    rows = zeros(p^2,p^2)
+    DB._curved_gl_self_rows!(rows,cache,Val(:dt))
+    @test trial.noise[] !== nothing
+    for node in (1,12,49,76,109,144)
+        reference = _review_reference(kind,panel,node,40)[2]
+        @test sum(abs,view(rows,:,node)-reference) <= 1e-12sum(abs,reference)
+    end
+end
+
 @testset "Curved GL self on a tilted non-affine plane" begin
     DB = DielectricBIE
     kind = _ReviewTiltedSelfQuad(0.0)
@@ -535,4 +552,26 @@ end
             @test DB._curved_gl_exact_composite_exits() == exits
         end
     end
+end
+
+
+@testset "Nonstationary repaired exact GL foot uses scalar quadrature" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u+0.5v,v,zero(u)),rule,rule)
+    # Clamping the unconstrained foot changes the stationarity condition
+    # on the free coordinate of this skew chart.
+    x,n = (0.2,0.8,0.03),(0.0,0.0,1.0)
+    foot = (0.0,0.95)
+    scalar,stream = zeros(length(panel.points)),zeros(length(panel.points))
+    work = DB._CurvedGLExactWork(panel)
+    failures = DB._curved_exact_foot_repair_failures()
+    repairs = DB._curved_exact_foot_repairs()
+    exits = DB._curved_gl_exact_composite_exits()
+    DB._curved_gl_exact_near_row!(scalar,panel,x,n,Val(:sl))
+    DB._curved_gl_exact_near_row!(stream,panel,work,foot,x,n,Val(:sl))
+    @test isequal(stream,scalar)
+    @test DB._curved_exact_foot_repairs() == repairs+1
+    @test DB._curved_exact_foot_repair_failures() == failures+1
+    @test DB._curved_gl_exact_composite_exits() == exits
 end

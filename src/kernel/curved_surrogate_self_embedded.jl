@@ -20,6 +20,8 @@ struct _CurvedGLSelfEmbeddedCache
     along_error::Vector{Float64}
     rejected::BitVector
     interpolation::Union{Nothing,_CurvedGLSelfRadialInterpWork}
+    diameter::Float64
+    noise::Ref{Union{Nothing,NTuple{3,Vector{Float64}}}}
 end
 
 function _curved_gl_self_embedded_weights(high, low)
@@ -142,7 +144,8 @@ function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
     jacobians = _curved_gl_self_jacobians(measure, radial, scratch)
     interp = transfer === nothing ? nothing : _CurvedGLSelfRadialInterpWork(transfer,p)
     return _CurvedGLSelfEmbeddedCache(stencils, work, jacobians, radial_weights, angular_weights,
-                                     zeros(p^2), zeros(p^2), zeros(p), zeros(p), falses(p^2),interp)
+                                     zeros(p^2), zeros(p^2), zeros(p), zeros(p), falses(p^2),interp,
+                                     g.diameter,Ref{Union{Nothing,NTuple{3,Vector{Float64}}}}(nothing))
 end
 
 @inline function _curved_gl_self_angular_moments(weights, basis, difference, p)
@@ -248,36 +251,61 @@ function _curved_gl_self_embedded_rows!(rows, cache, kernel::Val{K},
     return _curved_gl_self_embedded_rows!(rows,cache,kernel,nodes,pending,cache.interpolation,jacobians...)
 end
 
-function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,interp::I,jac_u::J,jac_v::J) where {K,I,J}
+@inline function _curved_gl_self_embedded_node!(row,cache,node,kernel::Val{K},
+                                               interp::I,jac_u::J,jac_v::J) where {K,I,J}
     stencils = cache.stencils
     x = stencils.radial.density_nodes
     p = length(x)
-    fill!(cache.rejected, false)
-    for (column, index) in enumerate(nodes)
+    i,j = cld(node,p),mod1(node,p)
+    c = (x[i],x[j])
+    n = stencils.normals[node]
+    fill!(row,0.0)
+    fill!(cache.radial_error,0.0)
+    fill!(cache.angular_error,0.0)
+    for side in 1:2
+        _curved_gl_self_embedded_triangle!(row,cache,n,c,i,j,2side-1,node,
+                                           side,Val(false),kernel,jac_u,interp)
+        _curved_gl_self_embedded_triangle!(row,cache,n,c,j,i,2side,node,
+                                           side,Val(true),kernel,jac_v,interp)
+    end
+    return nothing
+end
+
+@noinline function _curved_gl_self_embedded_noise_accepts!(cache,node,interp,jac_u,jac_v)
+    error = max(sum(abs,cache.radial_error),sum(abs,cache.angular_error))
+    workspace = cache.noise[]
+    if workspace === nothing
+        workspace = ntuple(_ -> similar(cache.radial_error),Val(3))
+        cache.noise[] = workspace
+    end
+    sl,radial,angular = workspace
+    copyto!(radial,cache.radial_error)
+    copyto!(angular,cache.angular_error)
+    _curved_gl_self_embedded_node!(sl,cache,node,Val(:sl),interp,jac_u,jac_v)
+    copyto!(cache.radial_error,radial)
+    copyto!(cache.angular_error,angular)
+    floor = (eps(Float64)/4)*(sum(abs,sl)/cache.diameter)
+    return isfinite(floor) && error <= floor
+end
+
+function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,interp::I,jac_u::J,jac_v::J) where {K,I,J}
+    fill!(cache.rejected,false)
+    for (column,index) in enumerate(nodes)
         node = Int(index)
         pending === nothing || pending[node] || continue
-        i, j = cld(node, p), mod1(node, p)
-        c = (x[i], x[j])
-        n = stencils.normals[node]
-        row = view(rows, :, column)
-        fill!(row, 0.0)
-        fill!(cache.radial_error, 0.0)
-        fill!(cache.angular_error, 0.0)
-        for side in 1:2
-            _curved_gl_self_embedded_triangle!(row, cache, n, c, i, j, 2side-1, node,
-                                              side, Val(false), kernel, jac_u,interp)
-            _curved_gl_self_embedded_triangle!(row, cache, n, c, j, i, 2side, node,
-                                              side, Val(true), kernel, jac_v,interp)
-        end
-        scale = sum(abs, row)
-        allowed = _CURVED_GL_SELF_AGREEMENT * scale
-        # The high product grid shares every kernel sample with both
-        # embedded comparisons. Each difference holds the other axis at
-        # its high order. Weak normal actions use the roundoff recovery
-        # in the Gaussian fallback.
+        row = view(rows,:,column)
+        _curved_gl_self_embedded_node!(row,cache,node,kernel,interp,jac_u,jac_v)
+        scale = sum(abs,row)
+        allowed = _CURVED_GL_SELF_AGREEMENT*scale
         cache.rejected[node] = !(isfinite(scale) && (K !== :dt || scale > 64eps(Float64)) &&
-                                 sum(abs, cache.radial_error) <= allowed &&
-                                 sum(abs, cache.angular_error) <= allowed)
+                                 sum(abs,cache.radial_error) <= allowed &&
+                                 sum(abs,cache.angular_error) <= allowed)
+        # An additional SL evaluation sets the roundoff floor when the
+        # ordinary budget rejects a weak normal action. Nearly zero rows
+        # still take the Gaussian path's original-chart roundoff check.
+        if K === :dt && cache.rejected[node] && 64eps(Float64) < scale <= 1e-3
+            cache.rejected[node] = !_curved_gl_self_embedded_noise_accepts!(cache,node,interp,jac_u,jac_v)
+        end
     end
     return cache.rejected
 end
