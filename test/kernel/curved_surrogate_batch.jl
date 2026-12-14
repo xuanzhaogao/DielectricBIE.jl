@@ -145,6 +145,44 @@ end
     @test only(tiers) === :close
 end
 
+@testset "Physical close targets use the original chart foot" begin
+    DB = DielectricBIE
+    function chart(u,v)
+        λ = log(oftype(u,6))
+        s = exp(λ*(0.5-u))
+        return ((exp(λ/2)-s)/λ,(v-0.5)/s+inv(2exp(λ/2)),zero(u))
+    end
+    function tangents(u,v)
+        λ = log(oftype(u,6))
+        s = exp(λ*(0.5-u))
+        return (s,λ*(v-0.5)/s,zero(u)),(zero(u),inv(s),zero(u))
+    end
+    rule = DB.gl_tensor_rule(12)
+    z,w = gausslegendre(6)
+    u = vcat((1 .+ z)./4,(3 .+ z)./4)
+    density = DB.TensorRule1D(u,zeros(length(u)),[(0.0,0.5),(0.5,1.0)],z,w,
+        Matrix(Diagonal(u.^(1/3))),-1/3)
+    anchor = (0.0,-Float64(inv(2sqrt(big(6.0)))),0.0)
+    n = _near_review_unit((0.3,-0.5,0.81))
+    for (ru,kind,make_cache) in ((rule,:gl,DB._curved_gl_near_cache),
+                                  (density,:edge,DB._curved_gcq_near_cache))
+        panel = CurvedPanel(anchor,chart,ru,rule;dmap=tangents,kind)
+        g = DB._fit_curved_surrogate(panel)
+        cache = make_cache(panel,g)
+        x = (0.0,0.0,1e-5g.diameter)
+        hi,lo = DB._curved_gl_near_local_position(g,x,nothing)
+        previous = DB._curved_gl_near_physical_target(g,hi,lo,n)
+        target = DB._CurvedGLNearTarget(g,cache,x,n)
+        foot = chart(BigFloat.(target.c)...)
+        exact = Tuple(Float64.(BigFloat.(hi) .+ BigFloat.(lo) .- foot))
+        @test target.c == previous.c
+        @test target.w == exact
+        @test !isequal(target.w,previous.w)
+        distant = DB._CurvedGLNearTarget((0.0,0.5),(0.0,0.0,0.1g.diameter),n)
+        @test DB._curved_gl_near_reanchor_target(panel,g,distant,hi,lo) === distant
+    end
+end
+
 @testset "Cached curved rows resolve the skew chart measure" begin
     DB = DielectricBIE
     p = 12

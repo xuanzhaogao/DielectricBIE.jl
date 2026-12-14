@@ -132,6 +132,7 @@ end
 
 struct _CurvedGLNearCache
     geometry::_CurvedSurrogate
+    panel::CurvedPanel
     origin::_CurvedCoeff
     work::_CurvedGLNearWorkspace
     close_work::_CurvedGLNearWorkspace
@@ -476,7 +477,7 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     projected = scratch === nothing ? zeros(p,p,block_size) :
         get!(() -> zeros(p,p,block_size),scratch.projections,(p,block_size))
     higher_whole = _curved_gl_higher_whole(g,p,fine_order,box_order,directional_logtol)
-    return _CurvedGLNearCache(g,origin,work,close_work,root,small,fine,limits,whole_admission,
+    return _CurvedGLNearCache(g,panel,origin,work,close_work,root,small,fine,limits,whole_admission,
                               higher_whole,Ref(zeros(0,0)),box_limits,Dict{Int,_CurvedGLChildAdmission}(),
                               box_logtol,box_theta,hessian,gradient,boxes,z,w,box_workspace,
                               Ref{Union{Nothing,_CurvedGLTileBuffers}}(tile_buffers),scratch,rule_store,
@@ -519,7 +520,8 @@ function _CurvedGLNearTarget(g::_CurvedSurrogate, cache::_CurvedGLNearCache, x,
     if _curved_gl_batch_distance2(cache.root,cache.origin+w) > cache.placement_limit2
         return _CurvedGLNearTarget((0.0,0.0),Tuple(w),n;check_foot=false)
     end
-    return _curved_gl_near_physical_target(g,hi,lo,n)
+    target = _curved_gl_near_physical_target(g,hi,lo,n)
+    return _curved_gl_near_reanchor_target(cache.panel,g,target,hi,lo)
 end
 
 @inline function _curved_gl_batch_values!(dest, points, x, n, ::Val{K}, jac=nothing) where K

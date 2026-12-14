@@ -474,7 +474,8 @@ function _CurvedGLNearTarget(g::_CurvedSurrogate,cache::_CurvedGCQNearCache,x,
     if _curved_gl_batch_distance2(root,cache.origin+w) > max(cache.cutoff2*depth_scale^2,cache.min_gap^2)
         return _CurvedGLNearTarget((0.0,0.0),Tuple(w),n;check_foot=false)
     end
-    return _curved_gl_near_physical_target(g,hi,lo,n)
+    target = _curved_gl_near_physical_target(g,hi,lo,n)
+    return _curved_gl_near_reanchor_target(cache.panel,g,target,hi,lo)
 end
 
 _curved_gcq_batch_points!(cache,rule::_CurvedBatchRule) = rule.points
