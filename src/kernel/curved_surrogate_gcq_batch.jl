@@ -43,7 +43,10 @@ _CurvedGCQPointBuffers() = _CurvedGCQPointBuffers(
 struct _CurvedGCQNearScratch
     own::_CurvedGCQOwnScratch
     points::Dict{Int,_CurvedGCQPointBuffers}
+    in_use::Threads.Atomic{Bool}
 end
+
+_CurvedGCQNearScratch(own,points) = _CurvedGCQNearScratch(own,points,Threads.Atomic{Bool}(false))
 
 _CurvedGCQNearScratch(;own_rule_store=nothing) =
     _CurvedGCQNearScratch(_CurvedGCQOwnScratch(;rule_store=own_rule_store),Dict{Int,_CurvedGCQPointBuffers}())
@@ -181,6 +184,7 @@ struct _CurvedGCQNearCache{P<:CurvedPanel}
     own_scratch::Union{Nothing,_CurvedGCQOwnScratch}
     point_buffers::Dict{Int,_CurvedGCQPointBuffers}
     own_fallbacks::Base.RefValue{Int}
+    in_use::Threads.Atomic{Bool}
 end
 
 function _curved_gcq_batch_u(rule, legendre, jacobi, ua, ub,scratch=_CurvedGCQAxisScratch())
@@ -374,6 +378,8 @@ Use one cache per concurrent row stream. Pass the same `rule_store`
 to each cache to share the immutable rules and weighted-axis products
 of one source. Lease an optional `scratch` to one active cache at a
 time to reuse positions and own-strip moment tables across sources.
+Constructing a cache with scratch already leased by a constructor or a
+row call throws `ArgumentError`.
 """
 function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                 order::Int=max(length(panel.ru.z0)+10,length(panel.rv.x)+12,
@@ -450,8 +456,8 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
         _CurvedGCQLocalWork(panel.ru,panel.rv,g,self_order,radial_order,local_geometry,workspace)
     self_work.patches = work.patches
     monotone = _curved_gcq_monotone_projection(g)
-    point_buffers = scratch === nothing ? Dict{Int,_CurvedGCQPointBuffers}() : scratch.points
-    foreach(buffers -> fill!(buffers.rules,nothing),values(point_buffers))
+    in_use = scratch === nothing ? Threads.Atomic{Bool}(false) : scratch.in_use
+    point_buffers = _curved_gcq_lease_points(scratch)
     own_scratch = scratch === nothing ? nothing : scratch.own
     return _CurvedGCQNearCache(g,origin,panel,work,self_work,monotone,sizehint!(NTuple{4,Float64}[],64),
         legendre,jacobi,transverse,transverse_reference,boxes,rules,hessian,global_scale,
@@ -460,7 +466,30 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
         (zeros(v_order,order),zeros(refined_order,order)),zeros(pv,order),zeros(pv,pu),
         Ref{Union{Nothing,_CurvedGCQBoxBatch}}(nothing),
         Ref{Union{Nothing,_CurvedGCQOwnTree}}(nothing),
-        Ref{Union{Nothing,_CurvedGCQOwnStrips}}(nothing),own_scratch,point_buffers,Ref(0))
+        Ref{Union{Nothing,_CurvedGCQOwnStrips}}(nothing),own_scratch,point_buffers,Ref(0),in_use)
+end
+
+_curved_gcq_lease_points(::Nothing) = Dict{Int,_CurvedGCQPointBuffers}()
+
+const _CURVED_GCQ_NEAR_LEASE_REJECTIONS = Threads.Atomic{Int}(0)
+_curved_gcq_near_lease_rejections() = _CURVED_GCQ_NEAR_LEASE_REJECTIONS[]
+
+@inline function _curved_gcq_acquire_lease(in_use)
+    if Threads.atomic_cas!(in_use,false,true)
+        Threads.atomic_add!(_CURVED_GCQ_NEAR_LEASE_REJECTIONS,1)
+        throw(ArgumentError("GCQ near cache or scratch lease is already in use"))
+    end
+    return nothing
+end
+
+function _curved_gcq_lease_points(scratch::_CurvedGCQNearScratch)
+    _curved_gcq_acquire_lease(scratch.in_use)
+    try
+        foreach(buffers -> fill!(buffers.rules,nothing),values(scratch.points))
+        return scratch.points
+    finally
+        scratch.in_use[] = false
+    end
 end
 
 function _CurvedGLNearTarget(g::_CurvedSurrogate,cache::_CurvedGCQNearCache,x,
@@ -838,10 +867,23 @@ Close offsets use cached rules away from the target and metric-aware
 weighted strips on the unresolved boxes. On-chart targets at order 12
 share certified rectangular rules. An unresolved own row uses checked
 original-chart quadrature and reports tier `:exact_self`.
+
+Use a cache and its optional scratch in one active call at a time.
+An overlapping row call on the same cache or scratch throws
+`ArgumentError`. Cache construction also needs exclusive scratch access.
 """
 function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogate,
                                cache::_CurvedGCQNearCache, targets::AbstractVector{_CurvedGLNearTarget},
                                kernel::Union{Val{:sl},Val{:dt}};tiers=nothing)
+    _curved_gcq_acquire_lease(cache.in_use)
+    try
+        return _curved_gcq_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
+    finally
+        cache.in_use[] = false
+    end
+end
+
+function _curved_gcq_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
     Base.require_one_based_indexing(rows,targets)
     g === cache.geometry || throw(ArgumentError("cached GCQ rows need the cache's surrogate"))
     size(rows) == (length(cache.projected),length(targets)) ||

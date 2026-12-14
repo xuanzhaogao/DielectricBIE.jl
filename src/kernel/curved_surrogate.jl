@@ -647,6 +647,8 @@ include("curved_surrogate_fit.jl")
 include("curved_surrogate_self.jl")
 include("curved_surrogate_self_embedded.jl")
 include("curved_surrogate_self_batch.jl")
+include("curved_planar_certificate.jl")
+include("curved_surrogate_self_frame.jl")
 
 include("curved_surrogate_near.jl")
 include("curved_surrogate_exact.jl")

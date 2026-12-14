@@ -270,7 +270,7 @@ function _review_displacement(chart::_ReviewTiltedSelfQuad, (u,v), (du,dv), n)
     return (dx,dy,dz), -nd
 end
 
-@testset "Weak normal GL self rows use the original chart" begin
+@testset "Weak normal GL self rows use a checked local frame" begin
     DB = DielectricBIE
     p = 12
     kind = _ReviewTiltedSelfQuad(1e-4)
@@ -280,9 +280,11 @@ end
     radial = DB._curved_gl_self_radial(p,DB._curved_gl_self_batch_radial_order(panel,g))
     rows = zeros(p^2,length(nodes))
     before = DB._curved_gl_self_original_chart_rows()
+    local_before = DB._curved_gl_self_local_frame_rows()
     DB._curved_gl_self_rows!(rows,panel,g,radial,DB._CurvedGLSelfScratch(),nodes,Val(:dt))
-    @test DB._curved_gl_self_original_chart_rows() ==
-        (rows=before.rows+length(nodes),failures=before.failures)
+    @test DB._curved_gl_self_original_chart_rows() == before
+    @test DB._curved_gl_self_local_frame_rows() ==
+        (rows=local_before.rows+length(nodes),rejected=local_before.rejected,planar=local_before.planar)
     for (column,node) in enumerate(nodes)
         reference = _review_reference(kind,panel,node,40)[2]
         @test sum(abs,view(rows,:,column)-reference) <= 1e-12sum(abs,reference)
@@ -307,12 +309,14 @@ end
     node = 36
     DB._curved_gl_exact_self_row!(reference,graded,node,Val(:dt))
     before = DB._curved_gl_self_original_chart_rows()
+    local_before = DB._curved_gl_self_local_frame_rows()
     DB._curved_gl_self_rows!(dest,graded,fit,warm,scratch,[node],Val(:dt))
     @test sum(abs,vec(dest)-reference) <= 1e-12sum(abs,reference)
     gauss = DB._curved_gl_self_batch_cache(graded,fit,warm,scratch;embedded=false)
     DB._curved_gl_self_gauss_rows!(dest,gauss,Val(:dt),nothing,[node])
     @test sum(abs,vec(dest)-reference) <= 1e-12sum(abs,reference)
-    @test DB._curved_gl_self_original_chart_rows() == (rows=before.rows+2,failures=before.failures)
+    @test DB._curved_gl_self_original_chart_rows() == before
+    @test DB._curved_gl_self_local_frame_rows() == (rows=local_before.rows+2,rejected=local_before.rejected,planar=local_before.planar)
 end
 
 @testset "Curved GL self on a tilted non-affine plane" begin
@@ -325,7 +329,8 @@ end
         sl, dt = zeros(p^2,p^2), zeros(p^2,p^2)
         DB._curved_gl_self_rows!(sl, cache, Val(:sl))
         DB._curved_gl_self_rows!(dt, cache, Val(:dt))
-        @test all(j -> sum(abs, view(dt,:,j)) <= 1e-15sum(abs, view(sl,:,j))/g.diameter, 1:p^2)
+        @test DB._curved_gl_chart_is_planar(panel.lmap)
+        @test iszero(dt)
         for j in (1,p^2)
             ref = _review_reference(kind, panel, j, 40)[1]
             @test sum(abs, view(sl,:,j) .- ref) <= 1e-12sum(abs, ref)
@@ -393,11 +398,13 @@ end
         full = zeros(n, n)
         for kernel in (Val(:sl), Val(:dt))
             original_chart_before = DB._curved_gl_self_original_chart_rows().rows
+            local_before = DB._curved_gl_self_local_frame_rows()
             DB._curved_gl_self_rows!(full, cache, kernel)
             if table === radial && panel === sphere
                 @test count(cache.embedded.rejected) < n
             elseif panel === plane && kernel === Val(:dt)
-                @test DB._curved_gl_self_original_chart_rows().rows > original_chart_before
+                @test (DB._curved_gl_self_original_chart_rows().rows-original_chart_before +
+                       DB._curved_gl_self_local_frame_rows().planar-local_before.planar) > 0
             end
             # The backing block includes other target rows and columns.
             # Transposing its view presents the cardinal-major destination.
@@ -459,9 +466,12 @@ end
             @test sum(abs,view(rows,:,node).-reference) <= 1e-12sum(abs,reference)
         end
     end
-    # Zero Dᵀ takes the stable path after each deliberately weak action.
+    # A Float64-only chart bypasses the symbolic plane proof and
+    # exercises both retries on an exactly zero Dᵀ row.
     rule = DB.gl_tensor_rule(p)
-    plane = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),rule,rule)
+    map64(u::Float64,v::Float64) = (u,v,0.0)
+    tangents64(u,v) = ((1.0,0.0,0.0),(0.0,1.0,0.0))
+    plane = DB.CurvedPanel((0.0,0.0,0.0),map64,rule,rule;dmap=tangents64)
     flat = DB._fit_curved_surrogate(plane)
     prior = DB._curved_gl_self_rule_retries(scratch)
     process_prior = DB._curved_gl_self_rule_retries()

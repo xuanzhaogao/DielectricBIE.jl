@@ -155,6 +155,7 @@ end
         @test :boxes in tiers
         @test tiers == expected && isequal(rows,reference)
     end
+    rejected = DB._curved_gl_near_lease_rejections()
     scratch.in_use[] = true
     try
         for i in 1:2
@@ -163,4 +164,5 @@ end
     finally
         scratch.in_use[] = false
     end
+    @test DB._curved_gl_near_lease_rejections() == rejected+2
 end
