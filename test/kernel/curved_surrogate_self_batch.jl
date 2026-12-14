@@ -352,6 +352,46 @@ end
     @test DB._curved_gl_self_rows!(empty_dest, sphere, g, radial, scratch, 1:0, kernel) === empty_dest
 end
 
+@testset "Interpolated GL self keeps both row checks and mapped bits" begin
+    DB = DielectricBIE
+    p = 12
+    n = p^2
+    kind = Val(:small_sphere)
+    panel = _review_panel(DB,kind,p)
+    g = DB._fit_curved_surrogate(panel)
+    radial = DB._curved_gl_self_radial(p,p+DB._CURVED_GL_SELF_RADIAL_PADDING)
+    cache = DB._curved_gl_self_batch_cache(panel,g,radial)
+    trial = cache.interpolated
+    @test trial !== nothing
+    @test length(trial.stencils.radial.nodes) < length(cache.embedded.stencils.radial.nodes)
+    rows = zeros(n,n)
+    nodes = Int32[n,19,87,19,1]
+    dest = transpose(zeros(length(nodes),n))
+    scratch = DB._CurvedGLSelfScratch()
+    for (k,kernel) in enumerate((Val(:sl),Val(:dt)))
+        DB._curved_gl_self_rows!(rows,cache,kernel)
+        @test count(trial.rejected) < n
+        DB._curved_gl_self_rows!(dest,panel,g,radial,scratch,nodes,kernel)
+        @test reinterpret(UInt64,vec(collect(dest))) == reinterpret(UInt64,vec(rows[:,nodes]))
+        for node in unique(nodes)
+            reference = _review_reference(kind,panel,node,40)[k]
+            @test sum(abs,view(rows,:,node).-reference) <= 1e-12sum(abs,reference)
+        end
+    end
+    # Zero Dᵀ takes the stable path after each deliberately weak action.
+    rule = DB.gl_tensor_rule(p)
+    plane = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),rule,rule)
+    flat = DB._fit_curved_surrogate(plane)
+    prior = DB._curved_gl_self_rule_retries(scratch)
+    process_prior = DB._curved_gl_self_rule_retries()
+    DB._curved_gl_self_rows!(dest,plane,flat,radial,scratch,nodes,Val(:dt))
+    @test all(iszero,dest)
+    @test DB._curved_gl_self_rule_retries(scratch) ==
+        (interpolated=prior.interpolated+length(nodes),embedded=prior.embedded+length(nodes))
+    @test DB._curved_gl_self_rule_retries() ==
+        (interpolated=process_prior.interpolated+length(nodes),embedded=process_prior.embedded+length(nodes))
+end
+
 @testset "Direct exact-chart GL self and off-panel rows" begin
     DB = DielectricBIE
     p = 8

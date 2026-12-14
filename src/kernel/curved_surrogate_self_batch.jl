@@ -54,13 +54,33 @@ struct _CurvedGLSelfBatchCache
     jacobians::Union{Nothing,NTuple{2,_CurvedGLSelfJacobianSlices}}
     convergence::Union{Nothing,_CurvedGLSelfConvergence}
     embedded::Union{Nothing,_CurvedGLSelfEmbeddedCache}
+    interpolated::Union{Nothing,_CurvedGLSelfEmbeddedCache}
+end
+
+const _CURVED_GL_SELF_INTERPOLATED_RETRIES = Threads.Atomic{Int}(0)
+const _CURVED_GL_SELF_EMBEDDED_RETRIES = Threads.Atomic{Int}(0)
+
+_curved_gl_self_rule_retries() = (interpolated=_CURVED_GL_SELF_INTERPOLATED_RETRIES[],
+                                 embedded=_CURVED_GL_SELF_EMBEDDED_RETRIES[])
+
+_curved_gl_self_rule_retries(scratch::_CurvedGLSelfScratch) =
+    (interpolated=scratch.interpolated_retries[], embedded=scratch.embedded_retries[])
+
+function _curved_gl_self_rule_retry!(rejected,nodes,stream,process)
+    any(rejected) || return false
+    n = count(i -> rejected[i],nodes)
+    stream === nothing || (stream[] += n)
+    Threads.atomic_add!(process,n)
+    return true
 end
 
 # A prepared fixed rule remains available for diagnostics.
 _CurvedGLSelfBatchCache(stencils, work, jacobians) =
-    _CurvedGLSelfBatchCache(stencils, work, jacobians, nothing, nothing)
+    _CurvedGLSelfBatchCache(stencils, work, jacobians, nothing)
 _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence) =
     _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence, nothing)
+_CurvedGLSelfBatchCache(stencils, work, jacobians, convergence, embedded) =
+    _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence, embedded, nothing)
 
 # A constant tangent matrix bounds the metric variation only on smooth
 # charts. Use the full Duffy rule when the two tangent fields vary enough
@@ -353,10 +373,14 @@ function _curved_gl_self_batch_cache(panel, g, radial, scratch; embedded=true)
     convergence = _CurvedGLSelfConvergence(panel, g, measure, refinements, zeros(p^2), scratch,
                                            rules, [], fallback)
     # An owned batch can retain the embedded tables with its own scratch.
-    embedded_cache = use_embedded ?
-        _curved_gl_self_embedded_cache(panel, g, scratch === nothing ? _CurvedGLSelfScratch() : scratch,
-                                       measure) : nothing
-    return _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence, embedded_cache)
+    if use_embedded
+        embedded_scratch = scratch === nothing ? _CurvedGLSelfScratch() : scratch
+        embedded_cache = _curved_gl_self_embedded_cache(panel,g,embedded_scratch,measure)
+        interpolated_cache = _curved_gl_self_try_interpolation(panel,g) ?
+            _curved_gl_self_embedded_cache(panel,g,embedded_scratch,measure;interpolate=true) : nothing
+        return _CurvedGLSelfBatchCache(stencils,work,jacobians,convergence,embedded_cache,interpolated_cache)
+    end
+    return _CurvedGLSelfBatchCache(stencils,work,jacobians,convergence)
 end
 
 function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, panel::CurvedPanel, g::_CurvedSurrogate,
@@ -385,9 +409,17 @@ function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, panel::CurvedPanel
     isempty(nodes) && return rows
     rejected = nothing
     if _curved_gl_self_uses_embedded(panel, g, radial)
-        trial = _curved_gl_self_embedded_cache(panel, g, scratch)
-        rejected = _curved_gl_self_embedded_rows!(rows, trial, kernel, nodes)
-        any(rejected) || return rows
+        measure = maximum(size(g.coeffs)) <= 20 ? _curved_gl_self_measure_coefficients(g) : nothing
+        if _curved_gl_self_try_interpolation(panel,g)
+            trial = _curved_gl_self_embedded_cache(panel,g,scratch,measure;interpolate=true)
+            rejected = _curved_gl_self_embedded_rows!(rows,trial,kernel,nodes)
+            _curved_gl_self_rule_retry!(rejected,nodes,scratch.interpolated_retries,
+                                       _CURVED_GL_SELF_INTERPOLATED_RETRIES) || return rows
+        end
+        fine = _curved_gl_self_embedded_cache(panel,g,scratch,measure)
+        rejected = _curved_gl_self_embedded_rows!(rows,fine,kernel,nodes,rejected)
+        _curved_gl_self_rule_retry!(rejected,nodes,scratch.embedded_retries,
+                                   _CURVED_GL_SELF_EMBEDDED_RETRIES) || return rows
     end
     cache = _curved_gl_self_batch_cache(panel, g, radial, scratch; embedded=false)
     return _curved_gl_self_gauss_rows!(rows, cache, kernel, rejected, nodes)
@@ -396,9 +428,14 @@ end
 function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSelfBatchCache,
                                kernel::Val)
     rejected = nothing
+    nodes = Base.OneTo(length(cache.stencils.normals))
+    if cache.interpolated !== nothing
+        rejected = _curved_gl_self_embedded_rows!(rows,cache.interpolated,kernel,nodes)
+        _curved_gl_self_rule_retry!(rejected,nodes,nothing,_CURVED_GL_SELF_INTERPOLATED_RETRIES) || return rows
+    end
     if cache.embedded !== nothing
-        rejected = _curved_gl_self_embedded_rows!(rows, cache.embedded, kernel)
-        any(rejected) || return rows
+        rejected = _curved_gl_self_embedded_rows!(rows,cache.embedded,kernel,nodes,rejected)
+        _curved_gl_self_rule_retry!(rejected,nodes,nothing,_CURVED_GL_SELF_EMBEDDED_RETRIES) || return rows
     end
     return _curved_gl_self_gauss_rows!(rows, cache, kernel, rejected)
 end

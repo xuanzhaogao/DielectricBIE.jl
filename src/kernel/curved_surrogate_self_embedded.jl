@@ -1,3 +1,13 @@
+struct _CurvedGLSelfRadialInterpWork
+    plan::_CurvedGLSelfRadialTransfer
+    samples::Matrix{Float64}
+    angular_samples::Matrix{Float64}
+    high::Matrix{Float64}
+    radial::Matrix{Float64}
+    angular::Matrix{Float64}
+    radial_along::Vector{Float64}
+end
+
 struct _CurvedGLSelfEmbeddedCache
     stencils::_CurvedGLSelfStencils
     work::_CurvedGLSelfWorkspace
@@ -9,6 +19,7 @@ struct _CurvedGLSelfEmbeddedCache
     edge_error::Vector{Float64}
     along_error::Vector{Float64}
     rejected::BitVector
+    interpolation::Union{Nothing,_CurvedGLSelfRadialInterpWork}
 end
 
 function _curved_gl_self_embedded_weights(high, low)
@@ -63,14 +74,56 @@ function _curved_gl_self_uses_embedded(panel, g, radial)
            _curved_gl_self_matches_rules(panel, radial)
 end
 
+function _curved_gl_self_radial_cardinals(nodes, targets)
+    bary = _curved_gcq_own_bary(nodes)
+    coefficients = Matrix{Float64}(undef,length(nodes),length(targets))
+    for (column,x) in enumerate(targets)
+        basis = view(coefficients,:,column)
+        basis ./= _barycentric!(basis,nodes,bary,x)
+    end
+    return coefficients
+end
+
+function _curved_gl_self_radial_transfer(p, order, coarse, scratch)
+    return get!(scratch.radial_transfer,(p,order,coarse)) do
+        z,_ = _curved_gl_near_gauss01(order)
+        samples = _curved_gl_self_radial(p,z,ones(length(z)))
+        # The product of the two density cardinals is degree 2p-2
+        # in r. Integrate the high radial interpolant times that
+        # product exactly in the projection (up to roundoff).
+        q = cld(order+2p-2,2)
+        projection = _curved_gl_self_radial(p,q)
+        kept = round.(Int,range(1,order;length=coarse))
+        high = _curved_gl_self_radial_cardinals(z,projection.nodes)
+        difference = copy(high)
+        difference[kept,:] .-= _curved_gl_self_radial_cardinals(z[kept],projection.nodes)
+        weighted = projection.across .* reshape(projection.weights,1,q,1,1)
+        return _CurvedGLSelfRadialTransfer(samples,projection,high,difference,weighted)
+    end
+end
+
+function _CurvedGLSelfRadialInterpWork(transfer,p)
+    ns = length(transfer.samples.nodes)
+    nq = length(transfer.projection.nodes)
+    return _CurvedGLSelfRadialInterpWork(transfer,zeros(p,ns),zeros(p,ns),zeros(p,nq),
+                                       zeros(p,nq),zeros(p,nq),zeros(p))
+end
+
+_curved_gl_self_try_interpolation(panel,g) =
+    length(panel.ru.x) == 12 && maximum(size(g.coeffs)) <= 26
+
 function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
                                         measure=maximum(size(g.coeffs)) <= 20 ?
-                                            _curved_gl_self_measure_coefficients(g) : nothing)
+                                            _curved_gl_self_measure_coefficients(g) : nothing;
+                                       interpolate=false)
     p = length(panel.ru.x)
     m = maximum(size(g.coeffs))
     order = p + (m <= 15 ? 4 : m <= 20 ? 8 : 10)
     margin = m <= 20 ? -4 : -2
-    radial, radial_weights = _curved_gl_self_embedded_radial(p, order, scratch)
+    sample_order = p + (m <= 15 ? 5 : m <= 20 ? 9 : 13)
+    transfer = interpolate ? _curved_gl_self_radial_transfer(p,sample_order,sample_order-4,scratch) : nothing
+    radial, radial_weights = transfer === nothing ? _curved_gl_self_embedded_radial(p,order,scratch) :
+                                                    (transfer.samples,Float64[])
     angular = get!(scratch.angular, (p, -1)) do
         Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
     end
@@ -81,12 +134,23 @@ function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
                                      maximum(t -> length(t.weights), angular))
     work = _CurvedGLSelfWorkspace(stencils)
     jacobians = _curved_gl_self_jacobians(measure, radial, scratch)
+    interp = transfer === nothing ? nothing : _CurvedGLSelfRadialInterpWork(transfer,p)
     return _CurvedGLSelfEmbeddedCache(stencils, work, jacobians, radial_weights, angular_weights,
-                                     zeros(p^2), zeros(p^2), zeros(p), zeros(p), falses(p^2))
+                                     zeros(p^2), zeros(p^2), zeros(p), zeros(p), falses(p^2),interp)
+end
+
+@inline function _curved_gl_self_angular_moments(weights, basis, difference, p)
+    high, delta = 0.0, 0.0
+    @inbounds @simd for k in eachindex(difference)
+        term = weights[k]*basis[k,p]
+        high += term
+        delta = muladd(term,difference[k],delta)
+    end
+    return high,delta
 end
 
 @inline function _curved_gl_self_embedded_triangle!(row, cache, n, c, ia, ib, edge, node,
-                                                    side, swap::Val{Swap}, kernel, jacobian) where Swap
+                                                    side, swap::Val{Swap}, kernel, jacobian, ::Nothing) where Swap
     stencils, work = cache.stencils, cache.work
     radial = stencils.radial
     p = length(work.along)
@@ -95,14 +159,8 @@ end
     @inbounds for q in eachindex(radial.nodes)
         _curved_gl_self_point_weights!(stencils, work, n, c, ib, tri, side, swap, kernel, jacobian, q)
         for j in 1:p
-            high, delta = 0.0, 0.0
-            @simd for k in eachindex(tri.weights)
-                term = work.kernel[k] * tri.basis[k, j]
-                high += term
-                delta = muladd(term, angular_difference[k], delta)
-            end
-            work.edge[j] = high
-            cache.edge_error[j] = delta
+            work.edge[j],cache.edge_error[j] =
+                _curved_gl_self_angular_moments(work.kernel,tri.basis,angular_difference,j)
         end
         fill!(work.along, 0.0)
         fill!(cache.along_error, 0.0)
@@ -129,24 +187,69 @@ end
     return nothing
 end
 
+function _curved_gl_self_embedded_triangle!(row,cache,n,c,ia,ib,edge,node,side,swap::Val{Swap},
+                                            kernel,jacobian,interp::_CurvedGLSelfRadialInterpWork) where Swap
+    stencils,work = cache.stencils,cache.work
+    p = length(work.along)
+    tri = stencils.angular[edge,node]
+    difference = cache.angular_weights[edge,node]
+    @inbounds for q in eachindex(stencils.radial.nodes)
+        _curved_gl_self_point_weights!(stencils,work,n,c,ib,tri,side,swap,kernel,jacobian,q)
+        for j in 1:p
+            interp.samples[j,q],interp.angular_samples[j,q] =
+                _curved_gl_self_angular_moments(work.kernel,tri.basis,difference,j)
+        end
+    end
+    plan = interp.plan
+    mul!(interp.high,interp.samples,plan.high)
+    mul!(interp.radial,interp.samples,plan.difference)
+    mul!(interp.angular,interp.angular_samples,plan.high)
+    radial = plan.projection
+    @inbounds for q in eachindex(radial.nodes)
+        fill!(work.along,0.0)
+        fill!(interp.radial_along,0.0)
+        fill!(cache.along_error,0.0)
+        for j in 1:p
+            @simd for i in 1:p
+                basis = radial.along[i,j,q,ia]
+                work.along[i] = muladd(basis,interp.high[j,q],work.along[i])
+                interp.radial_along[i] = muladd(basis,interp.radial[j,q],interp.radial_along[i])
+                cache.along_error[i] = muladd(basis,interp.angular[j,q],cache.along_error[i])
+            end
+        end
+        for i in 1:p
+            @simd for j in 1:p
+                a,b = Swap ? (j,i) : (i,j)
+                k = (i-1)*p+j
+                scale = plan.weighted_across[b,q,ib,side]
+                row[k] = muladd(work.along[a],scale,row[k])
+                cache.radial_error[k] = muladd(interp.radial_along[a],scale,cache.radial_error[k])
+                cache.angular_error[k] = muladd(cache.along_error[a],scale,cache.angular_error[k])
+            end
+        end
+    end
+    return nothing
+end
+
 function _curved_gl_self_embedded_rows!(rows, cache, kernel::Val{K},
-                                        nodes=Base.OneTo(length(cache.stencils.normals))) where K
+                                        nodes=Base.OneTo(length(cache.stencils.normals)), pending=nothing) where K
     K in (:sl, :dt) || throw(ArgumentError("kernel must be :sl or :dt"))
     _curved_gl_self_check_rows(rows, length(cache.stencils.normals), length(nodes))
     jacobians = cache.jacobians
     if jacobians === nothing
-        return _curved_gl_self_embedded_rows!(rows, cache, kernel, nodes, nothing, nothing)
+        return _curved_gl_self_embedded_rows!(rows,cache,kernel,nodes,pending,cache.interpolation,nothing,nothing)
     end
-    return _curved_gl_self_embedded_rows!(rows, cache, kernel, nodes, jacobians...)
+    return _curved_gl_self_embedded_rows!(rows,cache,kernel,nodes,pending,cache.interpolation,jacobians...)
 end
 
-function _curved_gl_self_embedded_rows!(rows, cache, kernel::Val{K}, nodes, jac_u::J, jac_v::J) where {K,J}
+function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,interp::I,jac_u::J,jac_v::J) where {K,I,J}
     stencils = cache.stencils
     x = stencils.radial.density_nodes
     p = length(x)
     fill!(cache.rejected, false)
     for (column, index) in enumerate(nodes)
         node = Int(index)
+        pending === nothing || pending[node] || continue
         i, j = cld(node, p), mod1(node, p)
         c = (x[i], x[j])
         n = stencils.normals[node]
@@ -156,9 +259,9 @@ function _curved_gl_self_embedded_rows!(rows, cache, kernel::Val{K}, nodes, jac_
         fill!(cache.angular_error, 0.0)
         for side in 1:2
             _curved_gl_self_embedded_triangle!(row, cache, n, c, i, j, 2side-1, node,
-                                              side, Val(false), kernel, jac_u)
+                                              side, Val(false), kernel, jac_u,interp)
             _curved_gl_self_embedded_triangle!(row, cache, n, c, j, i, 2side, node,
-                                              side, Val(true), kernel, jac_v)
+                                              side, Val(true), kernel, jac_v,interp)
         end
         scale = sum(abs, row)
         allowed = _CURVED_GL_SELF_AGREEMENT * scale
