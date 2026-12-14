@@ -1168,7 +1168,8 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         if kind === :gl || kind === :gcq
             batch_counts[i] = _curved_batch_stream_rows!(sink!, gs[k], Ts[k], k, ix, kind, key,
                                                          work, plans[k]::_CurvedBatchSourcePlan;
-                                                         η_leaf, max_depth, batch, exact_inputs)
+                                                         η_leaf, max_depth, batch, exact_inputs,
+                                                         own_rule_store = batch_state.own_rule_store)
             if exact_inputs !== nothing
                 c = batch_counts[i]
                 near = c.unresolved_offset + c.unplaced_foot

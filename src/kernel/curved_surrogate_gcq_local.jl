@@ -420,7 +420,7 @@ function _curved_gcq_monotone_projection(g)
     return min(a,d) > 0.25 && b*c < 0.5a*d
 end
 
-function _curved_gcq_dd_target(g,t)
+function _curved_gl_near_dd_target(g,t)
     x,ex = _two_sum(2t.c[1],-1.0)
     y,ey = _two_sum(2t.c[2],-1.0)
     yu,yv = _curved_surrogate_tangents(g,t.c)
@@ -436,6 +436,8 @@ function _curved_gcq_dd_target(g,t)
     end
     return map(first,parts),map(last,parts)
 end
+
+_curved_gcq_dd_target(g,t) = _curved_gl_near_dd_target(g,t)
 
 function _curved_gcq_box_foot(g,t,xh,xl,bounds)
     a,b,c,d = bounds

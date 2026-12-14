@@ -60,6 +60,53 @@ end
     end
 end
 
+@testset "Grazing GCQ row uses the physical chart foot" begin
+    function chart(u,v)
+        rate = oftype(v,log(20.0))
+        angle = (2oftype(v,π)/3)*(expm1(rate*v)/expm1(rate)-1//2)
+        return (cos(angle),sin(angle),oftype(u,1//5)*u)
+    end
+    rv = DB.gl_tensor_rule(12)
+    anchor = chart(0.0,0.0)
+    local_chart(u,v) = chart(u,v) .- chart(zero(u),zero(v))
+    ru = DB.gcq_tensor_rule(DB.edge_gcq_rule([0.5];tol=1e-6))
+    kernel = Val(:dt)
+    for (u,kind,make_cache,rows!,exact!) in
+        ((ru,:edge,DB._curved_gcq_near_cache,DB._curved_gcq_near_rows!,DB._curved_gcq_exact_near_row!),
+         (rv,:gl,DB._curved_gl_near_cache,DB._curved_gl_near_rows!,DB._curved_gl_exact_near_row!))
+        panel = DB.CurvedPanel(anchor,local_chart,u,rv;kind)
+        g = DB._fit_curved_surrogate(panel)
+        cache = make_cache(panel,g)
+        rows = zeros(length(panel.points),1)
+        reference = similar(vec(rows))
+        for c in ((0.5,1.0),(1.0,1.0)), gap in (2.5e-3,1e-2)
+            u_tangent,v_tangent,normal,_ = DB.curved_frame(panel,c...)
+            direction = normalize(collect(v_tangent))
+            c[1] == 1.0 && (direction = normalize(direction+normalize(collect(u_tangent))))
+            offset = (gap*g.diameter) .* direction
+            foot = local_chart(big.(c)...)
+            x = ntuple(i -> Float64(BigFloat(anchor[i])+foot[i]+BigFloat(offset[i])),3)
+            target = DB._CurvedGLNearTarget(g,cache,x,normal)
+            rows!(rows,g,cache,[target],kernel)
+            hi,lo = DB._curved_gl_near_local_position(g,x,nothing)
+            exact!(reference,panel,hi,normal,kernel;xlow=lo)
+            @test sum(abs,vec(rows)-reference) <= 1e-12sum(abs,reference)
+            if gap == 2.5e-3
+                pending = DB._CurvedGLNearTarget(g,x,normal)
+                @test target.chart_anchored && !pending.chart_anchored
+                before = copy(rows)
+                rows!(rows,g,cache,[pending],kernel)
+                @test isequal(before,rows)
+            end
+        end
+        unanchored = DB._CurvedGLNearTarget((0.5,1.0),(1e-3,0.,0.),(0.,0.,1.);chart_anchored=false)
+        rejected = DB._curved_gl_unanchored_rejections()
+        @test_throws ArgumentError rows!(rows,g,cache,[unanchored],kernel)
+        @test DB._curved_gl_unanchored_rejections() == rejected+1
+        Threads.atomic_add!(DB._CURVED_GL_UNANCHORED_REJECTIONS,-1)
+    end
+end
+
 @testset "Compensated exact GCQ near products" begin
     z,w = gausslegendre(6)
     cuts = [0.0,0.02,0.08,0.25,0.5,0.75,0.92,0.98,1.0]

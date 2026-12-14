@@ -157,10 +157,11 @@ function _curved_batch_root_limit(cache::_CurvedGCQNearCache)
     return root, max(cache.cutoff2 * depth_scale^2, cache.min_gap^2)
 end
 
-@inline function _curved_batch_anchor(cache, T, t, ::Val{K}) where K
+@inline function _curved_batch_anchor(cache, T, t, ::Val{K}, position = nothing) where K
     n = K === :dt ? _near_nrm(T.nrm, t) : (0.0, 0.0, 0.0)
     w = _curved_gl_offset(T, t) .- Tuple(cache.origin)
-    return _CurvedGLNearTarget((0.0, 0.0), w, n; check_foot = false)
+    parts = position === nothing ? _CURVED_GL_NO_PHYSICAL_POSITION : _CurvedGLPhysicalPosition(position...)
+    return _CurvedGLNearTarget((0.0, 0.0), w, n; check_foot = false, deferred_placement = true, position = parts)
 end
 
 @inline function _curved_batch_far(g::G, cache::C, T::Targets, t) where {G <: _CurvedGeom, C, Targets <: _NearTargets}
@@ -176,7 +177,7 @@ end
                                       placement_iterations = _CURVED_CLOSEST_ITERATIONS, position = nothing
                                       ) where {G <: _CurvedGeom, C, Targets <: _NearTargets, K}
     if T.deferred_curved && T.cell[t] == (0, 0)
-        _curved_batch_far(g, cache, T, t) && return _curved_batch_anchor(cache, T, t, kernel), _BATCH_PLACED
+        _curved_batch_far(g, cache, T, t) && return _curved_batch_anchor(cache, T, t, kernel, position), _BATCH_PLACED
         x = position === nothing ? _curved_gl_offset(T, t) : position[1]
         u, v, w = _recorded_curved_point(g.P, x, placement, placement_audit, placement_iterations)
         T.ur[t], T.vr[t] = u, v
@@ -216,10 +217,11 @@ function _curved_batch_record_target!(positions, g::G, cache::C, T::Targets, t, 
     return _curved_near_cost_hint(cache, target, kernel).points
 end
 
-@inline function _curved_batch_planned_target(positions, cache, T, t, kernel)
+@inline function _curved_batch_planned_target(positions, cache, T, t, kernel, P, exact_inputs, k)
     slot = positions.close[t]
-    slot == 0 && return _curved_batch_anchor(cache, T, t, kernel), _BATCH_PLACED
-    return positions.values[slot]
+    slot != 0 && return positions.values[slot]
+    position = exact_inputs === nothing ? nothing : _curved_exact_offset(P, exact_inputs, k, t)
+    return _curved_batch_anchor(cache, T, t, kernel, position), _BATCH_PLACED
 end
 
 _curved_batch_fill!(rows, s, cache::_CurvedGLNearCache, targets, kernel) =
@@ -265,7 +267,7 @@ function _curved_batch_nonself_rows!(sink!::F, g::G, cache::C, T::Targets, k, ix
     for ids in Iterators.partition(ix, batch)
         empty!(targets); empty!(prepared); empty!(walk)
         for t in ids
-            target, status = _curved_batch_planned_target(positions, cache, T, t, kernel)
+            target, status = _curved_batch_planned_target(positions, cache, T, t, kernel, P, exact_inputs, k)
             if status !== _BATCH_PLACED
                 push!(walk, t)
                 unresolved_offset += status === _BATCH_UNRESOLVED_OFFSET
@@ -346,7 +348,7 @@ _curved_batch_stream_cache(P, s, rule_store::_CurvedGLRuleStore; scratch = nothi
 _curved_batch_stream_cache(P, s, rule_store::_CurvedGCQRuleStore; scratch = nothing) =
     _curved_gcq_near_cache(P, s; rule_store, scratch)
 
-function _curved_batch_lease!(work::_CurvedBatchWorkspace, ::_CurvedGLRuleStore)
+function _curved_batch_lease!(work::_CurvedBatchWorkspace, ::_CurvedGLRuleStore, own_rule_store)
     scratch = work.gl
     if scratch === nothing
         scratch = _CurvedGLNearScratch()
@@ -355,10 +357,10 @@ function _curved_batch_lease!(work::_CurvedBatchWorkspace, ::_CurvedGLRuleStore)
     return scratch
 end
 
-function _curved_batch_lease!(work::_CurvedBatchWorkspace, ::_CurvedGCQRuleStore)
+function _curved_batch_lease!(work::_CurvedBatchWorkspace, ::_CurvedGCQRuleStore, own_rule_store)
     scratch = work.gcq
     if scratch === nothing
-        scratch = _CurvedGCQNearScratch()
+        scratch = _CurvedGCQNearScratch(; own_rule_store)
         work.gcq = scratch
     end
     return scratch
@@ -423,9 +425,9 @@ end
 
 function _curved_batch_stream_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, kernel,
                                     work::_CurvedBatchWorkspace, plan::_CurvedBatchSourcePlan;
-                                    η_leaf, max_depth, batch, exact_inputs) where F
+                                    η_leaf, max_depth, batch, exact_inputs, own_rule_store = nothing) where F
     P, s = g.P, g.surrogate
-    scratch = _curved_batch_lease!(work, plan.source)
+    scratch = _curved_batch_lease!(work, plan.source, own_rule_store)
     cache = _curved_batch_stream_cache(P, s, plan.source; scratch)
     n, offset, foot = _curved_batch_nonself_rows!(sink!, g, cache, T, k, ix, kernel, work,
                                                   plan.positions; η_leaf, max_depth, batch, exact_inputs)

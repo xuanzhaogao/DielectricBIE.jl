@@ -111,15 +111,56 @@ end
     @test first_rule !== nothing
     @test first_rule === second_rule
     @test caches[1].box_workspace !== caches[2].box_workspace
+    certificate_tasks = ntuple(i -> Threads.@spawn(
+        DB._curved_gl_batch_child_certificate(caches[i],boxes[i],1,store)),2)
+    first_certificate,second_certificate = map(fetch,certificate_tasks)
+    @test first_certificate === second_certificate
+    other = DB._curved_gl_batch_box(g,caches[1].hessian,(0.5,1.0,0.0,0.5),caches[1].gradient)
+    @test DB._curved_gl_batch_prepare_box!(caches[1],other,3) !== first_rule
     first_points,first_jac = DB._curved_gl_batch_tile_geometry!(caches[1],boxes[1],2)
     second_points,second_jac = DB._curved_gl_batch_tile_geometry!(caches[2],boxes[2],2)
     @test first_points !== second_points && first_jac !== second_jac
     @test isequal(first_points,second_points) && isequal(first_jac,second_jac)
-    other = DB._curved_gl_batch_box(g,caches[1].hessian,(0.5,1.0,0.0,0.5),caches[1].gradient)
-    @test DB._curved_gl_batch_prepare_box!(caches[1],other,3) !== first_rule
-    # Force a collision and check that both leased arrays are reused.
-    @test DB._curved_gl_batch_tile_geometry!(caches[1],other,2) === (first_points,first_jac)
-    @test first_points != second_points
+    # Force three boxes into the same set. The latest lookup preserves
+    # the first box and the third box borrows the second box's storage.
+    other_points,other_jac = DB._curved_gl_batch_tile_geometry!(caches[1],other,2)
+    @test other_points !== first_points && other_jac !== first_jac
     @test DB._curved_gl_batch_tile_geometry!(caches[1],boxes[1],2) === (first_points,first_jac)
+    third = DB._curved_gl_batch_box(g,caches[1].hessian,(0.0,0.5,0.5,1.0),caches[1].gradient)
+    @test DB._curved_gl_batch_tile_geometry!(caches[1],third,2) === (other_points,other_jac)
     @test isequal(first_points,second_points) && isequal(first_jac,second_jac)
+end
+
+@testset "GL near leases isolate interleaved sources" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(12)
+    panels = map((0.12,0.24)) do curvature
+        DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(u,v,curvature*u*v),rule,rule)
+    end
+    fits = map(DB._fit_curved_surrogate,panels)
+    scratch = DB._CurvedGLNearScratch()
+    streams = map((p,g)->DB._curved_gl_near_cache(p,g;scratch),panels,fits)
+    fresh = map(DB._curved_gl_near_cache,panels,fits)
+    normal = (0.0,0.0,1.0)
+    targets = map(fits,streams) do g,cache
+        [DB._CurvedGLNearTarget(g,cache,(1.02,0.3,h),normal) for h in (0.05,0.08,0.14)]
+    end
+    rows = zeros(length(panels[1].points),3)
+    reference = similar(rows)
+    tiers = fill(:unset,3)
+    expected = similar(tiers)
+    for kernel in (Val(:dt),Val(:sl)), i in (1,2,1)
+        DB._curved_gl_near_rows!(reference,fits[i],fresh[i],targets[i],kernel;tiers=expected)
+        DB._curved_gl_near_rows!(rows,fits[i],streams[i],targets[i],kernel;tiers)
+        @test :boxes in tiers
+        @test tiers == expected && isequal(rows,reference)
+    end
+    scratch.in_use[] = true
+    try
+        for i in 1:2
+            @test_throws ArgumentError DB._curved_gl_near_rows!(rows,fits[i],streams[i],targets[i],Val(:dt))
+        end
+    finally
+        scratch.in_use[] = false
+    end
 end

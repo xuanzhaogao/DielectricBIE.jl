@@ -8,6 +8,32 @@ function _self_batch_cache_allocations(rows, cache, kernel)
     return @allocated DielectricBIE._curved_gl_self_rows!(rows, cache, kernel)
 end
 
+@testset "GL self stream reuses slices across polynomial degrees" begin
+    DB = DielectricBIE
+    p = 12
+    rule = DB.gl_tensor_rule(p)
+    radial = DB._curved_gl_self_radial(p,p+DB._CURVED_GL_SELF_RADIAL_PADDING)
+    lease = DB._CurvedGLSelfScratch()
+    nodes = [p^2,p+2,1]
+    rows = zeros(p^2,length(nodes))
+    reference = similar(rows)
+    for degree in (7,2,7)
+        chart(u,v) = (u,v,0.09u^degree+0.07v^degree)
+        panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+        g = DB._fit_curved_surrogate(panel)
+        for kernel in (Val(:dt),Val(:sl))
+            DB._curved_gl_self_rows!(rows,panel,g,radial,lease,nodes,kernel)
+            DB._curved_gl_self_rows!(reference,panel,g,radial,DB._CurvedGLSelfScratch(),nodes,kernel)
+            @test isequal(rows,reference)
+        end
+        fallback = DB._curved_gl_self_batch_cache(panel,g,radial,lease;embedded=false)
+        independent = DB._curved_gl_self_batch_cache(panel,g,radial,nothing;embedded=false)
+        DB._curved_gl_self_gauss_rows!(rows,fallback,Val(:dt),nothing,nodes)
+        DB._curved_gl_self_gauss_rows!(reference,independent,Val(:dt),nothing,nodes)
+        @test isequal(rows,reference)
+    end
+end
+
 @testset "Cached curved GL own-node measures" begin
     DB = DielectricBIE
     @test isdefined(DB, :_curved_gl_self_batch_cache)
@@ -244,21 +270,49 @@ function _review_displacement(chart::_ReviewTiltedSelfQuad, (u,v), (du,dv), n)
     return (dx,dy,dz), -nd
 end
 
-@testset "Weak normal GL self rows use an SL-scaled noise floor" begin
+@testset "Weak normal GL self rows use the original chart" begin
     DB = DielectricBIE
     p = 12
     kind = _ReviewTiltedSelfQuad(1e-4)
     panel = _review_panel(DB,kind,p)
     g = DB._fit_curved_surrogate(panel)
-    cache = DB._curved_gl_self_batch_cache(panel,g)
-    trial = cache.interpolated
-    rows = zeros(p^2,p^2)
-    DB._curved_gl_self_rows!(rows,cache,Val(:dt))
-    @test trial.noise[] !== nothing
-    for node in (1,12,49,76,109,144)
+    nodes = [1,12,49,76,109,144]
+    radial = DB._curved_gl_self_radial(p,DB._curved_gl_self_batch_radial_order(panel,g))
+    rows = zeros(p^2,length(nodes))
+    before = DB._curved_gl_self_original_chart_rows()
+    DB._curved_gl_self_rows!(rows,panel,g,radial,DB._CurvedGLSelfScratch(),nodes,Val(:dt))
+    @test DB._curved_gl_self_original_chart_rows() ==
+        (rows=before.rows+length(nodes),failures=before.failures)
+    for (column,node) in enumerate(nodes)
         reference = _review_reference(kind,panel,node,40)[2]
-        @test sum(abs,view(rows,:,node)-reference) <= 1e-12sum(abs,reference)
+        @test sum(abs,view(rows,:,column)-reference) <= 1e-12sum(abs,reference)
     end
+
+    # A 9:1 reparametrization introduces large in-plane second derivatives
+    # into the weak normal action when the fit is made in world coordinates.
+    q = Matrix(qr([0.3 -0.8 0.52; 0.9 0.2 -0.39; -0.31 0.57 0.76]).Q)
+    map = (u,v) -> begin
+        λ = log(9.0)
+        w = expm1(λ*u)/expm1(one(u)*λ)
+        x, y, z = w + 0.3w*v, v - 0.2w*v, 1e-4w*(1-w)*v*(1-v)
+        ntuple(i -> q[i,1]*x + q[i,2]*y + q[i,3]*z,3)
+    end
+    rule = DB.gl_tensor_rule(p)
+    graded = DB.CurvedPanel((0.0,0.0,0.0),map,rule,rule)
+    fit = DB._fit_curved_surrogate(graded)
+    warm = DB._curved_gl_self_radial(p,DB._curved_gl_self_batch_radial_order(graded,fit))
+    scratch = DB._CurvedGLSelfScratch()
+    dest = zeros(p^2,1)
+    reference = zeros(p^2)
+    node = 36
+    DB._curved_gl_exact_self_row!(reference,graded,node,Val(:dt))
+    before = DB._curved_gl_self_original_chart_rows()
+    DB._curved_gl_self_rows!(dest,graded,fit,warm,scratch,[node],Val(:dt))
+    @test sum(abs,vec(dest)-reference) <= 1e-12sum(abs,reference)
+    gauss = DB._curved_gl_self_batch_cache(graded,fit,warm,scratch;embedded=false)
+    DB._curved_gl_self_gauss_rows!(dest,gauss,Val(:dt),nothing,[node])
+    @test sum(abs,vec(dest)-reference) <= 1e-12sum(abs,reference)
+    @test DB._curved_gl_self_original_chart_rows() == (rows=before.rows+2,failures=before.failures)
 end
 
 @testset "Curved GL self on a tilted non-affine plane" begin
@@ -338,11 +392,12 @@ end
         @test (cache.embedded !== nothing) == (table !== explicit)
         full = zeros(n, n)
         for kernel in (Val(:sl), Val(:dt))
+            original_chart_before = DB._curved_gl_self_original_chart_rows().rows
             DB._curved_gl_self_rows!(full, cache, kernel)
             if table === radial && panel === sphere
                 @test count(cache.embedded.rejected) < n
             elseif panel === plane && kernel === Val(:dt)
-                @test any(cache.embedded.rejected)
+                @test DB._curved_gl_self_original_chart_rows().rows > original_chart_before
             end
             # The backing block includes other target rows and columns.
             # Transposing its view presents the cardinal-major destination.

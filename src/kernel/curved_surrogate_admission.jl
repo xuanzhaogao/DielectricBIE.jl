@@ -98,7 +98,12 @@ end
     return inv_minor*x+(inverse_difference*dot(x,axis))*axis
 end
 
-function _curved_admission_direction(C, theta, direction)
+@inline function _curved_admission_weights(theta, degree)
+    radial = degree*theta
+    return (cosh(radial),sqrt(cosh(2radial)))
+end
+
+function _curved_admission_direction(C, theta, direction, weights=nothing)
     zero3 = zero(_CurvedCoeff)
     u = size(C,1) > 1 ? C[2,1] : zero3
     v = size(C,2) > 1 ? C[1,2] : zero3
@@ -119,15 +124,20 @@ function _curved_admission_direction(C, theta, direction)
     # differs from norm(r) by at most norm(s). This follows by bounding its
     # real part between zero and norm(r) and expanding the squared modulus.
     # On the ellipse |T_k| ≤ cosh(kθ), and |Re T_k|+|Im T_k| ≤ √cosh(2kθ).
+    if weights !== nothing
+        @inbounds for k in 0:size(C,direction)-1
+            weights[k+1] = _curved_admission_weights(theta,k)
+        end
+    end
     margin = 0.0
-    for j in axes(C,2), i in axes(C,1)
+    @inbounds for j in axes(C,2), i in axes(C,1)
         i+j <= 3 && continue
         k = direction == 1 ? i-1 : j-1
         c = C[i,j]
         along = dot(c,axis)
         across = norm(c-along*axis)
-        radial = k*theta
-        margin += abs(along)*cosh(radial)+across*sqrt(cosh(2radial))
+        real_weight,complex_weight = weights === nothing ? _curved_admission_weights(theta,k) : weights[k+1]
+        margin += abs(along)*real_weight+across*complex_weight
     end
     return _CurvedAdmissionDirection(axis,b,transverse2 > 0 ? inv(transverse2) : 0.0,
                                     inverse,difference,(1+inverse*margin)^2)
@@ -145,9 +155,11 @@ measure need separate checks.
 """
 _curved_admission_ellipse(coeffs, theta::Real) = _curved_admission_ellipse(coeffs,(theta,theta))
 
-function _curved_admission_ellipse(coeffs, theta::NTuple{2,Real})
-    directions = (_curved_admission_direction(coeffs,theta[1],1),
-                  _curved_admission_direction(coeffs,theta[2],2))
+_curved_admission_ellipse(coeffs,theta::Real,weights) = _curved_admission_ellipse(coeffs,(theta,theta),weights)
+
+function _curved_admission_ellipse(coeffs, theta::NTuple{2,Real}, weights=nothing)
+    directions = (_curved_admission_direction(coeffs,theta[1],1,weights),
+                  _curved_admission_direction(coeffs,theta[2],2,weights))
     return _CurvedAdmissionEllipse(coeffs[1],directions)
 end
 

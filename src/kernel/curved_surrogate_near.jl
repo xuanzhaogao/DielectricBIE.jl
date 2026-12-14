@@ -1,19 +1,32 @@
 # Targets and tensor-product quadrature for GL sources. All offsets are in
 # the source's anchor frame and the output uses the panel's v-fast ordering.
 
+struct _CurvedGLPhysicalPosition
+    high::NTuple{3,Float64}
+    low::NTuple{3,Float64}
+end
+
+const _CURVED_GL_NO_PHYSICAL_POSITION =
+    _CurvedGLPhysicalPosition((NaN,NaN,NaN),(0.0,0.0,0.0))
+
 struct _CurvedGLNearTarget
     c::NTuple{2, Float64}
     w::NTuple{3, Float64}
     n::NTuple{3, Float64}
     normal_at_foot::Bool
     check_foot::Bool
+    chart_anchored::Bool
+    deferred_placement::Bool
+    position::_CurvedGLPhysicalPosition
 
     function _CurvedGLNearTarget(c, w, n=(0.0, 0.0, 0.0);
-                                 normal_at_foot::Bool=false, check_foot::Bool=true)
+                                 normal_at_foot::Bool=false, check_foot::Bool=true,
+                                 chart_anchored::Bool=check_foot, deferred_placement::Bool=false,
+                                 position=_CURVED_GL_NO_PHYSICAL_POSITION)
         all(t -> 0 <= t <= 1, c) || throw(ArgumentError("near target foot is outside the parameter square"))
         all(isfinite, w) && all(isfinite, n) || throw(ArgumentError("nonfinite near target"))
         return new(NTuple{2, Float64}(c), NTuple{3, Float64}(w), NTuple{3, Float64}(n),
-                   normal_at_foot, check_foot)
+                   normal_at_foot, check_foot, chart_anchored, deferred_placement, position)
     end
 end
 
@@ -116,9 +129,11 @@ end
     _CurvedGLNearTarget(c, w, n; normal_at_foot=false)
     _CurvedGLNearTarget(g, x, n; owner=nothing)
 
-Supply a foot c in the parameter square and displacement w = x-y(c)
-in the source's frame, or place a physical position x on the surrogate
-g. An owner pair (panel,node) uses its anchor and local node instead of
+Supply a foot c in the parameter square and a displacement w = x-y(c)
+from the original chart. This explicit constructor treats the supplied
+displacement as chart-anchored. The physical constructor using g keeps
+both parts of x so a panel cache can anchor the row before integration.
+An owner pair (panel,node) uses its anchor and local node instead of
 its rounded global position. An explicit w preserves small prescribed
 offsets or offsets computed from higher-precision chart coordinates. Set
 normal_at_foot=true only when n is normal to the exact chart at c.
@@ -131,7 +146,9 @@ function _CurvedGLNearTarget(g::_CurvedSurrogate, x, n=(0.0, 0.0, 0.0); owner=no
     return _curved_gl_near_physical_target(g,xh,xl,n)
 end
 
-function _curved_gl_near_physical_target(g,xh,xl,n)
+function _curved_gl_near_physical_target(g,xh,xl,n;remember_position::Bool=true)
+    position = remember_position ? _CurvedGLPhysicalPosition(Tuple(xh),Tuple(xl)) :
+                                   _CURVED_GL_NO_PHYSICAL_POSITION
     c = _curved_gl_near_foot(g, xh, xl)
     w = _curved_gl_near_offset(g, c, xh, xl)
     # Finish at the precision of the compensated displacement. The
@@ -139,7 +156,7 @@ function _curved_gl_near_physical_target(g,xh,xl,n)
     for _ in 1:6
         next, shift = _curved_gl_near_projected_step(g,c,w)
         shift <= _curved_gl_near_foot_tolerance(g,_norm3(w)) &&
-            return _CurvedGLNearTarget(c,w,n)
+            return _CurvedGLNearTarget(c,w,n;chart_anchored=false,position)
         trial = _curved_gl_near_offset(g,next,xh,xl)
         _dot3(trial,trial) <= (1+8eps(Float64))*_dot3(w,w) || break
         c, w = next, trial
@@ -149,24 +166,84 @@ function _curved_gl_near_physical_target(g,xh,xl,n)
     verified = shift <= _curved_gl_near_foot_tolerance(g,_norm3(w))
     # A stalled fit still provides a compensated displacement from a
     # chart point. Keep that reference point without certifying a foot.
-    return _CurvedGLNearTarget(c,w,n;check_foot=verified)
+    return _CurvedGLNearTarget(c,w,n;check_foot=verified,chart_anchored=false,position)
 end
 
 @inline function _curved_gl_near_reanchor_target(panel,g,t,xh,xl)
-    # At the scale of the centered strip rule, absolute fit roundoff can
-    # be significant relative to the gap. Anchor the divided differences
-    # at the original chart, keeping the low part of the target position.
-    gap2 = _dot3(t.w,t.w)
-    0 < gap2 < (2e-3g.diameter)^2 || return t
+    # The caller has already placed the physical foot. Grazing normal
+    # actions can amplify fit roundoff anywhere a local rule needs that
+    # foot, so use the original chart throughout this placement route.
+    all(iszero,t.w) && return _curved_gl_near_chart_target(t,t.w)
     return _curved_gl_near_reanchor_close(panel,t,xh,xl)
 end
 
 @noinline function _curved_gl_near_reanchor_close(panel,t,xh,xl)
-    exact = _curved_exact_target(panel,t.c,xh,t.n,Val(false);xlow=xl)
-    w = Tuple(Float64.(exact.w))
+    c = t.c
+    # The needed foot evaluation also tests whether the chart supports
+    # lifted coordinates. A separate probe would evaluate the chart twice.
+    lifted = try
+        panel.lmap(BigFloat(c[1]),BigFloat(c[2]))
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    w = if lifted !== nothing && any(x -> x isa BigFloat,lifted)
+        ntuple(Val(3)) do i
+            Float64((BigFloat(xh[i])-BigFloat(lifted[i]))+BigFloat(xl[i]))
+        end
+    else
+        foot = panel.lmap(c...)
+        ntuple(i -> (xh[i]-Float64(foot[i]))+xl[i],Val(3))
+    end
     # On-chart rows use their own normal and displacement certificate.
-    all(iszero,w) && return t
-    return _CurvedGLNearTarget(t.c,w,t.n;normal_at_foot=t.normal_at_foot,check_foot=t.check_foot)
+    all(iszero,w) && return _curved_gl_near_chart_target(t,t.w)
+    return _curved_gl_near_chart_target(t,w)
+end
+
+_curved_gl_near_chart_target(t,w) =
+    _CurvedGLNearTarget(t.c,w,t.n;normal_at_foot=t.normal_at_foot,check_foot=t.check_foot,chart_anchored=true)
+
+const _CURVED_GL_UNANCHORED_REJECTIONS = Threads.Atomic{Int}(0)
+_curved_gl_unanchored_rejections() = _CURVED_GL_UNANCHORED_REJECTIONS[]
+
+@inline _curved_gl_near_has_position(t) = !isnan(t.position.high[1])
+@inline _curved_gl_near_anchor_ready(t) =
+    t.chart_anchored || t.deferred_placement || (!_curved_gl_near_has_position(t) && !t.check_foot)
+
+@noinline function _curved_gl_near_reject_unanchored()
+    Threads.atomic_add!(_CURVED_GL_UNANCHORED_REJECTIONS,1)
+    throw(ArgumentError("a physical near target needs the original chart or a chart-relative displacement"))
+end
+
+function _curved_gl_near_anchor_target(panel,g,t)::_CurvedGLNearTarget
+    _curved_gl_near_anchor_ready(t) && return t
+    _curved_gl_near_has_position(t) || _curved_gl_near_reject_unanchored()
+    position = t.position
+    return _curved_gl_near_reanchor_target(panel,g,t,position.high,position.low)
+end
+
+@inline function _curved_gl_near_anchor_targets(cache,targets)
+    all(_curved_gl_near_anchor_ready,targets) && return targets
+    return _curved_gl_near_pending_targets(cache,targets)
+end
+
+@noinline function _curved_gl_near_pending_targets(cache,targets)::Vector{_CurvedGLNearTarget}
+    return _CurvedGLNearTarget[_curved_gl_near_anchor_target(cache.panel,cache.geometry,t) for t in targets]
+end
+
+function _curved_gl_near_recover_anchor(cache,t)::_CurvedGLNearTarget
+    t.chart_anchored && return t
+    g = cache.geometry
+    hi,lo = if _curved_gl_near_has_position(t)
+        t.position.high,t.position.low
+    elseif t.c == (0.0,0.0)
+        parts = map(_two_sum,Tuple(cache.origin),t.w)
+        map(first,parts),map(last,parts)
+    else
+        _curved_gl_near_dd_target(g,t)
+    end
+    target = _curved_gl_near_physical_target(g,hi,lo,t.n;remember_position=false)
+    return _curved_gl_near_reanchor_target(cache.panel,g,target,hi,lo)
 end
 
 function _curved_gl_near_descend(g,c,w,direction,scale)
@@ -250,6 +327,7 @@ function _curved_gl_near_projected_step(g,c,w)
 end
 
 function _curved_gl_near_validate_target(g, t, kernel)
+    _curved_gl_near_anchor_ready(t) || _curved_gl_near_reject_unanchored()
     _curved_surrogate_has_collapsed_edge(g) &&
         throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
     gap = _norm3(t.w)
@@ -323,6 +401,7 @@ struct _CurvedGLNearWorkspace
     strip_candidate::Vector{Float64}
     strip_caps::_CurvedGLStripCaps
     strip_order::Base.RefValue{Union{Nothing,_CurvedGLStripOrder}}
+    panel::Union{Nothing,CurvedPanel}
 end
 
 function _curved_gl_near_gauss01(order)
@@ -349,10 +428,10 @@ function _CurvedGLNearWorkspace(panel::CurvedPanel;
     max_degree >= 0 || throw(ArgumentError("negative near geometry degree"))
     z, w = _curved_gl_near_gauss01(order)
     r, wr = _curved_gl_near_gauss01(radial_order)
-    return _curved_gl_near_workspace(ru,rv,z,w,r,wr,max_degree+1)
+    return _curved_gl_near_workspace(ru,rv,z,w,r,wr,max_degree+1,panel)
 end
 
-function _curved_gl_near_workspace(ru,rv,z,w,r,wr,m)
+function _curved_gl_near_workspace(ru,rv,z,w,r,wr,m,panel=nothing)
     p, order = length(ru.x), length(z)
     lanes = _CURVED_SELF_LANES
     padded = lanes*cld(order, lanes)
@@ -364,7 +443,7 @@ function _curved_gl_near_workspace(ru,rv,z,w,r,wr,m)
                                   zeros(_CurvedCoeff,m+1),zeros(m+1),
                                   zeros(m,m),zeros(m,m),zeros(_CurvedCoeff,m,m),
                                   zeros(_CurvedCoeff,m,m),_CurvedGLNearWorkspace[],Float64[],Float64[],
-                                  _CurvedGLStripCaps(0,0),Ref{Union{Nothing,_CurvedGLStripOrder}}(nothing))
+                                  _CurvedGLStripCaps(0,0),Ref{Union{Nothing,_CurvedGLStripOrder}}(nothing),panel)
 end
 
 _curved_gl_strip_stats(work::_CurvedGLNearWorkspace) =
@@ -1040,6 +1119,11 @@ function _curved_gl_near_row!(row::AbstractVector{Float64}, g::_CurvedSurrogate,
     length(row) == length(work.lu)*length(work.lv) || throw(DimensionMismatch("curved near row length"))
     max(size(g.coeffs)...,size(g.cu,2),size(g.cv,2)) <= size(work.pos,1) ||
         throw(DimensionMismatch("curved near workspace geometry degree"))
+    if !_curved_gl_near_anchor_ready(t)
+        panel = work.panel
+        panel !== nothing && panel.lpoints === g.source_lpoints || _curved_gl_near_reject_unanchored()
+        t = _curved_gl_near_anchor_target(panel,g,t)
+    end
     on = all(iszero,t.w)
     _curved_gl_near_validate_target(g,t,kernel)
     fill!(row, 0.0)

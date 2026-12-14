@@ -59,6 +59,11 @@ end
 
 const _CURVED_GL_SELF_INTERPOLATED_RETRIES = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_EMBEDDED_RETRIES = Threads.Atomic{Int}(0)
+const _CURVED_GL_SELF_ORIGINAL_CHART = Threads.Atomic{Int}(0)
+const _CURVED_GL_SELF_ORIGINAL_CHART_FAILURES = Threads.Atomic{Int}(0)
+
+_curved_gl_self_original_chart_rows() =
+    (rows=_CURVED_GL_SELF_ORIGINAL_CHART[], failures=_CURVED_GL_SELF_ORIGINAL_CHART_FAILURES[])
 
 """
     _curved_gl_self_rule_retries()
@@ -296,27 +301,22 @@ function _curved_gl_self_roundoff!(state, high, work, node, jacobians, ::Val{K})
     return 4eps(Float64) * sum(abs, state.comparison) / state.surrogate.diameter
 end
 
-function _curved_gl_self_resolve_roundoff!(row, state, base, work, node, floor)
-    # When the whole Dᵀ row is at the precision of its normal projection,
-    # a converged rule can still reproduce noise from the surrogate fit.
-    # Re-evaluate that row with the original chart's second derivatives.
-    floor === nothing && return nothing
-    floor < sum(abs, row) <= 4floor || return nothing
-    panel = state.panel
+# Agreement between rules on one surrogate cannot measure error in its
+# projected second derivatives. This screen selects original-chart work
+# for a weak nonzero, dimensionless Dᵀ action.
+_curved_gl_self_weak(scale) = 0.0 < scale <= 1e-3
+
+@noinline function _curved_gl_self_original_chart!(row, panel, node)
     exact = try
         _curved_gl_exact_self_row!(similar(row),panel,node,Val(:dt))
     catch err
         _surrogate_chart_error(err) || rethrow()
-        nothing
+        Threads.atomic_add!(_CURVED_GL_SELF_ORIGINAL_CHART_FAILURES,1)
+        return false
     end
-    # Keep the refined surrogate path if the exact-chart traversal uses
-    # a different resolution and moves the action outside rounding error.
-    if exact === nothing || !(_curved_gl_self_excess(exact, row) <= 4floor)
-        _curved_gl_self_fallback!(row, state, base, work, node, Val(:dt))
-    else
-        copyto!(row, exact)
-    end
-    return nothing
+    copyto!(row,exact)
+    Threads.atomic_add!(_CURVED_GL_SELF_ORIGINAL_CHART,1)
+    return true
 end
 
 function _curved_gl_self_composite_gauss(order)
@@ -440,7 +440,7 @@ function _curved_gl_self_stream_plan(panel,g,radial,scratch)
     end
     measure = maximum(size(g.coeffs)) <= 20 ? _curved_gl_self_measure_coefficients(g) : nothing
     interpolate = _curved_gl_self_try_interpolation(panel,g)
-    first = _curved_gl_self_embedded_cache(panel,g,scratch,measure;interpolate)
+    first = _curved_gl_self_embedded_cache(panel,g,scratch,measure;interpolate,stream=true)
     return _CurvedGLSelfStreamPlan(panel,g,radial,scratch,measure,first,interpolate)
 end
 
@@ -498,6 +498,9 @@ function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected,
             high = _curved_gl_self_with_angular(finer.stencils, high_angles)
             low_radial = _curved_gl_self_with_angular(coarser.stencils, high_angles)
             _curved_gl_self_row!(row, high, work, node, kernel, finer.jacobians)
+            if K === :dt && radial == 1 && angular == 1 && _curved_gl_self_weak(sum(abs,row))
+                _curved_gl_self_original_chart!(row,state.panel,node) && break
+            end
             _curved_gl_self_row!(state.comparison, low_radial, work, node, kernel, coarser.jacobians)
             excess = _curved_gl_self_excess(state.comparison, row)
             floor = excess <= 0 ? nothing : _curved_gl_self_roundoff!(state, high, work, node, finer.jacobians, kernel)
@@ -517,7 +520,11 @@ function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected,
                 floor = _curved_gl_self_roundoff!(state, high, work, node, finer.jacobians, kernel)
             end
             if excess <= something(floor, 0.0)
-                K === :dt && _curved_gl_self_resolve_roundoff!(row, state, base, work, node, floor)
+                if K === :dt && floor !== nothing && !iszero(sum(abs,row))
+                    if !_curved_gl_self_original_chart!(row,state.panel,node)
+                        _curved_gl_self_fallback!(row,state,base,work,node,kernel)
+                    end
+                end
                 break
             end
             if angular == _CURVED_GL_SELF_MAX_ANGULAR_REFINEMENTS

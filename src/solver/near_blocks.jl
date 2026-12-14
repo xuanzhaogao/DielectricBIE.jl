@@ -1042,7 +1042,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         (; kinds, q.stream_rows, counts = fill(_EMPTY_CURVED_BATCH, length(prod)),
            streams = zeros(Int, length(prod)), max_stream_rows = zeros(Int, length(prod)),
            max_stream_points = zeros(Int, length(prod)), placement_audit, placement_iterations, placement_counts,
-           planning_ns = Ref(UInt64(0)), self_rule_store = _CurvedGLSelfRuleStore())
+           planning_ns = Ref(UInt64(0)), self_rule_store = _CurvedGLSelfRuleStore(),
+           own_rule_store = _CurvedGCQOwnRuleStore())
     else
         nothing
     end

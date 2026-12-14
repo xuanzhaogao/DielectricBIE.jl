@@ -48,6 +48,14 @@ _CurvedGCQOwnAxis(n::Integer,p::Integer) = _CurvedGCQOwnAxis(zeros(n,p),zeros(n,
 
 const _CurvedGCQOwnAxisKey = Tuple{Int,NTuple{2,Float64}}
 
+struct _CurvedGCQOwnAxisStore
+    lock::ReentrantLock
+    weighted::Dict{_CurvedGCQOwnAxisKey,_CurvedGCQOwnAxis}
+    unweighted::Dict{_CurvedGCQOwnAxisKey,_CurvedGCQOwnAxis}
+end
+
+_CurvedGCQOwnAxisStore() = _CurvedGCQOwnAxisStore(ReentrantLock(),Dict(),Dict())
+
 struct _CurvedGCQOwnMoments
     u::Vector{_CurvedGCQOwnAxis}
     v::Vector{_CurvedGCQOwnAxis}
@@ -59,9 +67,10 @@ struct _CurvedGCQOwnMoments
     transfer::Matrix{Float64}
     product::Matrix{Float64}
     cardinals::Vector{Float64}
+    shared::Union{Nothing,_CurvedGCQOwnAxisStore}
 end
 
-function _CurvedGCQOwnMoments(profiles,ru,rv)
+function _CurvedGCQOwnMoments(profiles,ru,rv,shared=nothing)
     q = length(last(profiles).nodes)
     m = max(length(ru.z0),length(rv.x))
     qmoment = cld(q+m-1,2)+20
@@ -69,7 +78,7 @@ function _CurvedGCQOwnMoments(profiles,ru,rv)
     v = [_CurvedGCQOwnAxis(length(s.nodes),length(rv.x)) for s in profiles]
     return _CurvedGCQOwnMoments(u,v,Dict{_CurvedGCQOwnAxisKey,_CurvedGCQOwnAxis}(),
         Dict{_CurvedGCQOwnAxisKey,_CurvedGCQOwnAxis}(),_curved_gl_near_gauss01(qmoment),
-        _curved_gcq_jacobi01(qmoment,ru.pw),zeros(qmoment,m),zeros(q,qmoment),zeros(q,m),zeros(m))
+        _curved_gcq_jacobi01(qmoment,ru.pw),zeros(qmoment,m),zeros(q,qmoment),zeros(q,m),zeros(m),shared)
 end
 
 struct _CurvedGCQOwnTables
@@ -79,30 +88,53 @@ struct _CurvedGCQOwnTables
     moments::_CurvedGCQOwnMoments
 end
 
-function _CurvedGCQOwnTables(ru,rv,q)
+function _CurvedGCQOwnTables(ru,rv,q::Int,shared=nothing)
     profiles = [_CurvedGCQOwnProfile(n) for n in 8:4:q-1]
     push!(profiles,_CurvedGCQOwnProfile(q))
-    return _CurvedGCQOwnTables(ru,rv,profiles,_CurvedGCQOwnMoments(profiles,ru,rv))
+    return _CurvedGCQOwnTables(ru,rv,profiles,_CurvedGCQOwnMoments(profiles,ru,rv,shared))
+end
+
+struct _CurvedGCQOwnRuleStore
+    lock::ReentrantLock
+    axes::Dict{Int,Vector{Tuple{TensorRule1D,TensorRule1D,_CurvedGCQOwnAxisStore}}}
+end
+
+_CurvedGCQOwnRuleStore() = _CurvedGCQOwnRuleStore(ReentrantLock(),Dict())
+
+function _curved_gcq_own_same_rules(ru,rv,su,sv)
+    return length(ru.x) == length(su.x) && isequal(ru.pw,su.pw) &&
+           isequal(ru.segs,su.segs) && isequal(ru.z0,su.z0) && isequal(ru.bw,su.bw) &&
+           isequal(ru.P,su.P) && isequal(rv.x,sv.x) && isequal(rv.bw,sv.bw)
+end
+
+_curved_gcq_own_shared_axes(::Nothing,ru,rv,q) = nothing
+
+function _curved_gcq_own_shared_axes(store::_CurvedGCQOwnRuleStore,ru,rv,q)
+    return lock(store.lock) do
+        entries = get!(() -> Tuple{TensorRule1D,TensorRule1D,_CurvedGCQOwnAxisStore}[],store.axes,q)
+        for (su,sv,axes) in entries
+            _curved_gcq_own_same_rules(ru,rv,su,sv) && return axes
+        end
+        axes = _CurvedGCQOwnAxisStore()
+        push!(entries,(ru,rv,axes))
+        return axes
+    end
 end
 
 struct _CurvedGCQOwnScratch
     by_order::Dict{Int,_CurvedGCQOwnTables}
+    rule_store::Union{Nothing,_CurvedGCQOwnRuleStore}
 end
 
-_CurvedGCQOwnScratch() = _CurvedGCQOwnScratch(Dict{Int,_CurvedGCQOwnTables}())
+_CurvedGCQOwnScratch(;rule_store=nothing) = _CurvedGCQOwnScratch(Dict{Int,_CurvedGCQOwnTables}(),rule_store)
+_CurvedGCQOwnScratch(by_order) = _CurvedGCQOwnScratch(by_order,nothing)
 
 _curved_gcq_own_tables!(::Nothing,ru,rv,q) = _CurvedGCQOwnTables(ru,rv,q)
 
 function _curved_gcq_own_tables!(scratch::_CurvedGCQOwnScratch,ru,rv,q)
     old = get(scratch.by_order,q,nothing)
-    if old !== nothing
-        su,sv = old.ru,old.rv
-        weighted = length(ru.x) == length(su.x) && isequal(ru.pw,su.pw) &&
-            isequal(ru.segs,su.segs) && isequal(ru.z0,su.z0) && isequal(ru.bw,su.bw) && isequal(ru.P,su.P)
-        unweighted = isequal(rv.x,sv.x) && isequal(rv.bw,sv.bw)
-        weighted && unweighted && return old
-    end
-    tables = _CurvedGCQOwnTables(ru,rv,q)
+    old !== nothing && _curved_gcq_own_same_rules(ru,rv,old.ru,old.rv) && return old
+    tables = _CurvedGCQOwnTables(ru,rv,q,_curved_gcq_own_shared_axes(scratch.rule_store,ru,rv,q))
     scratch.by_order[q] = tables
     return tables
 end
@@ -281,7 +313,22 @@ function _curved_gcq_own_axis(work,profile,index,rule,interval,weighted)
     key = (index,interval)
     saved = get(cache,key,nothing)
     saved === nothing || return saved
-    axis = buffer[index]
+    shared = work.shared
+    if shared !== nothing
+        published = weighted ? shared.weighted : shared.unweighted
+        axis = lock(shared.lock) do
+            _curved_gcq_own_axis!(published,key,keep,buffer[index],work,profile,rule,interval,weighted)
+        end
+        # The overflow case borrows the current stream's work buffer.
+        axis === nothing || axis === buffer[index] || (cache[key] = axis)
+        return axis
+    end
+    return _curved_gcq_own_axis!(cache,key,keep,buffer[index],work,profile,rule,interval,weighted)
+end
+
+function _curved_gcq_own_axis!(cache,key,keep,axis,work,profile,rule,interval,weighted)
+    saved = get(cache,key,nothing)
+    saved === nothing || return saved
     if weighted
         _curved_gcq_own_weighted!(axis.fine,work,profile,rule,interval...) || return nothing
     else

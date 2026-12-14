@@ -54,6 +54,7 @@ mutable struct _CurvedGLBoxWorkspace
     measure_candidate::Vector{Float64}
     measure_reference::Vector{Float64}
     geometry_slices::NTuple{3,Vector{_CurvedCoeff}}
+    admission_weights::Vector{NTuple{2,Float64}}
 end
 
 function _CurvedGLBoxWorkspace(g;
@@ -65,7 +66,7 @@ function _CurvedGLBoxWorkspace(g;
         v_transform,Dict{_CurvedBoxRuleInterval,NTuple{3,Matrix{_CurvedCoeff}}}(),u_basis,v_basis,
         (NaN,NaN,NaN,NaN),Matrix{_CurvedCoeff}(undef,0,0),nothing,
         Float64[],Float64[],Float64[],Float64[],Float64[],Float64[],
-        ntuple(_ -> _CurvedCoeff[],Val(3)))
+        ntuple(_ -> _CurvedCoeff[],Val(3)),Vector{NTuple{2,Float64}}(undef,maximum(size(g.coeffs))))
 end
 
 struct _CurvedGLBoxSeries{C,U,V}

@@ -8,6 +8,15 @@ struct _CurvedGLSelfRadialInterpWork
     radial_along::Vector{Float64}
 end
 
+struct _CurvedGLSelfEmbeddedAngular
+    geometry::_CurvedSurrogate
+    rule::TensorRule1D
+    margin::Int
+    rules::Dict{Int,NTuple{3,Vector{Float64}}}
+    basis::Vector{Float64}
+    node::Base.RefValue{Int}
+end
+
 struct _CurvedGLSelfEmbeddedCache
     stencils::_CurvedGLSelfStencils
     work::_CurvedGLSelfWorkspace
@@ -20,8 +29,8 @@ struct _CurvedGLSelfEmbeddedCache
     along_error::Vector{Float64}
     rejected::BitVector
     interpolation::Union{Nothing,_CurvedGLSelfRadialInterpWork}
-    diameter::Float64
-    noise::Ref{Union{Nothing,NTuple{3,Vector{Float64}}}}
+    panel::CurvedPanel
+    stream_angular::Union{Nothing,_CurvedGLSelfEmbeddedAngular}
 end
 
 function _curved_gl_self_embedded_weights(high, low)
@@ -42,27 +51,32 @@ function _curved_gl_self_embedded_angular!(triangles, weights, rule, g, margin, 
     L = Vector{Float64}(undef, p)
     for (i, u) in enumerate(rule.x), (j, v) in enumerate(rule.x)
         node = (i - 1)*p + j
-        yu, yv = _curved_surrogate_tangents(g, (u, v))
-        for (edge, alpha, beta, ya, yb) in ((1, u, -v, yu, yv),
-                                            (2, v, -u, yv, yu),
-                                            (3, u, 1-v, yu, yv),
-                                            (4, v, 1-u, yv, yu))
-            metric = _curved_gl_self_angular_metric(alpha, beta, ya, yb)
-            # This metric chooses the starting rule. The embedded row
-            # differences still determine whether to accept it.
-            span = metric.hi - metric.lo
-            order = max(p + 2, _curved_gl_self_angular_order(_CurvedGLSelfAngularEstimate(), p, span) + margin)
-            nodes, high, difference = get!(rules, order) do
-                x, w, coarse = kronrod(order, -1.0, 1.0)
-                delta = _curved_gl_self_embedded_weights(w, coarse)
-                pad = mod(-length(x), _CURVED_SELF_LANES)
-                return append!(x, fill(first(x), pad)), append!(w, zeros(pad)), append!(delta, zeros(pad))
-            end
-            previous = isassigned(triangles, edge, node) ? triangles[edge, node] : nothing
-            triangles[edge, node] = _curved_gl_self_angular_values(rule, nodes, high, alpha, beta,
-                                                                metric, previous, L)
-            weights[edge, node] = difference
+        _curved_gl_self_embedded_angular_node!(triangles,weights,rule,g,margin,rules,L,node,(u,v))
+    end
+    return nothing
+end
+
+function _curved_gl_self_embedded_angular_node!(triangles,weights,rule,g,margin,rules,L,column,(u,v))
+    p = length(rule.x)
+    yu, yv = _curved_surrogate_tangents(g, (u, v))
+    for (edge, alpha, beta, ya, yb) in ((1, u, -v, yu, yv),
+                                       (2, v, -u, yv, yu),
+                                       (3, u, 1-v, yu, yv),
+                                       (4, v, 1-u, yv, yu))
+        metric = _curved_gl_self_angular_metric(alpha, beta, ya, yb)
+        # This metric chooses the starting rule. The embedded row
+        # differences still determine whether to accept it.
+        span = metric.hi - metric.lo
+        order = max(p + 2, _curved_gl_self_angular_order(_CurvedGLSelfAngularEstimate(), p, span) + margin)
+        nodes, high, difference = get!(rules, order) do
+            x, w, coarse = kronrod(order, -1.0, 1.0)
+            delta = _curved_gl_self_embedded_weights(w, coarse)
+            pad = mod(-length(x), _CURVED_SELF_LANES)
+            return append!(x, fill(first(x), pad)), append!(w, zeros(pad)), append!(delta, zeros(pad))
         end
+        previous = isassigned(triangles, edge, column) ? triangles[edge, column] : nothing
+        triangles[edge, column] = _curved_gl_self_angular_values(rule,nodes,high,alpha,beta,metric,previous,L)
+        weights[edge, column] = difference
     end
     return nothing
 end
@@ -117,7 +131,7 @@ _curved_gl_self_try_interpolation(panel,g) =
 function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
                                         measure=maximum(size(g.coeffs)) <= 20 ?
                                             _curved_gl_self_measure_coefficients(g) : nothing;
-                                       interpolate=false,angular_source=nothing)
+                                       interpolate=false,angular_source=nothing,stream=false)
     p = length(panel.ru.x)
     m = maximum(size(g.coeffs))
     order = p + (m <= 15 ? 4 : m <= 20 ? 8 : 10)
@@ -126,26 +140,46 @@ function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
     transfer = interpolate ? _curved_gl_self_radial_transfer(p,sample_order,sample_order-4,scratch) : nothing
     radial, radial_weights = transfer === nothing ? _curved_gl_self_embedded_radial(p,order,scratch) :
                                                     (transfer.samples,Float64[])
-    angular,angular_weights = if angular_source === nothing
+    angular,angular_weights,angular_state = if angular_source !== nothing
+        # The companion for this panel changes only the radial rule.
+        angular_source.stencils.angular,angular_source.angular_weights,angular_source.stream_angular
+    elseif stream
+        # A stream consumes a single target's four triangles at a time.
+        triangles = get!(scratch.angular, (p, -2)) do
+            Matrix{_CurvedGLSelfTriangle}(undef, 4, 1)
+        end
+        state = _CurvedGLSelfEmbeddedAngular(g,panel.ru,margin,scratch.embedded_angular,zeros(p),Ref(0))
+        triangles,Matrix{Vector{Float64}}(undef,4,1),state
+    else
         triangles = get!(scratch.angular, (p, -1)) do
             Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
         end
         weights = Matrix{Vector{Float64}}(undef, 4, p^2)
         _curved_gl_self_embedded_angular!(triangles, weights, panel.ru, g, margin, scratch.embedded_angular)
-        triangles,weights
-    else
-        # The companion for this panel changes only the radial rule.
-        angular_source.stencils.angular,angular_source.angular_weights
+        triangles,weights,nothing
     end
     slices = _curved_gl_self_panel_slices(g, radial, scratch)
     stencils = _CurvedGLSelfStencils(radial, angular, slices, panel.normals,
-                                     maximum(t -> length(t.weights), angular))
+                                     angular_state === nothing ? maximum(t -> length(t.weights),angular) : 0)
     work = _CurvedGLSelfWorkspace(stencils)
     jacobians = _curved_gl_self_jacobians(measure, radial, scratch)
     interp = transfer === nothing ? nothing : _CurvedGLSelfRadialInterpWork(transfer,p)
     return _CurvedGLSelfEmbeddedCache(stencils, work, jacobians, radial_weights, angular_weights,
                                      zeros(p^2), zeros(p^2), zeros(p), zeros(p), falses(p^2),interp,
-                                     g.diameter,Ref{Union{Nothing,NTuple{3,Vector{Float64}}}}(nothing))
+                                     panel,angular_state)
+end
+
+@inline function _curved_gl_self_embedded_angular_column!(cache,node,c)
+    angular = cache.stream_angular
+    angular === nothing && return node
+    if angular.node[] != node
+        _curved_gl_self_embedded_angular_node!(cache.stencils.angular,cache.angular_weights,angular.rule,
+            angular.geometry,angular.margin,angular.rules,angular.basis,1,c)
+        angular.node[] = node
+    end
+    needed = maximum(t -> length(t.weights), cache.stencils.angular)
+    needed > length(cache.work.kernel) && resize!(cache.work.kernel,needed)
+    return 1
 end
 
 @inline function _curved_gl_self_angular_moments(weights, basis, difference, p)
@@ -259,33 +293,17 @@ end
     i,j = cld(node,p),mod1(node,p)
     c = (x[i],x[j])
     n = stencils.normals[node]
+    angular_column = _curved_gl_self_embedded_angular_column!(cache,node,c)
     fill!(row,0.0)
     fill!(cache.radial_error,0.0)
     fill!(cache.angular_error,0.0)
     for side in 1:2
-        _curved_gl_self_embedded_triangle!(row,cache,n,c,i,j,2side-1,node,
+        _curved_gl_self_embedded_triangle!(row,cache,n,c,i,j,2side-1,angular_column,
                                            side,Val(false),kernel,jac_u,interp)
-        _curved_gl_self_embedded_triangle!(row,cache,n,c,j,i,2side,node,
+        _curved_gl_self_embedded_triangle!(row,cache,n,c,j,i,2side,angular_column,
                                            side,Val(true),kernel,jac_v,interp)
     end
     return nothing
-end
-
-@noinline function _curved_gl_self_embedded_noise_accepts!(cache,node,interp,jac_u,jac_v)
-    error = max(sum(abs,cache.radial_error),sum(abs,cache.angular_error))
-    workspace = cache.noise[]
-    if workspace === nothing
-        workspace = ntuple(_ -> similar(cache.radial_error),Val(3))
-        cache.noise[] = workspace
-    end
-    sl,radial,angular = workspace
-    copyto!(radial,cache.radial_error)
-    copyto!(angular,cache.angular_error)
-    _curved_gl_self_embedded_node!(sl,cache,node,Val(:sl),interp,jac_u,jac_v)
-    copyto!(cache.radial_error,radial)
-    copyto!(cache.angular_error,angular)
-    floor = (eps(Float64)/4)*(sum(abs,sl)/cache.diameter)
-    return isfinite(floor) && error <= floor
 end
 
 function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,interp::I,jac_u::J,jac_v::J) where {K,I,J}
@@ -296,16 +314,14 @@ function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,
         row = view(rows,:,column)
         _curved_gl_self_embedded_node!(row,cache,node,kernel,interp,jac_u,jac_v)
         scale = sum(abs,row)
+        if K === :dt && _curved_gl_self_weak(scale) &&
+           _curved_gl_self_original_chart!(row,cache.panel,node)
+            continue
+        end
         allowed = _CURVED_GL_SELF_AGREEMENT*scale
         cache.rejected[node] = !(isfinite(scale) && (K !== :dt || scale > 64eps(Float64)) &&
                                  sum(abs,cache.radial_error) <= allowed &&
                                  sum(abs,cache.angular_error) <= allowed)
-        # An additional SL evaluation sets the roundoff floor when the
-        # ordinary budget rejects a weak normal action. Nearly zero rows
-        # still take the Gaussian path's original-chart roundoff check.
-        if K === :dt && cache.rejected[node] && 64eps(Float64) < scale <= 1e-3
-            cache.rejected[node] = !_curved_gl_self_embedded_noise_accepts!(cache,node,interp,jac_u,jac_v)
-        end
     end
     return cache.rejected
 end

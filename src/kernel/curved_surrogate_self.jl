@@ -59,8 +59,11 @@ struct _CurvedGLSelfSlices
     step::Matrix{_CurvedCoeff}
     mixed::Matrix{_CurvedCoeff}
     remainder::Matrix{_CurvedCoeff}
+    rows::Int
 end
 
+_CurvedGLSelfSlices(y,ya,yb,step,mixed,remainder) =
+    _CurvedGLSelfSlices(y,ya,yb,step,mixed,remainder,size(y,1))
 struct _CurvedGLSelfStencils
     radial::_CurvedGLSelfRadial
     angular::Matrix{_CurvedGLSelfTriangle}
@@ -91,8 +94,10 @@ function _curved_gl_self_slices(C, Cb, nodes, radial,
             slices.remainder[j, k] = jet.remainder / r^2
         end
     end
-    _surrogate_cheb_derivative!(slices.ya, slices.y)
-    _surrogate_cheb_derivative!(slices.mixed, slices.step)
+    m = slices.rows
+    derivative_rows = 1:max(1,m-1)
+    @views _surrogate_cheb_derivative!(slices.ya[derivative_rows,:],slices.y[1:m,:])
+    @views _surrogate_cheb_derivative!(slices.mixed[derivative_rows,:],slices.step[1:m,:])
     return slices
 end
 
@@ -174,7 +179,7 @@ end
 
 function _CurvedGLSelfWorkspace(s::_CurvedGLSelfStencils)
     p = size(s.radial.across, 1)
-    m = maximum(t -> size(t.y, 1), s.slices)
+    m = maximum(t -> t.rows, s.slices)
     return _CurvedGLSelfWorkspace(zeros(s.max_angular), zeros(p), zeros(p),
                                   zeros(_CurvedCoeff, m + 2), zeros(m + 2))
 end
@@ -318,9 +323,17 @@ function _curved_gl_self_panel_slices(g, radial, scratch)
         C, Cb = axis == 1 ? (PermutedDimsArray(g.coeffs, (2,1)), PermutedDimsArray(g.cv, (2,1))) : (g.coeffs, g.cu)
         scratch === nothing && return _curved_gl_self_slices(C, Cb, nodes, radial)
         m, columns = size(C, 2), 2length(nodes)*length(radial.nodes)
-        slices = get!(scratch.slices, (axis, m, columns)) do
-            _CurvedGLSelfSlices(m, columns)
+        # A lease needs two live coordinate axes for a radial grid. Reuse
+        # their backing matrices across polynomial degrees on later panels.
+        key = (axis,0,columns)
+        storage = get(scratch.slices,key,nothing)
+        if storage === nothing || size(storage.y,1) < m
+            capacity = cld(m,4)*4
+            storage = _CurvedGLSelfSlices(capacity,columns)
+            scratch.slices[key] = storage
         end
+        slices = _CurvedGLSelfSlices(storage.y,storage.ya,storage.yb,storage.step,
+                                     storage.mixed,storage.remainder,m)
         return _curved_gl_self_slices(C, Cb, nodes, radial, slices)
     end
 end
@@ -387,23 +400,24 @@ end
     p = length(work.along)
     nr = length(radial.nodes)
     slices = s.slices[Swap ? 2 : 1]
-    m = size(slices.y, 1)
+    m = slices.rows
+    ma = max(1,m-1)
     x0 = _surrogate_coordinate(c[Swap ? 2 : 1])
     @inbounds begin
         r = radial.nodes[q]
         kslice = q + nr*((ib - 1) + p*(side - 1))
         jac_degree = jacobian === nothing ? 0 : jacobian.degree[kslice]
-        step = _surrogate_cheb_column(slices.step, x0, kslice)
+        step = _surrogate_cheb_column(slices.step, x0, kslice, m)
         _surrogate_quotient!(work.first, slices.y, m, kslice, x0)
         if K === :dt
-            _surrogate_normal_quotient!(work.normal_second, work.first, max(1, m-1), n, x0)
-            mixed = _dot3(n, _surrogate_cheb_column(slices.mixed, x0, kslice))
-            rem = _dot3(n, _surrogate_cheb_column(slices.remainder, x0, kslice))
+            _surrogate_normal_quotient!(work.normal_second, work.first, ma, n, x0)
+            mixed = _dot3(n, _surrogate_cheb_column(slices.mixed, x0, kslice, ma))
+            rem = _dot3(n, _surrogate_cheb_column(slices.remainder, x0, kslice, m))
         end
         for k in 1:_CURVED_SELF_LANES:length(tri.angular)
             a = _CurvedSelfLane(ntuple(i -> tri.angular[k+i-1], Val(_CURVED_SELF_LANES)))
             x = muladd.(2r, a, x0)
-            dq = _surrogate_cheb_lanes(work.first, max(1, m-1), 0, x)
+            dq = _surrogate_cheb_lanes(work.first, ma, 0, x)
             d = ntuple(i -> muladd.(2a, dq[i], step[i]), Val(3))
             r2 = _surrogate_lane_norm2(d)
             w = _CurvedSelfLane(ntuple(i -> tri.weights[k+i-1], Val(_CURVED_SELF_LANES)))
@@ -411,8 +425,8 @@ end
                 C = jacobian.coeffs
                 _surrogate_cheb_lanes(C, jac_degree, (kslice-1)*size(C,1), x)
             else
-                ya = _surrogate_cheb_lanes(slices.ya, kslice, x)
-                yb = _surrogate_cheb_lanes(slices.yb, kslice, x)
+                ya = _surrogate_cheb_lanes(slices.ya,ma,(kslice-1)*size(slices.ya,1),x)
+                yb = _surrogate_cheb_lanes(slices.yb,m,(kslice-1)*size(slices.yb,1),x)
                 _surrogate_lane_norm2(_surrogate_lane_cross(ya, yb))
             end
             scale = radial.weights[q]/(4π)
@@ -477,7 +491,7 @@ function _curved_gl_self_row!(row, s::_CurvedGLSelfStencils, work::_CurvedGLSelf
     x = s.radial.density_nodes
     p = length(x)
     length(row) == p^2 || throw(DimensionMismatch("a curved GL self row must have p² entries"))
-    m = max(size(s.slices[1].y,1), size(s.slices[2].y,1))
+    m = max(s.slices[1].rows,s.slices[2].rows)
     length(work.edge) == length(work.along) == p && length(work.kernel) >= s.max_angular &&
         length(work.first) >= m+1 && length(work.normal_second) >= m ||
         throw(DimensionMismatch("workspace is too small for the curved GL self stencils"))

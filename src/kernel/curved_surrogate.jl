@@ -85,9 +85,9 @@ end
 
 # Clenshaw in u first, then in v. These routines also accept other
 # coefficient element types used while preparing quadrature stencils.
-@inline function _surrogate_cheb_column(C, x, j)
+@inline function _surrogate_cheb_column(C, x, j, rows=size(C,1))
     a = b = zero(eltype(C))
-    @inbounds for i in size(C, 1):-1:2
+    @inbounds for i in rows:-1:2
         a, b = muladd(2x, a, C[i, j] - b), a
     end
     @inbounds return muladd(x, a, C[1, j] - b)
