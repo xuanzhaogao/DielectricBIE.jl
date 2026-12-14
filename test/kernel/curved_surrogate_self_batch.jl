@@ -447,3 +447,84 @@ end
         @test DB._curved_exact_foot_repairs() == repairs
     end
 end
+
+# Integrate in physical angle and axial coordinates, where the measure
+# is dθ dz. The chord formula keeps the near-target displacement exact
+# to relative precision without subtracting two cylindrical positions.
+function displaced_cylinder_reference(gap,order,θ,axial,λ,nodes)
+    ungrade(s) = log1p(s*expm1(λ))/λ
+    q,w = DielectricBIE.gausslegendre(order)
+    function axis(center)
+        cuts = [0.0,-center,1-center]
+        for sign in (-1,1), k in 0:24
+            offset = sign*ldexp(gap,k)
+            -center < offset < 1-center && push!(cuts,offset)
+        end
+        sort!(cuts)
+        offsets = reduce(vcat,[(l+r)/2 .+ ((r-l)/2).*q for (l,r) in zip(cuts[1:end-1],cuts[2:end])])
+        wt = reduce(vcat,[((r-l)/2).*w for (l,r) in zip(cuts[1:end-1],cuts[2:end])])
+        u = ungrade.(center .+ offsets)
+        modes = [prod((s-nodes[k])/(nodes[j]-nodes[k]) for k in eachindex(nodes) if k != j)
+                 for s in u,j in eachindex(nodes)]
+        return offsets,wt.*modes
+    end
+    δθ,weighted_u = axis(Float64(θ))
+    δv,weighted_v = axis(Float64(axial))
+    sl = zeros(length(δv),length(δθ))
+    dt = similar(sl)
+    for i in eachindex(δθ)
+        chord = 4abs2(sin(δθ[i]/2))
+        cross2 = gap^2+(1+gap)*chord
+        numerator = gap+chord/2
+        for j in eachindex(δv)
+            r2 = cross2+δv[j]^2
+            sl[j,i] = 1/(4π*sqrt(r2))
+            dt[j,i] = sl[j,i]*numerator/r2
+        end
+    end
+    project(values) = vec((weighted_v'*values)*weighted_u)
+    return project(sl),project(dt)
+end
+
+@testset "Exact GL near rows repair a displaced foot on a graded cylinder" begin
+    DB = DielectricBIE
+    λ = log(9.0)
+    grade(s) = expm1(λ*s)/expm1(typeof(s)(λ))
+    curve(u,v) = (θ = grade(u); (sin(θ),grade(v),cos(θ)-1))
+    rule = DB.gl_tensor_rule(12)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),curve,rule,rule)
+    work = DB._CurvedGLExactWork(panel)
+    foot = (0.13,0.81)
+    θ,axial = grade.(big.(foot))
+    normal = Float64.((sin(θ),zero(θ),cos(θ)))
+    diameter = hypot(2sin(0.5),1.0)
+
+    row = zeros(length(panel.points))
+    for h in (1e-4,1e-6)
+        gap = h*diameter
+        position = ((1+big(gap))*sin(θ),axial,(1+big(gap))*cos(θ)-1)
+        x = Float64.(position)
+        xlow = Float64.(position.-big.(x))
+        speeds = λ .* exp.(λ.*foot) ./ expm1(λ)
+        displaced = foot .+ (100gap) .* (0.6,0.8) ./ speeds
+        coarse = displaced_cylinder_reference(gap,20,θ,axial,λ,rule.x)
+        fine = displaced_cylinder_reference(gap,26,θ,axial,λ,rule.x)
+        # Independent physical-coordinate tensor integration of the Dᵀ row.
+        expected_norm = h == 1e-4 ? 1.2912317387747025 : 1.3024903830431114
+        @test isapprox(sum(abs,fine[2]),expected_norm;rtol=1e-10)
+        for (i,kernel) in enumerate((Val(:sl),Val(:dt)))
+            repairs = DB._curved_exact_foot_repairs()
+            exits = DB._curved_gl_exact_composite_exits()
+            DB._curved_gl_exact_near_row!(row,panel,work,displaced,x,normal,kernel;xlow)
+            @test isapprox(sum(abs,fine[2]),expected_norm;rtol=1e-10)
+            scale = sum(abs,fine[i])
+            target = DB._curved_exact_near_target(panel,nothing,x,normal,xlow)
+            @test maximum(abs,target.c .- foot) <= 4eps(Float64)
+            @test isapprox(norm(target.w),gap;rtol=2e-13)
+            @test sum(abs,coarse[i]-fine[i]) <= 2e-13scale
+            @test sum(abs,row-fine[i]) <= 1e-12scale
+            @test DB._curved_exact_foot_repairs() == repairs+1
+            @test DB._curved_gl_exact_composite_exits() == exits
+        end
+    end
+end

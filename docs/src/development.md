@@ -34,6 +34,11 @@ env -u BI_TEST_LEVEL -u BI_RUN_FULL_TESTS OMP_NUM_THREADS=8 julia --project=@sct
 BI_RUN_FULL_TESTS=1 OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
 ```
 
+Curved exact-chart tests and builders must check the process counter increments from
+`_curved_gl_exact_composite_exits()` and `_curved_gcq_exact_composite_exits()`.
+A composite exit returns a row after exhausting its checked refinement budget, so that
+row lacks a quadrature certificate. The accuracy gate requires zero composite exits.
+
 ## Documentation
 
 ```sh

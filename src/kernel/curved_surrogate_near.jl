@@ -880,7 +880,9 @@ function _curved_gl_near_window_width!(row,g,work,t,kernel,bounds,setup,candidat
     budget = 1e-13scale
     isfinite(scale) && order_error <= budget || return false
     fill!(comparison,0.0)
-    # Check changed widths on the actual window with the order held fixed.
+    # Change only the peel widths for the second comparison. A shifted
+    # peel is not a refinement of the candidate and can have a larger
+    # error. Only the combined order and width estimate gates acceptance.
     _curved_gl_near_strips!(comparison,g,work,t,kernel,bounds,true,1,0.625,setup)
     width_error = sum(i -> abs(candidate[i]-comparison[i]),eachindex(row))
     order_error+width_error <= budget || return false

@@ -120,6 +120,33 @@ end
     end
 end
 
+@testset "Surrogate fit bounds curvature on a strongly graded sphere" begin
+    DB = _SurrogateTestBIE
+    warp(t) = t + 0.95t*(1-t)*(2t-1)
+    chart(u,v) = _review_map(Val(:small_sphere),warp(u),warp(v))
+    lmap(u,v) = chart(u,v) .- chart(zero(u),zero(v))
+    rule = DB.gl_tensor_rule(8)
+    panel = CurvedPanel(chart(0.0,0.0),lmap,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    error = 0.0
+    if g !== nothing
+        axis = sinpi.((0:60)./120).^2
+        for u in axis, v in axis
+            n = chart(u,v)
+            a = DB.ForwardDiff.derivative(s -> DB.SVector(chart(s,v)),u)
+            b = DB.ForwardDiff.derivative(t -> DB.SVector(chart(u,t)),v)
+            d = DB._curved_surrogate_derivatives(g,(u,v))
+            # On the unit sphere n⋅yᵢⱼ = -yᵢ⋅yⱼ, independently of the
+            # parameterization and of the fitted second derivatives.
+            for (exact_u,exact_v,fit) in ((a,a,d.yuu),(a,b,d.yuv),(b,b,d.yvv))
+                scaled = g.diameter*abs(DB._dot3(n,fit)+DB._dot3(exact_u,exact_v)) / (norm(exact_u)*norm(exact_v))
+                error = max(error,scaled)
+            end
+        end
+    end
+    @test error <= 1e-12
+end
+
 @testset "Surrogate fit resolves p16 rounded node normals" begin
     DB = _SurrogateTestBIE
     warp(t) = t + 0.9sinpi(2t)/(2π)
