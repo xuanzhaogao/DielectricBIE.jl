@@ -181,3 +181,37 @@ end
     @test band((args...) -> false).non_global == 1
     @test band(nothing).audited == 0
 end
+
+struct _PlacementNoFitChart end
+(::_PlacementNoFitChart)(u, v) = (u, v, (u^2 + v^2) / 8)
+BI._fit_builder_surrogate(g::BI._CurvedGeom{<:CurvedPanel{_PlacementNoFitChart}}, ::BI._BatchCurvedNear) = g
+
+@testset "Nondeferred curved placements report caps and audits" begin
+    rule = BI.gl_tensor_rule(4)
+    tangent(u, v) = ((one(u), zero(u), u / 4), (zero(v), one(v), v / 4))
+    panel = CurvedPanel((0.0, 0.0, 0.0), _PlacementNoFitChart(), rule, rule; dmap = tangent)
+    probe = CurvedPanel((0.39, 0.63, 0.31), (u, v) -> (0.01u, 0.01v, 0.0), rule, rule)
+    itf = DielectricInterface([panel, probe], [4.0], [1.0])
+    X, _ = BI._node_coords(itf)
+    chosen = length(panel.points) + 1
+    owners = BI._node_owners(itf)[[chosen]]
+    lists = [[1], Int[]]
+    counts = Symbol[]
+    function audit(actual, x, foot, distance, status)
+        @test actual === panel
+        @test all(t -> 0 <= t <= 1, foot)
+        @test isfinite(distance)
+        push!(counts, status)
+        return true
+    end
+    q = BI._BatchCurvedNear(GCQNearQuad(reuse = false))
+    _, _, stats = BI._near_panel_blocks(itf, :sl, X[:, [chosen]], nothing, owners;
+        q, sources = [1], policy = BI._NodeRulePolicy(0.0), node_rule = false,
+        listed_targets = lists, placement_audit = audit, placement_iterations = 1)
+    @test stats.batch_walk.unresolved_fit == 1
+    @test stats.curved_exact_rows.gl_near == 1
+    @test counts == [:cap]
+    @test stats.batch_placement.nondeferred ==
+        (rows = 1, cap_hits = 1, stagnations = 0, audited = 1, non_global = 0)
+    @test stats.batch_placement.exact_band.rows == 0
+end

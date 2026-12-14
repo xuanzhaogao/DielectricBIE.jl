@@ -52,6 +52,25 @@ end
 
 _CurvedPlacementCounts() = _CurvedPlacementCounts(0, 0, 0, 0, 0)
 
+@inline function _recorded_curved_point(P, x, placement, audit, iterations)
+    u, v, distance, w, capped, stagnated = _curved_target_status(P, NTuple{3, Float64}(x), iterations)
+    if placement !== nothing
+        placement.rows += 1
+        placement.cap_hits += capped
+        placement.stagnations += stagnated
+        if audit !== nothing
+            status = capped ? :cap : stagnated ? :stagnated : :converged
+            args = (P, x, (u, v), distance)
+            result = applicable(audit, args..., status) ? audit(args..., status) : audit(args...)
+            if result !== nothing
+                placement.audited += 1
+                placement.non_global += !result
+            end
+        end
+    end
+    return u, v, w
+end
+
 function _curved_placement_summary(counts, tier)
     return (;
         rows = sum(c -> getproperty(c, tier).rows, counts; init = 0),
@@ -80,9 +99,7 @@ function _curved_batch_summary(state, plan)
         end
     end
     batch_walk = (; noncurved, unresolved_fit, collapsed_edge, unsupported_rule, unresolved_offset, unplaced_foot)
-    batch_placement = (; anchor = _curved_placement_summary(state.placement_counts, :anchor),
-                         exact_band = _curved_placement_summary(state.placement_counts, :exact_band))
-    return (; gl_near_rows = gl, gcq_near_rows = gcq, batch_walk, batch_placement,
+    return (; gl_near_rows = gl, gcq_near_rows = gcq, batch_walk,
             batch_streams = sum(state.streams), batch_max_stream_rows = maximum(state.max_stream_rows; init = 0),
             batch_max_stream_points = maximum(state.max_stream_points; init = 0))
 end
@@ -155,29 +172,15 @@ end
 end
 
 @inline function _curved_batch_target(g::G, cache::C, T::Targets, t::Int, kernel::Val{K};
-                                      placement = nothing, placement_audit = nothing
+                                      placement = nothing, placement_audit = nothing,
+                                      placement_iterations = _CURVED_CLOSEST_ITERATIONS
                                       ) where {G <: _CurvedGeom, C, Targets <: _NearTargets, K}
     if T.deferred_curved && T.cell[t] == (0, 0)
         _curved_batch_far(g, cache, T, t) && return _curved_batch_anchor(cache, T, t, kernel), _BATCH_PLACED
         x = _curved_gl_offset(T, t)
-        u, v, distance, w, capped, stagnated = _curved_target_status(g.P, x)
+        u, v, w = _recorded_curved_point(g.P, x, placement, placement_audit, placement_iterations)
         T.ur[t], T.vr[t] = u, v
         T.w[1, t], T.w[2, t], T.w[3, t] = w
-        if placement !== nothing
-            placement.rows += 1
-            placement.cap_hits += capped
-            placement.stagnations += stagnated
-            if placement_audit !== nothing
-                status = capped ? :cap : stagnated ? :stagnated : :converged
-                args = (g.P, x, (u, v), distance)
-                result = applicable(placement_audit, args..., status) ?
-                         placement_audit(args..., status) : placement_audit(args...)
-                if result !== nothing
-                    placement.audited += 1
-                    placement.non_global += !result
-                end
-            end
-        end
     end
     return _curved_batch_target(g, T, t, kernel)
 end
@@ -190,13 +193,15 @@ end
 _CurvedBatchPositions(n::Int) = _CurvedBatchPositions(zeros(Int, n), Tuple{_CurvedGLNearTarget, _CurvedBatchPlacement}[])
 
 function _curved_batch_record_target!(positions, g::G, cache::C, T::Targets, t, kernel, budget;
-                                      placement = nothing, placement_audit = nothing) where {G <: _CurvedGeom, C, Targets <: _NearTargets}
+                                      placement = nothing, placement_audit = nothing,
+                                      placement_iterations = _CURVED_CLOSEST_ITERATIONS) where {G <: _CurvedGeom, C, Targets <: _NearTargets}
     if T.deferred_curved && T.cell[t] == (0, 0) && _curved_batch_far(g, cache, T, t)
         target = _curved_batch_anchor(cache, T, t, kernel)
         placement === nothing || (placement.anchor.rows += 1)
     else
         exact_band = placement === nothing ? nothing : placement.exact_band
-        target, status = _curved_batch_target(g, cache, T, t, kernel; placement = exact_band, placement_audit)
+        target, status = _curved_batch_target(g, cache, T, t, kernel; placement = exact_band,
+                                                placement_audit, placement_iterations)
         push!(positions.values, (target, status))
         positions.close[t] = length(positions.values)
         status === _BATCH_PLACED || return budget ÷ 4
@@ -369,17 +374,20 @@ function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state
     placement_counts = get(state, :placement_counts, nothing)
     placement = placement_counts === nothing ? nothing : placement_counts[k]
     placement_audit = get(state, :placement_audit, nothing)
+    placement_iterations = get(state, :placement_iterations, _CURVED_CLOSEST_ITERATIONS)
     if kind === :gcq
         # Own targets spend more time per estimated point in the weighted
         # local rules. Keep eager row storage bounded even for low orders.
         own_budget = _CURVED_GCQ_OWN_STREAM_POINTS
         own_width = min(state.stream_rows, 2 * SELF_BATCH)
         _push_curved_streams!(items, k, own, kind, true, own_width, own_budget) do t
-            _curved_batch_record_target!(positions, g, cache, T, t, kernel, own_budget; placement, placement_audit)
+            _curved_batch_record_target!(positions, g, cache, T, t, kernel, own_budget;
+                                         placement, placement_audit, placement_iterations)
         end
     end
     _push_curved_streams!(items, k, near, kind, false, state.stream_rows, budget) do t
-        _curved_batch_record_target!(positions, g, cache, T, t, kernel, budget; placement, placement_audit)
+        _curved_batch_record_target!(positions, g, cache, T, t, kernel, budget;
+                                         placement, placement_audit, placement_iterations)
     end
     _curved_batch_count_streams!(state, k, items)
     return _CurvedBatchSourcePlan(source, cache, items, positions)

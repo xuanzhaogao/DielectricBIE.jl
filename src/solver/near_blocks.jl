@@ -495,7 +495,8 @@ polyhedron mesh differ in their closures' types, so a vector of them is abstract
 dispatched dynamically.
 """
 function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm, owners, kernel::Symbol;
-                        hon::Float64 = -1.0, deferred_curved::Bool = false)
+                        hon::Float64 = -1.0, deferred_curved::Bool = false,
+                        placement = nothing, placement_audit = nothing, placement_iterations = _CURVED_CLOSEST_ITERATIONS)
     nt = length(ts)
     ur = zeros(nt); vr = zeros(nt); W = zeros(3, nt); cell = fill((0, 0), nt)
     P = ps[k]; g = gs[k]
@@ -506,10 +507,11 @@ function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm
             b += 1
         end
         if ka == 0
-            _place_points!(ur, vr, W, cell, a:b, P, g, X, ts, kernel === :dl ? -1.0 : hon)
+            _place_points!(ur, vr, W, cell, a:b, P, g, X, ts, kernel === :dl ? -1.0 : hon,
+                           placement, placement_audit, placement_iterations)
         else
             _place!(ur, vr, W, cell, a:b, P, g, ps[ka], gs[ka], ka == k, kernel === :sl, ts, owners, k,
-                    deferred_curved)
+                    deferred_curved, placement, placement_audit, placement_iterations)
         end
         a = b + 1
     end
@@ -527,7 +529,8 @@ _placing_owner(ow::Vector{_Owner}, k::Int) = (i = findfirst(o -> o.panel == k, o
 # Dᵀ (an affine panel's own Dᵀ rows are zero: its nodes are no Dᵀ targets of it, the lists' analytic zero rows)
 function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, cell::Vector{NTuple{2, Int}},
                  rr::UnitRange{Int}, P, g, Pt, gt, own::Bool, sl::Bool, ts::Vector{Int}, owners, k::Int,
-                 deferred_curved::Bool = false)
+                 deferred_curved::Bool = false, placement = nothing, placement_audit = nothing,
+                 placement_iterations::Int = _CURVED_CLOSEST_ITERATIONS)
     at = Pt.anchor .- P.anchor
     own && g isa _CurvedGeom && _gcq_check_vrule(P, "near builder")
     @inbounds for r in rr
@@ -540,6 +543,9 @@ function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, c
             cell[r] = _self_cell(P, o.u, o.v)
         elseif deferred_curved
             W[1, r], W[2, r], W[3, r] = at .+ o.local_x
+        elseif placement !== nothing && g isa _CurvedGeom && P !== Pt
+            ur[r], vr[r], w = _recorded_curved_point(P, at .+ o.local_x, placement, placement_audit, placement_iterations)
+            W[1, r], W[2, r], W[3, r] = w
         else
             # Only this panel's owners define its owned self rows. Another
             # panel's node can have a small resolved gap at a weighted edge.
@@ -613,7 +619,8 @@ end
 
 # targets rr without owners placed on P by their feet (a curved panel's: closest points)
 function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P, g, X::Matrix{Float64}, ts::Vector{Int},
-                        hon::Float64)
+                        hon::Float64, placement = nothing, placement_audit = nothing,
+                        placement_iterations::Int = _CURVED_CLOSEST_ITERATIONS)
     @inbounds for r in rr
         t = ts[r]
         ur[r], vr[r], w = _near_point(P, g, (X[1, t] - P.anchor[1], X[2, t] - P.anchor[2], X[3, t] - P.anchor[3]))
@@ -625,10 +632,13 @@ end
 # A target within the mesh floor lies on the chart. Off-surface targets retain
 # their resolved displacement, which matters near an edge with weight u^pw.
 function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P::CurvedPanel, g::_CurvedGeom, X::Matrix{Float64},
-                        ts::Vector{Int}, hon::Float64)
+                        ts::Vector{Int}, hon::Float64, placement = nothing, placement_audit = nothing,
+                        placement_iterations::Int = _CURVED_CLOSEST_ITERATIONS)
     @inbounds for r in rr
         t = ts[r]
-        u, v, w = _near_point(P, g, (X[1, t] - P.anchor[1], X[2, t] - P.anchor[2], X[3, t] - P.anchor[3]))
+        x = (X[1, t] - P.anchor[1], X[2, t] - P.anchor[2], X[3, t] - P.anchor[3])
+        u, v, w = placement === nothing ? _near_point(P, g, x) :
+                  _recorded_curved_point(P, x, placement, placement_audit, placement_iterations)
         if hon >= 0 && _norm3(w) <= hon
             u, v, cell[r] = _curved_surface_cell(P, u, v, hon, t)
             w = (0.0, 0.0, 0.0)
@@ -887,7 +897,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
                             node_rule::Bool = true, batch::Int = NEAR_BATCH,
                             contract::Union{Nothing, AbstractVector{<:Real}} = nothing,
                             listed_targets::Union{Nothing, AbstractVector{Vector{Int}}} = nothing,
-                            placement_audit = nothing)
+                            placement_audit = nothing, placement_iterations::Int = _CURVED_CLOSEST_ITERATIONS)
     cf = _near_config(q, itf)
     _check_admission(cf.admission); _check_gcq_far(cf.gcq_far)
     kernel in (:dt, :sl, :dl) || throw(ArgumentError("near builder: kernel must be :dt, :sl or :dl, got :$kernel"))
@@ -917,6 +927,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             throw(DimensionMismatch("near builder: contract has $(length(contract)) values for the $nn nodes"))
     end
     σ = contract === nothing ? Float64[] : Vector{Float64}(contract)
+    placement_iterations >= 1 || throw(ArgumentError("closest-point iterations must be positive"))
     tstart = time()
     tsl = [Int[] for _ in ps]; blocks = [zeros(0, num_points(P)) for P in ps]     # (the panels not in `sources`)
     vals = [Float64[] for _ in 1:np]
@@ -970,6 +981,12 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     TT = kernel in (:dt, :dl) ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
     Ts = Vector{TT}(undef, length(prod))
     rpos = Vector{Vector{Int}}(undef, length(prod))
+    placement_counts = if q isa Union{_BatchCurvedNear, _ExactCurvedNear} || placement_audit !== nothing
+        [(; anchor = _CurvedPlacementCounts(), exact_band = _CurvedPlacementCounts(),
+          nondeferred = _CurvedPlacementCounts()) for _ in prod]
+    else
+        nothing
+    end
     if m == 0                                                   # (no targets: empty lists, no KD tree)
         for (i, k) in enumerate(prod)
             tsl[k] = Int[]; zero[k] = falses(0)
@@ -992,7 +1009,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             rows = has_zero ? findall(!, z) : collect(eachindex(ts))
             rpos[i] = rows
             deferred_curved = q isa _BatchCurvedNear && !unowned_targets && _curved_batch_kind(gs[k]) in (:gl, :gcq)
-            Ts[i] = _panel_targets(ps, gs, k, has_zero ? ts[rows] : ts, X, Nrm, owners, kernel; hon, deferred_curved)
+            placement = placement_counts === nothing ? nothing : placement_counts[i].nondeferred
+            Ts[i] = _panel_targets(ps, gs, k, has_zero ? ts[rows] : ts, X, Nrm, owners, kernel;
+                                   hon, deferred_curved, placement, placement_audit, placement_iterations)
         end
     end
     unowned_dt && _place_contact_normals!(Ts, ps, prod, tsl, rpos, owners, hb)
@@ -1021,9 +1040,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         kinds = map(_curved_batch_kind, gsub)
         (; kinds, q.stream_rows, counts = fill(_EMPTY_CURVED_BATCH, length(prod)),
            streams = zeros(Int, length(prod)), max_stream_rows = zeros(Int, length(prod)),
-           max_stream_points = zeros(Int, length(prod)), placement_audit, planning_ns = Ref(UInt64(0)),
-           placement_counts = [(; anchor = _CurvedPlacementCounts(), exact_band = _CurvedPlacementCounts())
-                               for _ in prod])
+           max_stream_points = zeros(Int, length(prod)), placement_audit, placement_iterations, placement_counts,
+           planning_ns = Ref(UInt64(0)))
     else
         nothing
     end
@@ -1100,6 +1118,13 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     end
     q isa _GLCurvedNear && (stats = merge(stats, (; gl_near_rows)))
     batch_state === nothing || (stats = merge(stats, _curved_batch_summary(batch_state, plan)))
+    if placement_counts !== nothing
+        batch_placement = (;
+            anchor = _curved_placement_summary(placement_counts, :anchor),
+            exact_band = _curved_placement_summary(placement_counts, :exact_band),
+            nondeferred = _curved_placement_summary(placement_counts, :nondeferred))
+        stats = merge(stats, (; batch_placement))
+    end
     if exact_inputs !== nothing
         # B's counters are process-wide. The A exact-row timer sums job times.
         curved_certificate_exits = map(-, _curved_certificate_exits(), certificate_start)

@@ -111,12 +111,14 @@ function _curved_placement_refine(P, x, u, v)
     return nothing
 end
 
-function _curved_closest_status(P::Panel, x::Point, i) where {Panel, Point}
+const _CURVED_CLOSEST_ITERATIONS = 50
+
+function _curved_closest_status(P::Panel, x::Point, i, iterations::Int = _CURVED_CLOSEST_ITERATIONS) where {Panel, Point}
     nv = length(P.rv.x)
     u, v = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     yu, yv = _tangents(P, u, v)
     y = curved_lpoint(P, u, v)
-    for iteration in 1:50
+    for iteration in 1:iterations
         d = x .- y
         un, vn = _curved_gl_near_foot_step((u, v), d, yu, yv)
         (un, vn) == (u, v) && return u, v, sqrt(sum(abs2, d)), false, false
@@ -133,7 +135,7 @@ function _curved_closest_status(P::Panel, x::Point, i) where {Panel, Point}
         end
         yun, yvn = _tangents(P, un, vn)
         all(isfinite, yun) && all(isfinite, yvn) || return u, v, sqrt(sum(abs2, d)), false, false
-        if iteration == 50
+        if iteration == iterations
             foot = small ? _curved_placement_refine(P, x, un, vn) : nothing
             if foot !== nothing
                 return foot..., sqrt(sum(abs2, x .- curved_lpoint(P, foot...))), false, true
@@ -154,12 +156,12 @@ function _curved_target(P::Panel, x::NTuple{3, Float64}) where Panel
     return u, v, distance, w
 end
 
-function _curved_target_status(P::Panel, x::NTuple{3, Float64}) where Panel
+function _curved_target_status(P::Panel, x::NTuple{3, Float64}, iterations::Int = _CURVED_CLOSEST_ITERATIONS) where Panel
     nv = length(P.rv.x)
     # Keep the concrete panel in these calls when a task first compiles
     # the placement path concurrently with other builder tasks.
     i = @inline _curved_nearest_node(P, x)
-    us, vs, dist, capped, stagnated = @inline _curved_closest_status(P, x, i)
+    us, vs, dist, capped, stagnated = @inline _curved_closest_status(P, x, i, iterations)
     ui, vi = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     if i == 1 && is_gl_panel(P) && us^2 + vs^2 <= ui^2 + vi^2 && all(iszero, curved_lpoint(P, 0.0, 0.0))
         step = @inline _curved_step(P, (0.0, 0.0), (us, vs))
