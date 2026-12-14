@@ -499,6 +499,16 @@ end
     end
     @test fetch(tasks[1]) === fetch(tasks[2])
     @test leases[1].slices !== leases[2].slices
+    angle_tasks = map(leases) do lease
+        Threads.@spawn begin
+            plan = DB._curved_gl_self_embedded_cache(panel,g,lease;stream=true)
+            DB._curved_gl_self_embedded_angular_column!(plan,1,(panel.ru.x[1],panel.rv.x[1]))
+            plan
+        end
+    end
+    plans = fetch.(angle_tasks)
+    @test plans[1].angular_weights[1] === plans[2].angular_weights[1]
+    @test plans[1].stencils.angular[1].basis !== plans[2].stencils.angular[1].basis
     scratch = first(leases)
     for (k,kernel) in enumerate((Val(:sl),Val(:dt)))
         DB._curved_gl_self_rows!(rows,cache,kernel)

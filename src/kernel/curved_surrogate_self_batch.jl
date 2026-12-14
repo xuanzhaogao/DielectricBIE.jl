@@ -210,7 +210,7 @@ function _curved_gl_self_measure_slices(A, scale, radial,
         @inbounds for j in axes(A,2)
             C[j,k] = _surrogate_cheb_column(A,x,j)
         end
-        col = view(C,:,k)
+        col = view(C,1:size(A,2),k)
         lower = 2col[1] - sum(abs,col)
         # Bound the real-axis value by the constant minus the remaining
         # coefficient mass. Near a degenerate tangent use the exact
@@ -236,8 +236,11 @@ function _curved_gl_self_jacobians(measure, radial, scratch=nothing)
         A = axis == 1 ? PermutedDimsArray(coefficients, (2,1)) : coefficients
         scratch === nothing && return _curved_gl_self_measure_slices(A, scale, radial)
         m, columns = size(A,2), 2length(radial.nodes)*length(radial.density_nodes)
-        slices = get!(scratch.measure_slices, (axis, m, columns)) do
-            _CurvedGLSelfJacobianSlices(m, columns)
+        key = (axis,0,columns)
+        slices = get(scratch.measure_slices,key,nothing)
+        if slices === nothing || size(slices.coeffs,1) < m
+            slices = _CurvedGLSelfJacobianSlices(4cld(m,4),columns)
+            scratch.measure_slices[key] = slices
         end
         return _curved_gl_self_measure_slices(A, scale, radial, slices)
     end

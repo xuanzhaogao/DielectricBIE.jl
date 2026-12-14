@@ -100,7 +100,13 @@ _CurvedGLNearScratch() = _CurvedGLNearScratch(Dict(),Dict(),Dict(),Dict(),Dict()
 _CurvedGLNearScratch(tiles,batches,projections,axes,transforms) =
     _CurvedGLNearScratch(tiles,batches,projections,axes,transforms,Threads.Atomic{Bool}(false))
 
-_curved_gl_near_box_workspace(::Nothing,g,ru,rv) = _CurvedGLBoxWorkspace(g)
+_curved_gl_same_axis(ru,rv) = ru === rv || (ru.x == rv.x && ru.bw == rv.bw)
+
+function _curved_gl_near_box_workspace(::Nothing,g,ru,rv)
+    _curved_gl_same_axis(ru,rv) || return _CurvedGLBoxWorkspace(g)
+    basis = Dict{_CurvedBoxRuleInterval,Matrix{Float64}}()
+    return _CurvedGLBoxWorkspace(g;u_basis=basis,v_basis=basis)
+end
 
 function _curved_gl_near_box_workspace(scratch::_CurvedGLNearScratch,g,ru,rv)
     # The axis maps depend on the cardinal rule and the dyadic interval.
@@ -292,7 +298,8 @@ end
 function _curved_gl_batch_rule(g, ru, rv, z, w, box, zv=z, wv=w)
     u0, u1, v0, v1 = box.bounds
     u, bu = _curved_gl_batch_axis(ru,z,w,u0,u1)
-    v, bv = _curved_gl_batch_axis(rv,zv,wv,v0,v1)
+    v,bv = (u0,u1) == (v0,v1) && z === zv && w === wv && _curved_gl_same_axis(ru,rv) ?
+        (u,bu) : _curved_gl_batch_axis(rv,zv,wv,v0,v1)
     points, jac = _curved_batch_geometry(g,u,v)
     return _CurvedBatchRule(points,jac,bu,bv)
 end
@@ -303,6 +310,17 @@ _curved_gl_batch_scratch(::Nothing,p,qu,qv,block) = _curved_gl_batch_scratch(p,q
 
 function _curved_gl_batch_scratch(scratch::_CurvedGLNearScratch,p,qu,qv,block)
     return get!(() -> _curved_gl_batch_scratch(p,qu,qv,block),scratch.batches,(p,qu,qv,block))
+end
+
+function _curved_gl_whole_scratch(scratch,p,smooth_order,fine_order,block)
+    # A cache finishes each batch before it processes the other order.
+    # Pad the fine slab so the smooth view can use ordinary matrices
+    # with the same BLAS strides and share both backing buffers.
+    multiple = smooth_order ÷ gcd(smooth_order,fine_order)
+    columns = multiple*cld(fine_order*block,multiple)
+    fine = _curved_gl_batch_scratch(scratch,p,columns,fine_order,1)
+    smooth = _CurvedGLBatchScratch(reshape(fine.values,smooth_order,:),fine.moment)
+    return smooth,fine
 end
 
 function _curved_gl_higher_whole(g, p, q, box_order, logtol)
@@ -473,13 +491,13 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     projected = scratch === nothing ? zeros(p,p,block_size) :
         get!(() -> zeros(p,p,block_size),scratch.projections,(p,block_size))
     higher_whole = _curved_gl_higher_whole(g,p,fine_order,box_order,directional_logtol)
+    smooth_scratch,fine_scratch = _curved_gl_whole_scratch(scratch,p,smooth_order,fine_order,block_size)
     return _CurvedGLNearCache(g,panel,origin,work,close_work,root,small,fine,limits,whole_admission,
                               higher_whole,Ref(zeros(0,0)),box_limits,Dict{Int,_CurvedGLChildAdmission}(),
                               box_logtol,box_theta,hessian,gradient,boxes,z,w,box_workspace,
                               Ref{Union{Nothing,_CurvedGLTileBuffers}}(tile_buffers),scratch,rule_store,
                               box_measure_rule,box_measure_weights,rejected_boxes,min_box_depth,max_depth,placement_limit2,
-                              targets,_curved_gl_batch_scratch(scratch,p,smooth_order,smooth_order,block_size),
-                              _curved_gl_batch_scratch(scratch,p,fine_order,fine_order,block_size),
+                              targets,smooth_scratch,fine_scratch,
                               projected,zeros(box_order,box_order),
                               zeros(p,box_order),zeros(p,p),zeros(p^2),Ref(0),group_boxes,
                               Ref{Union{Nothing,_CurvedGLBoxBatch}}(nothing),
