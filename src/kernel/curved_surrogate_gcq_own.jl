@@ -469,11 +469,14 @@ function _curved_gcq_own_certified!(row,cache,t,kernel,own)
 end
 
 const _CURVED_GCQ_OWN_FALLBACKS = Threads.Atomic{Int}(0)
+const _CURVED_GCQ_OWN_FALLBACK_NS = Threads.Atomic{UInt64}(0)
 
 """Number of GCQ own rows sent to checked original-chart quadrature."""
 _curved_gcq_own_fallbacks() = _CURVED_GCQ_OWN_FALLBACKS[]
 
 _curved_gcq_own_fallbacks(cache) = cache.own_fallbacks[]
+
+_curved_gcq_own_fallback_ns() = _CURVED_GCQ_OWN_FALLBACK_NS[]
 
 function _curved_gcq_own_local!(row,cache,t,kernel;max_depth=32)
     isempty(cache.tail) && return true
@@ -490,6 +493,8 @@ function _curved_gcq_own_local!(row,cache,t,kernel;max_depth=32)
     # existing boxes as well as the unresolved local contribution.
     cache.own_fallbacks[] += 1
     Threads.atomic_add!(_CURVED_GCQ_OWN_FALLBACKS,1)
+    started = time_ns()
     _curved_gcq_exact_self_row!(row,cache.panel,t.c,t.n,kernel)
+    Threads.atomic_add!(_CURVED_GCQ_OWN_FALLBACK_NS, time_ns() - started)
     return false
 end

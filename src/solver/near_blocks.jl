@@ -1024,11 +1024,13 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     end
     exact_inputs = if q isa Union{_BatchCurvedNear, _ExactCurvedNear} && kernel !== :dl
         (; panels = ps, sources = prod, targets = tsl, row_positions = rpos, coordinates = X, owners,
-           counts = Ref(_EMPTY_CURVED_EXACT))
+           counts = Ref(_EMPTY_CURVED_EXACT), elapsed_ns = Threads.Atomic{UInt64}(0))
     else
         nothing
     end
     certificate_start = exact_inputs === nothing ? nothing : _curved_certificate_exits()
+    work_start = exact_inputs === nothing ? nothing : _curved_certificate_work()
+    gcq_fallback_start = exact_inputs === nothing ? UInt64(0) : _curved_gcq_own_fallback_ns()
     if plan !== nothing
         gl_near_rows = _blas_single() do
             _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch,
@@ -1090,10 +1092,13 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     q isa _GLCurvedNear && (stats = merge(stats, (; gl_near_rows)))
     batch_state === nothing || (stats = merge(stats, _curved_batch_summary(batch_state, plan)))
     if exact_inputs !== nothing
-        # B's exact fallback and strip counters are process-wide.
-        certificate_finish = _curved_certificate_exits()
-        curved_certificate_exits = map(-, certificate_finish, certificate_start)
-        stats = merge(stats, (; curved_exact_rows = exact_inputs.counts[], curved_certificate_exits))
+        # B's counters are process-wide. The A exact-row timer sums job times.
+        curved_certificate_exits = map(-, _curved_certificate_exits(), certificate_start)
+        curved_certificate_work = map(-, _curved_certificate_work(), work_start)
+        t_curved_exact_rows = exact_inputs.elapsed_ns[] * 1e-9
+        t_curved_gcq_own_fallbacks = (_curved_gcq_own_fallback_ns() - gcq_fallback_start) * 1e-9
+        stats = merge(stats, (; curved_exact_rows = exact_inputs.counts[], curved_certificate_exits,
+                              curved_certificate_work, t_curved_exact_rows, t_curved_gcq_own_fallbacks))
     end
     # (the planar quadrature's log keys, which the study harness reads: near_rows, in_plane, distinct, ...)
     cf.verbose && @info "near builder" kernel near_rows = nrows in_plane = nzero distinct = pc.computed exact = pc.exact gated = pc.gated uncertified = pc.uncertified keys = pc.keys entries = stats.entries t_lists t_keys t_rows t_assembly = t_asm t_total = stats.t_total

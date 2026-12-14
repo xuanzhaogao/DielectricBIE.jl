@@ -17,6 +17,15 @@ function _curved_certificate_exits()
             gcq_composite = _curved_gcq_exact_composite_exits(), _curved_gl_strip_stats()...)
 end
 
+function _curved_certificate_work()
+    retries = _curved_gl_self_rule_retries()
+    return (; gcq_own_fallbacks = _curved_gcq_own_fallbacks(),
+            gl_self_interpolated_retries = retries.interpolated,
+            gl_self_embedded_retries = retries.embedded,
+            gl_close_window_retries = _curved_gl_close_window_retries(),
+            exact_foot_repairs = _curved_exact_foot_repairs())
+end
+
 function _curved_exact_offset(P, inputs, k, row)
     source = inputs.sources[k]
     t = inputs.targets[source][inputs.row_positions[k][row]]
@@ -83,6 +92,7 @@ end
 
 function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K},
                               row_buffer, inputs, kind, own) where {F, K}
+    started = time_ns()
     rows = _near_buf(row_buffer, length(P.points), length(ix))
     nodes = own ? [_gl_self_node(P, T, t) for t in ix] : Int[]
     # The exact work is source-specific and shared by this batch's rows.
@@ -135,6 +145,7 @@ function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K}
             end
         end
     end
+    Threads.atomic_add!(inputs.elapsed_ns, time_ns() - started)
     sink!(k, ix, rows)
     near_rows = length(ix) - self_rows
     return _CurvedExactCounts(kind === :exact_gl ? (self_rows, near_rows, 0, 0) :

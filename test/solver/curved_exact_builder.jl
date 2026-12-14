@@ -32,5 +32,10 @@
         counts = kind === :gl ? (1, 1, 0, 0) : (0, 0, 1, 1)
         @test values(stats.curved_exact_rows) == counts
         @test all(iszero, values(stats.curved_certificate_exits))
+        @test stats.curved_certificate_work == (gcq_own_fallbacks = 0,
+            gl_self_interpolated_retries = 0, gl_self_embedded_retries = 0,
+            gl_close_window_retries = 0, exact_foot_repairs = 0)
+        @test stats.t_curved_exact_rows > 0
+        @test stats.t_curved_gcq_own_fallbacks == 0
     end
 end
