@@ -503,11 +503,12 @@ function _curved_gl_near_kernel_column!(work,g,t,i,y,wn,nu,nv,::Val{K}) where K
         yv = _surrogate_cheb_lanes(work.tv,mv,shift,z)
         r2 = _surrogate_lane_norm2(d)
         jac2 = _surrogate_lane_norm2(_surrogate_lane_cross(yu,yv))
-        kval = @. (1/(4π))*sqrt(jac2)/sqrt(r2)
+        inv_r2 = inv.(r2)
+        kval = @. (1/(4π))*Core.Intrinsics.sqrt_llvm(jac2*inv_r2)
         if K === :dt
             a2 = _surrogate_cheb_lanes(work.normal_second,m2,0,z)
             nd = @. muladd(-h*h,a2,muladd(-h/2,mixed,offset))
-            kval = @. kval*nd/r2
+            kval = @. kval*nd*inv_r2
         end
         for k in 1:_CURVED_SELF_LANES
             work.kernel[j+k-1] = kval[k]
@@ -616,10 +617,11 @@ end
         yv = _curved_gl_local_horner(v,av,a)
         r2 = _surrogate_lane_norm2(d)
         jac2 = _surrogate_lane_norm2(_surrogate_lane_cross(yu,yv))
-        value = @. jac_scale*sqrt(jac2)/sqrt(r2)
+        inv_r2 = inv.(r2)
+        value = @. jac_scale*Core.Intrinsics.sqrt_llvm(jac2*inv_r2)
         if K === :dt
             nd = muladd.(-v,an,wn-work.second[1,i])
-            value = @. value*nd/r2
+            value = @. value*nd*inv_r2
         end
         for k in 1:_CURVED_SELF_LANES
             work.kernel[l+k-1] = value[k]
