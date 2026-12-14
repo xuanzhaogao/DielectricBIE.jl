@@ -366,18 +366,8 @@ end
 function _curved_gl_batch_box_limit(logtol, p, q, depth)
     # A cell ellipse scaled back to the panel has a smaller density growth
     # factor. Use the ellipse of a cell abutting a panel endpoint.
-    ratio = exp2(-depth/2)
-    lo, hi = 0.0, logtol/(2q-p+1)
-    for _ in 1:32
-        θ = (hi+lo)/2
-        density = 2asinh(ratio*sinh(θ/2))
-        if 2q*θ-(p-1)*density >= logtol
-            hi = θ
-        else
-            lo = θ
-        end
-    end
-    return (1.2sinh(hi))^2
+    theta = _curved_admission_gl_theta(logtol,p,q,exp2(-depth))
+    return (1.2sinh(theta))^2
 end
 
 """
@@ -755,8 +745,9 @@ function _curved_gl_batch_child_certificate(cache,box,depth)
     logtol = cache.box_logtol+margin
     # Bisection can leave different widths in the two parameter axes.
     # The affine aspect and density growth are for this actual box.
-    theta = (_curved_admission_gl_theta(logtol,p,q,wu),
-             _curved_admission_gl_theta(logtol,p,q,wv))
+    theta_u = _curved_admission_gl_theta(logtol,p,q,wu)
+    theta_v = wu == wv ? theta_u : _curved_admission_gl_theta(logtol,p,q,wv)
+    theta = (theta_u,theta_v)
     cutoff = (1.2box.scale*sinh(maximum(theta)))^2
     return _CurvedGLChildAdmission(cutoff,_curved_admission_ellipse(C,theta,work.admission_weights))
 end

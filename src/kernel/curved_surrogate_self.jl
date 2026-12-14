@@ -393,10 +393,18 @@ end
 # compete with the kernel's live vectors for registers.
 @noinline function _surrogate_cheb_lanes(C, m, offset, x)
     a = b = _surrogate_lane_zero(eltype(C))
-    @inbounds for i in m:-1:2
-        a, b = _surrogate_lane_step(2x, a, C[offset+i], b), a
+    twice = 2x
+    # Alternate which accumulator owns the newest coefficient so that
+    # the vector registers do not have to move at each recurrence step.
+    @inbounds for i in m:-2:3
+        b = _surrogate_lane_step(twice,a,C[offset+i],b)
+        a = _surrogate_lane_step(twice,b,C[offset+i-1],a)
     end
-    @inbounds return _surrogate_lane_step(x, a, C[offset+1], b)
+    if iseven(m)
+        @inbounds b = _surrogate_lane_step(twice,a,C[offset+2],b)
+        @inbounds return _surrogate_lane_step(x,b,C[offset+1],a)
+    end
+    @inbounds return _surrogate_lane_step(x,a,C[offset+1],b)
 end
 
 @inline _surrogate_cheb_lanes(C::Matrix, j, x) =

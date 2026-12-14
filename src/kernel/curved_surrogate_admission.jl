@@ -163,15 +163,47 @@ function _curved_admission_ellipse(coeffs, theta::NTuple{2,Real}, weights=nothin
     return _CurvedAdmissionEllipse(coeffs[1],directions)
 end
 
+const _CURVED_ADMISSION_ANGLE_FALLBACKS = Threads.Atomic{Int}(0)
+
+_curved_admission_angle_fallbacks() = _CURVED_ADMISSION_ANGLE_FALLBACKS[]
+
+@inline _curved_admission_density(theta,ratio) = 2asinh(ratio*sinh(theta/2))
+
 function _curved_admission_gl_theta(logtol, p, q, width)
-    lo,hi = 0.0,logtol/(2q-p+1)
+    slope = 2q-p+1
+    hi = logtol/slope
     width == 1 && return hi
     # A box ellipse contributes less growth to the panel cardinals. An
     # interval of this width abutting a panel endpoint gives the factor.
     ratio = sqrt(width)
+    theta = logtol/(2q)
+    for _ in 1:4
+        sh,ch = sinh(theta/2),cosh(theta/2)
+        z = ratio*sh
+        residual = logtol-2q*theta+2(p-1)*asinh(z)
+        derivative = 2q-(p-1)*ratio*ch/hypot(1,z)
+        theta = clamp(theta+residual/derivative,0.0,hi)
+    end
+    density = _curved_admission_density(theta,ratio)
+    residual = logtol-2q*theta+(p-1)*density
+    roundoff = 64eps(max(abs(logtol),abs(2q*theta)))
+    # For ratio ≤ 1 the derivative of the density term is ≤ 1.
+    # Advance by the residual over a lower bound on the total slope,
+    # then verify the exponent at the actual radius with roundoff room.
+    theta += (max(0.0,residual)+roundoff)/slope
+    # The full-width bracket also bounds every smaller width. Its
+    # upward-rounded value is safe if the residual step overshoots.
+    upper = nextfloat(hi)
+    theta >= upper && return upper
+    exponent = 2q*theta-(p-1)*_curved_admission_density(theta,ratio)
+    if isfinite(exponent) && exponent-logtol >= roundoff/2
+        return theta
+    end
+    Threads.atomic_add!(_CURVED_ADMISSION_ANGLE_FALLBACKS,1)
+    lo = 0.0
     for _ in 1:32
         theta = (lo+hi)/2
-        density = 2asinh(ratio*sinh(theta/2))
+        density = _curved_admission_density(theta,ratio)
         if 2q*theta-(p-1)*density >= logtol
             hi = theta
         else
