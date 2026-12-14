@@ -28,6 +28,8 @@ function _curved_certificate_work()
             gl_unanchored_rejections = _curved_gl_unanchored_rejections(),
             gl_near_lease_rejections = _curved_gl_near_lease_rejections(),
             gcq_near_lease_rejections = _curved_gcq_near_lease_rejections(),
+            gl_float64_anchors = _curved_gl_float64_anchors(),
+            gcq_dd_anchor_fallbacks = _curved_gcq_dd_anchor_fallbacks(),
             gl_self_local_frame_rows = local_frame.rows,
             gl_self_local_frame_rejections = local_frame.rejected,
             gl_self_planar_rows = local_frame.planar,
