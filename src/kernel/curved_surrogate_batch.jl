@@ -8,6 +8,55 @@ struct _CurvedBatchRule
     v::Matrix{Float64}
 end
 
+mutable struct _CurvedGLTileRule
+    const u::Matrix{Float64}
+    const v::Matrix{Float64}
+end
+
+# Quad-tree indices stay sparse near panel edges. Allocate pages only
+# when a stream visits them.
+struct _CurvedNearPages{T} <: AbstractVector{Union{Nothing,T}}
+    pages::Vector{Union{Nothing,Vector{Union{Nothing,T}}}}
+    n::Int
+end
+
+function _CurvedNearPages{T}(n::Int) where T
+    return _CurvedNearPages{T}(Vector{Union{Nothing,Vector{Union{Nothing,T}}}}(nothing,cld(n,64)),n)
+end
+
+Base.size(tree::_CurvedNearPages) = (tree.n,)
+Base.IndexStyle(::Type{<:_CurvedNearPages}) = IndexLinear()
+
+@inline function Base.getindex(tree::_CurvedNearPages,index::Int)
+    @boundscheck checkbounds(tree,index)
+    page = @inbounds tree.pages[((index-1)>>6)+1]
+    return page === nothing ? nothing : @inbounds page[((index-1)&63)+1]
+end
+
+@inline function Base.setindex!(tree::_CurvedNearPages{T},value::Union{Nothing,T},index::Int) where T
+    @boundscheck checkbounds(tree,index)
+    slot = ((index-1)>>6)+1
+    page = @inbounds tree.pages[slot]
+    if page === nothing
+        value === nothing && return value
+        page = Vector{Union{Nothing,T}}(nothing,64)
+        @inbounds tree.pages[slot] = page
+    end
+    @inbounds page[((index-1)&63)+1] = value
+    return value
+end
+
+const _CURVED_GL_TILE_SLOTS = 64
+const _CurvedGLTileGeometry = Tuple{Matrix{Float64},Vector{Float64}}
+
+struct _CurvedGLTileBuffers
+    bounds::Vector{NTuple{4,Float64}}
+    geometry::Vector{_CurvedGLTileGeometry}
+end
+
+_CurvedGLTileBuffers() = _CurvedGLTileBuffers(fill((NaN,NaN,NaN,NaN),_CURVED_GL_TILE_SLOTS),
+    Vector{_CurvedGLTileGeometry}(undef,_CURVED_GL_TILE_SLOTS))
+
 # Publish one immutable value with identity so per-stream dictionaries
 # can retain a pointer into the store instead of copying the whole ellipse.
 mutable struct _CurvedGLChildAdmission
@@ -20,13 +69,13 @@ struct _CurvedGLRuleStore
     ru::TensorRule1D
     rv::TensorRule1D
     lock::ReentrantLock
-    boxes::Dict{Tuple{NTuple{4,Float64},Int},Union{Nothing,_CurvedBatchRule}}
+    boxes::Dict{Tuple{NTuple{4,Float64},Int},Union{Nothing,_CurvedGLTileRule}}
     admission::Dict{Tuple{NTuple{4,Float64},Int,Int,Float64},_CurvedGLChildAdmission}
 end
 
 function _curved_gl_rule_store(panel,g)
     return _CurvedGLRuleStore(g,panel.ru,panel.rv,ReentrantLock(),
-        Dict{Tuple{NTuple{4,Float64},Int},Union{Nothing,_CurvedBatchRule}}(),
+        Dict{Tuple{NTuple{4,Float64},Int},Union{Nothing,_CurvedGLTileRule}}(),
         Dict{Tuple{NTuple{4,Float64},Int,Int,Float64},_CurvedGLChildAdmission}())
 end
 
@@ -35,13 +84,33 @@ struct _CurvedGLBatchScratch
     moment::Matrix{Float64}
 end
 
+struct _CurvedGLNearScratch
+    tiles::Dict{Int,_CurvedGLTileBuffers}
+    batches::Dict{NTuple{4,Int},_CurvedGLBatchScratch}
+    projections::Dict{NTuple{2,Int},Array{Float64,3}}
+    axes::Dict{Tuple{Vector{Float64},Vector{Float64}},Dict{_CurvedBoxRuleInterval,Matrix{Float64}}}
+    transforms::Dict{Int,Dict{_CurvedBoxInterval,Matrix{Float64}}}
+end
+
+_CurvedGLNearScratch() = _CurvedGLNearScratch(Dict(),Dict(),Dict(),Dict(),Dict())
+
+_curved_gl_near_box_workspace(::Nothing,g,ru,rv) = _CurvedGLBoxWorkspace(g)
+
+function _curved_gl_near_box_workspace(scratch::_CurvedGLNearScratch,g,ru,rv)
+    # The axis maps depend on the cardinal rule and the dyadic interval.
+    # The right restriction matrix depends on the polynomial dimension.
+    bases(rule) = get!(() -> Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),scratch.axes,(rule.x,rule.bw))
+    transform = get!(() -> Dict{_CurvedBoxInterval,Matrix{Float64}}(),scratch.transforms,size(g.coeffs,2))
+    return _CurvedGLBoxWorkspace(g;u_basis=bases(ru),v_basis=bases(rv),v_transform=transform)
+end
+
 mutable struct _CurvedGLBatchBox
     bounds::NTuple{4,Float64}
     center::_CurvedCoeff
     axes::NTuple{3,_CurvedCoeff}
     extent::_CurvedCoeff
     scale::Float64
-    rule::Union{Nothing,_CurvedBatchRule}
+    rule::Union{Nothing,_CurvedGLTileRule}
 end
 
 mutable struct _CurvedGLHigherWhole
@@ -79,10 +148,12 @@ struct _CurvedGLNearCache
     box_theta::Vector{Float64}
     hessian::NTuple{3,Float64}
     gradient::NTuple{2,Float64}
-    boxes::Vector{Union{Nothing,_CurvedGLBatchBox}}
+    boxes::_CurvedNearPages{_CurvedGLBatchBox}
     box_nodes::Vector{Float64}
     box_weights::Vector{Float64}
     box_workspace::_CurvedGLBoxWorkspace
+    tile_buffers::Base.RefValue{Union{Nothing,_CurvedGLTileBuffers}}
+    scratch::Union{Nothing,_CurvedGLNearScratch}
     rule_store::Union{Nothing,_CurvedGLRuleStore}
     box_measure_rule::Union{Nothing,NTuple{2,Vector{Float64}}}
     box_measure_weights::Union{Nothing,NTuple{2,Vector{Float64}}}
@@ -182,9 +253,14 @@ function _curved_batch_geometry_column!(points,jac,slices,vy,offset,::Val{true})
 end
 
 function _curved_batch_geometry(g,u,v,workspace=nothing)
-    q = length(v)
-    points = Matrix{Float64}(undef,length(u)*q,3)
+    points = Matrix{Float64}(undef,length(u)*length(v),3)
     jac = Vector{Float64}(undef,size(points,1))
+    _curved_batch_geometry!(points,jac,g,u,v,workspace)
+    return points,jac
+end
+
+function _curved_batch_geometry!(points,jac,g,u,v,workspace)
+    q = length(v)
     coeffs = (g.coeffs,g.cu,g.cv)
     slices = if workspace === nothing
         map(C -> Vector{_CurvedCoeff}(undef,size(C,2)),coeffs)
@@ -201,7 +277,7 @@ function _curved_batch_geometry(g,u,v,workspace=nothing)
         end
         _curved_batch_geometry_column!(points,jac,slices,vy,(i-1)*q,vectorized)
     end
-    return points,jac
+    return nothing
 end
 
 function _curved_gl_batch_rule(g, ru, rv, z, w, box, zv=z, wv=w)
@@ -214,6 +290,11 @@ end
 
 _curved_gl_batch_scratch(p, q, batch) = _curved_gl_batch_scratch(p,q,q,batch)
 _curved_gl_batch_scratch(p, qu, qv, batch) = _CurvedGLBatchScratch(zeros(qv,qu*batch),zeros(p,qu*batch))
+_curved_gl_batch_scratch(::Nothing,p,qu,qv,block) = _curved_gl_batch_scratch(p,qu,qv,block)
+
+function _curved_gl_batch_scratch(scratch::_CurvedGLNearScratch,p,qu,qv,block)
+    return get!(() -> _curved_gl_batch_scratch(p,qu,qv,block),scratch.batches,(p,qu,qv,block))
+end
 
 function _curved_gl_higher_whole(g, p, q, box_order, logtol)
     groups = _CurvedGLHigherWhole[]
@@ -300,7 +381,9 @@ in one direction if it costs less point work than subdividing the panel.
 Whole-panel rules require resolved cardinal-weighted area. Build
 panel-aligned child rules on demand. Use one cache for one source and one
 concurrent row stream. Streams on the same source can pass a common
-`rule_store` to share read-only child rules. The p12 defaults use order 16 and eight dyadic levels
+`rule_store` to share read-only child rules. An optional `scratch`
+lease supplies geometry and contraction buffers for one active cache at a time. Reuse
+it after the preceding stream has finished. The p12 defaults use order 16 and eight dyadic levels
 for adjacent targets.
 """
 function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
@@ -311,7 +394,8 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                estimate_tol::Real=1e-11,
                                max_depth::Int=length(panel.ru.x) == 12 ? 8 : 5,
                                block_size::Int=64,group_boxes::Bool=length(panel.ru.x)==12,
-                               rule_store::Union{Nothing,_CurvedGLRuleStore}=nothing)
+                               rule_store::Union{Nothing,_CurvedGLRuleStore}=nothing,
+                               scratch::Union{Nothing,_CurvedGLNearScratch}=nothing)
     p = length(panel.ru.x)
     _curved_surrogate_has_collapsed_edge(g) &&
         throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
@@ -367,8 +451,9 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     if min_box_depth == 0 && !_curved_admission_legacy_remainder(_curved_admission_ellipse(g.coeffs,box_theta[1]))
         box_limits[1] = Inf
     end
-    boxes = Vector{Union{Nothing,_CurvedGLBatchBox}}(nothing,(4^(max_depth+1)-1)÷3)
-    rejected_boxes = falses(length(boxes))
+    tree_size = (4^(max_depth+1)-1)÷3
+    boxes = _CurvedNearPages{_CurvedGLBatchBox}(tree_size)
+    rejected_boxes = falses(tree_size)
     boxes[1] = root
     origin = _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.0)))
     targets = Vector{Tuple{Int,_CurvedCoeff,_CurvedCoeff}}(undef,2block_size)
@@ -380,15 +465,25 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     deepest = placement_cutoff*(ldexp(root.scale,-max_depth))^2
     box_place_limit2 = max_depth >= min_box_depth ? max(deepest,min_gap^2) : min_gap^2
     placement_limit2 = min(limits[2]*root.scale^2,box_place_limit2)
-    box_workspace = _CurvedGLBoxWorkspace(g)
+    box_workspace = _curved_gl_near_box_workspace(scratch,g,ru,rv)
+    tile_buffers = if scratch === nothing
+        nothing
+    else
+        buffers = get!(_CurvedGLTileBuffers,scratch.tiles,box_order)
+        fill!(buffers.bounds,(NaN,NaN,NaN,NaN))
+        buffers
+    end
+    projected = scratch === nothing ? zeros(p,p,block_size) :
+        get!(() -> zeros(p,p,block_size),scratch.projections,(p,block_size))
     higher_whole = _curved_gl_higher_whole(g,p,fine_order,box_order,directional_logtol)
     return _CurvedGLNearCache(g,origin,work,close_work,root,small,fine,limits,whole_admission,
                               higher_whole,Ref(zeros(0,0)),box_limits,Dict{Int,_CurvedGLChildAdmission}(),
-                              box_logtol,box_theta,hessian,gradient,boxes,z,w,box_workspace,rule_store,
+                              box_logtol,box_theta,hessian,gradient,boxes,z,w,box_workspace,
+                              Ref{Union{Nothing,_CurvedGLTileBuffers}}(tile_buffers),scratch,rule_store,
                               box_measure_rule,box_measure_weights,rejected_boxes,min_box_depth,max_depth,placement_limit2,
-                              targets,_curved_gl_batch_scratch(p,smooth_order,block_size),
-                              _curved_gl_batch_scratch(p,fine_order,block_size),
-                              zeros(p,p,block_size),zeros(box_order,box_order),
+                              targets,_curved_gl_batch_scratch(scratch,p,smooth_order,smooth_order,block_size),
+                              _curved_gl_batch_scratch(scratch,p,fine_order,fine_order,block_size),
+                              projected,zeros(box_order,box_order),
                               zeros(p,box_order),zeros(p,p),zeros(p^2),Ref(0),group_boxes,
                               Ref{Union{Nothing,_CurvedGLBoxBatch}}(nothing))
 end
@@ -460,9 +555,9 @@ function _curved_gl_batch_flush!(rows, cache, rule, scratch, offset, count, kern
     return nothing
 end
 
-function _curved_gl_batch_add!(row, cache, rule, x, n, kernel)
+function _curved_gl_batch_add!(row, cache, rule, x, n, kernel, points=rule.points, jac=rule.jac)
     values = cache.values
-    _curved_gl_batch_values!(values,rule.points,x,n,kernel,rule.jac)
+    _curved_gl_batch_values!(values,points,x,n,kernel,jac)
     mul!(cache.moment,transpose(rule.v),values)
     mul!(cache.box_projection,cache.moment,rule.u)
     @inbounds @simd for i in 1:length(row)
@@ -545,39 +640,61 @@ function _curved_gl_box_rule_bases(cache, bounds, z, weights)
     return u,v
 end
 
-function _curved_gl_batch_build_box(cache,box)
+function _curved_gl_batch_build_box(cache,box,index)
     g = cache.geometry
     z,weights = cache.box_nodes,cache.box_weights
     workspace = cache.box_workspace
     u,v = _curved_gl_box_rule_bases(cache,box.bounds,z,weights)
     measure_rule = cache.box_measure_rule
-    if measure_rule === nothing
-        points,jac = _curved_gl_box_direct_geometry(workspace,g,box.bounds,z)
-        return _CurvedBatchRule(points,jac,u,v)
-    end
+    measure_rule === nothing && return _CurvedGLTileRule(u,v)
     series = _curved_gl_box_series!(workspace,g,box.bounds,box.center)
-    points,jac = _curved_batch_geometry(series,z,z,workspace)
-    rule = _CurvedBatchRule(points,jac,u,v)
+    _,jac = _curved_gl_batch_tile_geometry!(cache,box,index,series)
     if !_curved_gl_box_measure_resolved(series,size(u,2),size(v,2),cache.box_measure_weights)
         high_nodes,high_weights = measure_rule
         high_u,high_v = _curved_gl_box_rule_bases(cache,box.bounds,high_nodes,high_weights)
         high_jac = _curved_gl_box_direct_measure!(workspace,g,box.bounds,high_nodes)
         reference = _curved_gl_batch_area(high_u,high_v,high_jac)
-        if sum(abs,_curved_gl_batch_area(rule)-reference) > 2e-14sum(abs,reference)
+        if sum(abs,_curved_gl_batch_area(u,v,jac)-reference) > 2e-14sum(abs,reference)
             return nothing
         end
     end
-    return rule
+    return _CurvedGLTileRule(u,v)
 end
 
-function _curved_gl_batch_shared_box!(cache,box,store)
+function _curved_gl_batch_tile_geometry!(cache,box,index,series=nothing)
+    buffers = cache.tile_buffers[]
+    if buffers === nothing
+        buffers = _CurvedGLTileBuffers()
+        cache.tile_buffers[] = buffers
+    end
+    slot = Int(hash(index) & (_CURVED_GL_TILE_SLOTS-1))+1
+    if buffers.bounds[slot] != box.bounds
+        workspace,g,z = cache.box_workspace,cache.geometry,cache.box_nodes
+        if !isassigned(buffers.geometry,slot)
+            q2 = length(z)^2
+            buffers.geometry[slot] = (Matrix{Float64}(undef,q2,3),Vector{Float64}(undef,q2))
+        end
+        points,jac = buffers.geometry[slot]
+        if cache.box_measure_rule === nothing
+            u,v = _curved_gl_box_nodes!(workspace,box.bounds,z)
+            _curved_box_geometry!(points,jac,workspace,g,box.bounds,u,v)
+        else
+            series === nothing && (series = _curved_gl_box_series!(workspace,g,box.bounds,box.center))
+            _curved_batch_geometry!(points,jac,series,z,z,workspace)
+        end
+        buffers.bounds[slot] = box.bounds
+    end
+    return buffers.geometry[slot]
+end
+
+function _curved_gl_batch_shared_box!(cache,box,index,store)
     key = (box.bounds,length(cache.box_nodes))
     saved = lock(store.lock) do
         get(store.boxes,key,missing)
     end
     saved === missing || return saved
     # Build privately so rule construction for different tiles can overlap.
-    candidate = _curved_gl_batch_build_box(cache,box)
+    candidate = _curved_gl_batch_build_box(cache,box,index)
     return lock(store.lock) do
         get!(store.boxes,key,candidate)
     end
@@ -585,8 +702,8 @@ end
 
 function _curved_gl_batch_prepare_box!(cache,box,index)
     store = cache.rule_store
-    rule = store === nothing ? _curved_gl_batch_build_box(cache,box) :
-        _curved_gl_batch_shared_box!(cache,box,store)
+    rule = store === nothing ? _curved_gl_batch_build_box(cache,box,index) :
+        _curved_gl_batch_shared_box!(cache,box,index,store)
     if rule === nothing
         cache.rejected_boxes[index] = true
     end
@@ -682,7 +799,8 @@ function _curved_gl_batch_walk!(row, cache, box, index, depth, x, n, target, ker
         rule = box.rule
         rule === nothing && (rule = _curved_gl_batch_prepare_box!(cache,box,index))
         if rule !== nothing
-            _curved_gl_batch_add!(row,cache,rule,x,n,kernel)
+            points,jac = _curved_gl_batch_tile_geometry!(cache,box,index)
+            _curved_gl_batch_add!(row,cache,rule,x,n,kernel,points,jac)
             return :boxes
         end
     end
@@ -712,17 +830,17 @@ function _CurvedGLBoxBatch(cache)
     depth = cache.max_depth
     return _CurvedGLBoxBatch(sizehint!(Tuple{Int,_CurvedCoeff,_CurvedCoeff}[],block),
         zeros(block,depth+2),[sizehint!(Int[],block) for _ in 1:depth+2],
-        sizehint!(Int[],block),fill(:boxes,block),_curved_gl_batch_scratch(p,q,block))
+        sizehint!(Int[],block),fill(:boxes,block),_curved_gl_batch_scratch(cache.scratch,p,q,q,block))
 end
 
-function _curved_gl_box_group_add!(rows,cache,work,rule,kernel)
+function _curved_gl_box_group_add!(rows,cache,work,rule,kernel,points,jac)
     ids = work.accepted
     count = length(ids)
     count == 0 && return nothing
     if count < 3
         @inbounds for i in ids
             j,x,n = work.targets[i]
-            _curved_gl_batch_add!(view(rows,:,j),cache,rule,x,n,kernel)
+            _curved_gl_batch_add!(view(rows,:,j),cache,rule,x,n,kernel,points,jac)
         end
         return nothing
     end
@@ -731,7 +849,7 @@ function _curved_gl_box_group_add!(rows,cache,work,rule,kernel)
     @inbounds for (k,i) in enumerate(ids)
         _,x,n = work.targets[i]
         values = view(packed,(k-1)*q*q+1:k*q*q)
-        _curved_gl_batch_values!(values,rule.points,x,n,kernel,rule.jac)
+        _curved_gl_batch_values!(values,points,x,n,kernel,jac)
     end
     moments = view(work.scratch.moment,:,1:q*count)
     mul!(moments,transpose(rule.v),view(work.scratch.values,:,1:q*count))
@@ -770,7 +888,10 @@ function _curved_gl_box_group_walk!(rows,cache,work,box,index,depth,targets,kern
             work.distance2[i,depth+2] = d2
         end
     end
-    isempty(accepted) || _curved_gl_box_group_add!(rows,cache,work,rule,kernel)
+    if !isempty(accepted)
+        points,jac = _curved_gl_batch_tile_geometry!(cache,box,index)
+        _curved_gl_box_group_add!(rows,cache,work,rule,kernel,points,jac)
+    end
     isempty(pending) && return nothing
     for i in _curved_gl_batch_children!(cache,box,index)
         child = cache.boxes[i]::_CurvedGLBatchBox

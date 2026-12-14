@@ -368,7 +368,15 @@ end
     rows = zeros(n,n)
     nodes = Int32[n,19,87,19,1]
     dest = transpose(zeros(length(nodes),n))
-    scratch = DB._CurvedGLSelfScratch()
+    rules = DB._CurvedGLSelfRuleStore()
+    leases = ntuple(_ -> DB._CurvedGLSelfScratch(;rule_store=rules),2)
+    tasks = map(leases) do lease
+        Threads.@spawn (DB._curved_gl_self_embedded_radial(p,16,lease),
+                        DB._curved_gl_self_radial_transfer(p,17,13,lease))
+    end
+    @test fetch(tasks[1]) === fetch(tasks[2])
+    @test leases[1].slices !== leases[2].slices
+    scratch = first(leases)
     for (k,kernel) in enumerate((Val(:sl),Val(:dt)))
         DB._curved_gl_self_rows!(rows,cache,kernel)
         @test count(trial.rejected) < n

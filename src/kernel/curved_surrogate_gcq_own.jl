@@ -72,6 +72,41 @@ function _CurvedGCQOwnMoments(profiles,ru,rv)
         _curved_gcq_jacobi01(qmoment,ru.pw),zeros(qmoment,m),zeros(q,qmoment),zeros(q,m),zeros(m))
 end
 
+struct _CurvedGCQOwnTables
+    ru::TensorRule1D
+    rv::TensorRule1D
+    profiles::Vector{_CurvedGCQOwnProfile}
+    moments::_CurvedGCQOwnMoments
+end
+
+function _CurvedGCQOwnTables(ru,rv,q)
+    profiles = [_CurvedGCQOwnProfile(n) for n in 8:4:q-1]
+    push!(profiles,_CurvedGCQOwnProfile(q))
+    return _CurvedGCQOwnTables(ru,rv,profiles,_CurvedGCQOwnMoments(profiles,ru,rv))
+end
+
+struct _CurvedGCQOwnScratch
+    by_order::Dict{Int,_CurvedGCQOwnTables}
+end
+
+_CurvedGCQOwnScratch() = _CurvedGCQOwnScratch(Dict{Int,_CurvedGCQOwnTables}())
+
+_curved_gcq_own_tables!(::Nothing,ru,rv,q) = _CurvedGCQOwnTables(ru,rv,q)
+
+function _curved_gcq_own_tables!(scratch::_CurvedGCQOwnScratch,ru,rv,q)
+    old = get(scratch.by_order,q,nothing)
+    if old !== nothing
+        su,sv = old.ru,old.rv
+        weighted = length(ru.x) == length(su.x) && isequal(ru.pw,su.pw) &&
+            isequal(ru.segs,su.segs) && isequal(ru.z0,su.z0) && isequal(ru.bw,su.bw) && isequal(ru.P,su.P)
+        unweighted = isequal(rv.x,sv.x) && isequal(rv.bw,sv.bw)
+        weighted && unweighted && return old
+    end
+    tables = _CurvedGCQOwnTables(ru,rv,q)
+    scratch.by_order[q] = tables
+    return tables
+end
+
 # The midpoint tangent projection can be inconclusive on a graded
 # chart. Chords give a second projection that spans the entire chart.
 function _curved_gcq_own_projection_min(g,q,axis,du,dv,margin,bounds,depth)
@@ -139,11 +174,10 @@ end
 function _CurvedGCQOwnStrips(cache)
     panel,g = cache.panel,cache.geometry
     q = max(24,length(cache.self_work.nodes))
-    profiles = [_CurvedGCQOwnProfile(n) for n in 8:4:q-1]
-    push!(profiles,_CurvedGCQOwnProfile(q))
+    tables = _curved_gcq_own_tables!(cache.own_scratch,panel.ru,panel.rv,q)
     slices = _CurvedGCQLocalWork(panel.ru,panel.rv,g,q,length(cache.self_work.radial[1]),true)
     pv,pu = size(cache.projected)
-    return _CurvedGCQOwnStrips(profiles,slices,_CurvedGCQOwnMoments(profiles,panel.ru,panel.rv),
+    return _CurvedGCQOwnStrips(tables.profiles,slices,tables.moments,
         zeros(q,q),zeros(pv,q),zeros(pv,q),zeros(pv,pu),zeros(pv,pu),0.0,0.0,0.0,0.0,0.0,0,
         !cache.monotone && _curved_gcq_own_chord_projection(g))
 end

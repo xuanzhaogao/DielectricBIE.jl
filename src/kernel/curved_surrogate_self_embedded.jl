@@ -29,7 +29,7 @@ function _curved_gl_self_embedded_weights(high, low)
 end
 
 function _curved_gl_self_embedded_radial(p, order, scratch)
-    return get!(scratch.embedded_radial, (p, order)) do
+    return _curved_gl_self_radial_table!(scratch,scratch.embedded_radial,(p,order)) do
         x, w, coarse = kronrod(order, 0.0, 1.0)
         return _curved_gl_self_radial(p, x, w), _curved_gl_self_embedded_weights(w, coarse)
     end
@@ -85,7 +85,7 @@ function _curved_gl_self_radial_cardinals(nodes, targets)
 end
 
 function _curved_gl_self_radial_transfer(p, order, coarse, scratch)
-    return get!(scratch.radial_transfer,(p,order,coarse)) do
+    return _curved_gl_self_radial_table!(scratch,scratch.radial_transfer,(p,order,coarse)) do
         z,_ = _curved_gl_near_gauss01(order)
         samples = _curved_gl_self_radial(p,z,ones(length(z)))
         # The product of the two density cardinals is degree 2p-2

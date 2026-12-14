@@ -512,9 +512,10 @@ end
     density = repeat(u.^pw;inner=length(rv.x))
     block = zeros(length(P.points),length(targets))
     split = similar(block)
+    scratch = DB._CurvedGCQNearScratch()
     for kernel in (:sl,:dt)
         cache = DB._curved_gcq_near_cache(P,g;anisotropic=true)
-        split_cache = DB._curved_gcq_near_cache(P,g;anisotropic=true,rule_store=cache.rule_store)
+        split_cache = DB._curved_gcq_near_cache(P,g;anisotropic=true,rule_store=cache.rule_store,scratch)
         tiers = fill(:unset,length(targets))
         split_tiers = similar(tiers)
         DB._curved_gcq_near_rows!(block,g,cache,targets,Val(kernel);tiers)
@@ -525,6 +526,9 @@ end
         @test reinterpret(UInt64,block) == reinterpret(UInt64,split)
         @test tiers == split_tiers
         @test cache.rules[1] === split_cache.rules[1]
+        p1 = DB._curved_gcq_batch_points!(cache,cache.rules[1])
+        p2 = DB._curved_gcq_batch_points!(split_cache,split_cache.rules[1])
+        @test p1 !== p2 && isequal(p1,p2)
         @test cache.work !== split_cache.work
         @test cache.admission_workspace.measure_jac !== split_cache.admission_workspace.measure_jac
         @test cache.rule_store === split_cache.rule_store
