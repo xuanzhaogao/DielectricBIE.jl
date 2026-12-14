@@ -168,3 +168,92 @@ function solve_dielectric_box3d_gcq_block(A, B::AbstractMatrix, interface::Diele
     end
     return Σ, iters
 end
+
+struct _ConstrainedGCQOperator{A}
+    operator::A
+    rows::Vector{ChargeConstraint}
+end
+
+function Base.:*(op::_ConstrainedGCQOperator, x::AbstractMatrix)
+    y = op.operator * x
+    for c in op.rows, j in axes(x, 2)
+        @views y[c.nodes, j] .+= (_CHARGE_SHIFT * dot(c.g, x[c.nodes, j])) .* c.u
+    end
+    return y
+end
+
+function _block_charge_rows(constraints, weights)
+    constraints === nothing && return ChargeConstraint[]
+    rows = ChargeConstraint[_charge_constraint(c, weights) for c in constraints]
+    for c in rows
+        length(c.nodes) == length(c.g) == length(c.u) ||
+            throw(DimensionMismatch("a charge row needs equally many node indices, g entries and u entries"))
+        checkbounds(Bool, weights, c.nodes) || throw(ArgumentError("a charge row indexes nodes outside the interface"))
+    end
+    return rows
+end
+
+"""
+    solve_dielectric_box3d_gcq_block_constrained(A, B, interface;
+        constraints=nothing, charges=nothing, preconditioner=I, rtol=1e-12, itmax=500)
+
+Solve all columns of the real RHS matrix `B` in one unrestarted block GMRES, with optional
+[`ChargeConstraint`](@ref) rows shared by every column. Use the same rows as in
+[`solve_dielectric_box3d_gcq`](@ref). `charges[i, j]` sets the value of the `i`th row for RHS
+`j`. Omit `charges` to use each constraint's `Q` in all columns. A charge-only solve uses
+zero `B`. The RHS and density follow the charge convention of the scalar solver.
+
+The method normalizes each nonzero `W^(1/2)`-weighted constrained RHS to unit norm, and
+rescales the solution afterwards. A zero constrained RHS has zero solution and residual.
+`preconditioner` acts from the right in the weighted coordinates and must support multiplication
+by a matrix via `mul!`. The default is the identity. `A * X` must apply the unconstrained
+operator to all columns of `X`, as [`dielectric_operator`](@ref) does.
+
+Return `(; sigma, iterations, residuals)`. Each residual is the norm of the weighted
+constrained-system residual divided by the norm of its weighted constrained RHS. Throw an
+error if any residual is nonfinite or exceeds `rtol` after the iteration limit or Krylov stop.
+For the original unconstrained API and return type, see [`solve_dielectric_box3d_gcq_block`](@ref).
+"""
+function solve_dielectric_box3d_gcq_block_constrained(A, B::AbstractMatrix, interface::DielectricInterface;
+                                                     constraints = nothing, charges = nothing,
+                                                     preconditioner = I, rtol::Real = 1e-12, itmax::Int = 500)
+    isfinite(rtol) && rtol > 0 || throw(ArgumentError("rtol must be finite and positive"))
+    itmax > 0 || throw(ArgumentError("itmax must be positive"))
+    w = all_weights(interface)
+    n, ncols = size(B)
+    n == length(w) || throw(DimensionMismatch("B must have one row per interface node"))
+    d = sqrt.(abs.(w))
+    all(x -> isfinite(x) && x > 0, d) || throw(ArgumentError("interface weights must be finite and nonzero"))
+    rows = _block_charge_rows(constraints, w)
+    charges === nothing || size(charges) == (length(rows), ncols) ||
+        throw(DimensionMismatch("charges must have one row per constraint and one column per RHS"))
+    rhs = Matrix{Float64}(B)
+    for (i, c) in enumerate(rows), j in 1:ncols
+        q = charges === nothing ? c.Q : charges[i, j]
+        iszero(q) && continue
+        @views rhs[c.nodes, j] .+= (_CHARGE_SHIFT * q) .* c.u
+    end
+
+    b = d .* rhs
+    norms = norm.(eachcol(b))
+    all(isfinite, norms) || throw(ArgumentError("weighted constrained RHS norms must be finite"))
+    keep = findall(>(0), norms)
+    sigma = zeros(n, ncols)
+    residuals = zeros(ncols)
+    isempty(keep) && return (; sigma, iterations = 0, residuals)
+    normalized = length(keep) == ncols ? b : b[:, keep]
+    scale = norms[keep]
+    normalized ./= scale'
+    op = _ConstrainedGCQOperator(A, rows)
+    scaled = _GCQScaledOp(op, d, 1 ./ d, n)
+    # The Frobenius tolerance of rtol bounds each normalized column's residual.
+    Z, stats = Krylov.block_gmres(scaled, normalized; N = preconditioner, ldiv = false,
+                                 rtol = rtol / norm(normalized), atol = 0.0, itmax, memory = 20, restart = false)
+    sigma[:, keep] .= Z .* scale' ./ d
+    residual = op * sigma .- rhs
+    for j in keep
+        residuals[j] = norm(d .* view(residual, :, j)) / norms[j]
+        residuals[j] <= rtol || error("constrained block GMRES column $j residual $(residuals[j]) exceeds $rtol after $(stats.niter) iterations ($(stats.status))")
+    end
+    return (; sigma, iterations = stats.niter, residuals)
+end
