@@ -133,10 +133,15 @@ The capped RAS smoother resolves nearby interactions and the panel coarse solve 
 corrections across the mesh. Use `smoother = :diag` to reduce local factor storage. The coarse
 LU still needs about `8 * panels^2` bytes in either case, and its work grows cubically in the
 panel count. The default RAS overlap of `0.02` is in geometry units and assumes micrometer-scale
-coordinates. At the same thread counts on Sky130, the all-column block, two-level
-preconditioner and relaxed solver tolerances reduced end-to-end times as follows.
+coordinates.
 
-| Window | Threads | Archived block-4 solve (s) | Normalized preconditioned block (s) |
+On Sky130, the archived runs used GMRES and far-field tolerances of `1e-9`, four columns per
+block and contrast diagonal scaling, and the two-level RAS runs used GMRES `1e-6`, far-field
+`1e-8` and all columns in one block. The two-level timings were measured with the study
+implementation packaged here. End-to-end times include meshing, near-field assembly,
+preconditioner construction and the solve.
+
+| Window | Threads | Archived end-to-end (s) | Two-level RAS end-to-end (s) |
 |---|---:|---:|---:|
 | W100 | 16 | 7,145 | 915 |
 | W1052 | 24 | 17,315 | 1,902 |
