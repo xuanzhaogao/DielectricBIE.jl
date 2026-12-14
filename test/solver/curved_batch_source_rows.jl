@@ -231,9 +231,32 @@ end
         @test ts == ref_ts == [collect(1:8)]
         @test stats.gl_near_rows == 8 && iszero(sum(values(stats.batch_walk)))
         @test stats.batch_max_stream_rows == 3
-        @test stats.batch_streams == 3
+        @test stats.batch_streams == 4
         @test all(sum(abs, actual[1][i, :] - expected[1][i, :]) <=
             1e-12 * sum(abs, expected[1][i, :]) for i in 1:8)
+    end
+end
+
+@testset "GL self streams count and split like other curved rows" begin
+    r = BI.gl_tensor_rule(4)
+    chart(u, v) = (u, v, (u^2 + v^2) / 8)
+    P = CurvedPanel((0.0, 0.0, 0.0), chart, r, r)
+    itf = DielectricInterface([P], [4.0], [1.0])
+    X, N = BI._node_coords(itf)
+    owners = BI._node_owners(itf)
+    q = GCQNearQuad(reuse = false)
+    policy = BI._NodeRulePolicy(0.0)
+    for kernel in (:sl, :dt)
+        normals = kernel === :dt ? N : nothing
+        ids, block, stats = BI._near_panel_blocks(itf, kernel, X, normals, owners;
+            q = BI._BatchCurvedNear(q), policy, node_rule = false)
+        split_ids, split, split_stats = BI._near_panel_blocks(itf, kernel, X, normals, owners;
+            q = BI._BatchCurvedNear(q; stream_rows = 3), policy, node_rule = false)
+        @test ids == split_ids == [collect(1:16)]
+        @test stats.batch_streams == 1 && stats.batch_max_stream_rows == 16
+        @test split_stats.batch_streams == 6 && split_stats.batch_max_stream_rows == 3
+        @test split_stats.batch_max_stream_points > 0
+        @test reinterpret(UInt64, only(block)) == reinterpret(UInt64, only(split))
     end
 end
 

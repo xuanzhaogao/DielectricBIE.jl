@@ -172,15 +172,16 @@ _curved_batch_fill!(rows, s, cache::_CurvedGLNearCache, targets, kernel) =
 _curved_batch_fill!(rows, s, cache::_CurvedGCQNearCache, targets, kernel) =
     _curved_gcq_near_rows!(rows, s, cache, targets, kernel)
 
-struct _CurvedBatchWorkspace
+mutable struct _CurvedBatchWorkspace
     rows::Vector{Float64}
     targets::Vector{_CurvedGLNearTarget}
     prepared::Vector{Int}
     walk::Vector{Int}
     perm::Vector{UInt8}
+    self::Union{Nothing, _CurvedGLSelfScratch}
 end
 
-_CurvedBatchWorkspace() = _CurvedBatchWorkspace(Float64[], _CurvedGLNearTarget[], Int[], Int[], UInt8[])
+_CurvedBatchWorkspace() = _CurvedBatchWorkspace(Float64[], _CurvedGLNearTarget[], Int[], Int[], UInt8[], nothing)
 
 function _curved_batch_nonself_rows!(sink!::F, g::G, cache::C, T::Targets, k, ix, kernel::Val{K}, ws, buf,
                                      work::_CurvedBatchWorkspace, positions::_CurvedBatchPositions;
@@ -228,7 +229,7 @@ function _curved_batch_self_radials(gs, items)
     tables = Dict{Tuple{Int, Int}, _CurvedGLSelfRadial}()
     shared = Vector{Union{Nothing, _CurvedGLSelfRadial}}(nothing, length(gs))
     for (k, _, _, kind) in items
-        kind === :gl_self || continue
+        kind === :gl_self && shared[k] === nothing || continue
         g = gs[k]
         p = length(g.P.ru.x)
         order = _curved_gl_self_batch_radial_order(g.P, g.surrogate)
@@ -244,22 +245,22 @@ function _curved_batch_gl_self!(sink!::F, g, T, k, ix, nodes, kernel::Val{K}, bu
     P, s = g.P, g.surrogate
     p = length(P.ru.x)
     K === :dt && _curved_check_normals(g, T, ix; who = "curved GL self batch")
-    rows = _near_buf(work.rows, p^2, p^2)
-    cache = radial === nothing ? _curved_gl_self_batch_cache(P, s) : _curved_gl_self_batch_cache(P, s, radial)
-    _curved_gl_self_rows!(rows, cache, kernel)
-    R = _near_buf(buf, p, length(ix), p)
-    @inbounds for (b, t) in enumerate(ix)
-        node = nodes[b]
-        scale = 1.0
-        if K === :dt
-            n, n0 = _near_nrm(T.nrm, t), P.normals[node]
-            n == n0 || (scale = _dot3(n, n0) / _dot3(n0, n0))
-        end
-        for u in 1:p, v in 1:p
-            R[u, b, v] = scale * rows[(u - 1) * p + v, node]
+    rows = _near_buf(work.rows, p^2, length(ix))
+    scratch = work.self
+    if scratch === nothing
+        scratch = _CurvedGLSelfScratch()
+        work.self = scratch
+    end
+    if radial === nothing
+        radial = _curved_gl_self_radial(p, _curved_gl_self_batch_radial_order(P, s))
+    end
+    _curved_gl_self_rows!(rows, P, s, radial, scratch, nodes, kernel)
+    if K === :dt
+        @inbounds for (b, t) in enumerate(ix)
+            _curved_exact_scale!(view(rows, :, b), _near_nrm(T.nrm, t), P.normals[nodes[b]], kernel)
         end
     end
-    sink!(k, ix, R)
+    sink!(k, ix, rows)
     return nothing
 end
 
@@ -273,6 +274,15 @@ end
 _curved_batch_stream_cache(P, s, source::_CurvedGLNearRules) = _curved_gl_near_cache(P, source)
 _curved_batch_stream_cache(P, s, source::_CurvedGCQRuleStore) = _curved_gcq_near_cache(P, s; rule_store = source)
 
+function _curved_batch_count_streams!(state, k, items)
+    state.streams[k] += length(items)
+    for (_, rows, _, _, points) in items
+        state.max_stream_rows[k] = max(state.max_stream_rows[k], length(rows))
+        state.max_stream_points[k] = max(state.max_stream_points[k], points)
+    end
+    return nothing
+end
+
 function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state
                                    ) where {G <: _CurvedGeom, Targets <: _NearTargets}
     P, s = g.P, g.surrogate
@@ -281,9 +291,14 @@ function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state
         own, near = _curved_gl_stream_targets(P, T, ix)
         if !isempty(own)
             q = _curved_gl_self_batch_radial_order(P, s)
-            push!(items, (k, own, true, :gl_self, 4q * (2q + 8) * length(own)))
+            points = 4q * (2q + 8)
+            _push_curved_streams!(_ -> points, items, k, own, :gl_self, true, state.stream_rows,
+                                  _CURVED_GL_STREAM_POINTS)
         end
-        isempty(near) && return _CurvedBatchSourcePlan(nothing, nothing, items, _CurvedBatchPositions(0))
+        if isempty(near)
+            _curved_batch_count_streams!(state, k, items)
+            return _CurvedBatchSourcePlan(nothing, nothing, items, _CurvedBatchPositions(0))
+        end
         source = _curved_gl_near_rules(P, s; shared = true)
     else
         own = [t for t in ix if T.cell[t] != (0, 0)]
@@ -295,7 +310,6 @@ function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state
     cache = _curved_batch_stream_cache(P, s, source)
     budget = kind === :gl ? _CURVED_GL_STREAM_POINTS : _CURVED_GCQ_STREAM_POINTS
     positions = _CurvedBatchPositions(length(T.cell))
-    first_stream = length(items) + 1
     if kind === :gcq
         # Own targets spend more time per estimated point in the weighted
         # local rules. Keep eager row storage bounded even for low orders.
@@ -308,12 +322,7 @@ function _curved_batch_source_plan(g::G, T::Targets, ix, k, kind, kernel, state
     _push_curved_streams!(items, k, near, kind, false, state.stream_rows, budget) do t
         _curved_batch_record_target!(positions, g, cache, T, t, kernel, budget)
     end
-    for i in first_stream:length(items)
-        _, rows, _, _, points = items[i]
-        state.streams[k] += 1
-        state.max_stream_rows[k] = max(state.max_stream_rows[k], length(rows))
-        state.max_stream_points[k] = max(state.max_stream_points[k], points)
-    end
+    _curved_batch_count_streams!(state, k, items)
     return _CurvedBatchSourcePlan(source, cache, items, positions)
 end
 
