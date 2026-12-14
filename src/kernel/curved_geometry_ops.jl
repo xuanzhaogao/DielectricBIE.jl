@@ -174,8 +174,22 @@ end
                 end
                 step = step ./ 2
             end
-            moved || return nothing
+            moved || break
         end
+        # Close to a chart endpoint, a correction can fit within the
+        # physical rounding floor while spanning many parameter ulps.
+        # Check the actual rounded foot after the bounded lifted search.
+        foot = Float64.(c)
+        lifted = BigFloat.(foot)
+        y = P.lmap(lifted...)
+        yu, yv = _tangents_at(P, lifted...)
+        all(isfinite, y) && all(isfinite, yu) && all(isfinite, yv) || return nothing
+        next = _curved_gl_near_foot_step(lifted, target .- y, yu, yv)
+        du, dv = next .- lifted
+        motion = du .* yu .+ dv .* yv
+        rounded_y = curved_lpoint(P, foot...)
+        rounded_next = curved_lpoint(P, Float64.(next)...)
+        _dot3(motion, motion) <= _curved_placement_rounding2(P.anchor, rounded_y, rounded_next) && return foot
     catch err
         _surrogate_chart_error(err) || rethrow()
     end

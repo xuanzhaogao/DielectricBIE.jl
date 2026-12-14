@@ -120,3 +120,30 @@ end
         @test all(isfinite, w)
     end
 end
+
+@testset "Lifted recovery certifies physical rounding beside chart endpoints" begin
+    warp(q) = q + 0.95q*(1 - q)*(2q - 1)
+    function sphere(u, v)
+        x = (warp(u)/8 - 1, warp(v)/8 - 1, one(u))
+        return x ./ BI._norm3(x)
+    end
+    anchor = sphere(0.0, 0.0)
+    chart(u, v) = sphere(u, v) .- sphere(zero(u), zero(v))
+    rule = BI.gl_tensor_rule(12)
+    panel = CurvedPanel(anchor, chart, rule, rule)
+    for (x, expected) in (
+        ((-0.024547119033932585, 0.013071467730039865, 0.024547119033932585), (0.0, 0.5)),
+        ((0.013071467730039865, -0.024547119033932585, 0.024547119033932585), (0.5, 0.0)),
+        ((0.00035650024059030727, 0.010392419723538993, -0.00035650024059030727), (0.0, 0.23)),
+        ((0.051757343086889174, -0.02332736064207319, 0.02332736064207319), (1.0, 0.0)),
+    )
+        u, v, _, capped, _ = BI._curved_closest_status(panel, x, BI._curved_nearest_node(panel, x))
+        @test !capped
+        @test maximum(abs, (u, v) .- expected) <= 8eps(Float64)
+        # Radial distance to the sphere bounds the chart distance below.
+        lifted_x = big.(x) .+ sphere(big(0.0), big(0.0))
+        distance = BI._norm3(lifted_x .- sphere(big(u), big(v)))
+        nearest = abs(BI._norm3(lifted_x) - 1)
+        @test abs(distance - nearest) <= eps(Float64(nearest))
+    end
+end
