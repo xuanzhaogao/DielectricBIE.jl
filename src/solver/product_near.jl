@@ -1059,6 +1059,14 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
                           batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing,
                           exact_inputs = nothing) where F
     kernel in (:dt, :sl, :dl) || throw(ArgumentError("_near_pair_rows!: kernel must be :dt, :sl or :dl, got :$kernel"))
+    planning_ns = batch_state === nothing ? nothing : get(batch_state, :planning_ns, nothing)
+    planning_start = planning_ns === nothing ? zero(UInt64) : time_ns()
+    if plan.exact == 0 && plan.gated == 0
+        selected = [eachindex(T.cell) for T in Ts]
+        planning_ns === nothing || (planning_ns[] += time_ns() - planning_start)
+        return _pair_batches!(sink!, ps, gs, Ts, plan, selected, kernel, false;
+                              η_leaf, max_depth, batch, gl_near, batch_state, exact_inputs)
+    end
     for k in eachindex(ps), t in eachindex(plan.tier[k])          # the panels of gated representatives record
         plan.tier[k][t] == 0x02 || continue
         k2 = plan.src[k][t][1]
@@ -1066,8 +1074,11 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
         isempty(plan.gap[k2]) && (plan.gap[k2] = fill(NaN, nt2); plan.nleaf[k2] = zeros(Int, nt2);
                                   plan.scale[k2] = fill(NaN, nt2))
     end
-    gl_rows = _pair_batches!(sink!, ps, gs, Ts, plan, [findall(==((0, 0)), s) for s in plan.src], kernel, true;
+    selected = [findall(==((0, 0)), s) for s in plan.src]
+    planning_ns === nothing || (planning_ns[] += time_ns() - planning_start)
+    gl_rows = _pair_batches!(sink!, ps, gs, Ts, plan, selected, kernel, true;
                              η_leaf, max_depth, batch, gl_near, batch_state, exact_inputs)
+    plan.gated == 0 && return gl_rows
     redo = [Int[] for _ in ps]
     for k in eachindex(ps), t in eachindex(plan.tier[k])
         plan.tier[k][t] == 0x02 || continue
@@ -1089,9 +1100,11 @@ end
 # rows of a panel with a record (plan.gap[k] not empty) record their gaps, leaf counts and scales into plan.gap[k],
 # plan.nleaf[k], plan.scale[k]
 function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
-                        plan::_ReusePlan, sel::Vector{Vector{Int}}, kernel::Symbol, record::Bool; η_leaf,
+                        plan::_ReusePlan, sel::AbstractVector{<:AbstractVector{Int}}, kernel::Symbol, record::Bool; η_leaf,
                         max_depth, batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing,
                         exact_inputs = nothing) where F
+    planning_ns = batch_state === nothing ? nothing : get(batch_state, :planning_ns, nothing)
+    planning_start = planning_ns === nothing ? zero(UInt64) : time_ns()
     items = _CurvedBatchItem[]                                 # panel, target indices, own, route, predicted work
     key = kernel === :dt ? Val(:dt) : Val(:sl)
     plans = Vector{Union{Nothing, _CurvedBatchSourcePlan}}(nothing, length(ps))
@@ -1139,7 +1152,10 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
         foreach(c -> push!(items, (k, collect(c), true, :walk, 4096length(c))), Iterators.partition(own, SELF_BATCH))
         foreach(c -> push!(items, (k, collect(c), false, :walk, 4096length(c))), Iterators.partition(rest, batch))
     end
-    isempty(items) && return 0
+    if isempty(items)
+        planning_ns === nothing || (planning_ns[] += time_ns() - planning_start)
+        return 0
+    end
     order = batch_state === nothing ? sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)]) :
             sortperm([(-it[5], i) for (i, it) in enumerate(items)])
     first_stream = zeros(Int, length(ps))
@@ -1153,6 +1169,7 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
     batch_counts = batch_state === nothing ? _CurvedBatchCounts[] : fill(_EMPTY_CURVED_BATCH, length(items))
     exact_counts = exact_inputs === nothing ? _CurvedExactCounts[] : fill(_EMPTY_CURVED_EXACT, length(items))
     radials = batch_state === nothing ? nothing : _curved_batch_self_radials(gs, items)
+    planning_ns === nothing || (planning_ns[] += time_ns() - planning_start)
     _tforeach(order, _CurvedBatchWorkspace) do i, work
         k, ix, own, kind, _ = items[i]
         if kind === :gl || kind === :gcq

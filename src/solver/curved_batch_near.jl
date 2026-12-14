@@ -14,6 +14,7 @@ const _EMPTY_CURVED_BATCH = _CurvedBatchCounts((0, 0, 0, 0))
 
 function _push_curved_streams!(cost::F, items, k, indices, kind, own, width, budget) where F
     isempty(indices) && return nothing
+    indices = indices isa Vector{Int} ? indices : collect(Int, indices)
     start = firstindex(indices)
     points = 0
     for i in eachindex(indices)

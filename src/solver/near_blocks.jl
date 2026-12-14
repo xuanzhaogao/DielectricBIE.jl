@@ -969,9 +969,11 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     unowned = hon >= 0 && unowned_targets
     TT = kernel in (:dt, :dl) ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
     Ts = Vector{TT}(undef, length(prod))
+    rpos = Vector{Vector{Int}}(undef, length(prod))
     if m == 0                                                   # (no targets: empty lists, no KD tree)
         for (i, k) in enumerate(prod)
             tsl[k] = Int[]; zero[k] = falses(0)
+            rpos[i] = Int[]
             Ts[i] = _panel_targets(ps, gs, k, Int[], X, Nrm, owners, kernel)
         end
     else
@@ -986,11 +988,13 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
                 copy(rows), falses(length(rows))
             end
             tsl[k] = ts; zero[k] = z
+            has_zero = any(z)
+            rows = has_zero ? findall(!, z) : collect(eachindex(ts))
+            rpos[i] = rows
             deferred_curved = q isa _BatchCurvedNear && !unowned_targets && _curved_batch_kind(gs[k]) in (:gl, :gcq)
-            Ts[i] = _panel_targets(ps, gs, k, any(z) ? ts[.!z] : ts, X, Nrm, owners, kernel; hon, deferred_curved)
+            Ts[i] = _panel_targets(ps, gs, k, has_zero ? ts[rows] : ts, X, Nrm, owners, kernel; hon, deferred_curved)
         end
     end
-    rpos = [findall(.!zero[k]) for k in prod]                   # (block row of each pair, indexed by work item)
     unowned_dt && _place_contact_normals!(Ts, ps, prod, tsl, rpos, owners, hb)
     t_lists = time() - t1 + t_targets                           # (with the caller's gathering of the targets)
     # the reuse plan
@@ -1001,7 +1005,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     t_keys = time() - t2
     # the blocks (contract: the pairs' values): allocated here, then filled on the threads (hundreds of large
     # allocations from all threads at once set off one stop-the-world collection after another)
-    t3 = time()
+    t3 = time_ns()
     for k in prod
         if contract === nothing
             blocks[k] = Matrix{Float64}(undef, length(tsl[k]), num_points(ps[k]))
@@ -1009,6 +1013,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             vals[k] = Vector{Float64}(undef, length(tsl[k]))
         end
     end
+    after_alloc = time_ns()
     # BLAS at one thread while the rows run on Julia's tasks: several tasks calling a threaded BLAS at once oversubscribe
     # the cores, and the leaf maps' products (mul!) are then the same whatever BLAS thread count the caller set
     gl_near_rows = 0
@@ -1016,7 +1021,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         kinds = map(_curved_batch_kind, gsub)
         (; kinds, q.stream_rows, counts = fill(_EMPTY_CURVED_BATCH, length(prod)),
            streams = zeros(Int, length(prod)), max_stream_rows = zeros(Int, length(prod)),
-           max_stream_points = zeros(Int, length(prod)), placement_audit,
+           max_stream_points = zeros(Int, length(prod)), placement_audit, planning_ns = Ref(UInt64(0)),
            placement_counts = [(; anchor = _CurvedPlacementCounts(), exact_band = _CurvedPlacementCounts())
                                for _ in prod])
     else
@@ -1031,6 +1036,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     certificate_start = exact_inputs === nothing ? nothing : _curved_certificate_exits()
     work_start = exact_inputs === nothing ? nothing : _curved_certificate_work()
     gcq_fallback_start = exact_inputs === nothing ? UInt64(0) : _curved_gcq_own_fallback_ns()
+    before_dispatch = time_ns()
     if plan !== nothing
         gl_near_rows = _blas_single() do
             _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch,
@@ -1041,12 +1047,22 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
                                     view(σ, cols[k]))
             end
         end
-        # the shared rows from their representatives' blocks, once every computed row is in place (contract: no reuse)
-        contract === nothing && _tforeach(length(prod)) do i
+    end
+    after_dispatch = time_ns()
+    # All curved pairs compute their own rows. Only visit blocks whose
+    # reuse plan can contain a representative after the redo pass.
+    if plan !== nothing && contract === nothing && (plan.exact > 0 || plan.gated > 0)
+        _tforeach(length(prod)) do i
             _copy_shared!(blocks, prod, rpos, plan.src[i], i)
         end
     end
-    t_rows = time() - t3
+    after_copy = time_ns()
+    t_rows = (after_copy - t3) * 1e-9
+    t_block_alloc = (after_alloc - t3) * 1e-9
+    t_row_setup = (before_dispatch - after_alloc) * 1e-9
+    t_stream_plan = batch_state === nothing ? 0.0 : batch_state.planning_ns[] * 1e-9
+    t_row_dispatch = (after_dispatch - before_dispatch) * 1e-9 - t_stream_plan
+    t_shared_copy = (after_copy - after_dispatch) * 1e-9
     # assembly: the analytic zero rows, then the node rule subtracted under the policy (contract: done batch by batch)
     t4 = time()
     if contract === nothing
@@ -1068,7 +1084,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
              self_rows = sum(T -> count(!=((0, 0)), T.cell), Ts; init = 0),
              entries = sum(k -> length(tsl[k]) * num_points(ps[k]), eachindex(ps); init = 0),
              t_lists = t_lists, t_keys = t_keys, t_rows = t_rows, t_assembly = t_asm,
-             t_total = time() - tstart + t_targets)
+             t_total = time() - tstart + t_targets,
+             t_block_alloc, t_row_setup, t_stream_plan, t_row_dispatch, t_shared_copy)
     if q isa _FittedCurvedNear
         fitted = findall(_has_surrogate, gsub)
         stencil_rows = sum(eachindex(Ts); init = 0) do i
