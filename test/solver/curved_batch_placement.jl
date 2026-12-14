@@ -128,18 +128,21 @@ end
     @test isapprox(distance, norm(x); rtol = 4eps(Float64), atol = 0)
 end
 
-@testset "GL corner placement preserves the stored target offset" begin
+@testset "GL corner placement respects the independently rounded target floor" begin
     rule = BI.gl_tensor_rule(8)
     for flare in (1 // 2, 4 // 5)
         chart(u, v) = (u + flare * (u - 0.5)^2, (v - 0.5) * (1 - flare * (2u - 1)), zero(u))
         origin = chart(0.0, 0.0)
         local_chart(u, v) = chart(u, v) .- origin
         panel = CurvedPanel(origin, local_chart, rule, rule)
-        corner = chart(0.0, 1.0) .- origin
-        height = 1e-4 * BI._curved_diam(panel, 0.0, 1.0, 0.0, 1.0)
-        u, v, _, offset = BI._curved_target(panel, corner .+ (0.0, 0.0, height))
+        diameter = BI._curved_diam(panel, 0.0, 1.0, 0.0, 1.0)
+        height = big"0.0001" * BigFloat(diameter)
+        absolute = Float64.(chart(big(0), big(1)) .+ (0, 0, height))
+        point = absolute .- origin
+        expected = Float64.(BigFloat.(point) .- local_chart(big(0), big(1)))
+        u, v, _, offset = BI._curved_target(panel, point)
         @test (u, v) == (0.0, 1.0)
-        @test offset == (0.0, 0.0, height)
+        @test norm(offset .- expected) <= 3eps(diameter)
     end
 end
 
