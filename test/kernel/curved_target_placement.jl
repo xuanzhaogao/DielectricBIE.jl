@@ -43,3 +43,80 @@ end
     @test v == 1
     @test abs(big(u) - expected) <= 2e-14
 end
+
+@testset "Curvature resolves a slowly contracting edge foot" begin
+    rule = BI.gl_tensor_rule(4)
+    chart(u, v) = (u, v, (v - 0.5)^2 / 2)
+    panel = CurvedPanel((0.0, 0.0, 0.0), chart, rule, rule)
+    x = (1.2, 0.5, 0.95)
+    u, v, distance, capped, recovered = BI._curved_closest_status(panel, x, BI._curved_nearest_node(panel, x))
+    @test !capped && recovered
+    @test (u, v) == (1.0, 0.5)
+    @test distance ≈ hypot(x[1] - 1, x[3]) rtol = eps(Float64)
+end
+
+@testset "A corner normal cone resolves a vanishing interior step" begin
+    rule = BI.gl_tensor_rule(12)
+    chart(u, v) = (u, v, u^2 / 100)
+    panel = CurvedPanel((0.0, 0.0, 0.0), chart, rule, rule)
+    x = (0.0, 0.0, 0.2)
+    u, v, distance, capped, _ = BI._curved_closest_status(panel, x, BI._curved_nearest_node(panel, x))
+    @test !capped
+    @test (u, v) == (0.0, 0.0)
+    @test distance == x[3]
+end
+
+@testset "Warm curved placement keeps the displacement integration unboxed" begin
+    rule = BI.gl_tensor_rule(8)
+    chart(u, v) = (u, v, (u^2 + v^2) / 8)
+    panel = CurvedPanel((0.0, 0.0, 0.0), chart, rule, rule)
+    function placement_bytes(P, x)
+        BI._curved_target_status(P, x)
+        return @allocated BI._curved_target_status(P, x)
+    end
+    @test placement_bytes(panel, (0.39, 0.63, 0.22)) == 0
+end
+
+@testset "Chart-coordinate rounding resolves a small contact residual" begin
+    rule = BI.gl_tensor_rule(16)
+    a = (-1.0, -1.0, 1.0)
+    r0 = sqrt(3.0)
+    function chart(u, v)
+        increment = (u / 8, v / 8, zero(u))
+        r = sqrt(sum(abs2, a .+ increment))
+        radial = (2 * BI._dot3(a, increment) + sum(abs2, increment)) / (r + r0)
+        return (increment .- (radial / r0) .* a) ./ r
+    end
+    function tangents(u, v)
+        w = (u / 8 - 1, v / 8 - 1, one(u))
+        r = sqrt(sum(abs2, w))
+        y = w ./ r
+        e1, e2 = (one(u), zero(u), zero(u)), (zero(v), one(v), zero(v))
+        return (e1 .- y[1] .* y) ./ (8r), (e2 .- y[2] .* y) ./ (8r)
+    end
+    panel = CurvedPanel(a ./ r0, chart, rule, rule; dmap = tangents)
+    x = (-0.01081745439260584, 0.022266980058894603, 0.01081745439260584)
+    u, v, distance, capped, _ = BI._curved_closest_status(panel, x, BI._curved_nearest_node(panel, x))
+    @test !capped
+    @test abs(u) <= 8eps(Float64) && abs(v - 0.45) <= 8eps(Float64)
+    @test distance <= 2eps(Float64)
+end
+
+@testset "Nonfinite chart tangents do not certify a placement" begin
+    rule = BI.gl_tensor_rule(4)
+    chart(u, v) = (u, v, zero(u))
+    bad_seed = Ref(false)
+    function tangents(u, v)
+        if bad_seed[] || abs(u - 0.5) < 0.01
+            return (NaN, NaN, NaN), (NaN, NaN, NaN)
+        end
+        return (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+    end
+    panel = CurvedPanel((0.0, 0.0, 0.0), chart, rule, rule; dmap = tangents)
+    for bad in (false, true)
+        bad_seed[] = bad
+        _, _, _, w, capped, stagnated = BI._curved_target_status(panel, (0.5, 0.5, 0.1))
+        @test capped && !stagnated
+        @test all(isfinite, w)
+    end
+end

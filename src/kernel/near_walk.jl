@@ -171,7 +171,13 @@ struct _NearTargets{N <: Union{Nothing, Matrix{Float64}}}
     # A batch-only target set initially stores the source-local point in w
     # for off-chart nodes. The row task places it before any walk fallback.
     deferred_curved::Bool
+    curved_routes::Vector{UInt8}
 end
+const _CURVED_ANCHOR_ROUTE = UInt8(1)
+const _CURVED_CAP_ROUTE = UInt8(2)
+_NearTargets(ur, vr, w, nrm, cell, excl, gap, deferred_curved) =
+    _NearTargets(ur, vr, w, nrm, cell, excl, gap, deferred_curved, UInt8[])
+@inline _curved_target_route(T, t) = isempty(T.curved_routes) ? UInt8(0) : T.curved_routes[t]
 const _NO_EXCL = (NaN, NaN, NaN, NaN)
 _NearTargets(ur, vr, w, nrm, cell, excl, gap) = _NearTargets(ur, vr, w, nrm, cell, excl, gap, false)
 _NearTargets(ur, vr, w, nrm, cell, excl) = _NearTargets(ur, vr, w, nrm, cell, excl, Float64[])

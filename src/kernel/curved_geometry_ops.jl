@@ -111,13 +111,85 @@ function _curved_placement_refine(P, x, u, v)
     return nothing
 end
 
+# At the iteration limit, use the curvature of the physical squared
+# distance to resolve a slowly contracting projected Gauss–Newton step.
+# The lifted objective permits a descent test even when its represented
+# Float64 residual ties. Keep a cap when recovery cannot certify a stop.
+@noinline function _curved_placement_recover(P, x, c)
+    target = BigFloat.(x)
+    c = BigFloat.(c)
+    try
+        y = P.lmap(c...)
+        any(t -> t isa BigFloat, y) || return nothing
+        w = target .- y
+        # A constrained corner can be approached by a strictly decreasing
+        # sequence. Test its normal cone directly.
+        for u in (zero(c[1]), one(c[1])), v in (zero(c[2]), one(c[2]))
+            q = (u, v)
+            r = target .- P.lmap(q...)
+            _dot3(r, r) <= _dot3(w, w) || continue
+            yu, yv = _tangents_at(P, q...)
+            e, f = _dot3(yu, r), _dot3(yv, r)
+            (iszero(u) ? e <= 0 : e >= 0) && (iszero(v) ? f <= 0 : f >= 0) &&
+                return Float64.(q)
+        end
+        for _ in 1:16
+            yu, yv = _tangents_at(P, c...)
+            all(isfinite, yu) && all(isfinite, yv) || return nothing
+            next = _curved_gl_near_foot_step(c, w, yu, yv)
+            rounded = Float64.(c)
+            radius = map(t -> min(t - prevfloat(t), nextfloat(t) - t), rounded)
+            all(i -> 2abs(next[i] - c[i]) <= radius[i], 1:2) && return rounded
+            z, o = zero(c[1]), one(c[1])
+            e, f = _dot3(yu, w), _dot3(yv, w)
+            fixed_u = iszero(c[1]) ? e <= 0 : isone(c[1]) && e >= 0
+            fixed_v = iszero(c[2]) ? f <= 0 : isone(c[2]) && f >= 0
+            if fixed_u
+                # At a KKT-active side, only the tangential curvature
+                # matters. The unconstrained Hessian can be indefinite.
+                d = _dot3(yv, yv) - _curved_nd2(P, c, (z, o), w, z)
+                d > 0 && (next = (c[1], clamp(c[2] + f/d, z, o)))
+            elseif fixed_v
+                a = _dot3(yu, yu) - _curved_nd2(P, c, (o, z), w, z)
+                a > 0 && (next = (clamp(c[1] + e/a, z, o), c[2]))
+            else
+                uu = _curved_nd2(P, c, (o, z), w, z)
+                vv = _curved_nd2(P, c, (z, o), w, z)
+                uv = (_curved_nd2(P, c, (o, o), w, z) - uu - vv) / 2
+                a, b, d = _dot3(yu, yu) - uu, _dot3(yu, yv) - uv, _dot3(yv, yv) - vv
+                det = a*d - b*b
+                if a > 0 && det > 0
+                    next = _curved_gl_near_quadratic_step(c, a, b, d, e, f, det)
+                end
+            end
+            step = next .- c
+            moved = false
+            for _ in 1:12
+                trial = c .+ step
+                r = target .- P.lmap(trial...)
+                if _dot3(r, r) <= _dot3(w, w)
+                    c, w = trial, r
+                    moved = true
+                    break
+                end
+                step = step ./ 2
+            end
+            moved || return nothing
+        end
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+    end
+    return nothing
+end
+
 const _CURVED_CLOSEST_ITERATIONS = 50
 
-function _curved_closest_status(P::Panel, x::Point, i, iterations::Int = _CURVED_CLOSEST_ITERATIONS) where {Panel, Point}
+function _curved_closest_status(P::Panel, x::Point, i, iterations::Int = _CURVED_CLOSEST_ITERATIONS)::Tuple{Float64, Float64, Float64, Bool, Bool} where {Panel, Point}
     nv = length(P.rv.x)
     u, v = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     yu, yv = _tangents(P, u, v)
     y = curved_lpoint(P, u, v)
+    all(isfinite, yu) && all(isfinite, yv) || return u, v, sqrt(sum(abs2, x .- y)), true, false
     for iteration in 1:iterations
         d = x .- y
         un, vn = _curved_gl_near_foot_step((u, v), d, yu, yv)
@@ -129,14 +201,46 @@ function _curved_closest_status(P::Panel, x::Point, i, iterations::Int = _CURVED
         distance2 = _dot3(d, d)
         small = _dot3(motion, motion) <= eps(distance2)
         yn = curved_lpoint(P, un, vn)
+        next_distance2 = sum(abs2, x .- yn)
+        if (small || iterations == _CURVED_CLOSEST_ITERATIONS) && next_distance2 >= distance2 &&
+                _dot3(motion, motion) <= _curved_placement_rounding2(P.anchor, y, yn)
+            return u, v, sqrt(distance2), false, true
+        end
+        if !small && next_distance2 > distance2
+            # Backtrack a resolved uphill step on the original chart.
+            # Preserve the ordinary projected step at the rounding floor.
+            for _ in 1:12
+                du, dv = du / 2, dv / 2
+                un, vn = u + du, v + dv
+                yn = curved_lpoint(P, un, vn)
+                sum(abs2, x .- yn) <= distance2 && break
+            end
+            motion = du .* yu .+ dv .* yv
+            small = _dot3(motion, motion) <= eps(distance2)
+            if sum(abs2, x .- yn) > distance2 || (un, vn) == (u, v)
+                foot = iterations == _CURVED_CLOSEST_ITERATIONS ? _curved_placement_recover(P, x, (u, v)) : nothing
+                foot === nothing && return u, v, sqrt(distance2), true, false
+                return foot..., sqrt(sum(abs2, x .- curved_lpoint(P, foot...))), false, true
+            end
+        end
         if small && sum(abs2, x .- yn) >= sum(abs2, d) &&
                     _dot3(motion, motion) <= _curved_placement_rounding2(P.anchor, y, yn)
             return u, v, sqrt(sum(abs2, d)), false, true
         end
         yun, yvn = _tangents(P, un, vn)
-        all(isfinite, yun) && all(isfinite, yvn) || return u, v, sqrt(sum(abs2, d)), false, false
+        # An unresolved chart derivative cannot certify a stationary foot.
+        all(isfinite, yun) && all(isfinite, yvn) || return u, v, sqrt(distance2), true, false
         if iteration == iterations
             foot = small ? _curved_placement_refine(P, x, un, vn) : nothing
+            if foot === nothing && iterations == _CURVED_CLOSEST_ITERATIONS
+                # A near-zero residual can resolve a descent direction
+                # below the coordinate rounding floor.
+                if _dot3(motion, motion) <= _curved_placement_rounding2(P.anchor, y, yn) &&
+                        sum(abs2, x .- yn) >= distance2
+                    return u, v, sqrt(distance2), false, true
+                end
+                foot = _curved_placement_recover(P, x, (un, vn))
+            end
             if foot !== nothing
                 return foot..., sqrt(sum(abs2, x .- curved_lpoint(P, foot...))), false, true
             end
@@ -145,6 +249,7 @@ function _curved_closest_status(P::Panel, x::Point, i, iterations::Int = _CURVED
         u, v, y = un, vn, yn
         yu, yv = yun, yvn
     end
+    throw(ArgumentError("closest-point iterations must be positive"))
 end
 
 # A point x (P's anchor frame) as a target of the curved panel P: its closest point (u*, v*) of P (the foot), its
@@ -158,16 +263,17 @@ end
 
 function _curved_target_status(P::Panel, x::NTuple{3, Float64}, iterations::Int = _CURVED_CLOSEST_ITERATIONS) where Panel
     nv = length(P.rv.x)
-    # Keep the concrete panel in these calls when a task first compiles
-    # the placement path concurrently with other builder tasks.
-    i = @inline _curved_nearest_node(P, x)
-    us, vs, dist, capped, stagnated = @inline _curved_closest_status(P, x, i, iterations)
+    i = _curved_nearest_node(P, x)
+    us, vs, dist, capped, stagnated = _curved_closest_status(P, x, i, iterations)
+    if capped
+        return us, vs, dist, x .- curved_lpoint(P, us, vs), true, false
+    end
     ui, vi = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     if i == 1 && is_gl_panel(P) && us^2 + vs^2 <= ui^2 + vi^2 && all(iszero, curved_lpoint(P, 0.0, 0.0))
-        step = @inline _curved_step(P, (0.0, 0.0), (us, vs))
+        step = _curved_step(P, (0.0, 0.0), (us, vs))
         w = x .- step
     else
-        step = @inline _curved_step(P, (us, vs), (ui - us, vi - vs))
+        step = _curved_step(P, (us, vs), (ui - us, vi - vs))
         w = (x .- P.lpoints[i]) .+ step
     end
     return us, vs, dist, w, capped, stagnated

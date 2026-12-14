@@ -309,6 +309,10 @@ function _curved_gcq_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGCQExac
         throw(ArgumentError("exact GCQ workspace needs the source density rules"))
     target = _curved_exact_near_target(panel,foot,x,n,xlow;verify_repair=true)
     target === nothing && return _curved_gcq_exact_near_row!(row,panel,x,n,kernel;xlow)
+    return _curved_gcq_exact_target_row!(row,panel,work,target,kernel)
+end
+
+function _curved_gcq_exact_target_row!(row,panel,work,target,kernel)
     c = Tuple(Float64.(target.c))
     gap = _norm3(Float64.(target.w))
     rectangles = _curved_gcq_exact_rectangles(panel,c,gap,nothing)

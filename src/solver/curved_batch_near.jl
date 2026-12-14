@@ -68,7 +68,7 @@ _CurvedPlacementCounts() = _CurvedPlacementCounts(0, 0, 0, 0, 0)
             end
         end
     end
-    return u, v, w
+    return u, v, w, capped
 end
 
 function _curved_placement_summary(counts, tier)
@@ -164,24 +164,40 @@ end
     return _CurvedGLNearTarget((0.0, 0.0), w, n; check_foot = false, deferred_placement = true, position = parts)
 end
 
-@inline function _curved_batch_far(g::G, cache::C, T::Targets, t) where {G <: _CurvedGeom, C, Targets <: _NearTargets}
+@inline function _curved_batch_far(g::_CurvedGeom, cache, x::NTuple{3, Float64}, minimum_gap = 0.0)
     root, limit2 = _curved_batch_root_limit(cache)
     # The enclosure bounds distance to every child. Inside the guard a
     # small normal error can dominate a grazing Dᵀ row.
-    guard = 0.05 * g.diam
-    return _curved_gl_batch_distance2(root, _CurvedCoeff(_curved_gl_offset(T, t))) > max(limit2, guard^2)
+    guard = max(0.05 * g.diam, minimum_gap)
+    return _curved_gl_batch_distance2(root, _CurvedCoeff(x)) > max(limit2, guard^2)
 end
+
+@inline _curved_batch_far(g, cache, T::_NearTargets, t) =
+    _curved_batch_far(g, cache, _curved_gl_offset(T, t))
+
+@inline _curved_batch_anchor_route(g, cache, T, t) =
+    _curved_target_route(T, t) == _CURVED_ANCHOR_ROUTE ||
+    (T.deferred_curved && T.cell[t] == (0, 0) && _curved_batch_far(g, cache, T, t))
 
 @inline function _curved_batch_target(g::G, cache::C, T::Targets, t::Int, kernel::Val{K};
                                       placement = nothing, placement_audit = nothing,
                                       placement_iterations = _CURVED_CLOSEST_ITERATIONS, position = nothing
                                       ) where {G <: _CurvedGeom, C, Targets <: _NearTargets, K}
+    _curved_batch_anchor_route(g, cache, T, t) &&
+        return _curved_batch_anchor(cache, T, t, kernel, position), _BATCH_PLACED
     if T.deferred_curved && T.cell[t] == (0, 0)
-        _curved_batch_far(g, cache, T, t) && return _curved_batch_anchor(cache, T, t, kernel, position), _BATCH_PLACED
         x = position === nothing ? _curved_gl_offset(T, t) : position[1]
-        u, v, w = _recorded_curved_point(g.P, x, placement, placement_audit, placement_iterations)
-        T.ur[t], T.vr[t] = u, v
-        T.w[1, t], T.w[2, t], T.w[3, t] = w
+        u, v, w, capped = _recorded_curved_point(g.P, x, placement, placement_audit, placement_iterations)
+        if capped
+            isempty(T.curved_routes) && fill!(resize!(T.curved_routes, length(T.ur)), 0)
+            T.curved_routes[t] = _CURVED_CAP_ROUTE
+        else
+            T.ur[t], T.vr[t] = u, v
+            T.w[1, t], T.w[2, t], T.w[3, t] = w
+        end
+    end
+    if _curved_target_route(T, t) == _CURVED_CAP_ROUTE
+        return _curved_batch_anchor(cache, T, t, kernel, position), _BATCH_UNPLACED_FOOT
     end
     target, status = _curved_batch_target(g, T, t, kernel)
     if status === _BATCH_PLACED && position !== nothing && T.cell[t] == (0, 0)
@@ -201,7 +217,7 @@ function _curved_batch_record_target!(positions, g::G, cache::C, T::Targets, t, 
                                       placement = nothing, placement_audit = nothing,
                                       placement_iterations = _CURVED_CLOSEST_ITERATIONS,
                                       exact_inputs = nothing, k = 0) where {G <: _CurvedGeom, C, Targets <: _NearTargets}
-    if T.deferred_curved && T.cell[t] == (0, 0) && _curved_batch_far(g, cache, T, t)
+    if _curved_batch_anchor_route(g, cache, T, t)
         target = _curved_batch_anchor(cache, T, t, kernel)
         placement === nothing || (placement.anchor.rows += 1)
     else

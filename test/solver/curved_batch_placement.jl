@@ -241,3 +241,31 @@ end
     @test target.w === expected
     @test target.w[1] != high[1] - target.c[1]
 end
+
+@testset "List-stage contact search reports forced caps" begin
+    rule = BI.gl_tensor_rule(4)
+    chart(u, v) = (u, v, (u^2 + v^2) / 8)
+    panel = CurvedPanel((0.0, 0.0, 0.0), chart, rule, rule)
+    itf = DielectricInterface([panel], [4.0], [1.0])
+    X = reshape([0.4, 0.5, 0.12], 3, 1)
+    q = BI._BatchCurvedNear(GCQNearQuad(reuse = false, η_gcq = 0.05))
+    _, _, stats = BI._near_panel_blocks(itf, :sl, X, nothing, [BI._Owner[]]; q, node_rule = false,
+        policy = BI._NodeRulePolicy(0.0), hbox = 0.0, placement_iterations = 1)
+    @test stats.batch_placement.contact.rows == 1
+    @test stats.batch_placement.contact.cap_hits == 1
+    @test stats.curved_placement_fallbacks == 1
+    @test all(iszero, values(stats.curved_certificate_exits))
+end
+
+@testset "TensorPanel placement handles an unowned contact" begin
+    rule = BI.gl_tensor_rule(4)
+    panel = BI.TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 1.0, 1.0, rule, rule, :gl, 1)
+    itf = DielectricInterface([panel], [4.0], [1.0])
+    X = reshape([0.4, 0.5, 0.0], 3, 1)
+    targets, blocks, stats = BI._near_panel_blocks(itf, :sl, X, nothing, [BI._Owner[]];
+        q = GCQNearQuad(reuse = false), policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
+    @test only(targets) == [1]
+    @test stats.self_rows == 1
+    @test all(isfinite, only(blocks)) && sum(only(blocks)) > 0
+end
