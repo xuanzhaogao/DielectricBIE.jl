@@ -75,6 +75,33 @@ import DielectricBIE as DB
     @test isequal(old, (p .* (Z ./ d), old_stats.niter))
 end
 
+@testset "Guide three-conductor charge excitations" begin
+    boxes = [(; center = (x, 0.0, 0.0), Lx = 0.4, Ly = 0.4, Lz = 0.4) for x in (-0.9, 0.0, 0.9, 1.8)]
+    mesh = multi_dielectric_box3d_gcq(boxes, [Inf, Inf, Inf, 4.0], 1.0; n_quad = 2, nlev = 0, tol = 1e-3)
+
+    interface = mesh.interface
+    A = dielectric_operator(interface; far = SCTLFarField(tol = 1e-8),
+                            near = GCQNearQuad(quad_tol = 1e-6, η_gcq = 0.35, gcq_far = :direction, reuse = false))
+    rows = box_charge_constraints(mesh, [])
+    Q = zeros(length(rows), 2)
+    Q[end-2:end, :] .= [1.0 0.0; 0.0 1.0; -1.0 -1.0]
+    M = build_dielectric_box3d_gcq_preconditioner(A, interface; constraints = rows)
+    sol = solve_dielectric_box3d_gcq_block_constrained(A, zeros(size(A, 1), 2), interface;
+                                                      constraints = rows, charges = Q, preconditioner = M, rtol = 1e-6)
+    statistics = dielectric_preconditioner_stats(M)
+
+    # The standalone dielectric comes first, so the final three rows must be the conductors.
+    @test length(rows) == 4
+    for (row, conductor) in zip(rows[end-2:end], mesh.conductors)
+        @test row.nodes == collect(mesh.bodies[findfirst(==(conductor), mesh.clusters)])
+    end
+    @test size(sol.sigma) == (size(A, 1), 2)
+    @test maximum(sol.residuals) <= 1e-6
+    @test statistics.coarse_dimension == length(interface.panels)
+    measured = [dot(row.g, view(sol.sigma, row.nodes, j)) for row in rows, j in axes(Q, 2)]
+    @test maximum(abs, measured - Q) <= 1e-4
+end
+
 @testset "Panel projection with resolved near pairs and a charge row" begin
     sources = [0.0 0.2 0.0 0.3; 0 0 0 0; 0 0 0.1 0.1]
     norms = repeat([0.0, 0.0, 1.0], 1, 4)
