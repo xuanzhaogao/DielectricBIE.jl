@@ -2,8 +2,8 @@
 # Use the exact chart normal at the centre as a frame axis. Positions and
 # target normals are projected before rounding to Float64.
 
-function _curved_gl_self_local_panel(panel)
-    _surrogate_sample_type(panel) === BigFloat || return nothing
+function _curved_gl_self_local_panel(panel; sample_type=_surrogate_sample_type(panel))
+    sample_type === BigFloat || return nothing
     chart = panel.lmap
     tangents(u,v) = (_map_derivative(t -> chart(t,v),u),_map_derivative(t -> chart(u,t),v))
     center = (BigFloat(0.5),BigFloat(0.5))
@@ -22,6 +22,52 @@ function _curved_gl_self_local_panel(panel)
     # Normals from the caller were computed in world coordinates. A
     # rotation of those rounded vectors retains their tangential error.
     return CurvedPanel((0.0,0.0,0.0),local_map,panel.ru,panel.rv;flip=panel.flip,dmap=local_tangents)
+end
+
+struct _CurvedGLSelfInputLimited <: _CurvedGLSelfFrameRules
+    noise::NTuple{3,Vector{Float64}}
+end
+
+_CurvedGLSelfInputLimited(panel::CurvedPanel) = _CurvedGLSelfInputLimited(ntuple(_ -> zeros(length(panel.points)),3))
+
+struct _CurvedGLSelfAbsoluteZero <: _CurvedGLSelfFrameRules end
+
+const _CURVED_GL_SELF_ZERO_HEIGHT = 32eps(Float64)^2
+# A double-layer row has dimensionless action. Keep this absolute budget
+# below 1e-15 on the unit operator scale, including both fit witnesses.
+const _CURVED_GL_SELF_ZERO_ACTION = 1e-15
+
+_curved_gl_self_local_height(g) = sum(c -> abs(c[3]),g.coeffs)
+
+function _curved_gl_self_zero_samples(panel,diameter)
+    limit = _CURVED_GL_SELF_ZERO_HEIGHT*diameter
+    # Check the lifted height off both Lobatto grids before accepting
+    # the normal bound from their independently sampled fits.
+    return all(abs(panel.lmap(BigFloat(u),BigFloat(v))[3]) <= limit
+               for u in (0.071,0.397,0.913), v in (0.143,0.683,0.977))
+end
+
+function _curved_gl_self_zero_bound(local_panel,g)
+    _curved_gl_self_local_height(g) <= _CURVED_GL_SELF_ZERO_HEIGHT*g.diameter || return Inf
+    u,v = g.cu[1],g.cv[1]
+    nu,nv = _norm3(u),_norm3(v)
+    du = sum(_norm3,view(vec(g.cu),2:length(g.cu));init=0.0)
+    dv = sum(_norm3,view(vec(g.cv),2:length(g.cv));init=0.0)
+    # The affine least stretch is at least area/Frobenius norm. Subtract
+    # the Lipschitz bound of the nonconstant Jacobian to bound each chord.
+    stretch = _norm3(_cross3(u,v))/hypot(nu,nv)-hypot(du,dv)
+    stretch > 0 || return Inf
+    jacobian = (nu+du)*(nv+dv)
+    tilt = maximum(n -> hypot(n[1],n[2]),local_panel.normals)
+    curvature = maximum((g.cuu,g.cuv,g.cvv)) do coefficients
+        sum(c -> abs(c[3])+tilt*_norm3(c),coefficients)
+    end
+    # The tangent term cancels against the lifted target normal. Taylor
+    # bounds the numerator by curvature*|delta|². Integrating 1/|delta|
+    # over the square costs at most 2π√2 and the GL Lebesgue factor is ≤ p
+    # in each direction. Round up the resulting bound for the action.
+    p = length(local_panel.ru.x)
+    return p^2*jacobian*curvature/stretch^3
 end
 
 function _curved_gl_self_local_fit(panel,n,diameter)
@@ -65,12 +111,29 @@ mutable struct _CurvedGLSelfLocalRules <: _CurvedGLSelfFrameRules
     comparison::Vector{Float64}
 end
 
-function _curved_gl_self_local_rules(panel,g)
-    local_panel = _curved_gl_self_local_panel(panel)
-    local_panel === nothing && return nothing
+function _curved_gl_self_local_rules(panel,g,sample_type=_surrogate_sample_type(panel))
+    sample_type === BigFloat || return _CurvedGLSelfInputLimited(panel)
+    local_panel = try
+        _curved_gl_self_local_panel(panel;sample_type)
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    local_panel === nothing && return _CurvedGLSelfInputLimited(panel)
     coarse_order,fine_order = maximum(size(g.coeffs)) <= 10 ? (12,18) : (20,28)
     fine = _curved_gl_self_local_fit(local_panel,fine_order,g.diameter)
     fine === nothing && return nothing
+    bound = _curved_gl_self_zero_bound(local_panel,fine)
+    if bound <= _CURVED_GL_SELF_ZERO_ACTION/2
+        rule = gl_tensor_rule(length(panel.ru.x))
+        standard = _curved_gl_self_matches_rules(panel,(;density_nodes=rule.x)) &&
+                   panel.ru.bw == panel.rv.bw == rule.bw
+        coarse = standard ? _curved_gl_self_local_fit(local_panel,coarse_order,g.diameter) : nothing
+        if coarse !== nothing && bound+_curved_gl_self_zero_bound(local_panel,coarse) <= _CURVED_GL_SELF_ZERO_ACTION &&
+           _curved_gl_self_zero_samples(local_panel,g.diameter)
+            return _CurvedGLSelfAbsoluteZero()
+        end
+    end
     embedded = _curved_gl_self_batch_variation(fine) <= 0.85 ?
         _curved_gl_self_embedded_cache(local_panel,fine,_CurvedGLSelfScratch();stream=true) : nothing
     return _CurvedGLSelfLocalRules(local_panel,fine,coarse_order,nothing,embedded,nothing,nothing,false,false,
@@ -121,9 +184,14 @@ end
 const _CURVED_GL_SELF_LOCAL_ROWS = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_LOCAL_REJECTS = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_PLANAR_ROWS = Threads.Atomic{Int}(0)
+const _CURVED_GL_SELF_ABSOLUTE_ZERO_ROWS = Threads.Atomic{Int}(0)
+const _CURVED_GL_SELF_INPUT_LIMITED_ROWS = Threads.Atomic{Int}(0)
 
 _curved_gl_self_local_frame_rows() =
     (rows=_CURVED_GL_SELF_LOCAL_ROWS[],rejected=_CURVED_GL_SELF_LOCAL_REJECTS[],planar=_CURVED_GL_SELF_PLANAR_ROWS[])
+
+_curved_gl_self_weak_routes() = (absolute_zero=_CURVED_GL_SELF_ABSOLUTE_ZERO_ROWS[],
+                                 input_limited=_CURVED_GL_SELF_INPUT_LIMITED_ROWS[])
 
 function _curved_gl_self_local_embedded!(row,cache,node)
     jacobians = cache.jacobians === nothing ? (nothing,nothing) : cache.jacobians
@@ -190,7 +258,7 @@ function _curved_gl_self_local_first(g)
     return curvature <= 0.02g.diameter
 end
 
-@noinline function _curved_gl_self_recover_weak!(row,panel,g,node,cache,world_checked=false,original=true)
+@noinline function _curved_gl_self_local_frame!(cache,panel,g)
     if cache.source !== g
         cache.source = g
         cache.planar = _curved_gl_chart_is_planar(panel.lmap,g)
@@ -205,16 +273,31 @@ end
             end
         end
     end
+    return nothing
+end
+
+@noinline function _curved_gl_self_recover_weak!(row,panel,g,node,cache,world_checked=false,
+                                                original=true,retry_local=true)
+    _curved_gl_self_local_frame!(cache,panel,g)
     if cache.planar
         fill!(row,0.0)
         Threads.atomic_add!(_CURVED_GL_SELF_PLANAR_ROWS,1)
         return true
     end
     rules = cache.rules
-    if rules !== nothing && _curved_gl_self_local_row!(row,rules,node,world_checked)
+    if rules isa _CurvedGLSelfAbsoluteZero
+        fill!(row,0.0)
+        Threads.atomic_add!(_CURVED_GL_SELF_ABSOLUTE_ZERO_ROWS,1)
+        return true
+    end
+    if rules isa _CurvedGLSelfInputLimited
+        world_checked && Threads.atomic_add!(_CURVED_GL_SELF_INPUT_LIMITED_ROWS,1)
+        return world_checked
+    end
+    if retry_local && rules !== nothing && _curved_gl_self_local_row!(row,rules,node,world_checked)
         Threads.atomic_add!(_CURVED_GL_SELF_LOCAL_ROWS,1)
         return true
     end
-    Threads.atomic_add!(_CURVED_GL_SELF_LOCAL_REJECTS,1)
+    retry_local && Threads.atomic_add!(_CURVED_GL_SELF_LOCAL_REJECTS,1)
     return original && _curved_gl_self_original_chart!(row,panel,node)
 end

@@ -79,6 +79,8 @@ Base.atan(y::_DD,x::Union{Float64,Int}) = atan(y,_DD(x))
 Base.atan(y::Union{Float64,Int},x::_DD) = atan(_DD(y),x)
 
 const _CURVED_GCQ_DD_ANCHOR_FALLBACKS = Threads.Atomic{Int}(0)
+
+"""Count GL and GCQ re-anchors that hand off from double-double to variable precision."""
 _curved_gcq_dd_anchor_fallbacks() = _CURVED_GCQ_DD_ANCHOR_FALLBACKS[]
 
 @noinline function _curved_near_dd_displacement(map::_CurvedGradedLocalMap,c,xh,xl)

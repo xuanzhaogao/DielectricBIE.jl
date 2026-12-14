@@ -338,6 +338,50 @@ end
     end
 end
 
+@testset "Weak GL self rows on Float64-only and lifted planar charts" begin
+    DB = DielectricBIE
+    p = 12
+    rule = DB.gl_tensor_rule(p)
+    nodes = [1,36,77,p^2]
+    kernel = Val(:dt)
+    chart = _ReviewTiltedSelfQuad(5e-4)
+    function float64_chart(u,v)
+        u isa Union{BigFloat,DB._CurvedChartPolynomial} && error("Float64-only chart")
+        return _review_map(chart,u,v)
+    end
+    panel = DB.CurvedPanel((0.0,0.0,0.0),float64_chart,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    radial = DB._curved_gl_self_radial(p,DB._curved_gl_self_batch_radial_order(panel,g))
+    rows = zeros(p^2,length(nodes))
+    before = DB._curved_gl_self_weak_routes()
+    exact_before = DB._curved_gl_self_original_chart_rows()
+    DB._curved_gl_self_rows!(rows,panel,g,radial,DB._CurvedGLSelfScratch(),nodes,kernel)
+    @test all(0 < sum(abs,row) <= 1e-3 for row in eachcol(rows))
+    @test DB._curved_gl_self_weak_routes().input_limited == before.input_limited+length(nodes)
+    reference_panel = _review_panel(DB,chart,p)
+    for (column,node) in enumerate(nodes)
+        reference = _review_reference(chart,reference_panel,node,40)[2]
+        @test sum(abs,view(rows,:,column)-reference) <= 1e-12sum(abs,reference)
+    end
+
+    q = Matrix(qr([0.3 -0.8 0.52; 0.9 0.2 -0.39; -0.31 0.57 0.76]).Q)
+    for height in ((x,y) -> muladd(x,0.3,y),(x,y) -> π*x)
+        tilted(u,v) = begin
+            x,y = u+0.3u*v,v-0.2u*v
+            z = height(x,y)
+            ntuple(i -> q[i,1]*x+q[i,2]*y+q[i,3]*z,3)
+        end
+        panel = DB.CurvedPanel((0.0,0.0,0.0),tilted,rule,rule)
+        g = DB._fit_curved_surrogate(panel)
+        @test !DB._curved_gl_chart_is_planar(tilted,g)
+        before = DB._curved_gl_self_weak_routes()
+        DB._curved_gl_self_rows!(rows,panel,g,radial,DB._CurvedGLSelfScratch(),nodes,kernel)
+        @test all(iszero,rows)
+        @test DB._curved_gl_self_weak_routes().absolute_zero == before.absolute_zero+length(nodes)
+    end
+    @test DB._curved_gl_self_original_chart_rows() == exact_before
+end
+
 @testset "Curved GL self keeps the action of small nonzero bumps" begin
     DB = DielectricBIE
     p = 8

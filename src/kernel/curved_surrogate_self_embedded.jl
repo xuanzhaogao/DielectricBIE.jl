@@ -325,11 +325,32 @@ function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,
         checked = isfinite(scale) && (K !== :dt || scale > 64eps(Float64)) &&
                   sum(abs,cache.radial_error) <= allowed && sum(abs,cache.angular_error) <= allowed
         if K === :dt && _curved_gl_self_weak(scale)
-            recovered = local_first ? _curved_gl_self_original_chart!(row,cache.panel,node) :
-                _curved_gl_self_recover_weak!(row,cache.panel,cache.surrogate,node,cache.local_frame,checked)
+            if !checked && scale > 64eps(Float64)
+                _curved_gl_self_local_frame!(cache.local_frame,cache.panel,cache.surrogate)
+                rules = cache.local_frame.rules
+                if rules isa _CurvedGLSelfInputLimited
+                    checked = _curved_gl_self_input_noise_accepts!(cache,node,interp,jac_u,jac_v,rules.noise)
+                end
+            end
+            recovered = _curved_gl_self_recover_weak!(row,cache.panel,cache.surrogate,node,
+                                                       cache.local_frame,checked,true,!local_first)
             recovered && continue
         end
         cache.rejected[node] = !checked
     end
     return cache.rejected
+end
+
+@noinline function _curved_gl_self_input_noise_accepts!(cache,node,interp,jac_u,jac_v,noise)
+    error = max(sum(abs,cache.radial_error),sum(abs,cache.angular_error))
+    sl,radial,angular = noise
+    copyto!(radial,cache.radial_error)
+    copyto!(angular,cache.angular_error)
+    _curved_gl_self_embedded_node!(sl,cache,node,Val(:sl),interp,jac_u,jac_v)
+    copyto!(cache.radial_error,radial)
+    copyto!(cache.angular_error,angular)
+    # Both quadrature differences must fit the original world rule's
+    # roundoff floor, in units of SL action over the panel diameter.
+    floor = (eps(Float64)/4)*(sum(abs,sl)/cache.surrogate.diameter)
+    return isfinite(floor) && error <= floor
 end

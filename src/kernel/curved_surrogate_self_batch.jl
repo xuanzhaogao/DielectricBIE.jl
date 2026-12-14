@@ -528,8 +528,12 @@ function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected,
                 floor = _curved_gl_self_roundoff!(state, high, work, node, finer.jacobians, kernel)
             end
             if excess <= something(floor, 0.0)
-                if K === :dt && floor !== nothing && !iszero(sum(abs,row))
-                    if !_curved_gl_self_recover_weak!(row,state.panel,state.surrogate,node,state.local_frame)
+                if K === :dt && state.local_frame.rules isa _CurvedGLSelfInputLimited
+                    if _curved_gl_self_weak(sum(abs,row))
+                        Threads.atomic_add!(_CURVED_GL_SELF_INPUT_LIMITED_ROWS,1)
+                    end
+                elseif K === :dt && floor !== nothing && !iszero(sum(abs,row))
+                    if !_curved_gl_self_recover_weak!(row,state.panel,state.surrogate,node,state.local_frame,true)
                         _curved_gl_self_fallback!(row,state,base,work,node,kernel)
                     end
                 end

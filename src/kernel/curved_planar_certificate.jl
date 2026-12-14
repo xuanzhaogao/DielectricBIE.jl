@@ -82,6 +82,24 @@ end
 
 Base.:/(x::_CurvedChartPolynomial,y::_CurvedChartConstant) = x*inv(Rational{BigInt}(y))
 
+function Base.:/(x::_CurvedChartPolynomial,y::_CurvedChartPolynomial)
+    if all(isempty,keys(y.terms))
+        denominator = _curved_chart_constant_value(y)
+        iszero(denominator) && _curved_planar_unsupported()
+        return x/denominator
+    end
+    # Widen a nonlinear reciprocal to a new scalar. A plane relation
+    # that holds for every value of the scalar also holds on the chart.
+    return x*_curved_chart_variable!(_curved_chart_variables(x,y))
+end
+
+Base.:/(x::_CurvedChartConstant,y::_CurvedChartPolynomial) = _curved_chart_constant(x,y.variables)/y
+
+function Base.sqrt(x::_CurvedChartPolynomial)
+    isempty(x.terms) && return zero(x)
+    return _curved_chart_variable!(x.variables)
+end
+
 function Base.:^(x::_CurvedChartPolynomial,n::Integer)
     0 <= n <= 8 || _curved_planar_unsupported()
     return Base.power_by_squaring(x,n)
