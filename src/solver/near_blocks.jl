@@ -886,7 +886,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
                             q, policy::_NodeRulePolicy, t_targets::Float64 = 0.0, hbox::Union{Nothing, Real} = nothing,
                             node_rule::Bool = true, batch::Int = NEAR_BATCH,
                             contract::Union{Nothing, AbstractVector{<:Real}} = nothing,
-                            listed_targets::Union{Nothing, AbstractVector{Vector{Int}}} = nothing)
+                            listed_targets::Union{Nothing, AbstractVector{Vector{Int}}} = nothing,
+                            placement_audit = nothing)
     cf = _near_config(q, itf)
     _check_admission(cf.admission); _check_gcq_far(cf.gcq_far)
     kernel in (:dt, :sl, :dl) || throw(ArgumentError("near builder: kernel must be :dt, :sl or :dl, got :$kernel"))
@@ -1015,7 +1016,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         kinds = map(_curved_batch_kind, gsub)
         (; kinds, q.stream_rows, counts = fill(_EMPTY_CURVED_BATCH, length(prod)),
            streams = zeros(Int, length(prod)), max_stream_rows = zeros(Int, length(prod)),
-           max_stream_points = zeros(Int, length(prod)))
+           max_stream_points = zeros(Int, length(prod)), placement_audit,
+           placement_counts = [(; anchor = _CurvedPlacementCounts(), exact_band = _CurvedPlacementCounts())
+                               for _ in prod])
     else
         nothing
     end

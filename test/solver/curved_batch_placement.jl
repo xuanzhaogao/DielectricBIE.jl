@@ -161,3 +161,23 @@ end
     @test size(restrict().geometry.coeffs) == (2, 2)
     @test (@allocated restrict()) < 4_096
 end
+
+@testset "The exact placement band reports its independent audit" begin
+    r, probe = BI.gl_tensor_rule(4), BI.gl_tensor_rule(1)
+    P = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, zero(u)), r, r)
+    x = (0.4, 0.6, 1e-4)
+    Q = CurvedPanel(x, (u, v) -> (1e-4 * (u - 0.5), 1e-4 * (v - 0.5), zero(u)), probe, probe)
+    itf = DielectricInterface(CurvedPanel[P, Q], [4.0, 4.0], [1.0, 1.0])
+    owners = [[BI._owner_of(Q, 2, 1, 1)]]
+    q = BI._BatchCurvedNear(GCQNearQuad(reuse = false))
+    policy = BI._NodeRulePolicy(0.0)
+    function band(audit)
+        _, _, stats = BI._near_panel_blocks(itf, :sl, reshape(collect(x), 3, 1), nothing, owners;
+            sources = [1], q, policy, node_rule = false, placement_audit = audit)
+        return stats.batch_placement.exact_band
+    end
+    @test band((_, x, _, d) -> abs(d - abs(x[3])) <= 32eps()) ==
+        (rows = 1, cap_hits = 0, audited = 1, non_global = 0)
+    @test band((args...) -> false).non_global == 1
+    @test band(nothing).audited == 0
+end

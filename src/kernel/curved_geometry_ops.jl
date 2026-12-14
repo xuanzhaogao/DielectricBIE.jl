@@ -68,10 +68,16 @@ function _curved_nearest_node(P::Panel, x::Point) where {Panel, Point}
 end
 
 function _curved_closest(P::Panel, x::Point, i = _curved_nearest_node(P, x)) where {Panel, Point}
+    u, v, distance, _ = _curved_closest_status(P, x, i)
+    return u, v, distance
+end
+
+function _curved_closest_status(P::Panel, x::Point, i) where {Panel, Point}
     nv = length(P.rv.x)
     u, v = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     yu, yv = _tangents(P, u, v)
-    for _ in 1:50
+    updates = 0
+    for iteration in 1:50
         d = x .- curved_lpoint(P, u, v)
         # Minimize the same quadratic model as the surrogate's foot
         # search, including tangential motion along a constrained edge.
@@ -87,8 +93,9 @@ function _curved_closest(P::Panel, x::Point, i = _curved_nearest_node(P, x)) whe
         all(isfinite, yun) && all(isfinite, yvn) || break
         u, v = un, vn
         yu, yv = yun, yvn
+        updates = iteration
     end
-    return u, v, sqrt(sum(abs2, x .- curved_lpoint(P, u, v)))
+    return u, v, sqrt(sum(abs2, x .- curved_lpoint(P, u, v))), updates == 50
 end
 
 # A point x (P's anchor frame) as a target of the curved panel P: its closest point (u*, v*) of P (the foot), its
@@ -96,11 +103,16 @@ end
 # within the radius of the first node about an exact chart anchor, start at the anchor to avoid the rounding in that
 # node's chart evaluation. Else use the nearest node, whose local position is especially useful at a graded edge.
 function _curved_target(P::Panel, x::NTuple{3, Float64}) where Panel
+    u, v, distance, w, _ = _curved_target_status(P, x)
+    return u, v, distance, w
+end
+
+function _curved_target_status(P::Panel, x::NTuple{3, Float64}) where Panel
     nv = length(P.rv.x)
     # Keep the concrete panel in these calls when a task first compiles
     # the placement path concurrently with other builder tasks.
     i = @inline _curved_nearest_node(P, x)
-    us, vs, dist = @inline _curved_closest(P, x, i)
+    us, vs, dist, capped = @inline _curved_closest_status(P, x, i)
     ui, vi = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     if i == 1 && is_gl_panel(P) && us^2 + vs^2 <= ui^2 + vi^2 && all(iszero, curved_lpoint(P, 0.0, 0.0))
         step = @inline _curved_step(P, (0.0, 0.0), (us, vs))
@@ -109,7 +121,7 @@ function _curved_target(P::Panel, x::NTuple{3, Float64}) where Panel
         step = @inline _curved_step(P, (us, vs), (ui - us, vi - vs))
         w = (x .- P.lpoints[i]) .+ step
     end
-    return us, vs, dist, w
+    return us, vs, dist, w, capped
 end
 
 # y(b) - y(a) for parameter points a, b of panel P: ∫ of the tangents along the straight segment, so accurate
