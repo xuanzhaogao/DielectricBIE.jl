@@ -44,7 +44,7 @@ struct _CurvedGCQOwnAxis
     lower::Matrix{Float64}
 end
 
-_CurvedGCQOwnAxis(n,p) = _CurvedGCQOwnAxis(zeros(n,p),zeros(n,p))
+_CurvedGCQOwnAxis(n::Integer,p::Integer) = _CurvedGCQOwnAxis(zeros(n,p),zeros(n,p))
 
 const _CurvedGCQOwnAxisKey = Tuple{Int,NTuple{2,Float64}}
 
@@ -72,6 +72,52 @@ function _CurvedGCQOwnMoments(profiles,ru,rv)
         _curved_gcq_jacobi01(qmoment,ru.pw),zeros(qmoment,m),zeros(q,qmoment),zeros(q,m),zeros(m))
 end
 
+# The midpoint tangent projection can be inconclusive on a graded
+# chart. Chords give a second projection that spans the entire chart.
+function _curved_gcq_own_projection_min(g,q,axis,du,dv,margin,bounds,depth)
+    a,b,c,d = bounds
+    u,v = (a+b)/2,(c+d)/2
+    value = _dot3(q,_curved_surrogate_tangents(g,(u,v))[axis])
+    eu,ev = (b-a)*du/2,(d-c)*dv/2
+    lower = value-eu-ev-margin
+    lower >= 0.02 && return lower
+    depth > 0 && value > 0.02 || return lower
+    boxes = eu >= ev ? ((a,u,c,d),(u,b,c,d)) : ((a,b,c,v),(a,b,v,d))
+    first = _curved_gcq_own_projection_min(g,q,axis,du,dv,margin,boxes[1],depth-1)
+    first >= 0.02 || return first
+    return min(first,_curved_gcq_own_projection_min(g,q,axis,du,dv,margin,boxes[2],depth-1))
+end
+
+function _curved_gcq_own_chord_projection(g)
+    a = _CurvedCoeff(_curved_surrogate_value(g,(1.0,0.5))) -
+        _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.5)))
+    b = _CurvedCoeff(_curved_surrogate_value(g,(0.5,1.0))) -
+        _CurvedCoeff(_curved_surrogate_value(g,(0.5,0.0)))
+    aa,ab,bb = dot(a,a),dot(a,b),dot(b,b)
+    det = sum(abs2,cross(a,b))
+    isfinite(det) && det > 0 || return false
+    q,r = (bb*a-ab*b)/det,(aa*b-ab*a)/det
+
+    # Each Chebyshev polynomial has magnitude <= 1. The projected
+    # coefficient mass therefore bounds cross derivatives and Hessians.
+    # Allow for rounding in the stored derivatives and midpoint evaluation.
+    # Two derivatives amplify coefficient mass by at most 4n^4; each
+    # derivative recurrence and Clenshaw pass uses O(n) operations.
+    n = max(size(g.coeffs)...)
+    scale = 128eps(Float64)*n^5*sum(_norm3,g.coeffs)
+    mq,mr = norm(q)*scale,norm(r)*scale
+    upper(p,C,m) = sum(c -> abs(_dot3(p,c)),C)+m
+    cross_product = upper(q,g.cv,mq)*upper(r,g.cu,mr)
+    isfinite(cross_product) || return false
+    bounds = (0.0,1.0,0.0,1.0)
+    min_u = _curved_gcq_own_projection_min(g,q,1,upper(q,g.cuu,mq),upper(q,g.cuv,mq),mq,bounds,10)
+    min_u >= 0.02 || return false
+    min_v = _curved_gcq_own_projection_min(g,r,2,upper(r,g.cuv,mr),upper(r,g.cvv,mr),mr,bounds,10)
+    # The same bounds apply to the Jacobian averaged over any segment,
+    # so its projected 2×2 matrix is nonsingular for every pair of points.
+    return min_v >= 0.02 && cross_product < 0.5min_u*min_v
+end
+
 mutable struct _CurvedGCQOwnStrips
     profiles::Vector{_CurvedGCQOwnProfile}
     slices::_CurvedGCQLocalWork
@@ -87,6 +133,7 @@ mutable struct _CurvedGCQOwnStrips
     estimate::Float64
     strip_norm::Float64
     accepted::Int
+    chord_projection::Bool
 end
 
 function _CurvedGCQOwnStrips(cache)
@@ -97,7 +144,8 @@ function _CurvedGCQOwnStrips(cache)
     slices = _CurvedGCQLocalWork(panel.ru,panel.rv,g,q,length(cache.self_work.radial[1]),true)
     pv,pu = size(cache.projected)
     return _CurvedGCQOwnStrips(profiles,slices,_CurvedGCQOwnMoments(profiles,panel.ru,panel.rv),
-        zeros(q,q),zeros(pv,q),zeros(pv,q),zeros(pv,pu),zeros(pv,pu),0.0,0.0,0.0,0.0,0.0,0)
+        zeros(q,q),zeros(pv,q),zeros(pv,q),zeros(pv,pu),zeros(pv,pu),0.0,0.0,0.0,0.0,0.0,0,
+        !cache.monotone && _curved_gcq_own_chord_projection(g))
 end
 
 function _curved_gcq_own_transfer!(dest,profile,nodes,scale,shift)
@@ -111,6 +159,8 @@ end
 
 function _curved_gcq_own_weighted!(fine,work,profile,rule,a,b)
     nu,nz = length(profile.nodes),length(rule.z0)
+    power = rule.pw
+    ratio = power > 2 ? 1+inv(power) : 2.0
     basis = view(work.basis,:,1:nz)
     transfer = view(work.transfer,1:nu,:)
     product = view(work.product,1:nu,1:nz)
@@ -121,20 +171,26 @@ function _curved_gcq_own_weighted!(fine,work,profile,rule,a,b)
         l < r || continue
         segment = view(rule.P,(k-1)*nz+1:k*nz,:)
         while l < r
-            edge = iszero(l) && !iszero(rule.pw)
-            # The moment rule has 40 spare polynomial degrees. On
-            # the positive pieces r/l <= 2, so expansion about the
-            # midpoint bounds the weighted tail by sum(3^-k,k >= 41)
-            # for -1 < pw <= 1. The edge piece is exactly Jacobi weighted.
-            upper = !iszero(rule.pw) && 0 < l < r/2 ? 2l : r
+            edge = iszero(l) && !iszero(power)
+            # The moment rule has 40 spare polynomial degrees. For
+            # -1 < pw <= 2 and r/l <= 2, the midpoint binomial tail
+            # is bounded by sum(3^-k,k >= 41). At larger powers, keep
+            # the midpoint-relative half-width below 2/(3pw). The
+            # second weighted coefficient is then <= 2/9 and later
+            # coefficients decay at least geometrically by 1/3.
+            # The piece starting at zero is exactly Jacobi weighted.
+            upper = !iszero(power) && 0 < l < r/ratio ? ratio*l : r
+            if power > 2 && !edge
+                upper > l && power*((upper-l)/(upper+l)) <= 2/3 || return false
+            end
             width = upper-l
             z,w = edge ? work.gj : work.gl
-            weight_scale = edge ? width^(1+rule.pw) : width
+            weight_scale = edge ? width^(1+power) : width
             @inbounds for i in eachindex(z)
                 local_u = muladd(width,z[i],l-sa)
                 s = _barycentric!(cardinals,rule.z0,rule.bw,2local_u/(sb-sa)-1)
                 weight = weight_scale*w[i]/s
-                edge || iszero(rule.pw) || (weight *= muladd(width,z[i],l)^rule.pw)
+                edge || iszero(power) || (weight *= muladd(width,z[i],l)^power)
                 for j in 1:nz
                     basis[i,j] = weight*cardinals[j]
                 end
@@ -145,7 +201,7 @@ function _curved_gcq_own_weighted!(fine,work,profile,rule,a,b)
             l = upper
         end
     end
-    return nothing
+    return true
 end
 
 function _curved_gcq_own_unweighted!(fine,work,profile,rule,a,b)
@@ -193,7 +249,7 @@ function _curved_gcq_own_axis(work,profile,index,rule,interval,weighted)
     saved === nothing || return saved
     axis = buffer[index]
     if weighted
-        _curved_gcq_own_weighted!(axis.fine,work,profile,rule,interval...)
+        _curved_gcq_own_weighted!(axis.fine,work,profile,rule,interval...) || return nothing
     else
         _curved_gcq_own_unweighted!(axis.fine,work,profile,rule,interval...)
     end
@@ -251,9 +307,10 @@ end
 function _curved_gcq_own_rectangle!(work,strips,eval,target,u,v,kernel,ratios)
     ui,vi = map(ratio -> _curved_gcq_own_profile(strips,ratio),ratios)
     up,vp = strips.profiles[ui],strips.profiles[vi]
-    _curved_gcq_own_values!(strips,up,vp,eval,target,u,v,kernel)
     bu = _curved_gcq_own_axis(strips.moments,up,ui,work.ru,u,true)
+    bu === nothing && return false,true
     bv = _curved_gcq_own_axis(strips.moments,vp,vi,work.rv,v,false)
+    _curved_gcq_own_values!(strips,up,vp,eval,target,u,v,kernel)
     nu,nv = length(up.nodes),length(vp.nodes)
     values = view(strips.values,1:nv,1:nu)
     fine_v = view(strips.fine_v,:,1:nu)
@@ -373,8 +430,17 @@ function _curved_gcq_own_pass!(row,cache,t,kernel,own,remaining,tol,floor)
         end
     else
         xh,xl = _curved_gcq_dd_target(g,t)
+        target = strips.chord_projection ? _CurvedGCQLocalTarget(g,t,kernel) : nothing
+        u,v = t.c
         for bounds in cache.tail
-            _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,cache.hessian,kernel,true,own) || return false
+            a,b,c,d = bounds
+            if target !== nothing && !(a <= u <= b && c <= v <= d)
+                # Only the regular rectangles use the alternate projection.
+                # The singular fan keeps the original locally graded tiles.
+                _curved_gcq_local_box!(work,g,target,bounds,kernel,false,own) || return false
+            else
+                _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,cache.hessian,kernel,true,own) || return false
+            end
         end
     end
     mul!(cache.projected,work.fine,work.ru.P)
@@ -402,9 +468,16 @@ function _curved_gcq_own_certified!(row,cache,t,kernel,own)
     return true
 end
 
+const _CURVED_GCQ_OWN_FALLBACKS = Threads.Atomic{Int}(0)
+
+"""Number of GCQ own rows sent to checked original-chart quadrature."""
+_curved_gcq_own_fallbacks() = _CURVED_GCQ_OWN_FALLBACKS[]
+
+_curved_gcq_own_fallbacks(cache) = cache.own_fallbacks[]
+
 function _curved_gcq_own_local!(row,cache,t,kernel;max_depth=32)
     isempty(cache.tail) && return true
-    if -1 < cache.panel.ru.pw <= 1
+    if isfinite(cache.panel.ru.pw) && cache.panel.ru.pw > -1
         strips = cache.own_strips[]
         if strips === nothing
             strips = _CurvedGCQOwnStrips(cache)
@@ -413,8 +486,10 @@ function _curved_gcq_own_local!(row,cache,t,kernel;max_depth=32)
         own = _CurvedGCQOwnBoxes(strips,max_depth)
         _curved_gcq_own_certified!(row,cache,t,kernel,own) && return true
     end
-    # The checked path accumulates separately. Retain the outer boxes
-    # and use the stable fine-cell evaluator if refinement is exhausted.
-    _curved_gcq_batch_local!(row,cache,t,kernel,true,0.25)
+    # The exact-chart checks cover the complete row. Replace the
+    # existing boxes as well as the unresolved local contribution.
+    cache.own_fallbacks[] += 1
+    Threads.atomic_add!(_CURVED_GCQ_OWN_FALLBACKS,1)
+    _curved_gcq_exact_self_row!(row,cache.panel,t.c,t.n,kernel)
     return false
 end

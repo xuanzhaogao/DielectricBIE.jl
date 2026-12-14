@@ -8,17 +8,26 @@ struct _CurvedBatchRule
     v::Matrix{Float64}
 end
 
+# Publish one immutable value with identity so per-stream dictionaries
+# can retain a pointer into the store instead of copying the whole ellipse.
+mutable struct _CurvedGLChildAdmission
+    const cutoff::Float64
+    const ellipse::_CurvedAdmissionEllipse
+end
+
 struct _CurvedGLRuleStore
     geometry::_CurvedSurrogate
     ru::TensorRule1D
     rv::TensorRule1D
     lock::ReentrantLock
     boxes::Dict{Tuple{NTuple{4,Float64},Int},Union{Nothing,_CurvedBatchRule}}
+    admission::Dict{Tuple{NTuple{4,Float64},Int,Int,Float64},_CurvedGLChildAdmission}
 end
 
 function _curved_gl_rule_store(panel,g)
     return _CurvedGLRuleStore(g,panel.ru,panel.rv,ReentrantLock(),
-        Dict{Tuple{NTuple{4,Float64},Int},Union{Nothing,_CurvedBatchRule}}())
+        Dict{Tuple{NTuple{4,Float64},Int},Union{Nothing,_CurvedBatchRule}}(),
+        Dict{Tuple{NTuple{4,Float64},Int,Int,Float64},_CurvedGLChildAdmission}())
 end
 
 struct _CurvedGLBatchScratch
@@ -48,12 +57,12 @@ _CurvedBatchRuleShards(::Type{T}) where T =
 
 struct _CurvedBatchSharedRules
     rules::_CurvedBatchRuleShards{Union{Nothing,_CurvedBatchRule}}
-    admission::_CurvedBatchRuleShards{Tuple{Float64,_CurvedAdmissionEllipse}}
+    admission::_CurvedBatchRuleShards{_CurvedGLChildAdmission}
 end
 
 _CurvedBatchSharedRules() = _CurvedBatchSharedRules(
     _CurvedBatchRuleShards(Union{Nothing,_CurvedBatchRule}),
-    _CurvedBatchRuleShards(Tuple{Float64,_CurvedAdmissionEllipse}))
+    _CurvedBatchRuleShards(_CurvedGLChildAdmission))
 
 @inline _curved_batch_shared_get!(f, ::Nothing, index) = f()
 
@@ -119,7 +128,7 @@ struct _CurvedGLNearCache
     root::_CurvedGLBatchBox
     higher_whole::Vector{_CurvedGLHigherWhole}
     higher_area::Base.RefValue{Matrix{Float64}}
-    box_admission::Dict{Int,Tuple{Float64,_CurvedAdmissionEllipse}}
+    box_admission::Dict{Int,_CurvedGLChildAdmission}
     boxes::Vector{Union{Nothing,_CurvedGLBatchBox}}
     box_workspace::_CurvedGLBoxWorkspace
     rejected_boxes::BitVector
@@ -130,6 +139,8 @@ struct _CurvedGLNearCache
     values::Matrix{Float64}
     moment::Matrix{Float64}
     box_projection::Matrix{Float64}
+    close_trial::Vector{Float64}
+    close_retries::Base.RefValue{Int}
     group_boxes::Bool
     box_batch::Base.RefValue{Union{Nothing,_CurvedGLBoxBatch}}
 end
@@ -198,6 +209,31 @@ function _curved_gl_batch_axis(rule, z, w, a, b)
     return x, basis
 end
 
+function _curved_batch_geometry_column!(points,jac,slices,vy,offset,::Val{false})
+    @inbounds for j in eachindex(vy)
+        l = offset+j
+        y,yu,yv = map(slice -> _curved_gl_near_slice(slice,vy[j],length(slice)),slices)
+        points[l,1],points[l,2],points[l,3] = y
+        jac[l] = _norm3(_cross3(yu,yv))/(4π)
+    end
+    return nothing
+end
+
+function _curved_batch_geometry_column!(points,jac,slices,vy,offset,::Val{true})
+    @inbounds for j in 1:_CURVED_SELF_LANES:length(vy)
+        z = _CurvedSelfLane(ntuple(k -> vy[j+k-1],Val(_CURVED_SELF_LANES)))
+        y,yu,yv = map(s -> _surrogate_cheb_lanes(s,length(s),0,z),slices)
+        area2 = _surrogate_lane_norm2(_surrogate_lane_cross(yu,yv))
+        J = @. Core.Intrinsics.sqrt_llvm(area2)/(4π)
+        for k in 1:_CURVED_SELF_LANES
+            l = offset+j+k-1
+            points[l,1],points[l,2],points[l,3] = y[1][k],y[2][k],y[3][k]
+            jac[l] = J[k]
+        end
+    end
+    return nothing
+end
+
 function _curved_batch_geometry(g,u,v,workspace=nothing)
     q = length(v)
     points = Matrix{Float64}(undef,length(u)*q,3)
@@ -210,17 +246,13 @@ function _curved_batch_geometry(g,u,v,workspace=nothing)
     end
     vy = workspace === nothing ? Vector{Float64}(undef,q) : resize!(workspace.geometry_y,q)
     vy .= _surrogate_coordinate.(v)
+    vectorized = Val(iszero(rem(q,_CURVED_SELF_LANES)))
     @inbounds for i in eachindex(u)
         ux = _surrogate_coordinate(u[i])
         for (slice,C) in zip(slices,coeffs), j in eachindex(slice)
             slice[j] = _surrogate_cheb_column(C,ux,j)
         end
-        for j in 1:q
-            l = (i-1)*q+j
-            y, yu, yv = map(slice -> _curved_gl_near_slice(slice,vy[j],length(slice)),slices)
-            points[l,1], points[l,2], points[l,3] = y
-            jac[l] = _norm3(_cross3(yu,yv))/(4π)
-        end
+        _curved_batch_geometry_column!(points,jac,slices,vy,(i-1)*q,vectorized)
     end
     return points,jac
 end
@@ -417,11 +449,11 @@ function _curved_gl_near_cache(panel::CurvedPanel, source::_CurvedGLNearRules; b
     higher = [_CurvedGLHigherWhole(group.orders, group.admission, nothing, nothing, false)
               for group in source.higher_template]
     return _CurvedGLNearCache(source,work,close_work,root,higher,Ref(zeros(0,0)),
-                              Dict{Int,Tuple{Float64,_CurvedAdmissionEllipse}}(),boxes,
+                              Dict{Int,_CurvedGLChildAdmission}(),boxes,
                               _CurvedGLBoxWorkspace(g),falses(length(boxes)),targets,
                               _curved_gl_batch_scratch(p,size(source.smooth.u,1),block_size),
                               _curved_gl_batch_scratch(p,size(source.fine.u,1),block_size),
-                              zeros(p,p,block_size),zeros(q,q),zeros(p,q),zeros(p,p),group_boxes,
+                              zeros(p,p,block_size),zeros(q,q),zeros(p,q),zeros(p,p),zeros(p^2),Ref(0),group_boxes,
                               Ref{Union{Nothing,_CurvedGLBoxBatch}}(nothing))
 end
 
@@ -649,7 +681,7 @@ function _curved_gl_batch_child_certificate(cache,box,depth)
     wu,wv = b-a,d-c
     if margin == 0 && wu == wv == exp2(-depth)
         theta = cache.box_theta[depth+1]
-        return cache.box_limits[depth+1]*box.scale^2,_curved_admission_ellipse(C,theta)
+        return _CurvedGLChildAdmission(cache.box_limits[depth+1]*box.scale^2,_curved_admission_ellipse(C,theta))
     end
     p,q = length(cache.work.ru.x),length(cache.box_nodes)
     logtol = cache.box_logtol+margin
@@ -658,14 +690,28 @@ function _curved_gl_batch_child_certificate(cache,box,depth)
     theta = (_curved_admission_gl_theta(logtol,p,q,wu),
              _curved_admission_gl_theta(logtol,p,q,wv))
     cutoff = (1.2box.scale*sinh(maximum(theta)))^2
-    return cutoff,_curved_admission_ellipse(C,theta)
+    return _CurvedGLChildAdmission(cutoff,_curved_admission_ellipse(C,theta))
+end
+
+function _curved_gl_batch_child_certificate(cache,box,depth,store::_CurvedGLRuleStore)
+    key = (box.bounds,length(cache.box_nodes),depth,cache.box_logtol)
+    saved = lock(store.lock) do
+        get(store.admission,key,nothing)
+    end
+    saved === nothing || return saved
+    candidate = _curved_gl_batch_child_certificate(cache,box,depth)
+    return lock(store.lock) do
+        get!(store.admission,key,candidate)
+    end
 end
 
 @noinline function _curved_gl_batch_shared_certificate!(cache,box,index,depth)
     shared = cache.shared
     shards = shared === nothing ? nothing : shared.admission
     certificate = _curved_batch_shared_get!(shards,index) do
-        _curved_gl_batch_child_certificate(cache,box,depth)
+        store = cache.rule_store
+        store === nothing ? _curved_gl_batch_child_certificate(cache,box,depth) :
+                            _curved_gl_batch_child_certificate(cache,box,depth,store)
     end
     cache.box_admission[index] = certificate
     return certificate
@@ -677,8 +723,8 @@ end
     distance2 > 0 || return false
     certificate = get(cache.box_admission,index,nothing)
     certificate === nothing && (certificate = _curved_gl_batch_shared_certificate!(cache,box,index,depth))
-    cutoff,ellipse = certificate
-    return (distance2 > cutoff && _curved_admission_legacy_remainder(ellipse)) ||
+    ellipse = certificate.ellipse
+    return (distance2 > certificate.cutoff && _curved_admission_legacy_remainder(ellipse)) ||
            _curved_admission_outside(ellipse,x)
 end
 
@@ -843,8 +889,8 @@ const _CURVED_GL_CLOSE_DEPTH = 5
     return first/splits,last/splits
 end
 
-function _curved_gl_close_bounds(t,kernel)
-    splits = 1 << _CURVED_GL_CLOSE_DEPTH
+function _curved_gl_close_bounds(t,kernel,depth=_CURVED_GL_CLOSE_DEPTH)
+    splits = 1 << depth
     if kernel isa Val{:dt}
         # Extend the strip window across nearby cell boundaries. The
         # complement still requires the same per-target box admission.
@@ -864,8 +910,33 @@ function _curved_gl_strip_stats(cache::_CurvedGLNearCache)
             close_strip_caps=stats.close_strip_caps+close.close_strip_caps)
 end
 
-function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2,
-                                window=_curved_gl_close_bounds(t,kernel);max_levels=3)
+const _CURVED_GL_CLOSE_WINDOW_RETRIES = Threads.Atomic{Int}(0)
+
+_curved_gl_close_window_retries() = _CURVED_GL_CLOSE_WINDOW_RETRIES[]
+_curved_gl_close_window_retries(cache::_CurvedGLNearCache) = cache.close_retries[]
+
+function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2;max_levels=3,trial_levels=max_levels)
+    boundary = any(u -> u == 0.0 || u == 1.0,t.c)
+    depth = _CURVED_GL_CLOSE_DEPTH
+    if max_levels > 0 && boundary && kernel isa Val{:dt} && cache.max_depth >= depth+2
+        # Try leaving more of the adjacent row to the shared boxes.
+        # A failed exterior walk or strip check keeps the original row
+        # intact for the wider window.
+        trial = copyto!(cache.close_trial,row)
+        window = _curved_gl_close_bounds(t,kernel,depth+1)
+        if _curved_gl_batch_close!(trial,cache,x,n,t,kernel,distance2,window;
+                                   max_levels=trial_levels,count_cap=false) === :close
+            copyto!(row,trial)
+            return :close
+        end
+        cache.close_retries[] += 1
+        Threads.atomic_add!(_CURVED_GL_CLOSE_WINDOW_RETRIES,1)
+    end
+    return _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2,
+                                  _curved_gl_close_bounds(t,kernel);max_levels)
+end
+
+function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2,window;max_levels=3,count_cap=true)
     tier = _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2,window)
     tier === :fallback && return :fallback
     work = cache.close_work
@@ -873,7 +944,8 @@ function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2,
         yu,yv = _curved_surrogate_tangents(cache.geometry,t.c)
         abs(_dot3(yu,yv)) > 0.45*_norm3(yu)*_norm3(yv) && (work = cache.work)
     end
-    return _curved_gl_near_certified_window!(row,cache.geometry,work,t,kernel,window,max_levels) ? :close : :fallback
+    accepted = _curved_gl_near_certified_window!(row,cache.geometry,work,t,kernel,window,max_levels;count_cap)
+    return accepted ? :close : :fallback
 end
 
 """

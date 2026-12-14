@@ -503,11 +503,12 @@ function _curved_gl_near_kernel_column!(work,g,t,i,y,wn,nu,nv,::Val{K}) where K
         yv = _surrogate_cheb_lanes(work.tv,mv,shift,z)
         r2 = _surrogate_lane_norm2(d)
         jac2 = _surrogate_lane_norm2(_surrogate_lane_cross(yu,yv))
-        kval = @. (1/(4π))*sqrt(jac2)/sqrt(r2)
+        inv_r2 = inv.(r2)
+        kval = @. (1/(4π))*Core.Intrinsics.sqrt_llvm(jac2*inv_r2)
         if K === :dt
             a2 = _surrogate_cheb_lanes(work.normal_second,m2,0,z)
             nd = @. muladd(-h*h,a2,muladd(-h/2,mixed,offset))
-            kval = @. kval*nd/r2
+            kval = @. kval*nd*inv_r2
         end
         for k in 1:_CURVED_SELF_LANES
             work.kernel[j+k-1] = kval[k]
@@ -616,10 +617,11 @@ end
         yv = _curved_gl_local_horner(v,av,a)
         r2 = _surrogate_lane_norm2(d)
         jac2 = _surrogate_lane_norm2(_surrogate_lane_cross(yu,yv))
-        value = @. jac_scale*sqrt(jac2)/sqrt(r2)
+        inv_r2 = inv.(r2)
+        value = @. jac_scale*Core.Intrinsics.sqrt_llvm(jac2*inv_r2)
         if K === :dt
             nd = muladd.(-v,an,wn-work.second[1,i])
-            value = @. value*nd/r2
+            value = @. value*nd*inv_r2
         end
         for k in 1:_CURVED_SELF_LANES
             work.kernel[l+k-1] = value[k]
@@ -878,7 +880,9 @@ function _curved_gl_near_window_width!(row,g,work,t,kernel,bounds,setup,candidat
     budget = 1e-13scale
     isfinite(scale) && order_error <= budget || return false
     fill!(comparison,0.0)
-    # Check changed widths on the actual window with the order held fixed.
+    # Change only the peel widths for the second comparison. A shifted
+    # peel is not a refinement of the candidate and can have a larger
+    # error. Only the combined order and width estimate gates acceptance.
     _curved_gl_near_strips!(comparison,g,work,t,kernel,bounds,true,1,0.625,setup)
     width_error = sum(i -> abs(candidate[i]-comparison[i]),eachindex(row))
     order_error+width_error <= budget || return false
@@ -912,7 +916,7 @@ function _curved_gl_near_window_composite!(row,g,work,t,kernel,bounds,candidate,
     return false
 end
 
-function _curved_gl_near_certified_window!(row,g,work,t,kernel,bounds,max_levels)
+function _curved_gl_near_certified_window!(row,g,work,t,kernel,bounds,max_levels;count_cap=true)
     if max_levels > 0
         comparison, candidate = work.strip_comparison,work.strip_candidate
         resize!(comparison,length(row))
@@ -943,8 +947,10 @@ function _curved_gl_near_certified_window!(row,g,work,t,kernel,bounds,max_levels
         end
         _curved_gl_near_window_composite!(row,g,work,t,kernel,bounds,candidate,comparison) && return true
     end
-    work.strip_caps.close += 1
-    Threads.atomic_add!(_CURVED_GL_CLOSE_STRIP_CAPS,1)
+    if count_cap
+        work.strip_caps.close += 1
+        Threads.atomic_add!(_CURVED_GL_CLOSE_STRIP_CAPS,1)
+    end
     return false
 end
 

@@ -62,6 +62,7 @@ using Test
     include("kernel/curved_geometry_ops.jl")
     include("kernel/curved_target_placement.jl")
     include("kernel/curved_surrogate.jl")
+    include("kernel/curved_gl_omission.jl")
     include("kernel/duffy.jl")
     # Curved near-row tests sweep parameters against numerical references.
     if !quick

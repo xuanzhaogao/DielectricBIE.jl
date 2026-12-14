@@ -137,6 +137,7 @@ struct _CurvedGCQNearCache{P<:CurvedPanel}
     batch::Base.RefValue{Union{Nothing,_CurvedGCQBoxBatch}}
     own_tree::Base.RefValue{Union{Nothing,_CurvedGCQOwnTree}}
     own_strips::Base.RefValue{Union{Nothing,_CurvedGCQOwnStrips}}
+    own_fallbacks::Base.RefValue{Int}
 end
 
 function _curved_gcq_batch_u(rule, legendre, jacobi, ua, ub)
@@ -391,7 +392,7 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
         (zeros(v_order,order),zeros(refined_order,order)),zeros(pv,order),zeros(pv,pu),
         Ref{Union{Nothing,_CurvedGCQBoxBatch}}(nothing),
         Ref{Union{Nothing,_CurvedGCQOwnTree}}(nothing),
-        Ref{Union{Nothing,_CurvedGCQOwnStrips}}(nothing))
+        Ref{Union{Nothing,_CurvedGCQOwnStrips}}(nothing),Ref(0))
 end
 
 function _CurvedGLNearTarget(g::_CurvedSurrogate,cache::_CurvedGCQNearCache,x,
@@ -681,7 +682,7 @@ function _curved_gcq_own_tree_walk!(rows,cache,tree,box,index,depth,kernel,offse
     return nothing
 end
 
-function _curved_gcq_own_rows!(rows,g,cache,targets,kernel,tiers)
+function _curved_gcq_own_rows!(rows,g,cache,targets,kernel,tiers;max_depth=32)
     tree = cache.own_tree[]
     if tree === nothing
         tree = _CurvedGCQOwnTree(cache)
@@ -710,7 +711,10 @@ function _curved_gcq_own_rows!(rows,g,cache,targets,kernel,tiers)
             resize!(cache.tail,length(work.tails[i]))
             copyto!(cache.tail,work.tails[i])
             j = offset+i
-            _curved_gcq_own_local!(view(rows,:,j),cache,targets[j],kernel)
+            accepted = _curved_gcq_own_local!(view(rows,:,j),cache,targets[j],kernel;max_depth)
+            if !accepted && tiers !== nothing
+                tiers[j] = :exact_self
+            end
         end
     end
     return rows
@@ -755,8 +759,8 @@ Write raw GCQ cardinal rows in panel node order. Prepared targets use
 the same foot and displacement convention as the GL near-row API.
 Close offsets use cached rules away from the target and metric-aware
 weighted strips on the unresolved boxes. On-chart targets at order 12
-share certified rectangular rules. The local weighted Duffy rule handles
-the remaining regions.
+share certified rectangular rules. An unresolved own row uses checked
+original-chart quadrature and reports tier `:exact_self`.
 """
 function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogate,
                                cache::_CurvedGCQNearCache, targets::AbstractVector{_CurvedGLNearTarget},
@@ -811,8 +815,7 @@ function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurroga
                 :boxes
             else
                 if on_chart
-                    _curved_gcq_own_local!(row,cache,t,kernel)
-                    :self
+                    _curved_gcq_own_local!(row,cache,t,kernel) ? :self : :exact_self
                 else
                     _curved_gcq_batch_local!(row,cache,t,kernel,false)
                     :mixed

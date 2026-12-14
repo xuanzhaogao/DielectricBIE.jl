@@ -109,6 +109,14 @@ struct _CurvedGLSelfJacobianSlices
     degree::Vector{Int}
 end
 
+struct _CurvedGLSelfRadialTransfer
+    samples::_CurvedGLSelfRadial
+    projection::_CurvedGLSelfRadial
+    high::Matrix{Float64}
+    difference::Matrix{Float64}
+    weighted_across::Array{Float64,4}
+end
+
 # A stream takes temporary ownership of these mutable tables for one
 # source at a time. The rule tables can be shared as read-only data.
 struct _CurvedGLSelfScratch
@@ -119,10 +127,16 @@ struct _CurvedGLSelfScratch
     measure_slices::Dict{NTuple{3,Int},_CurvedGLSelfJacobianSlices}
     embedded_radial::Dict{Tuple{Int,Int},Tuple{_CurvedGLSelfRadial,Vector{Float64}}}
     embedded_angular::Dict{Int,NTuple{3,Vector{Float64}}}
+    radial_transfer::Dict{Tuple{Int,Int,Int},_CurvedGLSelfRadialTransfer}
+    interpolated_retries::Base.RefValue{Int}
+    embedded_retries::Base.RefValue{Int}
 end
 
 _CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices) =
     _CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices, Dict(), Dict())
+_CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices, embedded_radial, embedded_angular) =
+    _CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices, embedded_radial, embedded_angular,
+                        Dict(), Ref(0), Ref(0))
 
 _CurvedGLSelfScratch() = _CurvedGLSelfScratch(Dict(), Dict(), Dict(), Dict(), Dict())
 
@@ -369,13 +383,17 @@ end
                 yb = _surrogate_cheb_lanes(slices.yb, kslice, x)
                 _surrogate_lane_norm2(_surrogate_lane_cross(ya, yb))
             end
-            sl = @. w * radial.weights[q] * sqrt(jac2) / (4π * sqrt(r2))
+            scale = radial.weights[q]/(4π)
+            inv_r2 = inv.(r2)
+            # The displacement square is positive at these interior
+            # Duffy points. Reuse its reciprocal in both kernel factors.
+            sl = @. w * scale * Core.Intrinsics.sqrt_llvm(jac2 * inv_r2)
             # The exact node normal annihilates the linear term. The
             # Duffy factor r cancels the 1/r in both kernels.
             if K === :dt
                 a2 = _surrogate_cheb_lanes(work.normal_second, max(1, m-2), 0, x)
                 normal_remainder = @. muladd(4a*a, a2, muladd(a, mixed, rem))
-                sl = @. -sl * normal_remainder / r2
+                sl = @. -sl * normal_remainder * inv_r2
             end
             for i in 1:_CURVED_SELF_LANES
                 work.kernel[k+i-1] = sl[i]

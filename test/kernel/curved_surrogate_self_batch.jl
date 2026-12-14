@@ -352,6 +352,47 @@ end
     @test DB._curved_gl_self_rows!(empty_dest, sphere, g, radial, scratch, 1:0, kernel) === empty_dest
 end
 
+@testset "Interpolated GL self keeps both row checks and mapped bits" begin
+    DB = DielectricBIE
+    p = 12
+    n = p^2
+    kind = Val(:small_sphere)
+    panel = _review_panel(DB,kind,p)
+    g = DB._fit_curved_surrogate(panel)
+    radial = DB._curved_gl_self_radial(p,p+DB._CURVED_GL_SELF_RADIAL_PADDING)
+    cache = DB._curved_gl_self_batch_cache(panel,g,radial)
+    trial = cache.interpolated
+    @test trial !== nothing
+    @test trial.angular_weights === cache.embedded.angular_weights
+    @test length(trial.stencils.radial.nodes) < length(cache.embedded.stencils.radial.nodes)
+    rows = zeros(n,n)
+    nodes = Int32[n,19,87,19,1]
+    dest = transpose(zeros(length(nodes),n))
+    scratch = DB._CurvedGLSelfScratch()
+    for (k,kernel) in enumerate((Val(:sl),Val(:dt)))
+        DB._curved_gl_self_rows!(rows,cache,kernel)
+        @test count(trial.rejected) < n
+        DB._curved_gl_self_rows!(dest,panel,g,radial,scratch,nodes,kernel)
+        @test reinterpret(UInt64,vec(collect(dest))) == reinterpret(UInt64,vec(rows[:,nodes]))
+        for node in unique(nodes)
+            reference = _review_reference(kind,panel,node,40)[k]
+            @test sum(abs,view(rows,:,node).-reference) <= 1e-12sum(abs,reference)
+        end
+    end
+    # Zero Dᵀ takes the stable path after each deliberately weak action.
+    rule = DB.gl_tensor_rule(p)
+    plane = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),rule,rule)
+    flat = DB._fit_curved_surrogate(plane)
+    prior = DB._curved_gl_self_rule_retries(scratch)
+    process_prior = DB._curved_gl_self_rule_retries()
+    DB._curved_gl_self_rows!(dest,plane,flat,radial,scratch,nodes,Val(:dt))
+    @test all(iszero,dest)
+    @test DB._curved_gl_self_rule_retries(scratch) ==
+        (interpolated=prior.interpolated+length(nodes),embedded=prior.embedded+length(nodes))
+    @test DB._curved_gl_self_rule_retries() ==
+        (interpolated=process_prior.interpolated+length(nodes),embedded=process_prior.embedded+length(nodes))
+end
+
 @testset "Direct exact-chart GL self and off-panel rows" begin
     DB = DielectricBIE
     p = 8
@@ -383,7 +424,8 @@ end
 @testset "Placed exact GL near rows reuse work" begin
     DB = DielectricBIE
     rule = DB.gl_tensor_rule(8)
-    plane = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),rule,rule)
+    tangents(u::Float64,v::Float64) = ((1.0,0.0,0.0),(0.0,1.0,0.0))
+    plane = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),rule,rule;dmap=tangents)
     work = DB._CurvedGLExactWork(plane)
     row,reference = zeros(length(plane.points)),zeros(length(plane.points))
     normal = (0.0,0.0,1.0)
@@ -394,5 +436,95 @@ end
         @test DB._curved_gl_exact_near_row!(row,plane,work,(u,v),x,normal,Val(:dt);xlow) === row
         @test isequal(row,reference)
         @test sign(sum(row)) == sign(h)
+        repairs = DB._curved_exact_foot_repairs()
+        DB._curved_gl_exact_near_row!(row,plane,work,(u+1e-2,v),x,normal,Val(:dt);xlow)
+        @test isequal(row,reference)
+        @test DB._curved_exact_foot_repairs() == repairs+1
+    end
+    for (x,foot) in (((-0.04,0.6,1e-3),(0.0,0.6)),((1.05,1.02,-1e-3),(1.0,1.0)))
+        repairs = DB._curved_exact_foot_repairs()
+        target = DB._curved_exact_near_target(plane,foot,x,normal,(0.0,0.0,0.0))
+        @test target.c == foot
+        @test DB._curved_exact_foot_repairs() == repairs
+    end
+end
+
+# Integrate in physical angle and axial coordinates, where the measure
+# is dθ dz. The chord formula keeps the near-target displacement exact
+# to relative precision without subtracting two cylindrical positions.
+function displaced_cylinder_reference(gap,order,θ,axial,λ,nodes)
+    ungrade(s) = log1p(s*expm1(λ))/λ
+    q,w = DielectricBIE.gausslegendre(order)
+    function axis(center)
+        cuts = [0.0,-center,1-center]
+        for sign in (-1,1), k in 0:24
+            offset = sign*ldexp(gap,k)
+            -center < offset < 1-center && push!(cuts,offset)
+        end
+        sort!(cuts)
+        offsets = reduce(vcat,[(l+r)/2 .+ ((r-l)/2).*q for (l,r) in zip(cuts[1:end-1],cuts[2:end])])
+        wt = reduce(vcat,[((r-l)/2).*w for (l,r) in zip(cuts[1:end-1],cuts[2:end])])
+        u = ungrade.(center .+ offsets)
+        modes = [prod((s-nodes[k])/(nodes[j]-nodes[k]) for k in eachindex(nodes) if k != j)
+                 for s in u,j in eachindex(nodes)]
+        return offsets,wt.*modes
+    end
+    δθ,weighted_u = axis(Float64(θ))
+    δv,weighted_v = axis(Float64(axial))
+    sl = zeros(length(δv),length(δθ))
+    dt = similar(sl)
+    for i in eachindex(δθ)
+        chord = 4abs2(sin(δθ[i]/2))
+        cross2 = gap^2+(1+gap)*chord
+        numerator = gap+chord/2
+        for j in eachindex(δv)
+            r2 = cross2+δv[j]^2
+            sl[j,i] = 1/(4π*sqrt(r2))
+            dt[j,i] = sl[j,i]*numerator/r2
+        end
+    end
+    project(values) = vec((weighted_v'*values)*weighted_u)
+    return project(sl),project(dt)
+end
+
+@testset "Exact GL near rows repair a displaced foot on a graded cylinder" begin
+    DB = DielectricBIE
+    λ = log(9.0)
+    grade(s) = expm1(λ*s)/expm1(typeof(s)(λ))
+    curve(u,v) = (θ = grade(u); (sin(θ),grade(v),cos(θ)-1))
+    rule = DB.gl_tensor_rule(12)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),curve,rule,rule)
+    work = DB._CurvedGLExactWork(panel)
+    foot = (0.13,0.81)
+    foot_angle,axial = grade.(big.(foot))
+    normal = Float64.((sin(foot_angle),zero(foot_angle),cos(foot_angle)))
+    diameter = hypot(2sin(0.5),1.0)
+
+    row = zeros(length(panel.points))
+    for h in (1e-4,1e-6)
+        gap = h*diameter
+        position = ((1+big(gap))*sin(foot_angle),axial,(1+big(gap))*cos(foot_angle)-1)
+        x = Float64.(position)
+        xlow = Float64.(position.-big.(x))
+        speeds = λ .* exp.(λ.*foot) ./ expm1(λ)
+        displaced = foot .+ (100gap) .* (0.6,0.8) ./ speeds
+        coarse = displaced_cylinder_reference(gap,20,foot_angle,axial,λ,rule.x)
+        fine = displaced_cylinder_reference(gap,26,foot_angle,axial,λ,rule.x)
+        # Independent physical-coordinate tensor integration of the Dᵀ row.
+        expected_norm = h == 1e-4 ? 1.2912317387747025 : 1.3024903830431114
+        @test isapprox(sum(abs,fine[2]),expected_norm;rtol=1e-10)
+        for (i,kernel) in enumerate((Val(:sl),Val(:dt)))
+            repairs = DB._curved_exact_foot_repairs()
+            exits = DB._curved_gl_exact_composite_exits()
+            DB._curved_gl_exact_near_row!(row,panel,work,displaced,x,normal,kernel;xlow)
+            scale = sum(abs,fine[i])
+            target = DB._curved_exact_near_target(panel,nothing,x,normal,xlow)
+            @test maximum(abs,target.c .- foot) <= 4eps(Float64)
+            @test isapprox(norm(target.w),gap;rtol=2e-13)
+            @test sum(abs,coarse[i]-fine[i]) <= 2e-13scale
+            @test sum(abs,row-fine[i]) <= 1e-12scale
+            @test DB._curved_exact_foot_repairs() == repairs+1
+            @test DB._curved_gl_exact_composite_exits() == exits
+        end
     end
 end

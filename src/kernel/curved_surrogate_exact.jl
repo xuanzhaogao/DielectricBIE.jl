@@ -46,16 +46,34 @@ function _curved_exact_target(panel, c, x, xlow, n, ::Val{On}, ::Type{T}) where 
     return _CurvedExactTarget(foot, xh .+ xl, (xh .- origin) .+ xl, Tuple(T.(n)), false)
 end
 
+const _CURVED_EXACT_FOOT_REPAIRS = Threads.Atomic{Int}(0)
+
+_curved_exact_foot_repairs() = _CURVED_EXACT_FOOT_REPAIRS[]
+
+@inline function _curved_exact_foot_stationary(u,w,tangent,tol)
+    e = _dot3(w,tangent)
+    allowed = tol*_norm3(tangent)
+    # At either endpoint only the inward parameter direction is feasible.
+    return u == 0 ? e <= allowed : u == 1 ? e >= -allowed : abs(e) <= allowed
+end
+
 function _curved_exact_near_target(panel,foot,x,n,xlow)
     xh,xl = Tuple(Float64.(x)),Tuple(Float64.(xlow))
-    c = if foot === nothing
-        u,v,_ = _curved_closest(panel,xh .+ xl)
-        (u,v)
-    else
-        Tuple(Float64.(foot))
+    normal = Tuple(Float64.(n))
+    if foot !== nothing
+        c = Tuple(Float64.(foot))
+        all(t -> 0.0 <= t <= 1.0,c) || throw(ArgumentError("exact near foot must be inside the parameter square"))
+        target = _curved_exact_target(panel,c,xh,normal,Val(false);xlow=xl)
+        yu,yv = _surrogate_fit_tangents(panel,c...)
+        tol = 1e-6*_norm3(target.w)
+        if _curved_exact_foot_stationary(c[1],target.w,yu,tol) &&
+           _curved_exact_foot_stationary(c[2],target.w,yv,tol)
+            return target
+        end
+        Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIRS,1)
     end
-    all(t -> 0.0 <= t <= 1.0,c) || throw(ArgumentError("exact near foot must be inside the parameter square"))
-    return _curved_exact_target(panel,c,xh,Tuple(Float64.(n)),Val(false);xlow=xl)
+    u,v,_ = _curved_closest(panel,xh .+ xl)
+    return _curved_exact_target(panel,(u,v),xh,normal,Val(false);xlow=xl)
 end
 
 @inline function _curved_exact_displacement(panel, target::_CurvedExactTarget{BigFloat}, Δ, ::Val{K}) where K
