@@ -72,6 +72,52 @@ function _CurvedGCQOwnMoments(profiles,ru,rv)
         _curved_gcq_jacobi01(qmoment,ru.pw),zeros(qmoment,m),zeros(q,qmoment),zeros(q,m),zeros(m))
 end
 
+# The midpoint tangent projection can be inconclusive on a graded
+# chart. Chords give a second projection that spans the entire chart.
+function _curved_gcq_own_projection_min(g,q,axis,du,dv,margin,bounds,depth)
+    a,b,c,d = bounds
+    u,v = (a+b)/2,(c+d)/2
+    value = _dot3(q,_curved_surrogate_tangents(g,(u,v))[axis])
+    eu,ev = (b-a)*du/2,(d-c)*dv/2
+    lower = value-eu-ev-margin
+    lower >= 0.02 && return lower
+    depth > 0 && value > 0.02 || return lower
+    boxes = eu >= ev ? ((a,u,c,d),(u,b,c,d)) : ((a,b,c,v),(a,b,v,d))
+    first = _curved_gcq_own_projection_min(g,q,axis,du,dv,margin,boxes[1],depth-1)
+    first >= 0.02 || return first
+    return min(first,_curved_gcq_own_projection_min(g,q,axis,du,dv,margin,boxes[2],depth-1))
+end
+
+function _curved_gcq_own_chord_projection(g)
+    a = _CurvedCoeff(_curved_surrogate_value(g,(1.0,0.5))) -
+        _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.5)))
+    b = _CurvedCoeff(_curved_surrogate_value(g,(0.5,1.0))) -
+        _CurvedCoeff(_curved_surrogate_value(g,(0.5,0.0)))
+    aa,ab,bb = dot(a,a),dot(a,b),dot(b,b)
+    det = sum(abs2,cross(a,b))
+    isfinite(det) && det > 0 || return false
+    q,r = (bb*a-ab*b)/det,(aa*b-ab*a)/det
+
+    # Each Chebyshev polynomial has magnitude <= 1. The projected
+    # coefficient mass therefore bounds cross derivatives and Hessians.
+    # Allow for rounding in the stored derivatives and midpoint evaluation.
+    # Two derivatives amplify coefficient mass by at most 4n^4; each
+    # derivative recurrence and Clenshaw pass uses O(n) operations.
+    n = max(size(g.coeffs)...)
+    scale = 128eps(Float64)*n^5*sum(_norm3,g.coeffs)
+    mq,mr = norm(q)*scale,norm(r)*scale
+    upper(p,C,m) = sum(c -> abs(_dot3(p,c)),C)+m
+    cross_product = upper(q,g.cv,mq)*upper(r,g.cu,mr)
+    isfinite(cross_product) || return false
+    bounds = (0.0,1.0,0.0,1.0)
+    min_u = _curved_gcq_own_projection_min(g,q,1,upper(q,g.cuu,mq),upper(q,g.cuv,mq),mq,bounds,10)
+    min_u >= 0.02 || return false
+    min_v = _curved_gcq_own_projection_min(g,r,2,upper(r,g.cuv,mr),upper(r,g.cvv,mr),mr,bounds,10)
+    # The same bounds apply to the Jacobian averaged over any segment,
+    # so its projected 2×2 matrix is nonsingular for every pair of points.
+    return min_v >= 0.02 && cross_product < 0.5min_u*min_v
+end
+
 mutable struct _CurvedGCQOwnStrips
     profiles::Vector{_CurvedGCQOwnProfile}
     slices::_CurvedGCQLocalWork
@@ -87,6 +133,7 @@ mutable struct _CurvedGCQOwnStrips
     estimate::Float64
     strip_norm::Float64
     accepted::Int
+    chord_projection::Bool
 end
 
 function _CurvedGCQOwnStrips(cache)
@@ -97,7 +144,8 @@ function _CurvedGCQOwnStrips(cache)
     slices = _CurvedGCQLocalWork(panel.ru,panel.rv,g,q,length(cache.self_work.radial[1]),true)
     pv,pu = size(cache.projected)
     return _CurvedGCQOwnStrips(profiles,slices,_CurvedGCQOwnMoments(profiles,panel.ru,panel.rv),
-        zeros(q,q),zeros(pv,q),zeros(pv,q),zeros(pv,pu),zeros(pv,pu),0.0,0.0,0.0,0.0,0.0,0)
+        zeros(q,q),zeros(pv,q),zeros(pv,q),zeros(pv,pu),zeros(pv,pu),0.0,0.0,0.0,0.0,0.0,0,
+        !cache.monotone && _curved_gcq_own_chord_projection(g))
 end
 
 function _curved_gcq_own_transfer!(dest,profile,nodes,scale,shift)
@@ -382,8 +430,17 @@ function _curved_gcq_own_pass!(row,cache,t,kernel,own,remaining,tol,floor)
         end
     else
         xh,xl = _curved_gcq_dd_target(g,t)
+        target = strips.chord_projection ? _CurvedGCQLocalTarget(g,t,kernel) : nothing
+        u,v = t.c
         for bounds in cache.tail
-            _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,cache.hessian,kernel,true,own) || return false
+            a,b,c,d = bounds
+            if target !== nothing && !(a <= u <= b && c <= v <= d)
+                # Only the regular rectangles use the alternate projection.
+                # The singular fan keeps the original locally graded tiles.
+                _curved_gcq_local_box!(work,g,target,bounds,kernel,false,own) || return false
+            else
+                _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,cache.hessian,kernel,true,own) || return false
+            end
         end
     end
     mul!(cache.projected,work.fine,work.ru.P)

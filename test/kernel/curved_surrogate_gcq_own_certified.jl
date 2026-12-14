@@ -112,3 +112,26 @@ end
     @test DB._curved_gcq_own_fallbacks() == process_before+forced
     Threads.atomic_add!(DB._CURVED_GCQ_OWN_FALLBACKS,-forced)
 end
+
+@testset "GCQ own-strip projection on a graded chart" begin
+    ru = DB.gcq_tensor_rule(DB.edge_gcq_rule([1.4];tol=1e-6))
+    rv = DB.gl_tensor_rule(12)
+    function cylinder(u,v)
+        rate = typeof(v)(log(20.0))
+        θ = (2π/3)*(expm1(rate*v)/expm1(rate)-0.5)
+        return cos(θ)-1,sin(θ),0.2u
+    end
+    panel = DB.CurvedPanel((0.0,0.0,0.0),cylinder,ru,rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    @test g !== nothing
+    @test !DB._curved_gcq_monotone_projection(g)
+    @test DB._curved_gcq_own_chord_projection(g)
+
+    # The endpoints span the x direction, but x'(u) reverses at
+    # the center for the sum of the first and third Chebyshev modes.
+    coeffs = fill(zero(DB._CurvedCoeff),4,2)
+    coeffs[2,1] = coeffs[4,1] = DB._CurvedCoeff(1,0,0)
+    coeffs[1,2] = DB._CurvedCoeff(0,1,0)
+    folded = DB._CurvedSurrogate(panel,1.0,coeffs)
+    @test !DB._curved_gcq_own_chord_projection(folded)
+end
