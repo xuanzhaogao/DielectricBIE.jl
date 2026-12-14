@@ -45,7 +45,8 @@ struct _CurvedGCQNearScratch
     points::Dict{Int,_CurvedGCQPointBuffers}
 end
 
-_CurvedGCQNearScratch() = _CurvedGCQNearScratch(_CurvedGCQOwnScratch(),Dict{Int,_CurvedGCQPointBuffers}())
+_CurvedGCQNearScratch(;own_rule_store=nothing) =
+    _CurvedGCQNearScratch(_CurvedGCQOwnScratch(;rule_store=own_rule_store),Dict{Int,_CurvedGCQPointBuffers}())
 
 struct _CurvedGCQRuleStore
     geometry::_CurvedSurrogate

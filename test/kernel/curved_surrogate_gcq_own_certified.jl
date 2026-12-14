@@ -64,6 +64,30 @@ function gcq_own_fallback_reference(panel,c,power,order)
     return sl.*scale,dt.*scale
 end
 
+@testset "GCQ own moments share published axes across leases" begin
+    z,w = gausslegendre(6)
+    u = vcat((1 .+ z)./4,(3 .+ z)./4)
+    rv = DB.gl_tensor_rule(12)
+    function weighted_rule(power)
+        return DB.TensorRule1D(u,zeros(length(u)),[(0.0,0.5),(0.5,1.0)],z,w,
+                               Matrix(Diagonal(u.^(-power))),power)
+    end
+    ru = weighted_rule(-1/3)
+    shared = DB._CurvedGCQOwnRuleStore()
+    leases = ntuple(_ -> DB._CurvedGCQNearScratch(;own_rule_store=shared),2)
+    first,second = map(lease -> DB._curved_gcq_own_tables!(lease.own,ru,rv,24),leases)
+    baseline = DB._curved_gcq_own_tables!(nothing,ru,rv,24)
+    @test first.moments.basis !== second.moments.basis
+    for (rule,weighted) in ((ru,true),(rv,false))
+        axis(tables) = DB._curved_gcq_own_axis(tables.moments,tables.profiles[1],1,rule,(0.0,0.6),weighted)
+        a,b,ref = map(axis,(first,second,baseline))
+        @test a === b
+        @test isequal(a.fine,ref.fine) && isequal(a.lower,ref.lower)
+    end
+    changed = DB._curved_gcq_own_tables!(leases[2].own,weighted_rule(1.4),rv,24)
+    @test first.moments.shared !== changed.moments.shared
+end
+
 @testset "GCQ own-strip budget and exact fallback" begin
     z,w = gausslegendre(6)
     u = vcat((1 .+ z)./4,(3 .+ z)./4)
