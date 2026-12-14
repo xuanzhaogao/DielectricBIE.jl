@@ -123,3 +123,37 @@ end
     @test DB._curved_gl_batch_tile_geometry!(caches[1],boxes[1],2) === (first_points,first_jac)
     @test isequal(first_points,second_points) && isequal(first_jac,second_jac)
 end
+
+@testset "GL near leases isolate interleaved sources" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(12)
+    panels = map((0.12,0.24)) do curvature
+        DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(u,v,curvature*u*v),rule,rule)
+    end
+    fits = map(DB._fit_curved_surrogate,panels)
+    scratch = DB._CurvedGLNearScratch()
+    streams = map((p,g)->DB._curved_gl_near_cache(p,g;scratch),panels,fits)
+    fresh = map(DB._curved_gl_near_cache,panels,fits)
+    normal = (0.0,0.0,1.0)
+    targets = map(fits,streams) do g,cache
+        [DB._CurvedGLNearTarget(g,cache,(1.02,0.3,h),normal) for h in (0.05,0.08,0.14)]
+    end
+    rows = zeros(length(panels[1].points),3)
+    reference = similar(rows)
+    tiers = fill(:unset,3)
+    expected = similar(tiers)
+    for kernel in (Val(:dt),Val(:sl)), i in (1,2,1)
+        DB._curved_gl_near_rows!(reference,fits[i],fresh[i],targets[i],kernel;tiers=expected)
+        DB._curved_gl_near_rows!(rows,fits[i],streams[i],targets[i],kernel;tiers)
+        @test :boxes in tiers
+        @test tiers == expected && isequal(rows,reference)
+    end
+    scratch.in_use[] = true
+    try
+        for i in 1:2
+            @test_throws ArgumentError DB._curved_gl_near_rows!(rows,fits[i],streams[i],targets[i],Val(:dt))
+        end
+    finally
+        scratch.in_use[] = false
+    end
+end

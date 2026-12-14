@@ -52,10 +52,12 @@ const _CurvedGLTileGeometry = Tuple{Matrix{Float64},Vector{Float64}}
 struct _CurvedGLTileBuffers
     bounds::Vector{NTuple{4,Float64}}
     geometry::Vector{_CurvedGLTileGeometry}
+    owner::Base.RefValue{Union{Nothing,_CurvedSurrogate}}
 end
 
 _CurvedGLTileBuffers() = _CurvedGLTileBuffers(fill((NaN,NaN,NaN,NaN),_CURVED_GL_TILE_SLOTS),
-    Vector{_CurvedGLTileGeometry}(undef,_CURVED_GL_TILE_SLOTS))
+    Vector{_CurvedGLTileGeometry}(undef,_CURVED_GL_TILE_SLOTS),
+    Ref{Union{Nothing,_CurvedSurrogate}}(nothing))
 
 # Publish one immutable value with identity so per-stream dictionaries
 # can retain a pointer into the store instead of copying the whole ellipse.
@@ -90,9 +92,12 @@ struct _CurvedGLNearScratch
     projections::Dict{NTuple{2,Int},Array{Float64,3}}
     axes::Dict{Tuple{Vector{Float64},Vector{Float64}},Dict{_CurvedBoxRuleInterval,Matrix{Float64}}}
     transforms::Dict{Int,Dict{_CurvedBoxInterval,Matrix{Float64}}}
+    in_use::Threads.Atomic{Bool}
 end
 
 _CurvedGLNearScratch() = _CurvedGLNearScratch(Dict(),Dict(),Dict(),Dict(),Dict())
+_CurvedGLNearScratch(tiles,batches,projections,axes,transforms) =
+    _CurvedGLNearScratch(tiles,batches,projections,axes,transforms,Threads.Atomic{Bool}(false))
 
 _curved_gl_near_box_workspace(::Nothing,g,ru,rv) = _CurvedGLBoxWorkspace(g)
 
@@ -173,6 +178,7 @@ struct _CurvedGLNearCache
     close_retries::Base.RefValue{Int}
     group_boxes::Bool
     box_batch::Base.RefValue{Union{Nothing,_CurvedGLBoxBatch}}
+    in_use::Threads.Atomic{Bool}
 end
 
 function _curved_gl_batch_box(g, hessian, bounds, gradient=(Inf,Inf))
@@ -470,9 +476,7 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     tile_buffers = if scratch === nothing
         nothing
     else
-        buffers = get!(_CurvedGLTileBuffers,scratch.tiles,box_order)
-        fill!(buffers.bounds,(NaN,NaN,NaN,NaN))
-        buffers
+        get!(_CurvedGLTileBuffers,scratch.tiles,box_order)
     end
     projected = scratch === nothing ? zeros(p,p,block_size) :
         get!(() -> zeros(p,p,block_size),scratch.projections,(p,block_size))
@@ -486,7 +490,8 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                               _curved_gl_batch_scratch(scratch,p,fine_order,fine_order,block_size),
                               projected,zeros(box_order,box_order),
                               zeros(p,box_order),zeros(p,p),zeros(p^2),Ref(0),group_boxes,
-                              Ref{Union{Nothing,_CurvedGLBoxBatch}}(nothing))
+                              Ref{Union{Nothing,_CurvedGLBoxBatch}}(nothing),
+                              scratch === nothing ? Threads.Atomic{Bool}(false) : scratch.in_use)
 end
 
 @inline function _curved_gl_batch_root_tier(cache, d2)
@@ -520,7 +525,7 @@ function _CurvedGLNearTarget(g::_CurvedSurrogate, cache::_CurvedGLNearCache, x,
     if _curved_gl_batch_distance2(cache.root,cache.origin+w) > cache.placement_limit2
         return _CurvedGLNearTarget((0.0,0.0),Tuple(w),n;check_foot=false)
     end
-    target = _curved_gl_near_physical_target(g,hi,lo,n)
+    target = _curved_gl_near_physical_target(g,hi,lo,n;remember_position=false)
     return _curved_gl_near_reanchor_target(cache.panel,g,target,hi,lo)
 end
 
@@ -612,13 +617,8 @@ function _curved_gl_add_higher_whole!(rows, cache, x, n, j, distance2, kernel)
 end
 
 function _curved_gl_batch_local!(row, cache, box, target, kernel)
-    if !target.check_foot
-        # A box whose measure fails may still reach strips. Recover the
-        # physical foot on demand for an anchor target in this case.
-        base = target.c == (0.0,0.0) ? cache.origin : _curved_surrogate_value(cache.geometry,target.c)
-        parts = map(_two_sum,Tuple(base),target.w)
-        target = _curved_gl_near_physical_target(cache.geometry,map(first,parts),map(last,parts),target.n)
-    end
+    # A box whose measure fails may still reach strips.
+    target = _curved_gl_near_recover_anchor(cache,target)
     u0, u1, v0, v1 = box.bounds
     c = (clamp(target.c[1],u0,u1),clamp(target.c[2],v0,v1))
     t = if c == target.c
@@ -668,6 +668,10 @@ function _curved_gl_batch_tile_geometry!(cache,box,index,series=nothing)
     if buffers === nothing
         buffers = _CurvedGLTileBuffers()
         cache.tile_buffers[] = buffers
+    end
+    if buffers.owner[] !== cache.geometry
+        fill!(buffers.bounds,(NaN,NaN,NaN,NaN))
+        buffers.owner[] = cache.geometry
     end
     slot = Int(hash(index) & (_CURVED_GL_TILE_SLOTS-1))+1
     if buffers.bounds[slot] != box.bounds
@@ -914,7 +918,8 @@ function _curved_gl_box_group_flush!(rows,cache,work,targets,kernel,tiers)
     for (i,(j,_,_)) in enumerate(work.targets)
         tier = work.tiers[i]
         if tier === :fallback
-            _curved_gl_near_row!(view(rows,:,j),cache.geometry,cache.work,targets[j],kernel)
+            t = _curved_gl_near_recover_anchor(cache,targets[j])
+            _curved_gl_near_row!(view(rows,:,j),cache.geometry,cache.work,t,kernel)
         end
         tiers === nothing || (tiers[j] = tier)
     end
@@ -1004,6 +1009,16 @@ An on-chart target uses the B2 Duffy row.
 function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogate,
                                cache::_CurvedGLNearCache, targets::AbstractVector{_CurvedGLNearTarget},
                                kernel::Union{Val{:sl},Val{:dt}}; tiers=nothing)
+    Threads.atomic_cas!(cache.in_use,false,true) &&
+        throw(ArgumentError("GL near cache or scratch lease is already in use"))
+    try
+        return _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
+    finally
+        cache.in_use[] = false
+    end
+end
+
+function _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
     Base.require_one_based_indexing(rows,targets)
     g === cache.geometry || throw(ArgumentError("near cache belongs to a different surrogate"))
     size(rows) == (size(cache.projection,1)^2,length(targets)) || throw(DimensionMismatch("cached near rows"))
@@ -1011,6 +1026,7 @@ function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogat
         Base.require_one_based_indexing(tiers)
         length(tiers) == length(targets) || throw(DimensionMismatch("cached near tiers"))
     end
+    targets = _curved_gl_near_anchor_targets(cache,targets)
     batch = size(cache.projection,3)
     ns = nf = 0
     grouped = cache.group_boxes && length(targets) >= _CURVED_GL_BOX_BLOCK
@@ -1068,7 +1084,10 @@ function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogat
             else
                 tier = _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2)
             end
-            tier === :fallback && _curved_gl_near_row!(row,g,cache.work,t,kernel)
+            if tier === :fallback
+                t = _curved_gl_near_recover_anchor(cache,t)
+                _curved_gl_near_row!(row,g,cache.work,t,kernel)
+            end
         end
         tiers === nothing || (tiers[j] = tier)
     end

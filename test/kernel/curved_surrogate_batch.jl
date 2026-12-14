@@ -178,8 +178,8 @@ end
         @test target.c == previous.c
         @test target.w == exact
         @test !isequal(target.w,previous.w)
-        distant = DB._CurvedGLNearTarget((0.0,0.5),(0.0,0.0,0.1g.diameter),n)
-        @test DB._curved_gl_near_reanchor_target(panel,g,distant,hi,lo) === distant
+        distant = DB._CurvedGLNearTarget(g,cache,(0.0,0.0,10g.diameter),n)
+        @test !distant.chart_anchored && DB._curved_gl_near_anchor_ready(distant)
     end
 end
 

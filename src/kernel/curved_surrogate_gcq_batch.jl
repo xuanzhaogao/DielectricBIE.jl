@@ -474,7 +474,7 @@ function _CurvedGLNearTarget(g::_CurvedSurrogate,cache::_CurvedGCQNearCache,x,
     if _curved_gl_batch_distance2(root,cache.origin+w) > max(cache.cutoff2*depth_scale^2,cache.min_gap^2)
         return _CurvedGLNearTarget((0.0,0.0),Tuple(w),n;check_foot=false)
     end
-    target = _curved_gl_near_physical_target(g,hi,lo,n)
+    target = _curved_gl_near_physical_target(g,hi,lo,n;remember_position=false)
     return _curved_gl_near_reanchor_target(cache.panel,g,target,hi,lo)
 end
 
@@ -622,10 +622,7 @@ function _curved_gcq_grouped_tile!(work,target,bounds,kernel)
 end
 
 function _curved_gcq_batch_local!(row,cache,t,kernel,on_chart,separation2=0.16)
-    if cache.anisotropic && !t.check_foot
-        hi,lo = _curved_gcq_dd_target(cache.geometry,t)
-        t = _curved_gl_near_physical_target(cache.geometry,hi,lo,t.n)
-    end
+    t = _curved_gl_near_recover_anchor(cache,t)
     work = on_chart ? cache.self_work : cache.work
     fill!(work.fine,0.0)
     fill!(work.grouped,0.0)
@@ -853,6 +850,7 @@ function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurroga
         length(tiers) == length(targets) || throw(DimensionMismatch("cached GCQ tiers"))
     end
     isempty(targets) && return rows
+    targets = _curved_gl_near_anchor_targets(cache,targets)
     own_tree = cache.max_depth == 5 && length(cache.panel.rv.x) == 12
     if own_tree && all(t -> all(iszero,t.w),targets)
         return _curved_gcq_own_rows!(rows,g,cache,targets,kernel,tiers)
