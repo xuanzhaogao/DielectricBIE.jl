@@ -423,7 +423,8 @@ end
 @testset "Placed exact GL near rows reuse work" begin
     DB = DielectricBIE
     rule = DB.gl_tensor_rule(8)
-    plane = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),rule,rule)
+    tangents(u::Float64,v::Float64) = ((1.0,0.0,0.0),(0.0,1.0,0.0))
+    plane = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),rule,rule;dmap=tangents)
     work = DB._CurvedGLExactWork(plane)
     row,reference = zeros(length(plane.points)),zeros(length(plane.points))
     normal = (0.0,0.0,1.0)
@@ -434,5 +435,15 @@ end
         @test DB._curved_gl_exact_near_row!(row,plane,work,(u,v),x,normal,Val(:dt);xlow) === row
         @test isequal(row,reference)
         @test sign(sum(row)) == sign(h)
+        repairs = DB._curved_exact_foot_repairs()
+        DB._curved_gl_exact_near_row!(row,plane,work,(u+1e-2,v),x,normal,Val(:dt);xlow)
+        @test isequal(row,reference)
+        @test DB._curved_exact_foot_repairs() == repairs+1
+    end
+    for (x,foot) in (((-0.04,0.6,1e-3),(0.0,0.6)),((1.05,1.02,-1e-3),(1.0,1.0)))
+        repairs = DB._curved_exact_foot_repairs()
+        target = DB._curved_exact_near_target(plane,foot,x,normal,(0.0,0.0,0.0))
+        @test target.c == foot
+        @test DB._curved_exact_foot_repairs() == repairs
     end
 end

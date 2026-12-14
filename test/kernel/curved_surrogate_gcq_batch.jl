@@ -93,7 +93,8 @@ end
     ru = DB.TensorRule1D(u,zeros(length(u)),[(0.0,0.5),(0.5,1.0)],z,w,
                          Matrix(Diagonal(u.^(-power))),power)
     rv = DB.gl_tensor_rule(6)
-    plane = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),ru,rv;kind=:edge)
+    tangents(u::Float64,v::Float64) = ((1.0,0.0,0.0),(0.0,1.0,0.0))
+    plane = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u,v,zero(u)),ru,rv;kind=:edge,dmap=tangents)
     c,h = (0.02,0.41),0.07
     x,xlow = (c...,0.0),(0.0,0.0,h)
     normal = (0.0,0.0,1.0)
@@ -106,6 +107,10 @@ end
         @test DB._curved_gcq_exact_near_row!(row,plane,work,(ufoot,vfoot),x,normal,Val(kernel);xlow) === row
         @test isequal(row,reference)
         @test dot(row,density) ≈ weighted_flat_reference(c,h,power,kernel) rtol=1e-12
+        repairs = DB._curved_exact_foot_repairs()
+        DB._curved_gcq_exact_near_row!(row,plane,work,(ufoot+0.05,vfoot),x,normal,Val(kernel);xlow)
+        @test isequal(row,reference)
+        @test DB._curved_exact_foot_repairs() == repairs+1
     end
 end
 
