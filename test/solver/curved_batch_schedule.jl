@@ -4,7 +4,9 @@ using DielectricBIE, Test
     DB = DielectricBIE
     scores = [1, 12, 12, 40, 9, 1, 1, 1]
     items = DB._CurvedBatchItem[]
-    DB._push_curved_streams!(t -> scores[t], items, 2, collect(eachindex(scores)), :gcq, true, 3, 20)
+    indices = collect(eachindex(scores))
+    DB._push_curved_streams!(t -> scores[t], items, 2, indices, :gcq, true, 3, 20)
+    @test all(item -> parent(item[2]) === indices, items)
     @test getindex.(items, 2) == [[1, 2], [3], [4], [5, 6, 7], [8]]
     @test getindex.(items, 5) == [13, 12, 40, 11, 1]
     @test all(item -> item[1] == 2 && item[3] && item[4] === :gcq, items)

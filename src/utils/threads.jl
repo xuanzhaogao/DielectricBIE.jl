@@ -15,19 +15,27 @@ _tforeach_nthreads() = get(task_local_storage(), _SERIAL_TFOREACH, false) === tr
 `f(i)` for every `i` in `order` (or `1:n`) on Julia's threads: one task per thread, each taking the next index of
 `order` as it finishes one, so put the costly iterations first. A failure in `f` is rethrown.
 """
-function _tforeach(f, order::AbstractVector{<:Integer})
+_tforeach(f, order::AbstractVector{<:Integer}) = _tforeach((i, _) -> f(i), order, () -> nothing)
+
+# A worker task owns its workspace even when Julia migrates the task.
+function _tforeach(f::F, order::AbstractVector{<:Integer}, make_workspace::G) where {F,G}
     n = length(order)
+    iszero(n) && return nothing
     nt = min(_tforeach_nthreads(), n)
-    if nt <= 1
-        foreach(f, order)
+    if nt == 1
+        workspace = make_workspace()
+        foreach(i -> f(i, workspace), order)
         return nothing
     end
     next = Threads.Atomic{Int}(1)
     @sync for _ in 1:nt
-        Threads.@spawn while true
-            j = Threads.atomic_add!(next, 1)
-            j > n && break
-            f(order[j])
+        Threads.@spawn begin
+            local workspace = make_workspace()
+            while true
+                j = Threads.atomic_add!(next, 1)
+                j > n && break
+                f(order[j], workspace)
+            end
         end
     end
     return nothing

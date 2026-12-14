@@ -1051,17 +1051,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     t4 = time()
     if contract === nothing
         order = sortperm([length(blocks[k]) for k in prod]; rev = true)
-        nt = min(_tforeach_nthreads(), length(order))
-        buffers = Channel{Vector{Float64}}(nt)
-        foreach(_ -> put!(buffers, Float64[]), 1:nt)
-        _tforeach(order) do i
+        _tforeach(order, () -> Float64[]) do i, scratch
             k = prod[i]
-            scratch = take!(buffers)
-            try
-                _assemble_block!(blocks[k], zero[k], ps[k], tsl[k], X, Nrm, kernel, policy, node_rule; scratch)
-            finally
-                put!(buffers, scratch)
-            end
+            _assemble_block!(blocks[k], zero[k], ps[k], tsl[k], X, Nrm, kernel, policy, node_rule; scratch)
         end
     end
     t_asm = time() - t4

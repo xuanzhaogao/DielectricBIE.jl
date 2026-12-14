@@ -26,3 +26,23 @@ using Test
     # a failure in f is rethrown
     @test_throws Exception DB._tforeach(i -> i == 3 && error("boom"), 5)
 end
+
+@testset "_tforeach leases one workspace per worker task" begin
+    hits = zeros(Int, 200)
+    workspaces = Vector{Vector{Int}}(undef, length(hits))
+    function record(i, workspace)
+        push!(workspace, i)
+        workspaces[i] = workspace
+        hits[i] += 1
+        yield()
+    end
+    new_workspace() = Int[]
+    @test applicable(DB._tforeach, record, eachindex(hits), new_workspace)
+    if applicable(DB._tforeach, record, eachindex(hits), new_workspace)
+        DB._tforeach(record, eachindex(hits), new_workspace)
+        @test all(==(1), hits)
+        seen = IdDict(w => nothing for w in workspaces)
+        @test sort!(reduce(vcat, keys(seen))) == eachindex(hits)
+        @test 1 <= length(seen) <= Threads.nthreads()
+    end
+end

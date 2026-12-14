@@ -1153,42 +1153,38 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
     batch_counts = batch_state === nothing ? _CurvedBatchCounts[] : fill(_EMPTY_CURVED_BATCH, length(items))
     exact_counts = exact_inputs === nothing ? _CurvedExactCounts[] : fill(_EMPTY_CURVED_EXACT, length(items))
     radials = batch_state === nothing ? nothing : _curved_batch_self_radials(gs, items)
-    nt = min(_tforeach_nthreads(), length(items))
-    pool = Channel{Tuple{_NearWS, Vector{Float64}, _CurvedBatchWorkspace}}(nt)
-    foreach(_ -> put!(pool, (_NearWS(), Float64[], _CurvedBatchWorkspace())), 1:nt)
-    _tforeach(order) do i
+    _tforeach(order, _CurvedBatchWorkspace) do i, work
         k, ix, own, kind, _ = items[i]
-        ws, buf, work = take!(pool)
-        try
-            if kind === :gl || kind === :gcq
-                batch_counts[i] = _curved_batch_stream_rows!(sink!, gs[k], Ts[k], k, ix, kind, key, ws, buf,
-                                                             work, plans[k]::_CurvedBatchSourcePlan, i == first_stream[k];
-                                                             η_leaf, max_depth, batch, exact_inputs)
-                if exact_inputs !== nothing
-                    c = batch_counts[i]
-                    near = c.unresolved_offset + c.unplaced_foot
-                    shape = iszero(near) ? :walk : _curved_exact_kind(ps[k])
-                    if shape === :exact_gl
-                        exact_counts[i] = _CurvedExactCounts((0, near, 0, 0))
-                    elseif shape === :exact_gcq
-                        exact_counts[i] = _CurvedExactCounts((0, 0, 0, near))
-                    end
+        if kind === :gl || kind === :gcq
+            batch_counts[i] = _curved_batch_stream_rows!(sink!, gs[k], Ts[k], k, ix, kind, key,
+                                                         work, plans[k]::_CurvedBatchSourcePlan, i == first_stream[k];
+                                                         η_leaf, max_depth, batch, exact_inputs)
+            if exact_inputs !== nothing
+                c = batch_counts[i]
+                near = c.unresolved_offset + c.unplaced_foot
+                shape = iszero(near) ? :walk : _curved_exact_kind(ps[k])
+                if shape === :exact_gl
+                    exact_counts[i] = _CurvedExactCounts((0, near, 0, 0))
+                elseif shape === :exact_gcq
+                    exact_counts[i] = _CurvedExactCounts((0, 0, 0, near))
                 end
-            elseif kind === :exact_gl || kind === :exact_gcq
-                exact_counts[i] = _curved_exact_batch!(sink!, ps[k], Ts[k], k, ix, key, work.rows, exact_inputs, kind, own)
-            elseif kind === :gl_self
-                nodes = [_gl_self_node(ps[k], Ts[k], t) for t in ix]
-                _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, buf, work, radials[k])
-                batch_counts[i] = _CurvedBatchCounts((length(ix), 0, 0, 0))
-            elseif kind === :strip
-                counts[i] = _curved_gl_source_rows!(sink!, gs[k], Ts[k], k, ix, key, ws, buf; η_leaf, max_depth, batch)
-            else
-                rec = record && !own && !isempty(plan.gap[k])
-                _pair_batch!(sink!, ps[k], gs[k], plan.geom[k], plan.perm[k], Ts[k], k, ix, own, kernel, ws, buf,
-                             rec ? (plan.gap[k], plan.nleaf[k], plan.scale[k]) : nothing; η_leaf, max_depth)
             end
-        finally
-            put!(pool, (ws, buf, work))
+        elseif kind === :exact_gl || kind === :exact_gcq
+            exact_counts[i] = _curved_exact_batch!(sink!, ps[k], Ts[k], k, ix, key, work.rows, exact_inputs, kind, own)
+        elseif kind === :gl_self
+            nodes = resize!(work.prepared, length(ix))
+            for (b, t) in enumerate(ix)
+                nodes[b] = _gl_self_node(ps[k], Ts[k], t)
+            end
+            _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, work, radials[k])
+            batch_counts[i] = _CurvedBatchCounts((length(ix), 0, 0, 0))
+        elseif kind === :strip
+            counts[i] = _curved_gl_source_rows!(sink!, gs[k], Ts[k], k, ix, key, _curved_batch_walk_workspace!(work), work.walk_rows; η_leaf, max_depth, batch)
+        else
+            rec = record && !own && !isempty(plan.gap[k])
+            ws = _curved_batch_walk_workspace!(work)
+            _pair_batch!(sink!, ps[k], gs[k], plan.geom[k], plan.perm[k], Ts[k], k, ix, own, kernel, ws, work.walk_rows,
+                         rec ? (plan.gap[k], plan.nleaf[k], plan.scale[k]) : nothing; η_leaf, max_depth)
         end
     end
     if batch_state !== nothing
