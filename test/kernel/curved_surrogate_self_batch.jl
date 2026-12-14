@@ -495,20 +495,20 @@ end
     panel = DB.CurvedPanel((0.0,0.0,0.0),curve,rule,rule)
     work = DB._CurvedGLExactWork(panel)
     foot = (0.13,0.81)
-    θ,axial = grade.(big.(foot))
-    normal = Float64.((sin(θ),zero(θ),cos(θ)))
+    foot_angle,axial = grade.(big.(foot))
+    normal = Float64.((sin(foot_angle),zero(foot_angle),cos(foot_angle)))
     diameter = hypot(2sin(0.5),1.0)
 
     row = zeros(length(panel.points))
     for h in (1e-4,1e-6)
         gap = h*diameter
-        position = ((1+big(gap))*sin(θ),axial,(1+big(gap))*cos(θ)-1)
+        position = ((1+big(gap))*sin(foot_angle),axial,(1+big(gap))*cos(foot_angle)-1)
         x = Float64.(position)
         xlow = Float64.(position.-big.(x))
         speeds = λ .* exp.(λ.*foot) ./ expm1(λ)
         displaced = foot .+ (100gap) .* (0.6,0.8) ./ speeds
-        coarse = displaced_cylinder_reference(gap,20,θ,axial,λ,rule.x)
-        fine = displaced_cylinder_reference(gap,26,θ,axial,λ,rule.x)
+        coarse = displaced_cylinder_reference(gap,20,foot_angle,axial,λ,rule.x)
+        fine = displaced_cylinder_reference(gap,26,foot_angle,axial,λ,rule.x)
         # Independent physical-coordinate tensor integration of the Dᵀ row.
         expected_norm = h == 1e-4 ? 1.2912317387747025 : 1.3024903830431114
         @test isapprox(sum(abs,fine[2]),expected_norm;rtol=1e-10)
@@ -516,7 +516,6 @@ end
             repairs = DB._curved_exact_foot_repairs()
             exits = DB._curved_gl_exact_composite_exits()
             DB._curved_gl_exact_near_row!(row,panel,work,displaced,x,normal,kernel;xlow)
-            @test isapprox(sum(abs,fine[2]),expected_norm;rtol=1e-10)
             scale = sum(abs,fine[i])
             target = DB._curved_exact_near_target(panel,nothing,x,normal,xlow)
             @test maximum(abs,target.c .- foot) <= 4eps(Float64)

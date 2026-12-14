@@ -567,3 +567,40 @@ end
     @test DB._curved_gl_close_window_retries(cache) == 1
     @test DB._curved_gl_close_window_retries() == before+1
 end
+
+@testset "A recovered GL strip trial counts only a retry" begin
+    DB = DielectricBIE
+    λ = log(9.0)
+    grade(s) = expm1(λ*s)/expm1(λ)
+    chart(u,v) = (θ = grade(u); (sin(θ),grade(v),cos(θ)-1))
+    rule = DB.gl_tensor_rule(12)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    c = (1.0,0.5)
+    _,_,normal,_ = DB.curved_frame(panel,c...)
+    kernel = Val(:dt)
+    target = DB._CurvedGLNearTarget(c,(1e-3*g.diameter).*normal,normal)
+    x = DB._CurvedCoeff(DB._curved_surrogate_value(g,c))+DB._CurvedCoeff(target.w)
+    n = DB._CurvedCoeff(normal)
+    distance = DB._curved_gl_batch_distance2(cache.root,x)
+    narrow = DB._curved_gl_close_bounds(target,kernel,6)
+    wide = DB._curved_gl_close_bounds(target,kernel)
+    row = zeros(length(panel.points))
+    @test DB._curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,target,kernel,distance,narrow) !== :fallback
+
+    args = (cache,x,n,target,kernel,distance)
+    fill!(row,0)
+    expected = similar(row)
+    fill!(expected,0)
+    @test DB._curved_gl_batch_close!(expected,args...,wide) === :close
+    process_caps = DB._curved_gl_strip_stats()
+    stream_caps = DB._curved_gl_strip_stats(cache)
+    retries = DB._curved_gl_close_window_retries()
+    @test DB._curved_gl_batch_close!(row,args...;trial_levels=0) === :close
+    @test reinterpret(UInt64,row) == reinterpret(UInt64,expected)
+    @test DB._curved_gl_strip_stats() == process_caps
+    @test DB._curved_gl_strip_stats(cache) == stream_caps
+    @test DB._curved_gl_close_window_retries() == retries+1
+    @test DB._curved_gl_close_window_retries(cache) == 1
+end

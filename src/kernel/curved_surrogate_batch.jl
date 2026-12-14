@@ -827,7 +827,7 @@ const _CURVED_GL_CLOSE_WINDOW_RETRIES = Threads.Atomic{Int}(0)
 _curved_gl_close_window_retries() = _CURVED_GL_CLOSE_WINDOW_RETRIES[]
 _curved_gl_close_window_retries(cache::_CurvedGLNearCache) = cache.close_retries[]
 
-function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2;max_levels=3)
+function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2;max_levels=3,trial_levels=max_levels)
     boundary = any(u -> u == 0.0 || u == 1.0,t.c)
     depth = _CURVED_GL_CLOSE_DEPTH
     if max_levels > 0 && boundary && kernel isa Val{:dt} && cache.max_depth >= depth+2
@@ -836,7 +836,8 @@ function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2;max_levels=3)
         # intact for the wider window.
         trial = copyto!(cache.close_trial,row)
         window = _curved_gl_close_bounds(t,kernel,depth+1)
-        if _curved_gl_batch_close!(trial,cache,x,n,t,kernel,distance2,window;max_levels) === :close
+        if _curved_gl_batch_close!(trial,cache,x,n,t,kernel,distance2,window;
+                                   max_levels=trial_levels,count_cap=false) === :close
             copyto!(row,trial)
             return :close
         end
@@ -847,7 +848,7 @@ function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2;max_levels=3)
                                   _curved_gl_close_bounds(t,kernel);max_levels)
 end
 
-function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2,window;max_levels=3)
+function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2,window;max_levels=3,count_cap=true)
     tier = _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2,window)
     tier === :fallback && return :fallback
     work = cache.close_work
@@ -855,7 +856,8 @@ function _curved_gl_batch_close!(row,cache,x,n,t,kernel,distance2,window;max_lev
         yu,yv = _curved_surrogate_tangents(cache.geometry,t.c)
         abs(_dot3(yu,yv)) > 0.45*_norm3(yu)*_norm3(yv) && (work = cache.work)
     end
-    return _curved_gl_near_certified_window!(row,cache.geometry,work,t,kernel,window,max_levels) ? :close : :fallback
+    accepted = _curved_gl_near_certified_window!(row,cache.geometry,work,t,kernel,window,max_levels;count_cap)
+    return accepted ? :close : :fallback
 end
 
 """

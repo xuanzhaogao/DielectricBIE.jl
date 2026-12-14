@@ -60,9 +60,22 @@ end
 const _CURVED_GL_SELF_INTERPOLATED_RETRIES = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_EMBEDDED_RETRIES = Threads.Atomic{Int}(0)
 
+"""
+    _curved_gl_self_rule_retries()
+
+Count rejected interpolated and embedded GL self evaluations process-wide,
+including prepared batches and streams. Repeated node IDs count once per
+rejected evaluation of the output row.
+"""
 _curved_gl_self_rule_retries() = (interpolated=_CURVED_GL_SELF_INTERPOLATED_RETRIES[],
                                  embedded=_CURVED_GL_SELF_EMBEDDED_RETRIES[])
 
+"""
+    _curved_gl_self_rule_retries(scratch)
+
+Count the rejected interpolated and embedded evaluations in streams that
+use this scratch. The prepared batch-cache entry updates the process totals.
+"""
 _curved_gl_self_rule_retries(scratch::_CurvedGLSelfScratch) =
     (interpolated=scratch.interpolated_retries[], embedded=scratch.embedded_retries[])
 

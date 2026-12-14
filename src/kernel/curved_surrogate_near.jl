@@ -916,7 +916,7 @@ function _curved_gl_near_window_composite!(row,g,work,t,kernel,bounds,candidate,
     return false
 end
 
-function _curved_gl_near_certified_window!(row,g,work,t,kernel,bounds,max_levels)
+function _curved_gl_near_certified_window!(row,g,work,t,kernel,bounds,max_levels;count_cap=true)
     if max_levels > 0
         comparison, candidate = work.strip_comparison,work.strip_candidate
         resize!(comparison,length(row))
@@ -947,8 +947,10 @@ function _curved_gl_near_certified_window!(row,g,work,t,kernel,bounds,max_levels
         end
         _curved_gl_near_window_composite!(row,g,work,t,kernel,bounds,candidate,comparison) && return true
     end
-    work.strip_caps.close += 1
-    Threads.atomic_add!(_CURVED_GL_CLOSE_STRIP_CAPS,1)
+    if count_cap
+        work.strip_caps.close += 1
+        Threads.atomic_add!(_CURVED_GL_CLOSE_STRIP_CAPS,1)
+    end
     return false
 end
 
