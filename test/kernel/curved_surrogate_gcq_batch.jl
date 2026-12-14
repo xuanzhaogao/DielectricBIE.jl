@@ -7,6 +7,47 @@ function gcq_smooth_allocations(rows,g,cache,targets,kernel)
     return @allocated DB._curved_gcq_near_rows!(rows,g,cache,targets,kernel)
 end
 
+function graded_chart_anchor_allocations(map,c,hi,lo)
+    DB._curved_near_dd_displacement(map,c,hi,lo)
+    return @allocated DB._curved_near_dd_displacement(map,c,hi,lo)
+end
+
+@testset "Lifted graded chart keeps the compensated foot" begin
+    function cap(u,v)
+        y = 2v-1
+        s = sqrt(1+y*y)
+        angle = (2/3)*atan(s,u)
+        r = sin(angle)
+        return (r/s,r*y/s,cos(angle))
+    end
+    origin = (0.0,0.0)
+    anchor = cap(origin...)
+    map = DB._CurvedGradedLocalMap(cap,(u,v) -> (u/16,v/4),origin,anchor,true)
+    hi,lo = (0.17,0.3,0.06),(2e-19,-1e-18,2e-20)
+    for c in ((0.0,0.8),(0.9,1.0),(1.0,0.0),(0.5,0.3))
+        ref = DB._curved_near_big_displacement(map,c,hi,lo)
+        result = DB._curved_near_dd_displacement(map,c,hi,lo)
+        @test result === ref
+        @test iszero(graded_chart_anchor_allocations(map,c,hi,lo))
+    end
+
+    # The unsupported operation leaves the same BigFloat displacement
+    # available to the caller. It does not substitute a rounded foot.
+    unsupported(u,v) = (u,v,exp(u+v))
+    high_map = DB._CurvedGradedLocalMap(unsupported,(u,v)->(u,v),origin,
+                                      unsupported(origin...),true)
+    c = (0.4,0.6)
+    count = DB._curved_gcq_dd_anchor_fallbacks()
+    @test DB._curved_near_dd_displacement(high_map,c,hi,lo) === nothing
+    @test DB._curved_gcq_dd_anchor_fallbacks() == count+1
+    @test all(isfinite,DB._curved_near_big_displacement(high_map,c,hi,lo))
+
+    count = DB._curved_gl_float64_anchors()
+    rounded(u::Float64,v::Float64) = (u,v,0.0)
+    @test DB._curved_near_big_displacement(rounded,c,hi,lo) === hi .- (c...,0.0) .+ lo
+    @test DB._curved_gl_float64_anchors() == count+1
+end
+
 function weighted_flat_reference(c, h, pw, kernel)
     f(s) = begin
         # With u = s^3, u^pw du is 3s ds when pw = -1/3.

@@ -175,27 +175,37 @@ end
     return _curved_gl_near_reanchor_close(panel,t,xh,xl)
 end
 
+const _CURVED_GL_FLOAT64_ANCHORS = Threads.Atomic{Int}(0)
+_curved_gl_float64_anchors() = _CURVED_GL_FLOAT64_ANCHORS[]
+
+_curved_near_dd_displacement(map,c,xh,xl) = nothing
+
 @noinline function _curved_gl_near_reanchor_close(panel,t,xh,xl)
-    c = t.c
+    w = _curved_near_dd_displacement(panel.lmap,t.c,xh,xl)
+    w === nothing && (w = _curved_near_big_displacement(panel.lmap,t.c,xh,xl))
+    # On-chart rows use their own normal and displacement certificate.
+    all(iszero,w) && return _curved_gl_near_chart_target(t,t.w)
+    return _curved_gl_near_chart_target(t,w)
+end
+
+@noinline function _curved_near_big_displacement(map::F,c,xh,xl) where F
     # The needed foot evaluation also tests whether the chart supports
     # lifted coordinates. A separate probe would evaluate the chart twice.
     lifted = try
-        panel.lmap(BigFloat(c[1]),BigFloat(c[2]))
+        map(BigFloat(c[1]),BigFloat(c[2]))
     catch err
         _surrogate_chart_error(err) || rethrow()
         nothing
     end
-    w = if lifted !== nothing && any(x -> x isa BigFloat,lifted)
+    if lifted !== nothing && any(x -> x isa BigFloat,lifted)
         ntuple(Val(3)) do i
             Float64((BigFloat(xh[i])-BigFloat(lifted[i]))+BigFloat(xl[i]))
         end
     else
-        foot = panel.lmap(c...)
+        Threads.atomic_add!(_CURVED_GL_FLOAT64_ANCHORS,1)
+        foot = map(c...)
         ntuple(i -> (xh[i]-Float64(foot[i]))+xl[i],Val(3))
     end
-    # On-chart rows use their own normal and displacement certificate.
-    all(iszero,w) && return _curved_gl_near_chart_target(t,t.w)
-    return _curved_gl_near_chart_target(t,w)
 end
 
 _curved_gl_near_chart_target(t,w) =

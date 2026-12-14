@@ -38,6 +38,32 @@ function _segment_offset(f::F, a, b) where F
     return acc
 end
 
+# Keep the definition of the graded offset available to the lifted
+# near-target placement. The Float64 chart still integrates the patch
+# derivative to retain the tiny offsets across a graded edge.
+struct _CurvedGradedLocalMap{F,P}
+    patch::F
+    parameter::P
+    edge_origin::NTuple{2,Float64}
+    anchor::NTuple{3,Float64}
+    along_v::Bool
+end
+
+@inline function (map::_CurvedGradedLocalMap)(u,v)
+    U,V = map.parameter(u,v)
+    A = map.edge_origin
+    if map.along_v
+        return _graded_local_offset(map,(A[1],V),(U,V))
+    end
+    return _graded_local_offset(map,(U,A[2]),(U,V))
+end
+
+@inline function _graded_local_offset(map,C,uv)
+    return (map.patch(C[1],C[2]) .- map.anchor) .+ _segment_offset(map.patch,C,uv)
+end
+
+include("curved_chart_precision.jl")
+
 # the side of the patch on a graded curve (gs[s]) that the parameter rectangle [U0, U1] × [V0, V1] touches, 0 if none
 _touched_side(gs, U0, U1, V0, V1) =
     gs[1] && U0 == 0 ? 1 : gs[2] && U1 == 1 ? 2 : gs[3] && V0 == 0 ? 3 : gs[4] && V1 == 1 ? 4 : 0
@@ -140,11 +166,8 @@ function curved_gcq_mesh(g::CurvedGeometry; nlev::Int = 4, n_quad::Int = 16, m::
                                   s == 4 ? (((u, v) -> (U0 + v * dU, 1 - u * dV)), (U0, 1.0), false, 1) :
                                            (((u, v) -> (U0 + u * dU, V0 + v * dV)), (U0, V0), true, 1)
             anchor = NTuple{3, Float64}(f(A...))
-            lmap = s == 0 ? ((u, v) -> f(pa(u, v)...) .- anchor) : (u, v) -> begin
-                U, V = pa(u, v)
-                C = along_v ? (A[1], V) : (U, A[2])           # along the curve, then across it
-                (f(C...) .- anchor) .+ _segment_offset(f, C, (U, V))
-            end
+            lmap = s == 0 ? ((u, v) -> f(pa(u, v)...) .- anchor) :
+                           _CurvedGradedLocalMap(f,pa,A,anchor,along_v)
             # tangents of the panel from the patch map's (x_U, x_V), by the chain rule through pa
             cu, cv = s == 1 || s == 0 ? ((dU, 0.0), (0.0, dV)) : s == 2 ? ((-dU, 0.0), (0.0, dV)) :
                      s == 3 ? ((0.0, dV), (dU, 0.0)) : ((0.0, -dV), (dU, 0.0))
