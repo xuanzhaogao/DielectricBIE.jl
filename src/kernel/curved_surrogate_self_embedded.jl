@@ -172,8 +172,9 @@ function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
                                            scratch.embedded_angular,scratch.rule_store)
         triangles,weights,nothing
     end
-    jacobians = _curved_gl_self_jacobians(measure,radial,scratch)
-    slices = _curved_gl_self_panel_slices(g,radial,scratch,jacobians;contract=true)
+    slot = interpolate ? 2 : 1
+    jacobians = measure === nothing ? nothing : _curved_gl_self_jacobians(measure,radial,scratch;slot)
+    slices = _curved_gl_self_panel_slices(g,radial,scratch,jacobians;contract=true,slot)
     stencils = _CurvedGLSelfStencils(radial, angular, slices, panel.normals,
                                      angular_state === nothing ? maximum(t -> length(t.weights),angular) : 0)
     work = _CurvedGLSelfWorkspace(stencils,scratch.tensor.angular_weights,scratch.tensor.angular_moments)

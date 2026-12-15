@@ -155,20 +155,27 @@ _curved_gl_self_batch_adapt(p, g, variation) =
 
 _curved_gl_self_batch_radial_order(panel, g) = length(panel.ru.x) + _CURVED_GL_SELF_RADIAL_PADDING
 
-function _curved_gl_self_measure_coefficients(g)
+function _curved_gl_self_measure_coefficients(g,tensor=_CurvedGLSelfTensor())
     m, n = size(g.coeffs)
     nu, nv = 4m-3, 4n-3
-    U = [cospi((i-0.5)*(k-1)/nu) for i in 1:nu, k in 1:m]
-    V = [cospi((i-0.5)*(k-1)/nv) for i in 1:nv, k in 1:n]
-    samples(A, k) = view(U,:,1:size(A,1)) * map(x -> x[k], A) * transpose(view(V,:,1:size(A,2)))
-    yu = ntuple(k -> samples(g.cu,k), Val(3))
-    yv = ntuple(k -> samples(g.cv,k), Val(3))
-    C = Matrix{Float64}(undef, nu, nv)
-    @inbounds for i in eachindex(C)
-        a = yu[2][i]*yv[3][i] - yu[3][i]*yv[2][i]
-        b = yu[3][i]*yv[1][i] - yu[1][i]*yv[3][i]
-        c = yu[1][i]*yv[2][i] - yu[2][i]*yv[1][i]
-        C[i] = a*a + b*b + c*c
+    U = _curved_tensor_matrix!(tensor.measure_u,m,nu)
+    V = _curved_tensor_matrix!(tensor.measure_v,n,nv)
+    @inbounds for i in 1:nu, k in 1:m
+        U[k,i] = cospi((i-0.5)*(k-1)/nu)
+    end
+    @inbounds for j in 1:nv, k in 1:n
+        V[k,j] = cospi((j-0.5)*(k-1)/nv)
+    end
+    coeffs = _curved_tensor_coefficients!(tensor.coefficients,(g.cu,g.cv),m,n)
+    mul!(_curved_tensor_matrix!(tensor.measure_slices,nv,6m),transpose(V),coeffs)
+    values = _curved_tensor_matrix!(tensor.product,6nv,nu)
+    mul!(values,_curved_tensor_matrix!(tensor.measure_slices,6nv,m),U)
+    C = _curved_tensor_matrix!(tensor.basis,nu,nv)
+    @inbounds for j in 1:nv, i in 1:nu
+        yu = (values[j,i],values[j+nv,i],values[j+2nv,i])
+        yv = (values[j+3nv,i],values[j+4nv,i],values[j+5nv,i])
+        a,b,c = _cross3(yu,yv)
+        C[i,j] = a*a + b*b + c*c
     end
     # J² is a polynomial of degree at most four times the position
     # degree in either coordinate. The DCT grid resolves that degree.
@@ -230,16 +237,19 @@ end
 
 _curved_gl_self_jacobians(::Nothing, radial, scratch=nothing) = nothing
 
-function _curved_gl_self_jacobians(measure, radial, scratch=nothing)
+function _curved_gl_self_jacobians(measure,radial,scratch=nothing;slot=0)
     coefficients, scale = measure
     return ntuple(Val(2)) do axis
         A = axis == 1 ? PermutedDimsArray(coefficients, (2,1)) : coefficients
         scratch === nothing && return _curved_gl_self_measure_slices(A, scale, radial)
         m, columns = size(A,2), 2length(radial.nodes)*length(radial.density_nodes)
-        key = (axis,0,columns)
+        key = slot == 0 ? (axis,0,columns) : (axis,slot,0)
         slices = get(scratch.measure_slices,key,nothing)
-        if slices === nothing || size(slices.coeffs,1) < m
-            slices = _CurvedGLSelfJacobianSlices(4cld(m,4),columns)
+        old_rows,old_columns = slices === nothing ? (0,0) : size(slices.coeffs)
+        if old_rows < m || old_columns < columns
+            rows = max(old_rows,4cld(m,4))
+            count = max(old_columns,slot == 0 ? columns : 64cld(columns,64))
+            slices = _CurvedGLSelfJacobianSlices(rows,count)
             scratch.measure_slices[key] = slices
         end
         return _curved_gl_self_measure_slices(A, scale, radial, slices)
@@ -388,7 +398,10 @@ function _curved_gl_self_batch_cache(panel, g, radial, scratch; embedded=true)
     length(radial.nodes) < full_order && (radial = _curved_gl_self_stream_radial(p,full_order,scratch))
     stencils = _curved_gl_self_stencils(panel,g,radial; scratch)
     work = _CurvedGLSelfWorkspace(stencils)
-    measure = p >= 8 && max(size(g.coeffs)...) <= 20 ? _curved_gl_self_measure_coefficients(g) : nothing
+    measure = if p >= 8 && max(size(g.coeffs)...) <= 20
+        tensor = scratch === nothing ? _CurvedGLSelfTensor() : scratch.tensor
+        _curved_gl_self_measure_coefficients(g,tensor)
+    end
     jacobians = _curved_gl_self_jacobians(measure, radial, scratch)
     refinements = use_embedded ? _CurvedGLSelfRefinement[] :
         [_curved_gl_self_refinement(stencils, g, measure, 1, scratch)]
@@ -449,7 +462,7 @@ function _curved_gl_self_stream_plan(panel,g,radial,scratch)
     if !_curved_gl_self_uses_embedded(panel,g,radial)
         return _curved_gl_self_batch_cache(panel,g,radial,scratch;embedded=false)
     end
-    measure = maximum(size(g.coeffs)) <= 20 ? _curved_gl_self_measure_coefficients(g) : nothing
+    measure = maximum(size(g.coeffs)) <= 20 ? _curved_gl_self_measure_coefficients(g,scratch.tensor) : nothing
     interpolate = _curved_gl_self_try_interpolation(panel,g)
     first = _curved_gl_self_embedded_cache(panel,g,scratch,measure;interpolate,stream=true)
     return _CurvedGLSelfStreamPlan(panel,g,radial,scratch,measure,first,interpolate)

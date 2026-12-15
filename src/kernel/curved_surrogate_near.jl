@@ -451,6 +451,13 @@ function _curved_gl_near_workspace(ru,rv,z,w,r,wr,m,panel=nothing)
                                   _CurvedGLStripCaps(0,0),Ref{Union{Nothing,_CurvedGLStripOrder}}(nothing),panel)
 end
 
+function _curved_gl_workspace_for_panel(w,panel)
+    return _CurvedGLNearWorkspace(panel.ru,panel.rv,w.nodes,w.weights,w.radial,w.radial_weights,
+        w.du,w.dv,w.bu,w.bv,w.kernel,w.moment,w.lu,w.lv,w.edge,w.pos,w.step,w.second,w.tu,w.tv,
+        w.first,w.normal_second,w.local_u,w.local_v,w.local_tmp,w.local_coeffs,w.strip_refinements,
+        w.strip_comparison,w.strip_candidate,_CurvedGLStripCaps(0,0),w.strip_order,panel)
+end
+
 _curved_gl_strip_stats(work::_CurvedGLNearWorkspace) =
     (whole_strip_caps=work.strip_caps.whole,close_strip_caps=work.strip_caps.close)
 

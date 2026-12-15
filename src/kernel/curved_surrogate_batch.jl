@@ -92,13 +92,15 @@ struct _CurvedGLNearScratch
     projections::Dict{NTuple{2,Int},Array{Float64,3}}
     axes::Dict{Tuple{Vector{Float64},Vector{Float64}},Dict{_CurvedBoxRuleInterval,Matrix{Float64}}}
     transforms::Dict{Int,Dict{_CurvedBoxInterval,Matrix{Float64}}}
-    geometry::_CurvedTensorGeometry
+    box_lease::_CurvedGLBoxLease
+    near_work::Vector{_CurvedGLNearWorkspace}
     in_use::Threads.Atomic{Bool}
 end
 
 _CurvedGLNearScratch() = _CurvedGLNearScratch(Dict(),Dict(),Dict(),Dict(),Dict())
 _CurvedGLNearScratch(tiles,batches,projections,axes,transforms) =
-    _CurvedGLNearScratch(tiles,batches,projections,axes,transforms,_CurvedTensorGeometry(),Threads.Atomic{Bool}(false))
+    _CurvedGLNearScratch(tiles,batches,projections,axes,transforms,_CurvedGLBoxLease(),
+                         _CurvedGLNearWorkspace[],Threads.Atomic{Bool}(false))
 
 _curved_gl_same_axis(ru,rv) = ru === rv || (ru.x == rv.x && ru.bw == rv.bw)
 
@@ -113,7 +115,29 @@ function _curved_gl_near_box_workspace(scratch::_CurvedGLNearScratch,g,ru,rv)
     # The right restriction matrix depends on the polynomial dimension.
     bases(rule) = get!(() -> Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),scratch.axes,(rule.x,rule.bw))
     transform = get!(() -> Dict{_CurvedBoxInterval,Matrix{Float64}}(),scratch.transforms,size(g.coeffs,2))
-    return _CurvedGLBoxWorkspace(g;u_basis=bases(ru),v_basis=bases(rv),v_transform=transform,geometry=scratch.geometry)
+    return _CurvedGLBoxWorkspace(g;u_basis=bases(ru),v_basis=bases(rv),v_transform=transform,lease=scratch.box_lease)
+end
+
+_curved_gl_stream_workspace(::Nothing,panel,order,max_degree) =
+    _CurvedGLNearWorkspace(panel;order,max_degree)
+
+function _curved_gl_stream_workspace(scratch::_CurvedGLNearScratch,panel,order,max_degree)
+    pool = scratch.near_work
+    index = findfirst(w -> length(w.nodes) == order && _curved_gl_same_axis(w.ru,panel.ru) &&
+                                                    _curved_gl_same_axis(w.rv,panel.rv),pool)
+    if index === nothing
+        work = _CurvedGLNearWorkspace(panel;order,max_degree)
+        length(pool) == 4 && popfirst!(pool)
+        push!(pool,work)
+    elseif size(pool[index].pos,1) <= max_degree
+        work = _CurvedGLNearWorkspace(panel;order,max_degree)
+        pool[index] = work
+    else
+        work = pool[index]
+    end
+    # The buffers belong to the lease. Each cache retains its own chart
+    # pointer and counters even when the same lease serves another source.
+    return _curved_gl_workspace_for_panel(work,panel)
 end
 
 mutable struct _CurvedGLBatchBox
@@ -268,7 +292,7 @@ function _curved_batch_geometry(g,u,v,workspace=nothing)
 end
 
 function _curved_batch_geometry!(points,jac,g,u,v,workspace)
-    work = workspace === nothing ? _CurvedTensorGeometry() : workspace.geometry
+    work = workspace === nothing ? _CurvedTensorGeometry() : workspace.lease.geometry
     return _curved_tensor_geometry!(points,jac,work,g,u,v)
 end
 
@@ -428,9 +452,9 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     # intervals whose measure required the higher-order reference.
     max_depth < min_box_depth && (strip_order = max(strip_order,fine_order+10))
     max_degree = max(size(g.coeffs)...)-1
-    work = _CurvedGLNearWorkspace(panel; order=strip_order,max_degree)
+    work = _curved_gl_stream_workspace(scratch,panel,strip_order,max_degree)
     close_work = p == 12 && !skewed && max_depth > _CURVED_GL_CLOSE_DEPTH ?
-                 _CurvedGLNearWorkspace(panel;order=16,max_degree) : work
+                 _curved_gl_stream_workspace(scratch,panel,16,max_degree) : work
     # A curved child has its own weighted area integral. For an affine
     # chart the constant Jacobian makes that integral polynomial.
     box_measure_rule = _curved_gl_self_batch_affine(g) ? nothing : _curved_gl_near_gauss01(box_order+10)

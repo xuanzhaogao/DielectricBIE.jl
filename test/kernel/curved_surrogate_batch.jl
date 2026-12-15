@@ -35,6 +35,26 @@ using SpecialFunctions: besselj
     @test restricted_jac ≈ jac rtol=16eps(Float64)
 end
 
+@testset "Leased box and strip buffers across curved sources" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(12)
+    first = DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(u,v,0.08u^2*v),rule,rule)
+    second = DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(u,v,0.09u*v^2),rule,rule)
+    lease = DB._CurvedGLNearScratch()
+    a = DB._curved_gl_stream_workspace(lease,first,22,12)
+    b = DB._curved_gl_stream_workspace(lease,second,22,12)
+    @test a.panel === first && b.panel === second
+    @test a.pos === b.pos && a.strip_caps !== b.strip_caps
+    g,h = map(DB._fit_curved_surrogate,(first,second))
+    work = DB._curved_gl_near_box_workspace(lease,g,rule,rule)
+    other = DB._curved_gl_near_box_workspace(lease,h,rule,rule)
+    bounds = (0.25,0.5,0.375,0.5)
+    reference = copy(DB._curved_gl_box_coefficients!(work,g,bounds))
+    updated = DB._curved_gl_box_coefficients!(other,h,bounds)
+    @test updated != reference
+    @test DB._curved_gl_box_coefficients!(work,g,bounds) == reference
+end
+
 function _review_arc_ripple(p, frequency, amplitude)
     cx = [besselj(2m,amplitude)/(m*frequency) for m in 1:8]
     cz = [2besselj(m,amplitude)/(m*frequency) for m in 1:2:15]

@@ -42,6 +42,7 @@ _CurvedTensorGeometry() = _CurvedTensorGeometry(nothing,0x00,ntuple(_ -> Float64
     Float64[],Float64[],Float64[],Float64[],Float64[])
 
 mutable struct _CurvedGLBoxScratch
+    owner::_CurvedSurrogate
     bounds::NTuple{4,Float64}
     restriction::Matrix{_CurvedCoeff}
     product::Matrix{Float64}
@@ -51,18 +52,36 @@ mutable struct _CurvedGLBoxScratch
     dv::Matrix{_CurvedCoeff}
 end
 
+const _CURVED_BOX_AXIS_SLOTS = 64
+
+mutable struct _CurvedBoxAxisBuffers
+    owner::Union{Nothing,_CurvedSurrogate}
+    bounds::Vector{_CurvedBoxInterval}
+    slots::Vector{NTuple{3,Vector{Float64}}}
+end
+
+_CurvedBoxAxisBuffers() = _CurvedBoxAxisBuffers(nothing,fill((NaN,NaN),_CURVED_BOX_AXIS_SLOTS),
+    Vector{NTuple{3,Vector{Float64}}}(undef,_CURVED_BOX_AXIS_SLOTS))
+
+struct _CurvedGLBoxLease
+    geometry::_CurvedTensorGeometry
+    u_coefficients::_CurvedBoxAxisBuffers
+    restriction::Base.RefValue{Union{Nothing,_CurvedGLBoxScratch}}
+end
+
+_CurvedGLBoxLease() = _CurvedGLBoxLease(_CurvedTensorGeometry(),_CurvedBoxAxisBuffers(),
+    Ref{Union{Nothing,_CurvedGLBoxScratch}}(nothing))
+
 mutable struct _CurvedGLBoxWorkspace
     components::NTuple{3,Matrix{Float64}}
-    u_coeffs::Dict{_CurvedBoxInterval,NTuple{3,Matrix{Float64}}}
     v_transform::Dict{_CurvedBoxInterval,Matrix{Float64}}
     u_basis::Dict{_CurvedBoxRuleInterval,Matrix{Float64}}
     v_basis::Dict{_CurvedBoxRuleInterval,Matrix{Float64}}
     last_bounds::NTuple{4,Float64}
     last_coefficients::Matrix{_CurvedCoeff}
-    scratch::Union{Nothing,_CurvedGLBoxScratch}
+    lease::_CurvedGLBoxLease
     geometry_u::Vector{Float64}
     geometry_v::Vector{Float64}
-    geometry::_CurvedTensorGeometry
     measure_jac::Vector{Float64}
     measure_candidate::Vector{Float64}
     measure_reference::Vector{Float64}
@@ -74,12 +93,11 @@ function _CurvedGLBoxWorkspace(g;
     u_basis=Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),
     v_basis=Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),
     v_transform=Dict{_CurvedBoxInterval,Matrix{Float64}}(),
-    geometry=_CurvedTensorGeometry())
+    lease=_CurvedGLBoxLease())
     components = ntuple(k -> map(c -> c[k],g.coeffs),Val(3))
-    return _CurvedGLBoxWorkspace(components,Dict{_CurvedBoxInterval,typeof(components)}(),
-        v_transform,u_basis,v_basis,
-        (NaN,NaN,NaN,NaN),Matrix{_CurvedCoeff}(undef,0,0),nothing,
-        Float64[],Float64[],geometry,Float64[],Float64[],Float64[],Float64[],
+    return _CurvedGLBoxWorkspace(components,v_transform,u_basis,v_basis,
+        (NaN,NaN,NaN,NaN),Matrix{_CurvedCoeff}(undef,0,0),lease,
+        Float64[],Float64[],Float64[],Float64[],Float64[],Float64[],
         Vector{NTuple{2,Float64}}(undef,maximum(size(g.coeffs))))
 end
 
@@ -91,15 +109,41 @@ struct _CurvedGLBoxSeries{C,U,V}
 end
 
 function _curved_gl_box_scratch!(work,g)
-    scratch = work.scratch
-    if scratch === nothing
+    scratch = work.lease.restriction[]
+    if scratch === nothing || size(scratch.restriction) != size(g.coeffs)
         m,n = size(g.coeffs)
-        scratch = _CurvedGLBoxScratch((NaN,NaN,NaN,NaN),
+        scratch = _CurvedGLBoxScratch(g,(NaN,NaN,NaN,NaN),
             similar(g.coeffs),Matrix{Float64}(undef,m,n),Matrix{Float64}(undef,m,m),
             similar(g.coeffs),similar(g.cu),similar(g.cv))
-        work.scratch = scratch
+        work.lease.restriction[] = scratch
+    elseif scratch.owner !== g
+        scratch.owner = g
+        scratch.bounds = (NaN,NaN,NaN,NaN)
     end
     return scratch
+end
+
+function _curved_gl_box_left!(work,scratch,g,bounds)
+    buffers = work.lease.u_coefficients
+    if buffers.owner !== g
+        buffers.owner = g
+        fill!(buffers.bounds,(NaN,NaN))
+    end
+    slot = Int(hash(bounds) & (_CURVED_BOX_AXIS_SLOTS-1))+1
+    if !isassigned(buffers.slots,slot)
+        buffers.slots[slot] = ntuple(_ -> Float64[],Val(3))
+    end
+    m,n = size(g.coeffs)
+    left = map(s -> _curved_tensor_matrix!(s,m,n),buffers.slots[slot])
+    if buffers.bounds[slot] != bounds
+        a,b = bounds
+        U = _curved_restrict_axis!(scratch.u_transform,a+b-1,b-a)
+        for k in 1:3
+            mul!(left[k],U,work.components[k])
+        end
+        buffers.bounds[slot] = bounds
+    end
+    return left
 end
 
 # The restriction is borrowed until the next box. Admission and rule
@@ -110,12 +154,8 @@ function _curved_gl_box_coefficients!(work,g,bounds)
     C = scratch.restriction
     bounds == scratch.bounds && return C
     a,b,c,d = bounds
-    u,v = b-a,d-c
-    left = get!(work.u_coeffs,(a,b)) do
-        U = _curved_restrict_axis!(scratch.u_transform,a+b-1,u)
-        map(C -> U*C,work.components)
-    end
-    V = get!(() -> _curved_restrict_axis(size(C,2),c+d-1,v),work.v_transform,(c,d))
+    left = _curved_gl_box_left!(work,scratch,g,(a,b))
+    V = get!(() -> _curved_restrict_axis(size(C,2),c+d-1,d-c),work.v_transform,(c,d))
     for k in 1:3
         mul!(scratch.product,left[k],transpose(V))
         @inbounds for j in eachindex(C)
@@ -360,4 +400,4 @@ function _curved_tensor_geometry!(points,jac,work,g,fields,u,v)
 end
 
 _curved_box_geometry!(points,jac,work,g,bounds,u,v) =
-    _curved_tensor_geometry!(points,jac,work.geometry,g,u,v)
+    _curved_tensor_geometry!(points,jac,work.lease.geometry,g,u,v)
