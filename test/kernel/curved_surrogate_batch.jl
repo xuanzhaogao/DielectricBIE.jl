@@ -78,6 +78,49 @@ end
     @test DB._curved_gl_box_coefficients!(work,g,bounds) == reference
 end
 
+@testset "Close rows are independent of earlier lease users" begin
+    DB = DielectricBIE
+    wave(u,v) = (u + 3v/10,v,0.12sin(3.1u + 2.3v) + 0.05u*v)
+    cub4(u,v) = (u + v/10,v,0.15*(u^2 - v^2) + u^3/5 + 0.08u^3*v^3)
+    pol6(u,v) = (u + v/10,v - u^2/20,0.15*(u^2 - v^2) + u^5/7 + 0.06u^3*v^5 + u^4*v^2/20)
+    feet = ((0.37,0.52),(0.5,0.5),(0.11,0.83),(0.91,0.2),(0.03,0.04))
+    for p in (8,12), (chart,degree) in ((cub4,4),(pol6,6))
+        rule = DB.gl_tensor_rule(p)
+        high = DB.CurvedPanel((0.0,0.0,0.0),wave,rule,rule)
+        low = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+        high_g,low_g = map(DB._fit_curved_surrogate,(high,low))
+        @test size(low_g.coeffs) == (degree,degree)
+        lease = DB._CurvedGLNearScratch()
+        high_cache = DB._curved_gl_near_cache(high,high_g;scratch=lease)
+        c = first(feet)
+        _,_,normal,_ = DB.curved_frame(high,c...)
+        high_target = DB._CurvedGLNearTarget(high_g,high_cache,
+            wave(c...) .+ (1e-4*high_g.diameter).*normal,normal)
+        DB._curved_gl_near_rows!(zeros(p^2,1),high_g,high_cache,[high_target],Val(:dt))
+        pooled = DB._curved_gl_near_cache(low,low_g;scratch=lease)
+        fresh = DB._curved_gl_near_cache(low,low_g;scratch=DB._CurvedGLNearScratch())
+        @test pooled.work.pos === high_cache.work.pos
+        @test size(pooled.work.pos,1) > size(fresh.work.pos,1)
+        for (kernel,oblique) in ((Val(:sl),false),(Val(:dt),false),(Val(:dt),true))
+            targets = DB._CurvedGLNearTarget[]
+            for c in feet, gap in (1e-6,1e-5,1e-4,1e-3), sign in (-1,1)
+                _,_,n,_ = DB.curved_frame(low,c...)
+                direction = oblique ? _near_review_unit((0.3,-0.5,0.81)) : n
+                offset = (sign*gap*low_g.diameter).*n
+                x = Float64.(chart(big.(c)...) .+ offset)
+                push!(targets,DB._CurvedGLNearTarget(low_g,fresh,x,direction))
+            end
+            expected,actual = zeros(p^2,length(targets)),zeros(p^2,length(targets))
+            expected_tiers,actual_tiers = fill(:unset,length(targets)),fill(:unset,length(targets))
+            DB._curved_gl_near_rows!(expected,low_g,fresh,targets,kernel;tiers=expected_tiers)
+            DB._curved_gl_near_rows!(actual,low_g,pooled,targets,kernel;tiers=actual_tiers)
+            @test all(isfinite,expected)
+            @test isequal(actual,expected)
+            @test actual_tiers == expected_tiers
+        end
+    end
+end
+
 function _review_arc_ripple(p, frequency, amplitude)
     cx = [besselj(2m,amplitude)/(m*frequency) for m in 1:8]
     cz = [2besselj(m,amplitude)/(m*frequency) for m in 1:2:15]

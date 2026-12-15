@@ -781,6 +781,26 @@ end
 end
 
 
+@testset "GL self retries a local-first node without repeating the local fit check" begin
+    DB = DielectricBIE
+    a = 0.0001160438728527675
+    chart(u,v) = (u,v/4,a*sinpi(3u)*sinpi(v)+0.009v^2)
+    rule = DB.gl_tensor_rule(12)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    radial = DB._curved_gl_self_radial(12,DB._curved_gl_self_batch_radial_order(panel,g))
+    nodes = [3,4,124]
+    rows = zeros(144,length(nodes))
+    before = DB._curved_gl_self_local_frame_rows().rejected
+    DB._curved_gl_self_rows!(rows,panel,g,radial,DB._CurvedGLSelfScratch(),nodes,Val(:dt))
+    @test DB._curved_gl_self_local_frame_rows().rejected-before == length(nodes)
+    @test all(row -> isfinite(sum(abs,row)) && sum(abs,row) > 1e-3,eachcol(rows))
+    cache = DB._curved_gl_self_batch_cache(panel,g,radial)
+    full = zeros(144,144)
+    DB._curved_gl_self_rows!(full,cache,Val(:dt))
+    @test isequal(rows,view(full,:,nodes))
+end
+
 @testset "Nonstationary repaired exact GL foot uses scalar quadrature" begin
     DB = DielectricBIE
     rule = DB.gl_tensor_rule(8)

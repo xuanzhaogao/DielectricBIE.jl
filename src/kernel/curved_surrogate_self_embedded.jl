@@ -424,14 +424,16 @@ end
 
 function _curved_gl_self_embedded_rows!(rows, cache, kernel::Val{K},
                                         nodes=Base.OneTo(length(cache.stencils.normals)), pending=nothing;
-                                        preliminary=false) where K
+                                        preliminary=false,local_attempted=false) where K
     K in (:sl, :dt) || throw(ArgumentError("kernel must be :sl or :dt"))
     _curved_gl_self_check_rows(rows, length(cache.stencils.normals), length(nodes))
     jacobians = cache.jacobians
     if jacobians === nothing
-        return _curved_gl_self_embedded_rows!(rows,cache,kernel,nodes,pending,cache.interpolation,nothing,nothing,preliminary)
+        return _curved_gl_self_embedded_rows!(rows,cache,kernel,nodes,pending,cache.interpolation,nothing,nothing,
+                                             preliminary,local_attempted)
     end
-    return _curved_gl_self_embedded_rows!(rows,cache,kernel,nodes,pending,cache.interpolation,jacobians...,preliminary)
+    return _curved_gl_self_embedded_rows!(rows,cache,kernel,nodes,pending,cache.interpolation,jacobians...,
+                                         preliminary,local_attempted)
 end
 
 @inline function _curved_gl_self_embedded_node!(row,cache,node,kernel::Val{K},
@@ -455,7 +457,8 @@ end
     return nothing
 end
 
-function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,interp::I,jac_u::J,jac_v::J,preliminary) where {K,I,J}
+function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,interp::I,jac_u::J,jac_v::J,
+                                        preliminary,local_attempted) where {K,I,J}
     fill!(cache.rejected,false)
     local_first = K === :dt && _curved_gl_self_local_first(cache.surrogate)
     try_zero = local_first || (K === :dt && _curved_gl_self_try_zero_first(cache.surrogate))
@@ -463,9 +466,11 @@ function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,
         node = Int(index)
         pending === nothing || pending[node] || continue
         row = view(rows,:,column)
-        # A relative attempt here belongs only to the local-first route.
+        # The interpolated pass has already tried the relative local rule
+        # at pending local-first nodes.
         if !preliminary && try_zero &&
-           _curved_gl_self_recover_weak!(row,cache.panel,cache.surrogate,node,cache.local_frame,false,false,local_first)
+           _curved_gl_self_recover_weak!(row,cache.panel,cache.surrogate,node,cache.local_frame,false,false,
+                                         local_first && !local_attempted)
             continue
         end
         _curved_gl_self_embedded_node!(row,cache,node,kernel,interp,jac_u,jac_v)

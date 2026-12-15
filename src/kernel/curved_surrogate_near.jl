@@ -681,12 +681,13 @@ function _curved_gl_near_local_series!(work,g,c)
     scale = _norm3(_cross3(a,b))/(_norm3(a)+_norm3(b)) - variation
     scale > 0 || return 0
     tolerance = 16eps(Float64)*scale
+    max_order = min(10,max(m,n)-1)
     discarded = 0.0
     @inbounds for order in (m+n-2):-1:2
         for i in max(1,order+2-n):min(m,order+1)
             discarded += order*_norm3(coeffs[i,order+2-i])
         end
-        discarded > tolerance && return order <= min(10,size(coeffs,1)-1) ? order : 0
+        discarded > tolerance && return order <= max_order ? order : 0
     end
     return 1
 end
