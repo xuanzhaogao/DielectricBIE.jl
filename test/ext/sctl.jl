@@ -43,7 +43,8 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
                       for (i, p) in enumerate(itf.panels)])
     Yref = BI.laplace3d_DT(itf) * X .+ C * X .+ τ .* X
     @test relerr(A * X, Yref) < 1e-13                        # 7e-16 measured
-    @test A * X[:, 2] == (A * X)[:, 2]                       # vector = one column of the block
+    # The near correction's one- and three-column BLAS products can round differently.
+    @test relerr(A * X[:, 2], (A * X)[:, 2]) <= 1e-14
 
     A2 = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = WrappedQuad(q))
     @test relerr(A2 * X - A * X, C * X) < 1e-10
