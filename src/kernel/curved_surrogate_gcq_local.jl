@@ -99,6 +99,7 @@ mutable struct _CurvedGCQLocalWork
     angles::Vector{Float64}
     angle_weights::Vector{Float64}
     fan_moment::Vector{Float64}
+    fan_denominator::Vector{Float64}
     pos::Matrix{_CurvedCoeff}
     step::Matrix{_CurvedCoeff}
     second::Matrix{Float64}
@@ -128,7 +129,7 @@ function _CurvedGCQLocalWork(ru,rv,g,order,radial_order,local_geometry,restricti
         Vector{Union{Nothing,Tuple{Vector{Float64},Matrix{Float64}}}}(nothing,length(ru.segs)),
         Dict{NTuple{2,Float64},Tuple{Vector{Float64},Matrix{Float64}}}(),
         Dict{NTuple{4,Float64},_CurvedGCQPatch}(),exact_patches,restriction,geometry,_curved_gcq_swap(geometry),local_geometry,
-        _has_clusters(ru),(0,NaN,NaN),(NaN,NaN),Float64[],Float64[],zeros(max(n,p)),
+        _has_clusters(ru),(0,NaN,NaN),(NaN,NaN),Float64[],Float64[],zeros(max(n,p)),zeros(order),
         zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m,q),zeros(m,q),
         zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m+1),zeros(m+1))
 end
@@ -343,6 +344,47 @@ function _curved_gcq_fan_stencil!(out,nodes,first,last,scale)
     return nothing
 end
 
+function _curved_gcq_fan_moment!(work,r,ja,na,t,across_u,edge,local_u,width,power)
+    nodes,bary = across_u ? (work.rv.x,work.rv.bw) : (work.ru.z0,work.ru.bw)
+    basis = across_u ? work.bv : work.bu
+    cardinals = across_u ? work.lv : work.lu
+    count = na-ja+1
+    denominator = view(work.fan_denominator,1:count)
+    fill!(denominator,0.0)
+    @inbounds for j in 1:count
+        da = r*work.angles[ja+j-1]
+        work.dv[j] = across_u ? t.c[2]+da : 2(local_u+da)/width-1
+    end
+    # The divisions for one cardinal are independent across fan angles.
+    @inbounds for a in eachindex(nodes)
+        node,weight = nodes[a],bary[a]
+        @simd for j in 1:count
+            entry = weight/(work.dv[j]-node)
+            basis[j,a] = entry
+            denominator[j] += entry
+        end
+    end
+    @inbounds for j in 1:count
+        if !isfinite(denominator[j])
+            denominator[j] = _barycentric!(cardinals,nodes,bary,work.dv[j])
+            for a in eachindex(nodes)
+                basis[j,a] = cardinals[a]
+            end
+        end
+        index = ja+j-1
+        density = across_u || power == 0 || edge ? 1.0 : (t.c[1]+r*work.angles[index])^power
+        work.kernel[j] = work.angle_weights[index]*work.kernel[j]*density/denominator[j]
+    end
+    @inbounds for a in eachindex(nodes)
+        moment = work.fan_moment[a]
+        for j in 1:count
+            moment += work.kernel[j]*basis[j,a]
+        end
+        work.fan_moment[a] = moment
+    end
+    return nothing
+end
+
 function _curved_gcq_local_fan!(work,eval,target,u,v,k,kernel)
     t = target.t
     n,p = length(work.lu),length(work.lv)
@@ -388,21 +430,7 @@ function _curved_gcq_local_fan!(work,eval,target,u,v,k,kernel)
                         na = min(ja+order-1,length(work.angles))
                         _curved_gcq_fan_stencil!(work.dv,work.angles,ja,na,r*inv_a)
                         _curved_gl_near_kernel_column!(work,g,et,i-ir+1,xy[2],0.0,0.0,0.0,kernel)
-                        for j in ja:na
-                            da = r*work.angles[j]
-                            if across_u
-                                sb = _barycentric!(work.lv,work.rv.x,work.rv.bw,t.c[2]+da)
-                                basis, density = work.lv,1.0
-                            else
-                                sb = _barycentric!(work.lu,work.ru.z0,work.ru.bw,2(local_u+da)/width-1)
-                                basis = work.lu
-                                density = power == 0 || edge ? 1.0 : (t.c[1]+da)^power
-                            end
-                            q = work.angle_weights[j]*work.kernel[j-ja+1]*density/sb
-                            @inbounds @simd for a in eachindex(basis)
-                                work.fan_moment[a] += q*basis[a]
-                            end
-                        end
+                        _curved_gcq_fan_moment!(work,r,ja,na,t,across_u,edge,local_u,width,power)
                     end
                     if across_u
                         @inbounds for a in 1:n
