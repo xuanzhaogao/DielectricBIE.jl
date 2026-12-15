@@ -434,7 +434,7 @@ end
     bilinear(u,v) = (u+0.3u*v,v-0.2u*v)
     nodes = [1,66,144]
     rows = zeros(p^2,length(nodes))
-    for (amplitude,wave) in ((0.0,20),(1e-13,20),(1e-14,20),(1e-15,20),(1e-16,20),(1e-13,48))
+    for (amplitude,wave) in ((0.0,20),(1e-13,20),(1e-14,20),(1e-15,20),(1e-16,20),(1e-13,48),(1e-15,92))
         function chart(u,v)
             x,y = bilinear(u,v)
             z = iszero(amplitude) ? muladd(x,0.3,y) : amplitude*sin(wave*u)*sin(wave*v)
@@ -466,7 +466,8 @@ end
             reference = zeros(p^2)
             confirmation = similar(reference)
             coarse,fine = wave == 20 ? ((44,28,1,1),(56,36,2,2)) :
-                                       ((60,40,2,2),(80,56,4,4))
+                          wave == 48 ? ((60,40,2,2),(80,56,4,4)) :
+                                       ((76,56,2,2),(96,72,4,4))
             DB._curved_gl_exact_integrate!(reference,panel,target,triangles,work,Val(:dt),coarse...)
             DB._curved_gl_exact_integrate!(confirmation,panel,target,triangles,work,Val(:dt),fine...)
             scale = sum(abs,confirmation)

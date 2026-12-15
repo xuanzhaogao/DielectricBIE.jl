@@ -114,6 +114,8 @@ const _CURVED_GL_SELF_REFINED_ORDERS = (
     (52,44,32,24,32,16),
     (68,60,44,34,40,24),
     (84,76,56,44,52,36),
+    (100,92,66,54,62,44),
+    (116,108,76,64,70,54),
 )
 
 mutable struct _CurvedGLSelfLocalRules <: _CurvedGLSelfFrameRules
@@ -187,7 +189,7 @@ function _curved_gl_self_local_fit_rules(panel,local_panel,g;zero_only=false)
     # The world fit supplies a starting order only. Every accepted
     # row still compares independent lifted fits and both quadrature axes.
     degree = maximum(size(g.coeffs))
-    first_refined = degree <= 34 ? 1 : degree <= 46 ? 2 : 3
+    first_refined = 1+count(<(degree),(34,46,50,58))
     refined = Vector{Union{Missing,Nothing,_CurvedGLSelfLocalGauss}}(missing,length(_CURVED_GL_SELF_REFINED_ORDERS))
     return _CurvedGLSelfLocalRules(local_panel,fine,coarse_order,coarse,zero_witnesses,embedded,nothing,nothing,
                                   refined,first_refined,false,false,zeros(length(panel.points)),zeros(length(panel.points)))
