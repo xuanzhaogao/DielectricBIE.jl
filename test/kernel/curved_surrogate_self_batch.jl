@@ -631,6 +631,14 @@ end
     @test DB._curved_gl_self_rule_retries() ==
         (reduced=process_prior.reduced+length(nodes),
          interpolated=process_prior.interpolated+length(nodes),embedded=process_prior.embedded+length(nodes))
+
+    reused_plan = DB._curved_gl_self_stream_plan(plane,flat,radial,scratch)
+    DB._curved_gl_self_stream_rows!(dest,reused_plan,nodes,Val(:dt))
+    @test reused_plan.refresh
+    reference = similar(dest)
+    DB._curved_gl_self_rows!(reference,plane,flat,radial,DB._CurvedGLSelfScratch(),nodes,Val(:sl))
+    DB._curved_gl_self_stream_rows!(dest,reused_plan,nodes,Val(:sl))
+    @test isequal(dest,reference)
 end
 
 @testset "Direct exact-chart GL self and off-panel rows" begin

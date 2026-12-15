@@ -782,6 +782,7 @@ end
     published = fetch(first)
     expected = moment(private)
     @test published === fetch(second)
+    @test (@inferred Nothing moment(a)) === published
     @test published !== a.moments.u[1]
     @test published !== b.moments.u[1]
     @test published.fine == expected.fine

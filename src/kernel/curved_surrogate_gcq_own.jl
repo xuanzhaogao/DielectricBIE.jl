@@ -326,12 +326,12 @@ function _curved_gcq_own_axis(work,profile,index,rule,interval,weighted)
             # Moment construction uses only this stream's scratch. Hold the
             # source lock for publication, never for the quadrature.
             axis = lock(shared.lock) do
-                saved = get(published,key,nothing)
-                saved === nothing || return saved
+                stored = get(published,key,nothing)
+                stored === nothing || return stored
                 length(published) < keep || return candidate
-                saved = _CurvedGCQOwnAxis(copy(candidate.fine),copy(candidate.lower))
-                published[key] = saved
-                return saved
+                stored = _CurvedGCQOwnAxis(copy(candidate.fine),copy(candidate.lower))
+                published[key] = stored
+                return stored
             end
         end
         # The overflow case borrows the current stream's work buffer.

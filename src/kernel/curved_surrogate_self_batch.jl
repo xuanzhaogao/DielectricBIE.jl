@@ -461,7 +461,7 @@ function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, panel::CurvedPanel
     return _curved_gl_self_stream_rows!(rows,plan,nodes,kernel)
 end
 
-struct _CurvedGLSelfStreamPlan
+mutable struct _CurvedGLSelfStreamPlan
     panel::CurvedPanel
     geometry::_CurvedSurrogate
     radial::_CurvedGLSelfRadial
@@ -470,6 +470,7 @@ struct _CurvedGLSelfStreamPlan
     first::_CurvedGLSelfEmbeddedCache
     interpolate::Bool
     reduced::Bool
+    refresh::Bool
 end
 
 function _curved_gl_self_stream_plan(panel,g,radial,scratch)
@@ -480,7 +481,7 @@ function _curved_gl_self_stream_plan(panel,g,radial,scratch)
     interpolate = _curved_gl_self_try_interpolation(panel,g)
     reduced = interpolate && _curved_gl_self_try_reduced(panel,g)
     first = _curved_gl_self_embedded_cache(panel,g,scratch,measure;interpolate,stream=true,reduced)
-    return _CurvedGLSelfStreamPlan(panel,g,radial,scratch,measure,first,interpolate,reduced)
+    return _CurvedGLSelfStreamPlan(panel,g,radial,scratch,measure,first,interpolate,reduced,false)
 end
 
 function _curved_gl_self_stream_rows!(rows,cache::_CurvedGLSelfBatchCache,nodes,kernel)
@@ -489,12 +490,20 @@ end
 
 function _curved_gl_self_stream_rows!(rows,plan::_CurvedGLSelfStreamPlan,nodes,kernel)
     (;panel,geometry,radial,scratch,measure) = plan
+    if plan.refresh
+        # A previous call used the same leased slices for a retry.
+        # Rebuild the first pass before another subset uses this plan.
+        plan.first = _curved_gl_self_embedded_cache(panel,geometry,scratch,measure;
+            interpolate=plan.interpolate,reduced=plan.reduced,angular_source=plan.first)
+        plan.refresh = false
+    end
     first = plan.first
     rejected = nothing
     if plan.reduced
         rejected = _curved_gl_self_embedded_rows!(rows,first,kernel,nodes;preliminary=true)
         _curved_gl_self_rule_retry!(rejected,nodes,scratch.reduced_retries,
                                    _CURVED_GL_SELF_REDUCED_RETRIES) || return rows
+        plan.refresh = true
         first = _curved_gl_self_embedded_cache(panel,geometry,scratch,measure;interpolate=true,
                                                angular_source=first)
     end
@@ -502,6 +511,7 @@ function _curved_gl_self_stream_rows!(rows,plan::_CurvedGLSelfStreamPlan,nodes,k
     if plan.interpolate
         _curved_gl_self_rule_retry!(rejected,nodes,scratch.interpolated_retries,
                                    _CURVED_GL_SELF_INTERPOLATED_RETRIES) || return rows
+        plan.refresh = true
         fine = _curved_gl_self_embedded_cache(panel,geometry,scratch,measure;angular_source=plan.first)
         rejected = _curved_gl_self_embedded_rows!(rows,fine,kernel,nodes,rejected)
     end

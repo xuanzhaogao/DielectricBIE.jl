@@ -280,7 +280,9 @@ function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
                                            scratch.embedded_angular,scratch.rule_store,compact)
         triangles,weights,nothing
     end
-    slot = reduced ? 3 : interpolate ? 2 : 1
+    # Owned passes can stay live together. A stream finishes the
+    # current pass before a retry builds a different radial rule.
+    slot = angular_state === nothing ? (reduced ? 3 : interpolate ? 2 : 1) : 4
     jacobians = measure === nothing ? nothing : _curved_gl_self_jacobians(measure,radial,scratch;slot)
     slices = _curved_gl_self_panel_slices(g,radial,scratch,jacobians;contract=true,slot)
     stencils = _CurvedGLSelfStencils(radial, angular, slices, panel.normals,
