@@ -61,7 +61,8 @@ export Rhs_dielectric_box3d, Rhs_dielectric_box3d_hybrid
 # linear algebra
 export solve_lu, solve_gmres
 export lhs_dielectric_box3d_gcq_dense, solve_dielectric_box3d_gcq,
-       solve_dielectric_box3d_gcq_block
+       solve_dielectric_box3d_gcq_block, solve_dielectric_box3d_gcq_block_constrained
+export build_dielectric_box3d_gcq_preconditioner, dielectric_preconditioner_stats
 export join_bodies, source_permittivity, box_charge_constraints, ChargeConstraint, solve_dielectric_boxes_gcq
 export box_node_orbits, symmetric_dense_operator, box_capacitance_gcq
 
@@ -165,6 +166,7 @@ include("solver/near_blocks.jl") # the one near builder: per-panel blocks of eve
 include("solver/curved_gl_near.jl") # GL×GL rows for the curved engine
 include("solver/dielectric_box3d.jl")
 include("solver/dielectric_box3d_gcq.jl")
+include("solver/dielectric_box3d_gcq_precond.jl")
 include("solver/dielectric_boxes_gcq.jl")
 include("solver/box_capacitance_gcq.jl")
 include("solver/multi_rhs.jl")
