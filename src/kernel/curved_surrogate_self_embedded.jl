@@ -328,11 +328,12 @@ end
 function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,interp::I,jac_u::J,jac_v::J) where {K,I,J}
     fill!(cache.rejected,false)
     local_first = K === :dt && _curved_gl_self_local_first(cache.surrogate)
+    try_zero = local_first || (K === :dt && _curved_gl_self_try_zero_first(cache.surrogate))
     for (column,index) in enumerate(nodes)
         node = Int(index)
         pending === nothing || pending[node] || continue
         row = view(rows,:,column)
-        if local_first &&
+        if try_zero &&
            _curved_gl_self_recover_weak!(row,cache.panel,cache.surrogate,node,cache.local_frame,false,false)
             continue
         end

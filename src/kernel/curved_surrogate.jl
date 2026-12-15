@@ -149,7 +149,8 @@ end
 # Sample in higher precision when the chart supports it. Differentiating
 # degree-k interpolation data amplifies sample roundoff by up to O(k²).
 _surrogate_chart_error(err) =
-    err isa Union{MethodError, TypeError, DomainError, InexactError, ArgumentError, DimensionMismatch, ErrorException}
+    err isa Union{MethodError, TypeError, DomainError, DivideError, InexactError, ArgumentError,
+                 DimensionMismatch, ErrorException}
 
 function _surrogate_sample_type(p)
     probe = try

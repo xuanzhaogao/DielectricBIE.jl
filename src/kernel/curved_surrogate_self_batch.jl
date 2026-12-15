@@ -496,10 +496,14 @@ function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected,
     _curved_gl_self_check_rows(rows, length(base.normals), length(nodes))
     state === nothing && return _curved_gl_self_fixed_rows!(rows, base, work, kernel, cache.jacobians, nodes)
     initial = _CurvedGLSelfRefinement(base, cache.jacobians)
+    try_zero = K === :dt && _curved_gl_self_try_zero_first(state.surrogate)
     for (column, index) in enumerate(nodes)
         node = Int(index)
         rejected === nothing || rejected[node] || continue
         row = view(rows, :, column)
+        if try_zero && _curved_gl_self_recover_weak!(row,state.panel,state.surrogate,node,state.local_frame,false,false)
+            continue
+        end
         radial, angular = 1, 1
         while true
             finer = _curved_gl_self_refinement!(state, base, radial)

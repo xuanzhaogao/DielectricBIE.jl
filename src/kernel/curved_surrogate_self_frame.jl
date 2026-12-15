@@ -2,9 +2,11 @@
 # Use the exact chart normal at the centre as a frame axis. Positions and
 # target normals are projected before rounding to Float64.
 
-function _curved_gl_self_local_panel(panel; sample_type=_surrogate_sample_type(panel))
+_curved_gl_self_direct_lift(chart) = nothing
+
+function _curved_gl_self_local_panel(panel; sample_type=_surrogate_sample_type(panel),
+                                     chart=panel.lmap,zero_diameter=nothing)
     sample_type === BigFloat || return nothing
-    chart = panel.lmap
     tangents(u,v) = (_map_derivative(t -> chart(t,v),u),_map_derivative(t -> chart(u,t),v))
     center = (BigFloat(0.5),BigFloat(0.5))
     tangent_u,tangent_v = map(SVector,tangents(center...))
@@ -12,6 +14,11 @@ function _curved_gl_self_local_panel(panel; sample_type=_surrogate_sample_type(p
     normal = normalize(cross(tangent_u,tangent_v))
     axes = (tangent,cross(normal,tangent),normal)
     all(a -> all(isfinite,a),axes) || return nothing
+    if zero_diameter !== nothing
+        stored_origin = panel.lmap(center...)
+        height(u,v) = dot(normal,SVector(panel.lmap(u,v) .- stored_origin))
+        _curved_gl_self_zero_samples(height,zero_diameter) || return nothing
+    end
     origin = chart(center...)
     project(x) = map(axis -> dot(axis,SVector(x)),axes)
     local_map(u,v) = project(chart(u,v) .- origin)
@@ -39,11 +46,11 @@ const _CURVED_GL_SELF_ZERO_ACTION = 1e-15
 
 _curved_gl_self_local_height(g) = sum(c -> abs(c[3]),g.coeffs)
 
-function _curved_gl_self_zero_samples(panel,diameter)
+function _curved_gl_self_zero_samples(height,diameter)
     limit = _CURVED_GL_SELF_ZERO_HEIGHT*diameter
     # Check the lifted height off both Lobatto grids before accepting
     # the normal bound from their independently sampled fits.
-    return all(abs(panel.lmap(BigFloat(u),BigFloat(v))[3]) <= limit
+    return all(abs(height(BigFloat(u),BigFloat(v))) <= limit
                for u in (0.071,0.397,0.913), v in (0.143,0.683,0.977))
 end
 
@@ -64,8 +71,9 @@ function _curved_gl_self_zero_bound(local_panel,g)
     end
     # The tangent term cancels against the lifted target normal. Taylor
     # bounds the numerator by curvature*|delta|². Integrating 1/|delta|
-    # over the square costs at most 2π√2 and the GL Lebesgue factor is ≤ p
-    # in each direction. Round up the resulting bound for the action.
+    # over the square costs at most 2π√2. With the kernel factor 1/(4π)
+    # and the GL Lebesgue factor ≤ p per direction, p² bounds the resulting
+    # integral of the weighted cardinal functions.
     p = length(local_panel.ru.x)
     return p^2*jacobian*curvature/stretch^3
 end
@@ -97,11 +105,17 @@ struct _CurvedGLSelfLocalWitness
     jacobians::Union{Nothing,NTuple{2,_CurvedGLSelfJacobianSlices}}
 end
 
+struct _CurvedGLSelfDirectZero <: _CurvedGLSelfFrameRules
+    witnesses::NTuple{2,_CurvedGLSelfLocalWitness}
+    row::Vector{Float64}
+end
+
 mutable struct _CurvedGLSelfLocalRules <: _CurvedGLSelfFrameRules
     panel::CurvedPanel
     fine::_CurvedSurrogate
     coarse_order::Int
     coarse::Union{Nothing,_CurvedSurrogate}
+    zero_witnesses::Union{Nothing,NTuple{2,_CurvedGLSelfLocalWitness}}
     embedded::Union{Nothing,_CurvedGLSelfEmbeddedCache}
     witness::Union{Nothing,_CurvedGLSelfLocalWitness}
     gaussian::Union{Nothing,_CurvedGLSelfLocalGauss}
@@ -111,8 +125,21 @@ mutable struct _CurvedGLSelfLocalRules <: _CurvedGLSelfFrameRules
     comparison::Vector{Float64}
 end
 
-function _curved_gl_self_local_rules(panel,g,sample_type=_surrogate_sample_type(panel))
+function _curved_gl_self_local_rules(panel,g,sample_type=_surrogate_sample_type(panel);direct=true)
     sample_type === BigFloat || return _CurvedGLSelfInputLimited(panel)
+    if direct && _curved_gl_self_try_zero_first(g)
+        chart = _curved_gl_self_direct_lift(panel.lmap)
+        if chart !== nothing
+            candidate = try
+                local_panel = _curved_gl_self_local_panel(panel;sample_type,chart,zero_diameter=g.diameter)
+                local_panel === nothing ? nothing : _curved_gl_self_local_fit_rules(panel,local_panel,g;zero_only=true)
+            catch err
+                _surrogate_chart_error(err) || rethrow()
+                nothing
+            end
+            candidate !== nothing && return candidate
+        end
+    end
     local_panel = try
         _curved_gl_self_local_panel(panel;sample_type)
     catch err
@@ -120,23 +147,36 @@ function _curved_gl_self_local_rules(panel,g,sample_type=_surrogate_sample_type(
         nothing
     end
     local_panel === nothing && return _CurvedGLSelfInputLimited(panel)
+    return _curved_gl_self_local_fit_rules(panel,local_panel,g)
+end
+
+function _curved_gl_self_local_fit_rules(panel,local_panel,g;zero_only=false)
     coarse_order,fine_order = maximum(size(g.coeffs)) <= 10 ? (12,18) : (20,28)
     fine = _curved_gl_self_local_fit(local_panel,fine_order,g.diameter)
     fine === nothing && return nothing
-    bound = _curved_gl_self_zero_bound(local_panel,fine)
-    if bound <= _CURVED_GL_SELF_ZERO_ACTION/2
+    coarse = nothing
+    zero_witnesses = nothing
+    if _curved_gl_self_local_height(fine) <= _CURVED_GL_SELF_ZERO_HEIGHT*fine.diameter
         rule = gl_tensor_rule(length(panel.ru.x))
         standard = _curved_gl_self_matches_rules(panel,(;density_nodes=rule.x)) &&
                    panel.ru.bw == panel.rv.bw == rule.bw
         coarse = standard ? _curved_gl_self_local_fit(local_panel,coarse_order,g.diameter) : nothing
-        if coarse !== nothing && bound+_curved_gl_self_zero_bound(local_panel,coarse) <= _CURVED_GL_SELF_ZERO_ACTION &&
-           _curved_gl_self_zero_samples(local_panel,g.diameter)
-            return _CurvedGLSelfAbsoluteZero()
+        if coarse !== nothing && _curved_gl_self_local_height(coarse) <= _CURVED_GL_SELF_ZERO_HEIGHT*coarse.diameter &&
+           _curved_gl_self_zero_samples((u,v) -> local_panel.lmap(u,v)[3],g.diameter)
+            if !zero_only
+                bound = _curved_gl_self_zero_bound(local_panel,fine)+_curved_gl_self_zero_bound(local_panel,coarse)
+                bound <= _CURVED_GL_SELF_ZERO_ACTION && return _CurvedGLSelfAbsoluteZero()
+            end
+            p = length(local_panel.ru.x)
+            zero_witnesses = (_curved_gl_self_zero_witness(local_panel,fine,p+12,nothing),
+                              _curved_gl_self_zero_witness(local_panel,coarse,p+8,_CurvedGLSelfAngularEstimate()))
+            zero_only && return _CurvedGLSelfDirectZero(zero_witnesses,zeros(p^2))
         end
     end
+    zero_only && return nothing
     embedded = _curved_gl_self_batch_variation(fine) <= 0.85 ?
         _curved_gl_self_embedded_cache(local_panel,fine,_CurvedGLSelfScratch();stream=true) : nothing
-    return _CurvedGLSelfLocalRules(local_panel,fine,coarse_order,nothing,embedded,nothing,nothing,false,false,
+    return _CurvedGLSelfLocalRules(local_panel,fine,coarse_order,coarse,zero_witnesses,embedded,nothing,nothing,false,false,
                                   zeros(length(panel.points)),zeros(length(panel.points)))
 end
 
@@ -146,7 +186,9 @@ function _curved_gl_self_local_prepare_coarse!(rules)
     # Only prepare the independent Lobatto witness when the world fit
     # cannot witness this row. Its geometry has private slice storage.
     try
-        rules.coarse = _curved_gl_self_local_fit(rules.panel,rules.coarse_order,rules.fine.diameter)
+        if rules.coarse === nothing
+            rules.coarse = _curved_gl_self_local_fit(rules.panel,rules.coarse_order,rules.fine.diameter)
+        end
         high,coarse = rules.embedded,rules.coarse
         if high !== nothing && coarse !== nothing
             radial = high.stencils.radial
@@ -201,6 +243,43 @@ function _curved_gl_self_local_embedded!(row,cache,node)
            sum(abs,cache.radial_error) <= allowed && sum(abs,cache.angular_error) <= allowed
 end
 
+function _curved_gl_self_local_gauss!(rules)
+    if !rules.tried_gaussian
+        rules.tried_gaussian = true
+        rules.gaussian = try
+            _curved_gl_self_local_gauss(rules)
+        catch err
+            _surrogate_chart_error(err) || rethrow()
+            nothing
+        end
+    end
+    return rules.gaussian
+end
+
+function _curved_gl_self_zero_witness(panel,g,order,angular_order)
+    radial = _curved_gl_self_radial(length(panel.ru.x),order)
+    stencils = _curved_gl_self_stencils(panel,g,radial;angular_order)
+    measure = maximum(size(g.coeffs)) <= 20 ? _curved_gl_self_measure_coefficients(g) : nothing
+    jacobians = _curved_gl_self_jacobians(measure,radial)
+    return _CurvedGLSelfLocalWitness(stencils,_CurvedGLSelfWorkspace(stencils),jacobians)
+end
+
+_curved_gl_self_local_zero!(rules::_CurvedGLSelfLocalRules,node) =
+    _curved_gl_self_local_zero!(rules.row,rules.zero_witnesses,node)
+_curved_gl_self_local_zero!(rules::_CurvedGLSelfDirectZero,node) =
+    _curved_gl_self_local_zero!(rules.row,rules.witnesses,node)
+
+function _curved_gl_self_local_zero!(row,witnesses,node)
+    witnesses === nothing && return false
+    # The two lifts have independent sample grids and different radial
+    # and angular rules. Both must give a small dimensionless action.
+    for witness in witnesses
+        _curved_gl_self_row!(row,witness.stencils,witness.work,node,Val(:dt),witness.jacobians)
+        sum(abs,row) <= _CURVED_GL_SELF_ZERO_ACTION/2 || return false
+    end
+    return true
+end
+
 function _curved_gl_self_local_row!(row,rules::_CurvedGLSelfLocalRules,node,world_checked)
     if rules.embedded !== nothing
         high = rules.embedded
@@ -228,16 +307,7 @@ function _curved_gl_self_local_row!(row,rules::_CurvedGLSelfLocalRules,node,worl
             end
         end
     end
-    if !rules.tried_gaussian
-        rules.tried_gaussian = true
-        rules.gaussian = try
-            _curved_gl_self_local_gauss(rules)
-        catch err
-            _surrogate_chart_error(err) || rethrow()
-            nothing
-        end
-    end
-    extended = rules.gaussian
+    extended = _curved_gl_self_local_gauss!(rules)
     extended === nothing && return false
     _curved_gl_self_row!(rules.row,extended.high,extended.work,node,Val(:dt))
     scale = sum(abs,rules.row)
@@ -247,6 +317,22 @@ function _curved_gl_self_local_row!(row,rules::_CurvedGLSelfLocalRules,node,worl
         _curved_gl_self_excess(rules.comparison,rules.row) <= 0 || return false
     end
     copyto!(row,rules.row)
+    return true
+end
+
+# This screen schedules the lifted checks before evaluating a world row
+# with a large tangential variation. Only the lifted checks can return zero.
+function _curved_gl_self_try_zero_first(g)
+    u,v = _curved_surrogate_tangents(g,(0.5,0.5))
+    normal = _cross3(u,v)
+    limit = 256eps(Float64)*g.diameter*_norm3(normal)
+    isfinite(limit) && limit > 0 || return false
+    modes = g.coeffs
+    mass = 0.0
+    @inbounds for i in 2:length(modes)
+        mass += abs(_dot3(modes[i],normal))
+        mass <= limit || return false
+    end
     return true
 end
 
@@ -285,7 +371,19 @@ end
         return true
     end
     rules = cache.rules
-    if rules isa _CurvedGLSelfAbsoluteZero
+    if rules isa _CurvedGLSelfDirectZero && !_curved_gl_self_local_zero!(rules,node)
+        # A failed direct witness uses the original lifted chart and
+        # the same relative checks as a nonzero weak row.
+        rules = try
+            _curved_gl_self_local_rules(panel,g;direct=false)
+        catch err
+            _surrogate_chart_error(err) || rethrow()
+            nothing
+        end
+        cache.rules = rules
+    end
+    if rules isa Union{_CurvedGLSelfAbsoluteZero,_CurvedGLSelfDirectZero} ||
+       (rules isa _CurvedGLSelfLocalRules && _curved_gl_self_local_zero!(rules,node))
         fill!(row,0.0)
         Threads.atomic_add!(_CURVED_GL_SELF_ABSOLUTE_ZERO_ROWS,1)
         return true
