@@ -220,3 +220,14 @@ end
         @test actual === values
     end
 end
+
+@testset "Second-axis Chebyshev integration preserves coefficient bits" begin
+    DB = _SurrogateTestBIE
+    for (m, n) in ((1, 1), (3, 5), (16, 8))
+        input = [DB._CurvedCoeff(cos(i + j), sin(i - j), cos(i * j)) for i in 1:m, j in 1:n]
+        expected = permutedims(DB._surrogate_integrate_u(permutedims(input)))
+        actual = DB._surrogate_integrate_v(input)
+        @test size(actual) == size(expected)
+        @test reinterpret(UInt64, vec(actual)) == reinterpret(UInt64, vec(expected))
+    end
+end

@@ -298,7 +298,7 @@ _near_kscale(kern, J::Float64) = J
 # For the affine source-normal layer, n·(x - y) is the same at every point of the panel.
 @inline _near_kval(::Val{:dl}, s, h, n2, n3, d1, d2, d3, r2) = s * h / (r2 * sqrt(r2))
 @inline _near_kval(kern::F, s, n1, n2, n3, d1, d2, d3, r2) where F = s * kern((d1, d2, d3))
-_near_nrm(nrm::Matrix{Float64}, t::Int) = @inbounds (nrm[1, t], nrm[2, t], nrm[3, t])
+_near_nrm(nrm::AbstractMatrix{Float64}, t::Int) = @inbounds (nrm[1, t], nrm[2, t], nrm[3, t])
 _near_nrm(::Nothing, t::Int) = (0.0, 0.0, 0.0)
 
 # The kernel times the Jacobian at the point du (u offset from the target's foot) of column dv, and r²: x - y =

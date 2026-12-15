@@ -21,6 +21,7 @@ function _curved_certificate_work()
     retries = _curved_gl_self_rule_retries()
     original = _curved_gl_self_original_chart_rows()
     local_frame = _curved_gl_self_local_frame_rows()
+    weak = _curved_gl_self_weak_routes()
     return (; gcq_own_fallbacks = _curved_gcq_own_fallbacks(),
             gl_self_interpolated_retries = retries.interpolated,
             gl_self_embedded_retries = retries.embedded,
@@ -30,6 +31,9 @@ function _curved_certificate_work()
             gcq_near_lease_rejections = _curved_gcq_near_lease_rejections(),
             gl_float64_anchors = _curved_gl_float64_anchors(),
             gcq_dd_anchor_fallbacks = _curved_gcq_dd_anchor_fallbacks(),
+            gl_self_input_limited = weak.input_limited,
+            gl_self_absolute_zero = weak.absolute_zero,
+            admission_angle_fallbacks = _curved_admission_angle_fallbacks(),
             gl_self_local_frame_rows = local_frame.rows,
             gl_self_local_frame_rejections = local_frame.rejected,
             gl_self_planar_rows = local_frame.planar,
@@ -47,7 +51,7 @@ function _curved_exact_offset(P, inputs, k, row)
         parts = ntuple(i -> _two_sum(inputs.coordinates[i, t], -P.anchor[i]), Val(3))
     else
         o = _placing_owner(owners, source)
-        anchor = inputs.panels[o.panel].anchor
+        anchor = inputs.anchors[o.panel]
         parts = ntuple(Val(3)) do i
             hi, lo = _two_sum(anchor[i], -P.anchor[i])
             x, xlo = _two_sum(hi, o.local_x[i])

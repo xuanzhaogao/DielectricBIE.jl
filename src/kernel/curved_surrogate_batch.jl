@@ -1178,19 +1178,22 @@ end
     return 1+ceil(Int,log2(max(1.0,scale/distance)))
 end
 
-function _curved_near_cost_hint(cache::_CurvedGLNearCache,t::_CurvedGLNearTarget,kernel)
+_curved_near_cost_hint(cache::_CurvedGLNearCache,t::_CurvedGLNearTarget,kernel) =
+    _curved_near_cost_hint(cache,t.c,t.w,t.check_foot,kernel)
+
+function _curved_near_cost_hint(cache::_CurvedGLNearCache,c,w,check_foot,kernel)
     local_points = length(cache.work.nodes)^2
-    gap2 = _dot3(t.w,t.w)
+    gap2 = _dot3(w,w)
     iszero(gap2) && return (tier=:self,points=32local_points)
     g = cache.geometry
-    x = (t.c == (0.0,0.0) ? cache.origin : _CurvedCoeff(_curved_surrogate_value(g,t.c)))+_CurvedCoeff(t.w)
+    x = (c == (0.0,0.0) ? cache.origin : _CurvedCoeff(_curved_surrogate_value(g,c)))+_CurvedCoeff(w)
     distance2 = _curved_gl_batch_distance2(cache.root,x)
     tier = _curved_gl_batch_root_tier(cache,distance2,x)
     tier === :smooth && return (tier,points=length(cache.smooth.jac))
     tier === :fine && return (tier,points=length(cache.fine.jac))
-    levels = _curved_near_cost_levels(cache.root.scale,max(distance2,t.check_foot ? gap2 : 0.0),cache.max_depth)
+    levels = _curved_near_cost_levels(cache.root.scale,max(distance2,check_foot ? gap2 : 0.0),cache.max_depth)
     n = (1+3levels)*length(cache.values)
-    interior = all(c -> 0 < c < 1,t.c)
+    interior = all(c -> 0 < c < 1,c)
     close_edge = kernel isa Val{:dt} && !interior && gap2 < (0.008g.diameter)^2
     if close_edge || (interior && gap2 < (0.02g.diameter)^2)
         return (tier=:close,points=n+8local_points)

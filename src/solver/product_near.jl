@@ -857,7 +857,7 @@ certificate). A pair with a caller's exclusion (T.excl) is computed. The plan is
 Without `reuse`, no key: every pair is computed.
 """
 function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets}, kernel::Symbol;
-                     reuse::Bool = true, η_leaf::Real = 1.0, max_depth::Int = 120)
+                     reuse::Bool = true, η_leaf::Real = 1.0, max_depth::Int = 120, compact_unshared::Bool = false)
     kernel in (:dt, :sl, :dl) || throw(ArgumentError("_reuse_plan: kernel must be :dt, :sl or :dl, got :$kernel"))
     # The existing reuse bounds cover the target-normal and single-layer kernels.
     kernel === :dl && (reuse = false)
@@ -875,6 +875,16 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
                                 "panel's plane, where the row is zero: no self row)"))
     end
     geom = Vector{Union{Nothing, _AffineGeom}}(nothing, np); perm = Vector{Vector{UInt8}}(undef, np)
+    none() = [Float64[] for _ in 1:np]
+    n = sum(T -> length(T.ur), Ts; init = 0)
+    # An all-curved build consumes every target and never looks up a
+    # representative. It only needs the plan's counts and walk buffers.
+    if compact_unshared && all(g -> g isa _CurvedGeom, gs)
+        fill!(perm, UInt8[])
+        return _ReusePlan(geom, perm, Vector{NTuple{2, Int}}[], Vector{UInt8}[],
+                          none(), none(), none(), none(), [Int[] for _ in 1:np], none(),
+                          0, n, n, 0, 0, 0)
+    end
     gps = Vector{Union{Nothing, _GatedPanel}}(nothing, np); cells = Vector{Vector{UInt8}}(undef, np)
     fac = 1 + 2 * Float64(η_leaf)
     src = [fill((0, 0), length(T.ur)) for T in Ts]; tier = [zeros(UInt8, length(T.ur)) for T in Ts]
@@ -892,8 +902,6 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
             perm[k] = UInt8[]
         end
     end
-    n = sum(T -> length(T.ur), Ts; init = 0)
-    none() = [Float64[] for _ in 1:np]
     reuse || return _ReusePlan(geom, perm, src, tier, none(), none(), none(), none(), [Int[] for _ in 1:np], none(), 0,
                                n, n, 0, 0, 0)
     pairs() = [gps[k] === nothing ? Float64[] : fill(NaN, length(Ts[k].ur)) for k in 1:np]
@@ -1000,7 +1008,7 @@ function _plan_panel!(tb::_RepTables, src::Vector{NTuple{2, Int}}, tier::Vector{
     he = hash((gc.a, gc.b, gc.c))                                         # the panel's canonical shape
     hg = gp === nothing ? UInt(0) : _row_key(UInt(0), gp.shape, ug)       # and in its own frame, rounded
     for t in tix
-        isnan(T.excl[t][1]) || continue              # (a caller's exclusion is no input of the key: computed)
+        isnan(_target_exclusion(T, t)[1]) || continue              # (a caller's exclusion is no input of the key: computed)
         ri = _row_inputs(ru, rv, gc, T, t, perm[t])
         key = _row_key(_row_key(_row_key(hash(ri.owned, he), (ri.ur, ri.vr), 2.0^-50), ri.w, ue), ri.nrm, 2.0^-50)
         nkeys += 1
@@ -1358,8 +1366,11 @@ function _rep_scale(rec::_LeafRecord, f::Int, rmin::Float64)
 end
 
 # the targets ix of T, in that order (copies)
-_sub_targets(T::_NearTargets, ix::Vector{Int}) =
-    _NearTargets(T.ur[ix], T.vr[ix], T.w[:, ix], T.nrm === nothing ? nothing : T.nrm[:, ix], T.cell[ix], T.excl[ix])
+function _sub_targets(T::_NearTargets, ix::Vector{Int})
+    # The fallback's self walk writes its Duffy exclusions into this copy.
+    excl = isempty(T.excl) ? fill(_NO_EXCL, length(ix)) : T.excl[ix]
+    return _NearTargets(T.ur[ix], T.vr[ix], T.w[:, ix], T.nrm === nothing ? nothing : T.nrm[:, ix], T.cell[ix], excl)
+end
 
 """
     _near_pair_rows(ps, gs, Ts, kernel; reuse = true, η_leaf = 1, max_depth = 120) -> (Rs, plan)

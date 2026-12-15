@@ -65,7 +65,12 @@ function _surrogate_roots_coefficients!(A)
             for i in 1:n, j in 1:n]
 end
 
-_surrogate_integrate_v(C) = permutedims(_surrogate_integrate_u(permutedims(C)))
+function _surrogate_integrate_v(C)
+    m, n = size(C)
+    D = zeros(eltype(C), m, n + 1)
+    _surrogate_integrate_u!(PermutedDimsArray(D, (2, 1)), PermutedDimsArray(C, (2, 1)))
+    return D
+end
 
 _surrogate_roots(n) = [sinpi((2i-1)/(4n))^2 for i in 1:n]
 

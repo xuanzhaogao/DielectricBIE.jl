@@ -229,7 +229,7 @@ end
     g = BI._fit_builder_surrogate(BI._builder_geom(P, cfg), q)
     gs = [g, BI._builder_geom(Q, cfg)]
     T = BI._panel_targets(panels, gs, 1, [1], coordinates, nothing, owners, :sl; deferred_curved = true)
-    inputs = (; panels, coordinates, owners, sources = [1], targets = [[1], Int[]], row_positions = [[1]])
+    inputs = (; anchors = map(p -> p.anchor, panels), coordinates, owners, sources = [1], targets = [[1], Int[]], row_positions = [[1]])
     high, low = BI._curved_exact_offset(P, inputs, 1, 1)
     @test !iszero(low[1])
     cache = BI._curved_gl_near_cache(P, g.surrogate)
@@ -302,4 +302,22 @@ end
         @test all(iszero, values(stats.curved_certificate_exits))
         @test sum(abs, row .- reference) <= 1e-12 * sum(abs, reference)
     end
+end
+
+@testset "Batch builder retains Duffy exclusions on affine self fallback" begin
+    rule = BI.gl_tensor_rule(4)
+    panel = BI.TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 1.0, 1.0, rule, rule, :gl, 1)
+    itf = DielectricInterface([panel], [4.0], [1.0])
+    X, N = BI._node_coords(itf)
+    owners = BI._node_owners(itf)
+    q = GCQNearQuad(reuse = false)
+    policy = BI._NodeRulePolicy(0.0)
+    expected, rows, _ = BI._near_panel_blocks(itf, :sl, X, N, owners; q, policy, node_rule = false)
+    targets, blocks, stats = BI._near_panel_blocks(itf, :sl, X, N, owners;
+        q = BI._BatchCurvedNear(q), policy, node_rule = false)
+    @test targets == expected
+    @test blocks == rows
+    @test stats.self_rows == length(panel.points)
+    @test stats.batch_walk.noncurved == length(panel.points)
 end

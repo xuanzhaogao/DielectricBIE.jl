@@ -157,10 +157,11 @@ The targets of a panel's walk: target t is x = y(ur[t], vr[t]) + w[:, t] in the 
 for a node near a shared side, the foot on that side and the node's own step from it, so its distance from the side is
 exact however small); `nrm` the target normals (Dᵀ, 3 × nt) or nothing (single layer); `cell` the fine (u, v) segments
 of an own node with a self row, (0, 0) for the others; `excl` its exclusion rectangle (u0, u1, v0, v1) in the panel's
-parameters (a self row's Duffy rectangle), NaNs for none; `gap` the walks' record of each target's least decision gap
+parameters (a self row's Duffy rectangle), NaNs for none, or empty when there are no exclusions; `gap` the walks'
+record of each target's least decision gap
 (see the walk's header), Inf to start, or empty (the default) for none.
 """
-struct _NearTargets{N <: Union{Nothing, Matrix{Float64}}}
+struct _NearTargets{N <: Union{Nothing, AbstractMatrix{Float64}}}
     ur::Vector{Float64}
     vr::Vector{Float64}
     w::Matrix{Float64}
@@ -179,6 +180,7 @@ _NearTargets(ur, vr, w, nrm, cell, excl, gap, deferred_curved) =
     _NearTargets(ur, vr, w, nrm, cell, excl, gap, deferred_curved, UInt8[])
 @inline _curved_target_route(T, t) = isempty(T.curved_routes) ? UInt8(0) : T.curved_routes[t]
 const _NO_EXCL = (NaN, NaN, NaN, NaN)
+@inline _target_exclusion(T::_NearTargets, t) = isempty(T.excl) ? _NO_EXCL : T.excl[t]
 _NearTargets(ur, vr, w, nrm, cell, excl, gap) = _NearTargets(ur, vr, w, nrm, cell, excl, gap, false)
 _NearTargets(ur, vr, w, nrm, cell, excl) = _NearTargets(ur, vr, w, nrm, cell, excl, Float64[])
 _NearTargets(ur, vr, w, nrm) = _NearTargets(ur, vr, w, nrm, fill((0, 0), length(ur)), fill(_NO_EXCL, length(ur)))
@@ -493,7 +495,7 @@ function _near_box!(walk::_NearWalker, b::_NearBox, tix::Vector{Int})
     T, ws = walk.targets, walk.ws
     rest = _near_take!(ws); held = _near_take!(ws)
     for t in tix
-        s = _excl_state(b, T.excl[t])
+        s = _excl_state(b, _target_exclusion(T, t))
         s == 0 ? push!(rest, t) : s == 2 && push!(held, t)
     end
     isempty(held) || _near_held!(walk, b, held)
@@ -635,7 +637,7 @@ function _near_held!(walk::_NearWalker, b::_NearBox, held::Vector{Int})
     one = _near_take!(ws)
     for t in held
         empty!(one); push!(one, t)
-        e = T.excl[t]
+        e = _target_exclusion(T, t)
         ext_u = b.ua < e[1] || b.ub > e[2]; ext_v = b.va < e[3] || b.vb > e[4]
         split_u = ext_u && (!ext_v || sh.lu >= sh.lv)
         r, (k, a, bb), lo, hi = split_u ? (ru, (b.ku, b.ua, b.ub), e[1], e[2]) : (rv, (b.kv, b.va, b.vb), e[3], e[4])

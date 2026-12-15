@@ -80,7 +80,7 @@ function _curved_placement_summary(counts, tier)
         non_global = sum(c -> getproperty(c, tier).non_global, counts; init = 0))
 end
 
-function _curved_batch_summary(state, plan)
+function _curved_batch_summary(state, plan, targets)
     gl = gcq = unresolved_offset = unplaced_foot = 0
     noncurved = unresolved_fit = collapsed_edge = unsupported_rule = 0
     for (k, kind) in enumerate(state.kinds)
@@ -91,7 +91,7 @@ function _curved_batch_summary(state, plan)
             unresolved_offset += c.unresolved_offset
             unplaced_foot += c.unplaced_foot
         else
-            n = count(==((0, 0)), plan.src[k])
+            n = plan.exact == plan.gated == 0 ? length(targets[k].cell) : count(==((0, 0)), plan.src[k])
             kind === :noncurved && (noncurved += n)
             kind === :unresolved_fit && (unresolved_fit += n)
             kind === :collapsed_edge && (collapsed_edge += n)
@@ -182,9 +182,16 @@ end
 @inline function _curved_batch_target(g::G, cache::C, T::Targets, t::Int, kernel::Val{K};
                                       placement = nothing, placement_audit = nothing,
                                       placement_iterations = _CURVED_CLOSEST_ITERATIONS, position = nothing
-                                      ) where {G <: _CurvedGeom, C, Targets <: _NearTargets, K}
+                                      )::Tuple{_CurvedGLNearTarget, _CurvedBatchPlacement} where {G <: _CurvedGeom, C, Targets <: _NearTargets, K}
     _curved_batch_anchor_route(g, cache, T, t) &&
         return _curved_batch_anchor(cache, T, t, kernel, position), _BATCH_PLACED
+    return _curved_batch_close_target(g, cache, T, t, kernel, placement, placement_audit,
+                                      placement_iterations, position)
+end
+
+@inline function _curved_batch_close_target(g::G, cache::C, T::Targets, t::Int, kernel::Val{K},
+                                             placement, placement_audit::F, placement_iterations::Int,
+                                             position::S)::Tuple{_CurvedGLNearTarget, _CurvedBatchPlacement} where {G, C, Targets, K, F, S}
     if T.deferred_curved && T.cell[t] == (0, 0)
         x = position === nothing ? _curved_gl_offset(T, t) : position[1]
         u, v, w, capped = _recorded_curved_point(g.P, x, placement, placement_audit, placement_iterations)
@@ -218,14 +225,15 @@ function _curved_batch_record_target!(positions, g::G, cache::C, T::Targets, t, 
                                       placement_iterations = _CURVED_CLOSEST_ITERATIONS,
                                       exact_inputs = nothing, k = 0) where {G <: _CurvedGeom, C, Targets <: _NearTargets}
     if _curved_batch_anchor_route(g, cache, T, t)
-        target = _curved_batch_anchor(cache, T, t, kernel)
         placement === nothing || (placement.anchor.rows += 1)
+        w = _curved_gl_offset(T, t) .- Tuple(cache.origin)
+        return _curved_near_cost_hint(cache, (0.0, 0.0), w, false, kernel).points
     else
         exact_band = placement === nothing ? nothing : placement.exact_band
         position = exact_inputs === nothing || T.cell[t] != (0, 0) ? nothing :
                    _curved_exact_offset(g.P, exact_inputs, k, t)
-        target, status = _curved_batch_target(g, cache, T, t, kernel; placement = exact_band,
-                                                placement_audit, placement_iterations, position)
+        target, status = _curved_batch_close_target(g, cache, T, t, kernel, exact_band,
+                                                      placement_audit, placement_iterations, position)
         push!(positions.values, (target, status))
         positions.close[t] = length(positions.values)
         status === _BATCH_PLACED || return budget ÷ 4

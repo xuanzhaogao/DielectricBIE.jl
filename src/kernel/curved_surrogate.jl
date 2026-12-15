@@ -316,7 +316,11 @@ end
 # the integration constant set to give zero at u = 0.
 function _surrogate_integrate_u(C)
     m, n = size(C)
-    D = zeros(eltype(C), m + 1, n)
+    return _surrogate_integrate_u!(zeros(eltype(C), m + 1, n), C)
+end
+
+function _surrogate_integrate_u!(D, C)
+    m, n = size(C)
     for j in 1:n
         D[2,j] = 0.5C[1,j]
         if m > 1
@@ -343,7 +347,7 @@ function _surrogate_tangent_coefficients(p, n, origin, ::Type{R}=Float64;
     U,V = map(t -> SVector{3,R}(t[1]),tangents),map(t -> SVector{3,R}(t[2]),tangents)
     all(t -> all(isfinite, t), U) && all(t -> all(isfinite, t), V) || return nothing
     A = _surrogate_integrate_u(transform(U))
-    B = permutedims(_surrogate_integrate_u(permutedims(transform(V))))
+    B = _surrogate_integrate_v(transform(V))
     C = zeros(_CurvedCoeff, n+2, n+2)
     # Recover mixed modes along the more oscillatory axis. Dividing
     # by its degree avoids amplifying noise across the other axis.

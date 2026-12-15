@@ -408,7 +408,7 @@ function _panel_list(ps, P::CurvedPanel, k::Int, sel::Union{_CurvedNearSel, _Cur
         return collect(axes(X, 2)), falses(size(X, 2))
     end
     cand = sort!(inrange(tree, collect(c), R))
-    ts = filter(t -> @inbounds(_isnear(legacy, (X[1, t], X[2, t], X[3, t]))), cand)
+    ts = filter!(t -> @inbounds(_isnear(legacy, (X[1, t], X[2, t], X[3, t]))), cand)
     cl = c .- P.anchor
     if sel isa _CurvedBernsteinSel
         cache = _curved_bernstein_cache()
@@ -447,7 +447,7 @@ function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tr
         collect(axes(X, 2))
     else
         cand = sort!(inrange(tree, collect(c), R))
-        filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
+        filter!(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
     end
     kernel === :dl && return _dl_panel_list((t, xl) -> true, ps, P, g.o, ts, X, owners, hb)
     zero = falses(length(ts))
@@ -502,7 +502,7 @@ dispatched dynamically.
 function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm, owners, kernel::Symbol;
                         hon::Float64 = -1.0, deferred_curved::Bool = false,
                         placement = nothing, placement_audit = nothing, placement_iterations = _CURVED_CLOSEST_ITERATIONS,
-                        far_cache = nothing)
+                        far_cache = nothing, share_normals::Bool = false)
     nt = length(ts)
     ur = zeros(nt); vr = zeros(nt); W = zeros(3, nt); cell = fill((0, 0), nt)
     P = ps[k]; g = gs[k]
@@ -522,8 +522,9 @@ function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm
         end
         a = b + 1
     end
-    normals = kernel === :dl ? repeat(collect(_dl_panel_normal(P)), 1, nt) : kernel === :dt ? Nrm[:, ts] : nothing
-    return _NearTargets(ur, vr, W, normals, cell, fill(_NO_EXCL, nt), Float64[], deferred_curved, routes)
+    normals = kernel === :dl ? repeat(collect(_dl_panel_normal(P)), 1, nt) :
+              kernel !== :dt ? nothing : share_normals ? view(Nrm, :, ts) : Nrm[:, ts]
+    return _NearTargets(ur, vr, W, normals, cell, NTuple{4, Float64}[], Float64[], deferred_curved, routes)
 end
 
 # the panel whose node places a target on panel k: k when k owns it (its self row), else its first owner's; 0 for none
@@ -800,12 +801,13 @@ _strict_curved_walk(::_GLCurvedNear) = true
 """
     _CurvedOmissionList(; gl = (), gcq = ())
 
-Opt in to a radius measured in corner diameters around the source nodes.
-Provide `order => radius` pairs for the mesh used in the calibration.
-GCQ radii calibrated on a solved density are specific to that density and
-carry no certified omission bound. An unlisted order or an infinite radius
-uses the legacy selector for that source. GL × GL uses the larger axis
-order. GCQ × GL uses the tangential GL order independently of the number
+The builder uses the legacy near list by default. Supply this calibrated
+option-A list explicitly for the fixtures used in the calibration. Radii are
+measured in corner diameters around the source nodes and given as
+`order => radius` pairs. GCQ radii calibrated on a solved density are
+specific to that density and carry no certified omission bound. An unlisted
+order or an infinite radius uses the legacy selector for that source.
+GL × GL uses the larger axis order. GCQ × GL uses the tangential GL order independently of the number
 of fine radial nodes per segment.
 """
 struct _CurvedOmissionList{G <: Tuple, C <: Tuple}
@@ -1003,9 +1005,11 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     hb = kernel in (:dt, :dl) || hbox === nothing ? _snap_floor(ps) : Float64(hbox)
     hon = kernel === :sl || unowned_dt ? hb : -1.0
     unowned = hon >= 0 && unowned_targets
-    TT = kernel in (:dt, :dl) ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
+    share_normals = kernel === :dt && !unowned_targets && q isa _BatchCurvedNear
+    TT = share_normals ? _NearTargets{typeof(view(Nrm, :, Int[]))} :
+         kernel in (:dt, :dl) ? _NearTargets{Matrix{Float64}} : _NearTargets{Nothing}
     Ts = Vector{TT}(undef, length(prod))
-    rpos = Vector{Vector{Int}}(undef, length(prod))
+    rpos = Vector{Union{Base.OneTo{Int}, Vector{Int}}}(undef, length(prod))
     placement_counts = if q isa Union{_BatchCurvedNear, _ExactCurvedNear} || placement_audit !== nothing
         [(; anchor = _CurvedPlacementCounts(), exact_band = _CurvedPlacementCounts(),
           nondeferred = _CurvedPlacementCounts(), contact = _CurvedPlacementCounts()) for _ in prod]
@@ -1015,8 +1019,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     if m == 0                                                   # (no targets: empty lists, no KD tree)
         for (i, k) in enumerate(prod)
             tsl[k] = Int[]; zero[k] = falses(0)
-            rpos[i] = Int[]
-            Ts[i] = _panel_targets(ps, gs, k, Int[], X, Nrm, owners, kernel)
+            rpos[i] = Base.OneTo(0)
+            Ts[i] = _panel_targets(ps, gs, k, Int[], X, Nrm, owners, kernel; share_normals)
         end
     else
         tree = listed_targets === nothing ? KDTree(X) : nothing
@@ -1042,11 +1046,11 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             end
             tsl[k] = ts; zero[k] = z
             has_zero = any(z)
-            rows = has_zero ? findall(!, z) : collect(eachindex(ts))
+            rows = has_zero ? findall(!, z) : eachindex(ts)
             rpos[i] = rows
             placement = placement_counts === nothing ? nothing : placement_counts[i].nondeferred
             Ts[i] = _panel_targets(ps, gs, k, has_zero ? ts[rows] : ts, X, Nrm, owners, kernel;
-                                   hon, deferred_curved, placement, placement_audit, placement_iterations, far_cache)
+                                   hon, deferred_curved, placement, placement_audit, placement_iterations, far_cache, share_normals)
         end
     end
     unowned_dt && _place_contact_normals!(Ts, ps, prod, tsl, rpos, owners, hb)
@@ -1055,7 +1059,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     t2 = time()
     psub = ps[prod]; gsub = gs[prod]
     plan = isempty(prod) ? nothing :
-           _reuse_plan(psub, gsub, Ts, kernel; reuse = cf.reuse, η_leaf = cf.η_leaf, max_depth = cf.max_depth)
+           _reuse_plan(psub, gsub, Ts, kernel; reuse = cf.reuse, η_leaf = cf.η_leaf, max_depth = cf.max_depth,
+                       compact_unshared = q isa _BatchCurvedNear)
     t_keys = time() - t2
     # Allocate independent blocks in parallel. Row writers first touch
     # the payload as they fill it.
@@ -1082,7 +1087,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         nothing
     end
     exact_inputs = if q isa Union{_BatchCurvedNear, _ExactCurvedNear} && kernel !== :dl
-        (; panels = ps, sources = prod, targets = tsl, row_positions = rpos, coordinates = X, owners,
+        (; anchors = map(p -> p.anchor, ps), sources = prod, targets = tsl, row_positions = rpos, coordinates = X, owners,
            counts = Ref(_EMPTY_CURVED_EXACT), elapsed_ns = Threads.Atomic{UInt64}(0))
     else
         nothing
@@ -1153,7 +1158,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             stencil_rows))
     end
     q isa _GLCurvedNear && (stats = merge(stats, (; gl_near_rows)))
-    batch_state === nothing || (stats = merge(stats, _curved_batch_summary(batch_state, plan)))
+    batch_state === nothing || (stats = merge(stats, _curved_batch_summary(batch_state, plan, Ts)))
     if placement_counts !== nothing
         batch_placement = (;
             anchor = _curved_placement_summary(placement_counts, :anchor),
@@ -1196,7 +1201,7 @@ end
 
 # the rows of product panel i (prod[i]) that the plan shares (src: (representative's index in prod, its pair)), copied
 # from the representatives' blocks
-function _copy_shared!(blocks, prod::Vector{Int}, rpos::Vector{Vector{Int}}, src::Vector{NTuple{2, Int}}, i::Int)
+function _copy_shared!(blocks, prod::Vector{Int}, rpos, src::Vector{NTuple{2, Int}}, i::Int)
     B = blocks[prod[i]]; rk = rpos[i]
     for (t, (i2, t2)) in enumerate(src)
         i2 == 0 && continue
