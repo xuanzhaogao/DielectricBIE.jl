@@ -110,6 +110,12 @@ struct _CurvedGLSelfDirectZero <: _CurvedGLSelfFrameRules
     row::Vector{Float64}
 end
 
+const _CURVED_GL_SELF_REFINED_ORDERS = (
+    (52,44,32,24,32,16),
+    (68,60,44,34,40,24),
+    (84,76,56,44,52,36),
+)
+
 mutable struct _CurvedGLSelfLocalRules <: _CurvedGLSelfFrameRules
     panel::CurvedPanel
     fine::_CurvedSurrogate
@@ -119,10 +125,10 @@ mutable struct _CurvedGLSelfLocalRules <: _CurvedGLSelfFrameRules
     embedded::Union{Nothing,_CurvedGLSelfEmbeddedCache}
     witness::Union{Nothing,_CurvedGLSelfLocalWitness}
     gaussian::Union{Nothing,_CurvedGLSelfLocalGauss}
-    refined::Union{Nothing,_CurvedGLSelfLocalGauss}
+    refined::Vector{Union{Missing,Nothing,_CurvedGLSelfLocalGauss}}
+    first_refined::Int
     tried_coarse::Bool
     tried_gaussian::Bool
-    tried_refined::Bool
     row::Vector{Float64}
     comparison::Vector{Float64}
 end
@@ -178,8 +184,13 @@ function _curved_gl_self_local_fit_rules(panel,local_panel,g;zero_only=false)
     zero_only && return nothing
     embedded = _curved_gl_self_batch_variation(fine) <= 0.85 ?
         _curved_gl_self_embedded_cache(local_panel,fine,_CurvedGLSelfScratch();stream=true) : nothing
-    return _CurvedGLSelfLocalRules(local_panel,fine,coarse_order,coarse,zero_witnesses,embedded,nothing,nothing,nothing,false,false,false,
-                                  zeros(length(panel.points)),zeros(length(panel.points)))
+    # The world fit supplies a starting order only. Every accepted
+    # row still compares independent lifted fits and both quadrature axes.
+    degree = maximum(size(g.coeffs))
+    first_refined = degree <= 34 ? 1 : degree <= 46 ? 2 : 3
+    refined = Vector{Union{Missing,Nothing,_CurvedGLSelfLocalGauss}}(missing,length(_CURVED_GL_SELF_REFINED_ORDERS))
+    return _CurvedGLSelfLocalRules(local_panel,fine,coarse_order,coarse,zero_witnesses,embedded,nothing,nothing,
+                                  refined,first_refined,false,false,zeros(length(panel.points)),zeros(length(panel.points)))
 end
 
 function _curved_gl_self_local_prepare_coarse!(rules)
@@ -230,24 +241,24 @@ function _curved_gl_self_checked_gauss(panel,fine,coarse,high_radial,low_radial,
     return _CurvedGLSelfLocalGauss(high,(radial_check,angular,geometry),_CurvedGLSelfWorkspace(largest))
 end
 
-function _curved_gl_self_refined_gauss!(rules)
-    if !rules.tried_refined
-        rules.tried_refined = true
-        # Fit the original chart on two larger lifted grids once per panel.
-        # The independent fit and both quadrature axes witness each row.
-        rules.refined = try
-            panel,diameter = rules.panel,rules.fine.diameter
-            fine = _curved_gl_self_local_fit(panel,52,diameter)
-            coarse = _curved_gl_self_local_fit(panel,44,diameter)
-            if fine !== nothing && coarse !== nothing
-                _curved_gl_self_checked_gauss(panel,fine,coarse,32,24,32,16)
-            end
-        catch err
-            _surrogate_chart_error(err) || rethrow()
-            nothing
+function _curved_gl_self_refined_gauss!(rules,level)
+    saved = rules.refined[level]
+    saved === missing || return saved
+    # A level is built at most once for the active panel lease.
+    q,qlo,r,rlo,a,alo = _CURVED_GL_SELF_REFINED_ORDERS[level]
+    saved = try
+        panel,diameter = rules.panel,rules.fine.diameter
+        fine = _curved_gl_self_local_fit(panel,q,diameter)
+        coarse = _curved_gl_self_local_fit(panel,qlo,diameter)
+        if fine !== nothing && coarse !== nothing
+            _curved_gl_self_checked_gauss(panel,fine,coarse,r,rlo,a,alo)
         end
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
     end
-    return rules.refined
+    rules.refined[level] = saved
+    return saved
 end
 
 const _CURVED_GL_SELF_LOCAL_ROWS = Threads.Atomic{Int}(0)
@@ -449,10 +460,14 @@ end
     end
     retry_local && Threads.atomic_add!(_CURVED_GL_SELF_LOCAL_REJECTS,1)
     original || return false
-    if rules isa _CurvedGLSelfLocalRules &&
-       _curved_gl_self_checked_row!(row,rules,_curved_gl_self_refined_gauss!(rules),node)
-        Threads.atomic_add!(_CURVED_GL_SELF_REFINED_ROWS,1)
-        return true
+    if rules isa _CurvedGLSelfLocalRules
+        for level in rules.first_refined:length(_CURVED_GL_SELF_REFINED_ORDERS)
+            trial = _curved_gl_self_refined_gauss!(rules,level)
+            if _curved_gl_self_checked_row!(row,rules,trial,node)
+                Threads.atomic_add!(_CURVED_GL_SELF_REFINED_ROWS,1)
+                return true
+            end
+        end
     end
     return _curved_gl_self_original_chart!(row,panel,node)
 end

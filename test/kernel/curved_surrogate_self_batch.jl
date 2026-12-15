@@ -434,10 +434,10 @@ end
     bilinear(u,v) = (u+0.3u*v,v-0.2u*v)
     nodes = [1,66,144]
     rows = zeros(p^2,length(nodes))
-    for amplitude in (0.0,1e-13,1e-14,1e-15,1e-16)
+    for (amplitude,wave) in ((0.0,20),(1e-13,20),(1e-14,20),(1e-15,20),(1e-16,20),(1e-13,48))
         function chart(u,v)
             x,y = bilinear(u,v)
-            z = iszero(amplitude) ? muladd(x,0.3,y) : amplitude*sin(20u)*sin(20v)
+            z = iszero(amplitude) ? muladd(x,0.3,y) : amplitude*sin(wave*u)*sin(wave*v)
             return rotate(x,y,z)
         end
         panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
@@ -465,8 +465,10 @@ end
             work = DB._CurvedGLExactWork(panel)
             reference = zeros(p^2)
             confirmation = similar(reference)
-            DB._curved_gl_exact_integrate!(reference,panel,target,triangles,work,Val(:dt),44,28,1,1)
-            DB._curved_gl_exact_integrate!(confirmation,panel,target,triangles,work,Val(:dt),56,36,2,2)
+            coarse,fine = wave == 20 ? ((44,28,1,1),(56,36,2,2)) :
+                                       ((60,40,2,2),(80,56,4,4))
+            DB._curved_gl_exact_integrate!(reference,panel,target,triangles,work,Val(:dt),coarse...)
+            DB._curved_gl_exact_integrate!(confirmation,panel,target,triangles,work,Val(:dt),fine...)
             scale = sum(abs,confirmation)
             @test sum(abs,reference-confirmation) <= 1e-13scale
             @test sum(abs,view(rows,:,1)-confirmation) <= 1e-12scale
