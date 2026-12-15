@@ -128,6 +128,7 @@ end
     rule = DB.gl_tensor_rule(8)
     panel = CurvedPanel(chart(0.0,0.0),lmap,rule,rule)
     g = DB._fit_curved_surrogate(panel)
+    @test g !== nothing
     error = 0.0
     if g !== nothing
         axis = sinpi.((0:60)./120).^2

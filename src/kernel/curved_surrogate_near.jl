@@ -456,6 +456,13 @@ function _curved_gl_near_workspace(ru,rv,z,w,r,wr,m,panel=nothing)
                                   _CurvedGLStripCaps(0,0),Ref{Union{Nothing,_CurvedGLStripOrder}}(nothing),panel)
 end
 
+function _curved_gl_workspace_for_panel(w,panel)
+    return _CurvedGLNearWorkspace(panel.ru,panel.rv,w.nodes,w.weights,w.radial,w.radial_weights,
+        w.du,w.dv,w.bu,w.bv,w.kernel,w.moment,w.lu,w.lv,w.edge,w.pos,w.step,w.second,w.tu,w.tv,
+        w.first,w.normal_second,w.local_u,w.local_v,w.local_tmp,w.local_coeffs,w.strip_refinements,
+        w.strip_comparison,w.strip_candidate,_CurvedGLStripCaps(0,0),w.strip_order,panel)
+end
+
 _curved_gl_strip_stats(work::_CurvedGLNearWorkspace) =
     (whole_strip_caps=work.strip_caps.whole,close_strip_caps=work.strip_caps.close)
 
@@ -647,24 +654,31 @@ function _curved_gl_near_local_series!(work,g,c)
     _curved_gl_local_axis!(U,x,m)
     _curved_gl_local_axis!(V,y,n)
     z = zero(_CurvedCoeff)
-    @inbounds for j in 1:n, i in 1:m
-        a = z
-        for k in i:m
-            a = muladd(U[i,k],C[k,j],a)
+    # Accumulate each coefficient in its original summation order, but
+    # update independent contiguous coefficients together.
+    @inbounds for j in 1:n
+        for i in 1:m
+            tmp[i,j] = z
         end
-        tmp[i,j] = a
+        for k in 1:m
+            c = C[k,j]
+            @simd for i in 1:k
+                tmp[i,j] = muladd(U[i,k],c,tmp[i,j])
+            end
+        end
     end
-    variation = 0.0
     fill!(coeffs,z)
+    @inbounds for k in 1:n, j in 1:k
+        s = V[j,k]
+        @simd for i in 1:m
+            coeffs[i,j] = muladd(s,tmp[i,k],coeffs[i,j])
+        end
+    end
+    coeffs[1,1] = z
+    variation = 0.0
     @inbounds for j in 1:n, i in 1:m
         order = i+j-2
-        iszero(order) && continue
-        a = z
-        for k in j:n
-            a = muladd(V[j,k],tmp[i,k],a)
-        end
-        coeffs[i,j] = a
-        order > 1 && (variation += order*_norm3(a))
+        order > 1 && (variation += order*_norm3(coeffs[i,j]))
     end
     a,b = coeffs[2,1],coeffs[1,2]
     # Lower bound for the least stretch of the scaled chart on the local

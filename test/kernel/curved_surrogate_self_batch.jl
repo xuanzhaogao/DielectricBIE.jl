@@ -21,6 +21,13 @@ end
         chart(u,v) = (u,v,0.09u^degree+0.07v^degree)
         panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
         g = DB._fit_curved_surrogate(panel)
+        direct = DB._curved_gl_self_panel_slices(g,radial,nothing)
+        batched = DB._curved_gl_self_panel_slices(g,radial,lease;contract=true)
+        for (a,b) in zip(direct,batched)
+            active = 1:a.rows
+            @test view(b.step,active,:) ≈ a.step rtol=32eps(Float64)
+            @test view(b.remainder,active,:) ≈ a.remainder rtol=32eps(Float64)
+        end
         for kernel in (Val(:dt),Val(:sl))
             DB._curved_gl_self_rows!(rows,panel,g,radial,lease,nodes,kernel)
             DB._curved_gl_self_rows!(reference,panel,g,radial,DB._CurvedGLSelfScratch(),nodes,kernel)
@@ -403,14 +410,70 @@ end
         @test isinf(DB._curved_gl_self_zero_bound(local_panel,fine))
         radial = DB._curved_gl_self_radial(p,DB._curved_gl_self_batch_radial_order(panel,fit))
         rows = zeros(p^2,p^2)
-        before = DB._curved_gl_self_weak_routes().absolute_zero
+        before = DB._curved_gl_self_weak_routes()
         original = DB._curved_gl_self_original_chart_rows()
         DB._curved_gl_self_rows!(rows,panel,fit,radial,DB._CurvedGLSelfScratch(),axes(rows,2),Val(:dt))
         @test iszero(rows)
-        @test DB._curved_gl_self_weak_routes().absolute_zero == before+p^2
+        after = DB._curved_gl_self_weak_routes()
+        @test after.absolute_zero == before.absolute_zero+p^2
+        @test after.numerical_zero == before.numerical_zero+p^2
+        @test after.analytic_zero == before.analytic_zero
+        @test after.direct_zero == before.direct_zero
         @test DB._curved_gl_self_original_chart_rows() == original
     end
     @test !DB._curved_gl_chart_is_planar((u,v) -> (u,v,u/0.0))
+end
+
+@testset "Weak GL self analytic certificate and rejected rows" begin
+    DB = DielectricBIE
+    p = 12
+    rule = DB.gl_tensor_rule(p)
+    c,s = cos(0.7),sin(0.7)
+    a,b = cos(1.1),sin(1.1)
+    rotate(x,y,z) = (c*x-s*y,a*(s*x+c*y)-b*z,b*(s*x+c*y)+a*z)
+    bilinear(u,v) = (u+0.3u*v,v-0.2u*v)
+    nodes = [1,66,144]
+    rows = zeros(p^2,length(nodes))
+    for (amplitude,wave) in ((0.0,20),(1e-13,20),(1e-14,20),(1e-15,20),(1e-16,20),(1e-13,48))
+        function chart(u,v)
+            x,y = bilinear(u,v)
+            z = iszero(amplitude) ? muladd(x,0.3,y) : amplitude*sin(wave*u)*sin(wave*v)
+            return rotate(x,y,z)
+        end
+        panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+        fit = DB._fit_curved_surrogate(panel)
+        radial = DB._curved_gl_self_radial(p,DB._curved_gl_self_batch_radial_order(panel,fit))
+        before = DB._curved_gl_self_weak_routes()
+        original = DB._curved_gl_self_original_chart_rows().rows
+        rejected = DB._curved_gl_self_local_frame_rows().rejected
+        DB._curved_gl_self_rows!(rows,panel,fit,radial,DB._CurvedGLSelfScratch(),nodes,Val(:dt))
+        after = DB._curved_gl_self_weak_routes()
+        if iszero(amplitude)
+            @test iszero(rows)
+            @test after.analytic_zero == before.analytic_zero+length(nodes)
+            @test DB._curved_gl_self_original_chart_rows().rows == original
+            @test DB._curved_gl_self_local_frame_rows().rejected == rejected
+        else
+            @test all(row -> sum(abs,row) > 0,eachcol(rows))
+            @test after.absolute_zero == before.absolute_zero
+            @test after.refined == before.refined+length(nodes)
+            @test DB._curved_gl_self_original_chart_rows().rows == original
+            @test DB._curved_gl_self_local_frame_rows().rejected == rejected+length(nodes)
+            # Refine the original-chart quadrature beyond its small-action floor.
+            target = DB._curved_gl_exact_self_target(panel,nodes[1])
+            triangles = DB._curved_gl_exact_triangles(panel,target)
+            work = DB._CurvedGLExactWork(panel)
+            reference = zeros(p^2)
+            confirmation = similar(reference)
+            coarse,fine = wave == 20 ? ((44,28,1,1),(56,36,2,2)) :
+                                       ((60,40,2,2),(80,56,4,4))
+            DB._curved_gl_exact_integrate!(reference,panel,target,triangles,work,Val(:dt),coarse...)
+            DB._curved_gl_exact_integrate!(confirmation,panel,target,triangles,work,Val(:dt),fine...)
+            scale = sum(abs,confirmation)
+            @test sum(abs,reference-confirmation) <= 1e-13scale
+            @test sum(abs,view(rows,:,1)-confirmation) <= 1e-12scale
+        end
+    end
 end
 
 @testset "Curved GL self keeps the action of small nonzero bumps" begin
@@ -517,6 +580,8 @@ end
     cache = DB._curved_gl_self_batch_cache(panel,g,radial)
     trial = cache.interpolated
     @test trial !== nothing
+    @test cache.reduced !== nothing
+    @test length(cache.reduced.stencils.radial.nodes)+5 == length(trial.stencils.radial.nodes)
     @test trial.angular_weights === cache.embedded.angular_weights
     @test length(trial.stencils.radial.nodes) < length(cache.embedded.stencils.radial.nodes)
     rows = zeros(n,n)
@@ -563,9 +628,19 @@ end
     DB._curved_gl_self_rows!(dest,plane,flat,radial,scratch,nodes,Val(:dt))
     @test all(iszero,dest)
     @test DB._curved_gl_self_rule_retries(scratch) ==
-        (interpolated=prior.interpolated+length(nodes),embedded=prior.embedded+length(nodes))
+        (reduced=prior.reduced+length(nodes),
+         interpolated=prior.interpolated+length(nodes),embedded=prior.embedded+length(nodes))
     @test DB._curved_gl_self_rule_retries() ==
-        (interpolated=process_prior.interpolated+length(nodes),embedded=process_prior.embedded+length(nodes))
+        (reduced=process_prior.reduced+length(nodes),
+         interpolated=process_prior.interpolated+length(nodes),embedded=process_prior.embedded+length(nodes))
+
+    reused_plan = DB._curved_gl_self_stream_plan(plane,flat,radial,scratch)
+    DB._curved_gl_self_stream_rows!(dest,reused_plan,nodes,Val(:dt))
+    @test reused_plan.refresh
+    reference = similar(dest)
+    DB._curved_gl_self_rows!(reference,plane,flat,radial,DB._CurvedGLSelfScratch(),nodes,Val(:sl))
+    DB._curved_gl_self_stream_rows!(dest,reused_plan,nodes,Val(:sl))
+    @test isequal(dest,reference)
 end
 
 @testset "Direct exact-chart GL self and off-panel rows" begin

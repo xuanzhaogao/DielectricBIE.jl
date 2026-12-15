@@ -43,10 +43,12 @@ _CurvedGCQPointBuffers() = _CurvedGCQPointBuffers(
 struct _CurvedGCQNearScratch
     own::_CurvedGCQOwnScratch
     points::Dict{Int,_CurvedGCQPointBuffers}
+    box_lease::_CurvedGLBoxLease
     in_use::Threads.Atomic{Bool}
 end
 
-_CurvedGCQNearScratch(own,points) = _CurvedGCQNearScratch(own,points,Threads.Atomic{Bool}(false))
+_CurvedGCQNearScratch(own,points) =
+    _CurvedGCQNearScratch(own,points,_CurvedGLBoxLease(),Threads.Atomic{Bool}(false))
 
 _CurvedGCQNearScratch(;own_rule_store=nothing) =
     _CurvedGCQNearScratch(_CurvedGCQOwnScratch(;rule_store=own_rule_store),Dict{Int,_CurvedGCQPointBuffers}())
@@ -59,11 +61,13 @@ struct _CurvedGCQRuleStore
     lock::ReentrantLock
     rules::Dict{_CurvedGCQRuleKey,_CurvedGCQBoxRule}
     measures::Dict{_CurvedGCQRuleKey,Bool}
+    local_patches::_CurvedGCQPatchStore
 end
 
 function _curved_gcq_rule_store(panel,g)
     return _CurvedGCQRuleStore(g,panel.ru,panel.rv,_CurvedGCQAxisRules(),ReentrantLock(),
-                               Dict{_CurvedGCQRuleKey,_CurvedGCQBoxRule}(),Dict{_CurvedGCQRuleKey,Bool}())
+                               Dict{_CurvedGCQRuleKey,_CurvedGCQBoxRule}(),Dict{_CurvedGCQRuleKey,Bool}(),
+                               _CurvedGCQPatchStore())
 end
 
 _curved_gcq_rule_key(box,order,transverse,refined) =
@@ -347,6 +351,13 @@ function _curved_gcq_batch_root(g,hessian)
     return box
 end
 
+_curved_gcq_project_measure!(::Nothing,slices,basis) = slices*basis
+
+function _curved_gcq_project_measure!(buffer,slices,basis)
+    dest = _curved_tensor_matrix!(buffer,size(slices,1),size(basis,2))
+    return mul!(dest,slices,basis)
+end
+
 function _curved_gcq_admission_measure(g,P,box,rule,refs,candidate_v_order,workspace=nothing,axis_store=nothing)
     # The checked rule can already have substituted a finer transverse
     # rule. Raise both axes from the actual rule before comparison.
@@ -355,11 +366,16 @@ function _curved_gcq_admission_measure(g,P,box,rule,refs,candidate_v_order,works
     u,bu = _curved_gcq_batch_u(axis_store,P.ru,refs[1],refs[2],ua,ub)
     v,bv = _curved_gl_batch_axis(P.rv,ref_v...,va,vb)
     jac = _curved_gcq_batch_measure_geometry!(workspace,g,box,u,v)
-    buffer = workspace === nothing ? nothing : workspace.measure_reference
-    high = _curved_gcq_measure_slices!(buffer,bv,jac,length(u))*bu
-    buffer = workspace === nothing ? nothing : workspace.measure_candidate
-    candidate = _curved_gcq_measure_slices!(buffer,rule.v,rule.jac,size(rule.u,1))*rule.u
-    return sum(abs,candidate-high) <= 2e-14sum(abs,high)
+    reference = workspace === nothing ? nothing : workspace.measure_reference
+    high_buffer = workspace === nothing ? nothing : workspace.projected_reference
+    high = _curved_gcq_project_measure!(high_buffer,
+        _curved_gcq_measure_slices!(reference,bv,jac,length(u)),bu)
+    lower = workspace === nothing ? nothing : workspace.measure_candidate
+    candidate_buffer = workspace === nothing ? nothing : workspace.projected_candidate
+    candidate = _curved_gcq_project_measure!(candidate_buffer,
+        _curved_gcq_measure_slices!(lower,rule.v,rule.jac,size(rule.u,1)),rule.u)
+    error = sum(i -> abs(candidate[i]-high[i]),eachindex(candidate,high))
+    return error <= 2e-14sum(abs,high)
 end
 
 function _curved_gcq_self_order(panel,g,local_order)
@@ -423,7 +439,8 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     rules = _CurvedNearPages{_CurvedGCQBoxRule}(tree_size)
     root = _curved_gcq_batch_root(g,hessian)
     boxes[1] = root
-    workspace = _CurvedGLBoxWorkspace(g)
+    workspace = scratch === nothing ? _CurvedGLBoxWorkspace(g) :
+        _CurvedGLBoxWorkspace(g;lease=scratch.box_lease)
     axes = rule_store.axes
     rule = _curved_gcq_published_rule!(rule_store,root,legendre,transverse,transverse_reference) do
         _curved_gcq_batch_checked_rule(g,panel,legendre,jacobi,root,transverse,transverse_reference,
@@ -451,7 +468,8 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     root_legacy = _curved_admission_legacy_remainder(root_admission)
     origin = _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.0)))
     global_scale = max(sum(norm,g.cu),sum(norm,g.cv))/2
-    work = _CurvedGCQLocalWork(panel.ru,panel.rv,g,local_order,radial_order,local_geometry,workspace)
+    work = _CurvedGCQLocalWork(panel.ru,panel.rv,g,local_order,radial_order,local_geometry,workspace;
+                              exact_patches=rule_store.local_patches)
     self_work = self_order == local_order ? work :
         _CurvedGCQLocalWork(panel.ru,panel.rv,g,self_order,radial_order,local_geometry,workspace)
     self_work.patches = work.patches

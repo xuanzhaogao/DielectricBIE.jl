@@ -316,11 +316,26 @@ function _curved_gcq_own_axis(work,profile,index,rule,interval,weighted)
     shared = work.shared
     if shared !== nothing
         published = weighted ? shared.weighted : shared.unweighted
-        axis = lock(shared.lock) do
-            _curved_gcq_own_axis!(published,key,keep,buffer[index],work,profile,rule,interval,weighted)
+        axis,can_publish = lock(shared.lock) do
+            get(published,key,nothing),length(published) < keep
+        end
+        if axis === nothing
+            candidate = buffer[index]
+            _curved_gcq_own_fill_axis!(candidate,work,profile,rule,interval,weighted) || return nothing
+            can_publish || return candidate
+            # Moment construction uses only this stream's scratch. Hold the
+            # source lock for publication, never for the quadrature.
+            axis = lock(shared.lock) do
+                stored = get(published,key,nothing)
+                stored === nothing || return stored
+                length(published) < keep || return candidate
+                stored = _CurvedGCQOwnAxis(copy(candidate.fine),copy(candidate.lower))
+                published[key] = stored
+                return stored
+            end
         end
         # The overflow case borrows the current stream's work buffer.
-        axis === nothing || axis === buffer[index] || (cache[key] = axis)
+        axis === buffer[index] || (cache[key] = axis)
         return axis
     end
     return _curved_gcq_own_axis!(cache,key,keep,buffer[index],work,profile,rule,interval,weighted)
@@ -329,17 +344,22 @@ end
 function _curved_gcq_own_axis!(cache,key,keep,axis,work,profile,rule,interval,weighted)
     saved = get(cache,key,nothing)
     saved === nothing || return saved
-    if weighted
-        _curved_gcq_own_weighted!(axis.fine,work,profile,rule,interval...) || return nothing
-    else
-        _curved_gcq_own_unweighted!(axis.fine,work,profile,rule,interval...)
-    end
-    _curved_gcq_own_embed!(axis.lower,profile,axis.fine)
+    _curved_gcq_own_fill_axis!(axis,work,profile,rule,interval,weighted) || return nothing
     if length(cache) < keep
         axis = _CurvedGCQOwnAxis(copy(axis.fine),copy(axis.lower))
         cache[key] = axis
     end
     return axis
+end
+
+function _curved_gcq_own_fill_axis!(axis,work,profile,rule,interval,weighted)
+    if weighted
+        _curved_gcq_own_weighted!(axis.fine,work,profile,rule,interval...) || return false
+    else
+        _curved_gcq_own_unweighted!(axis.fine,work,profile,rule,interval...)
+    end
+    _curved_gcq_own_embed!(axis.lower,profile,axis.fine)
+    return true
 end
 
 function _curved_gcq_own_offsets!(dest,nodes,interval,foot,inverse_width)

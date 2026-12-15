@@ -61,6 +61,30 @@ end
     @test DB._fit_curved_surrogate(oscillatory; max_degree = 12) === nothing
 end
 
+@testset "Lifted curvature check on a graded gnomonic chart" begin
+    DB = _SurrogateTestBIE
+    warp(q) = q+0.95q*(1-q)*(2q-1)
+    function sphere(u,v)
+        x,y,z = warp(u)/8-1,warp(v)/8-1,one(u)
+        s = sqrt(x^2+y^2+z^2)
+        return (x/s,y/s,z/s)
+    end
+    local_map(u,v) = sphere(u,v) .- sphere(zero(u),zero(v))
+    for p in (8,12)
+        rule = DB.gl_tensor_rule(p)
+        panel = CurvedPanel(sphere(0.0,0.0),local_map,rule,rule)
+        g = DB._fit_curved_surrogate(panel)
+        @test g !== nothing
+        if g !== nothing
+            for uv in ((0.001,0.997),(0.25,0.5),(0.973,0.02))
+                actual = DB._curved_surrogate_value(g,uv)
+                expected = local_map(BigFloat.(uv)...)
+                @test norm(actual .- expected) <= 1e-15g.diameter
+            end
+        end
+    end
+end
+
 function _surrogate_test_reference(panel, target, κ, order)
     z, w = gausslegendre(order)
     t, w = (z .+ 1) ./ 2, w ./ 2

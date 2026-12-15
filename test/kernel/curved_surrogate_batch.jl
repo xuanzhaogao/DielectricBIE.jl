@@ -5,6 +5,56 @@ end
 
 using SpecialFunctions: besselj
 
+@testset "Tensor geometry on rectangular quadrature rules" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(12)
+    chart(u,v) = (u,v,0.2sin(u+v)*cos(v^2)-0.1u^3*v)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    work = DB._CurvedGLBoxWorkspace(g)
+    bounds = (0.375,0.5,0.25,0.5)
+    z = first(DB._curved_gl_near_gauss01(16))
+    u,v = DB._curved_gl_box_nodes!(work,bounds,z)
+    y = v[1:13]
+    points,jac = DB._curved_batch_geometry(g,u,y,work)
+    for (i,a) in enumerate(u), (j,b) in enumerate(y)
+        k = (i-1)*length(y)+j
+        tu,tv = DB._curved_surrogate_tangents(g,(a,b))
+        @test norm(points[k,:]-collect(DB._curved_surrogate_value(g,(a,b))),Inf) <= 8eps(Float64)
+        @test jac[k] ≈ norm(cross(collect(tu),collect(tv)))/(4π) rtol=16eps(Float64)
+    end
+    only_points = similar(points)
+    only_jac = similar(jac)
+    DB._curved_box_geometry!(only_points,nothing,work,g,bounds,u,y)
+    DB._curved_box_geometry!(nothing,only_jac,work,g,bounds,u,y)
+    @test only_points ≈ points rtol=8eps(Float64)
+    @test only_jac ≈ jac rtol=8eps(Float64)
+    series = DB._curved_gl_box_series!(work,g,bounds)
+    restricted_points,restricted_jac = DB._curved_batch_geometry(series,z,z[1:13],work)
+    @test restricted_points ≈ points rtol=16eps(Float64)
+    @test restricted_jac ≈ jac rtol=16eps(Float64)
+end
+
+@testset "Leased box and strip buffers across curved sources" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(12)
+    first = DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(u,v,0.08u^2*v),rule,rule)
+    second = DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(u,v,0.09u*v^2),rule,rule)
+    lease = DB._CurvedGLNearScratch()
+    a = DB._curved_gl_stream_workspace(lease,first,22,12)
+    b = DB._curved_gl_stream_workspace(lease,second,22,12)
+    @test a.panel === first && b.panel === second
+    @test a.pos === b.pos && a.strip_caps !== b.strip_caps
+    g,h = map(DB._fit_curved_surrogate,(first,second))
+    work = DB._curved_gl_near_box_workspace(lease,g,rule,rule)
+    other = DB._curved_gl_near_box_workspace(lease,h,rule,rule)
+    bounds = (0.25,0.5,0.375,0.5)
+    reference = copy(DB._curved_gl_box_coefficients!(work,g,bounds))
+    updated = DB._curved_gl_box_coefficients!(other,h,bounds)
+    @test updated != reference
+    @test DB._curved_gl_box_coefficients!(work,g,bounds) == reference
+end
+
 function _review_arc_ripple(p, frequency, amplitude)
     cx = [besselj(2m,amplitude)/(m*frequency) for m in 1:8]
     cz = [2besselj(m,amplitude)/(m*frequency) for m in 1:2:15]
@@ -251,8 +301,11 @@ end
     @test only(tiers) === :boxes
     @test reinterpret(UInt64,vec(replay)) == reinterpret(UInt64,vec(rows))
     @test (length(store.admission),length(store.boxes)) == (certificates,rules)
-    @test keys(cache.box_admission) == keys(second.box_admission)
-    @test all(i -> cache.box_admission[i] === second.box_admission[i],keys(cache.box_admission))
+    admissions(state) = Dict(box.bounds => box.admission for page in state.boxes.pages if page !== nothing
+                             for box in page if box !== nothing && box.admission !== nothing)
+    first_admissions,second_admissions = admissions(cache),admissions(second)
+    @test keys(first_admissions) == keys(second_admissions)
+    @test all(b -> first_admissions[b] === second_admissions[b],keys(first_admissions))
 end
 
 @testset "Cached curved GL rows" begin

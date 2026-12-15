@@ -230,3 +230,19 @@ end
     @test cache.boxes[first(children)].bounds == (0.,0.5,0.,1.)
     @test cache.boxes[last(children)].bounds == (0.5,1.,0.,1.)
 end
+
+
+@testset "Restricted chart ellipse tail bound" begin
+    C = [DB._CurvedCoeff(sin(i*j),cos(i+j),sin(i+j))*0.12^(i+j-2)
+         for i in 1:14, j in 1:12]
+    C[2,1] = DB._CurvedCoeff(0.49,0.12,0.03)
+    C[1,2] = DB._CurvedCoeff(-0.15,0.37,0.04)
+    weights = Vector{NTuple{2,Float64}}(undef,maximum(size(C)))
+    for theta in ((0.23,0.52),(0.75,1.25),(1.9,2.1))
+        reference = DB._curved_admission_ellipse(C,theta)
+        bound = DB._curved_admission_ellipse(C,theta,weights)
+        for (a,b) in zip(reference.directions,bound.directions)
+            @test a.margin2 <= b.margin2
+        end
+    end
+end

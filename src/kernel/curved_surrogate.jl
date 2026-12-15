@@ -8,6 +8,7 @@ struct _CurvedSurrogate
     flip::Bool
     source_lpoints::Vector{NTuple{3, Float64}}
     collapsed_edge::Bool
+    lifted_curvature::Bool
     coeffs::Matrix{_CurvedCoeff}
     cu::Matrix{_CurvedCoeff}
     cv::Matrix{_CurvedCoeff}
@@ -83,22 +84,25 @@ function _CurvedSurrogate(p, diam, C)
                            _surrogate_v_derivative(cv))
 end
 
+_CurvedSurrogate(anchor,diam,flip,points,collapsed,C,cu,cv,cuu,cuv,cvv) =
+    _CurvedSurrogate(anchor,diam,flip,points,collapsed,false,C,cu,cv,cuu,cuv,cvv)
+
 # Clenshaw in u first, then in v. These routines also accept other
 # coefficient element types used while preparing quadrature stencils.
-@inline function _surrogate_cheb_column(C, x, j, rows=size(C,1))
-    a = b = zero(eltype(C))
+@inline function _surrogate_cheb_column(C, x, j, rows=size(C,1), z=zero(eltype(C)))
+    a = b = z
     @inbounds for i in rows:-1:2
         a, b = muladd(2x, a, C[i, j] - b), a
     end
     @inbounds return muladd(x, a, C[1, j] - b)
 end
 
-@inline function _surrogate_cheb_value(C, x, y)
-    a = b = zero(eltype(C))
+@inline function _surrogate_cheb_value(C, x, y, z=zero(eltype(C)))
+    a = b = z
     @inbounds for j in size(C, 2):-1:2
-        a, b = muladd(2y, a, _surrogate_cheb_column(C, x, j) - b), a
+        a, b = muladd(2y, a, _surrogate_cheb_column(C, x, j, size(C,1), z) - b), a
     end
-    return muladd(y, a, _surrogate_cheb_column(C, x, 1) - b)
+    return muladd(y, a, _surrogate_cheb_column(C, x, 1, size(C,1), z) - b)
 end
 
 @inline _surrogate_coordinate(u) = muladd(2.0, u, -1.0)
@@ -115,12 +119,21 @@ end
 
 function _curved_surrogate_derivatives(g::_CurvedSurrogate, uv)
     x, y = _surrogate_coordinate.(uv)
+    hessian = (g.cuu,g.cuv,g.cvv)
+    yuu,yuv,yvv = if g.lifted_curvature && x isa Float64 && y isa Float64
+        # Curvature amplifies cancellation at the graded edges. Keep
+        # the second-derivative evaluation in lifted arithmetic as well
+        # as the differentiation of the fitted coefficients.
+        u,v = map(t -> 2*_DD(Float64(t))-1,uv)
+        z = zero(SVector{3,_DD})
+        map(C -> Tuple(Float64.(_surrogate_cheb_value(C,u,v,z))),hessian)
+    else
+        map(C -> Tuple(_surrogate_cheb_value(C,x,y)),hessian)
+    end
     return (; y = Tuple(_surrogate_cheb_value(g.coeffs, x, y)),
             yu = Tuple(_surrogate_cheb_value(g.cu, x, y)),
             yv = Tuple(_surrogate_cheb_value(g.cv, x, y)),
-            yuu = Tuple(_surrogate_cheb_value(g.cuu, x, y)),
-            yuv = Tuple(_surrogate_cheb_value(g.cuv, x, y)),
-            yvv = Tuple(_surrogate_cheb_value(g.cvv, x, y)))
+            yuu,yuv,yvv)
 end
 
 """
@@ -479,7 +492,9 @@ position samples if both Float64 fits fail and the map supports them. For
 default GL fits, check the degree budget before precise sampling and limit
 the precise tangent retry to one fitting grid. Return
 `nothing` for an unsupported or unresolved chart so the caller can use
-the exact chart.
+the exact chart. Surrogate quadrature assumes the fit resolves the chart.
+Features narrower than the spacing of its fitting and validation samples
+are outside the supported input.
 For Float64 position samples the empirical residual tolerance is
 `geom_tol * diameter + 2eps(Float64) * norm(panel.anchor)`, allowing for
 charts that form local values by subtracting a rounded anchor.
@@ -524,6 +539,28 @@ function _fit_curved_surrogate(p::CurvedPanel; geom_tol::Real = 1e-15, max_degre
         _surrogate_chart_error(err) || rethrow()
         return nothing
     end
+end
+
+# At a highly graded boundary the physical normal and curvature checks
+# amplify rounding in the derivative recurrence. Differentiate the stored
+# position polynomial in lifted arithmetic, round its derivative coefficients
+# once, then check the stored geometry evaluated as the row kernels use it.
+function _surrogate_lifted_geometry(p,g,coeffs,node_tangents,geom_tol,sample_atol,::Type{R}) where R
+    C = SVector{3,R}.(coeffs)
+    cu,cv = _surrogate_cheb_derivative(C),_surrogate_v_derivative(C)
+    cuu,cuv,cvv = _surrogate_cheb_derivative(cu),_surrogate_v_derivative(cu),_surrogate_v_derivative(cv)
+    checks = try
+        _surrogate_curvature_checks(p,R;corners=true)
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    checks === nothing && return nothing
+    candidate = _CurvedSurrogate(g.anchor,g.diameter,g.flip,g.source_lpoints,g.collapsed_edge,true,coeffs,
+                                 map(A -> _CurvedCoeff.(A),(cu,cv,cuu,cuv,cvv))...)
+    _surrogate_curvature_resolved(candidate,checks,geom_tol) || return nothing
+    _surrogate_nodes_resolved(candidate,p,node_tangents,geom_tol,R;sample_atol) || return nothing
+    return candidate
 end
 
 function _fit_curved_surrogate(p, ::Type{R}, geom_tol, max_degree;
@@ -585,6 +622,17 @@ function _fit_curved_surrogate(p, ::Type{R}, geom_tol, max_degree;
                 if resolved
                     curvature === nothing && (curvature = _surrogate_curvature_checks(p))
                     resolved = _surrogate_curvature_resolved(g,curvature,geom_tol)
+                end
+                if !resolved && n == max_degree && R !== Float64
+                    # Preserve another four modes for curvature at the
+                    # tightly graded edge before checking the stored fit.
+                    mu,mv = size(g.coeffs)
+                    extra = C[1:min(mu+4,n+1),1:min(mv+4,n+1)]
+                    candidate = _surrogate_lifted_geometry(p,g,extra,node_tangents,geom_tol,sample_atol,R)
+                    if candidate !== nothing && _surrogate_resolved(candidate,validation,geom_tol)
+                        g = candidate
+                        resolved = true
+                    end
                 end
                 if resolved
                     finer || return g
