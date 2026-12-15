@@ -130,7 +130,9 @@ pnb_planar(; kw...) = GCQNearQuad(; admission = :planar, η_gcq = 1.5, assume_fl
 # ---- the builder ----
 
 @testset "near_sources_subsets: sources positional, any subset, full dimensions" begin
-    for (itf, q) in ((pnb_boxes(), GCQNearQuad(reuse = false)), (pnb_octahedron(), pnb_planar(reuse = false)))
+    for (itf, q) in ((pnb_boxes(), GCQNearQuad(reuse = false)),
+                     (pnb_boxes(box_mesher = merged_dielectric_box3d_gcq), GCQNearQuad(reuse = false)),
+                     (pnb_octahedron(), pnb_planar(reuse = false)))
         ps = itf.panels; n = DB.num_points(itf); cols = panel_column_ranges(itf)
         gl = findall(is_gl_panel, ps); gcq = findall(!is_gl_panel, ps)
         @test !isempty(gl) && !isempty(gcq)
@@ -186,8 +188,9 @@ function pnb_rows_vs_ref(itf, B, tsl; npan = 6, per = 2, rng = MersenneTwister(5
     return (card = maximum(first, res), dens = maximum(x -> x[2], res), n = length(res), fails = Int(sum(last, res)), kinds)
 end
 
-@testset "near_blocks_vs_reference: the box blocks' rows against _near_row_ref" begin
-    itf = pnb_boxes(nlev = 1)                         # GL×GL, edge and corner panels
+@testset "near_blocks_vs_reference: the box blocks' rows against _near_row_ref ($(box_mesher))" for
+    box_mesher in (multi_dielectric_box3d_gcq, merged_dielectric_box3d_gcq)
+    itf = pnb_boxes(; nlev = 1, box_mesher)                         # GL×GL, edge and corner panels
     # every panel by the traversal, the GL×GL ones too
     q = GCQNearQuad(reuse = false)
     tsl, B, st = pnb_rows(itf, :dt, q)
@@ -221,8 +224,9 @@ end
     @test length(old) > 1000 && !isempty(big) && all(sign.(new[big]) .== sign.(old[big]))
 end
 
-@testset "csc_structure: the public CSC is the pair search's, sparse(::BlockCorrection) the zero-dropped one" begin
-    itf = pnb_boxes(nlev = 1)
+@testset "csc_structure: the public CSC is the pair search's, sparse(::BlockCorrection) the zero-dropped one ($(box_mesher))" for
+    box_mesher in (multi_dielectric_box3d_gcq, merged_dielectric_box3d_gcq)
+    itf = pnb_boxes(; nlev = 1, box_mesher)
     n = DB.num_points(itf); cols = panel_column_ranges(itf)
     C = near_corrections(GCQNearQuad(), itf)
     ref = ref_box_dt_structure(itf)

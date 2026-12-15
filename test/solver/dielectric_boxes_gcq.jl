@@ -59,9 +59,10 @@ end
     end
 end
 
-@testset "GCQ solve: right contrast preconditioner" begin
+@testset "GCQ solve: right contrast preconditioner ($(box_mesher))" for
+    box_mesher in (multi_dielectric_box3d_gcq, merged_dielectric_box3d_gcq)
     boxes = [(center = (0.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0), (center = (1.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0)]
-    m = multi_dielectric_box3d_gcq(boxes, [12.0, 3.0], 1.0; nlev = 0, n_quad = 3, tol = 1e-3)
+    m = box_mesher(boxes, [12.0, 3.0], 1.0; nlev = 0, n_quad = 3, tol = 1e-3)
     itf = m.interface
     src = DielectricBIE.PointSource((0.3, 0.1, 0.8), 1.0)
     A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12), near = GCQNearQuad(quad_tol = 1e-8))

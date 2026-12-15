@@ -15,6 +15,7 @@ Base.find_package("SCTL") === nothing &&
 using DielectricBIE
 using SCTL       # (a dependency of the package: the tests call some of its functions directly)
 using LinearAlgebra
+BLAS.set_num_threads(1)
 using Test
 
 @testset "DielectricBIE.jl" begin
@@ -108,6 +109,7 @@ using Test
         include("solver/gcq_target_refine.jl")
         include("kernel/laplace3d_tensor_near_row.jl")
         include("solver/multi_box3d_gcq.jl")
+        include("shape/test_box3d_merged_gcq.jl")
     end
 
     # The larger block solves and lattice batches exercise multi-RHS scaling.

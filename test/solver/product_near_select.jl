@@ -20,8 +20,12 @@ include("near_baseline_refs.jl")
 sel_tj_boxes() = [(center = (-129.453, 10.318, -132.0), Lx = 270.0, Ly = 270.0, Lz = 270.0),
                   (center = (140.547, 10.318, -132.0), Lx = 270.0, Ly = 270.0, Lz = 270.0),
                   (center = (5.547, 10.318, 7.5), Lx = 42.95357656, Ly = 44.06001031, Lz = 9.0)]
-sel_tj_mesh(h) = multi_dielectric_box3d_gcq(sel_tj_boxes(), [11.9, 3.9, 2.4], 1.0; n_quad = 12, tol = 1e-12,
-                                            nlev = (v, a1, a2) -> max(0, ceil(Int, log2(max(a1, a2) / h) - 1e-12)))
+function sel_tj_mesh(h, box_mesher)
+    # This fixture compares pair selectors on a fixed mesh. Proximity grading has its own tests.
+    kw = box_mesher === merged_dielectric_box3d_gcq ? (; grade = Inf) : (;)
+    nlev(v, a1, a2) = max(0, ceil(Int, log2(max(a1, a2) / h) - 1e-12))
+    return box_mesher(sel_tj_boxes(), [11.9, 3.9, 2.4], 1.0; n_quad = 12, tol = 1e-12, nlev, kw...)
+end
 
 # Stand-ins for the orbital's points (the package tests cannot read the study's campaign): a cloud in the slab around
 # the junction (the orbital sits in the slab next to the junction plane x = 5.547), and points next to the faces and
@@ -89,11 +93,14 @@ end
 # the panels of a refinement, for comparing two of them
 sel_key(p) = (p.anchor, p.o, p.eu, p.ev, p.Lu, p.Lv, p.kind, objectid(p.ru), objectid(p.rv))
 
-@testset "gcq_near_consistency" begin
-    m = sel_tj_mesh(64.0)
+@testset "gcq_near_consistency ($(box_mesher))" for
+    box_mesher in (multi_dielectric_box3d_gcq, merged_dielectric_box3d_gcq)
+    m = sel_tj_mesh(64.0, box_mesher)
     itf = m.interface; ps = itf.panels
     X0, _ = DB._interface_targets_normals(itf)
-    @test size(X0, 2) == 160_812 && length(ps) == 508
+    if box_mesher === multi_dielectric_box3d_gcq
+        @test size(X0, 2) == 160_812 && length(ps) == 508
+    end
     rng = MersenneTwister(83)
     O = sel_orbital_points(rng)
     # the nodes, every 7th (all of them: the script outside the suite), and the orbital stand-ins
@@ -140,8 +147,9 @@ sel_key(p) = (p.anchor, p.o, p.eu, p.ev, p.Lu, p.Lv, p.kind, objectid(p.ru), obj
     end
 end
 
-@testset "gcq_near: TensorPanel API" begin
-    m = sel_tj_mesh(128.0)
+@testset "gcq_near: TensorPanel API ($(box_mesher))" for
+    box_mesher in (multi_dielectric_box3d_gcq, merged_dielectric_box3d_gcq)
+    m = sel_tj_mesh(128.0, box_mesher)
     ps = m.interface.panels
     p_gl = first(p for p in ps if DB.is_gl_panel(p)); p_e = first(p for p in ps if p.kind == :edge)
     xl = p_e.o .+ (0.5 * p_e.Lu) .* p_e.eu .+ (0.3 * p_e.Lv) .* p_e.ev .+ (0.1 * p_e.Lu) .* p_e.normal
@@ -158,7 +166,7 @@ end
     end
     # the refiner's target_far is checked at multi_dielectric_box3d_gcq's start: an ArgumentError, not a failed task
     # after the RHS refinement
-    @test_throws ArgumentError multi_dielectric_box3d_gcq([(center = (0.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0)],
+    @test_throws ArgumentError box_mesher([(center = (0.0, 0.0, 0.0), Lx = 1.0, Ly = 1.0, Lz = 1.0)],
                                                           [4.0], 1.0; nlev = 0, n_quad = 3, tol = 1e-3,
                                                           targets = zeros(3, 1), target_far = :nearest)
     # near is su || sv; a far target has no direction
