@@ -472,10 +472,10 @@ function _curved_gcq_monotone_projection(g)
     return min(a,d) > 0.25 && b*c < 0.5a*d
 end
 
-function _curved_gl_near_dd_target(g,t)
-    x,ex = _two_sum(2t.c[1],-1.0)
-    y,ey = _two_sum(2t.c[2],-1.0)
-    yu,yv = _curved_surrogate_tangents(g,t.c)
+function _curved_gl_near_dd_position(g,c,w)
+    x,ex = _two_sum(2c[1],-1.0)
+    y,ey = _two_sum(2c[2],-1.0)
+    yu,yv = _curved_surrogate_tangents(g,c)
     C = g.coeffs
     parts = ntuple(Val(3)) do k
         a = b = (0.0,0.0)
@@ -483,11 +483,13 @@ function _curved_gl_near_dd_target(g,t)
             a,b = _curved_gl_near_dd_step(2y,a,b,_curved_gl_near_dd_column(C,x,j,k)),a
         end
         hi,lo = _curved_gl_near_dd_step(y,a,b,_curved_gl_near_dd_column(C,x,1,k))
-        s,e = _two_sum(hi,t.w[k])
+        s,e = _two_sum(hi,w[k])
         _two_sum(s,e+lo+(ex*yu[k]+ey*yv[k])/2)
     end
     return map(first,parts),map(last,parts)
 end
+
+_curved_gl_near_dd_target(g,t) = _curved_gl_near_dd_position(g,t.c,t.w)
 
 _curved_gcq_dd_target(g,t) = _curved_gl_near_dd_target(g,t)
 

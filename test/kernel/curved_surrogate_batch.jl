@@ -35,6 +35,29 @@ using SpecialFunctions: besselj
     @test restricted_jac ≈ jac rtol=16eps(Float64)
 end
 
+@testset "Tangential Dᵀ rows retain small box displacements" begin
+    DB = DielectricBIE
+    kind = Val(:small_sphere)
+    panel = _review_panel(DB,kind,12)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    # A target just beyond the edge has a nearly tangential displacement.
+    # Its radial normal makes the exterior box sum sensitive to cancellation.
+    x = _review_map(kind,1.0015,0.9)
+    target = DB._CurvedGLNearTarget(g,cache,x,x)
+    low = _near_review_reference(kind,panel,target.c,target.w,x,32)[2]
+    ref = _near_review_reference(kind,panel,target.c,target.w,x,44)[2]
+    @test _near_review_l1(low,ref) <= 1e-13
+
+    targets = fill(target,32)
+    rows = zeros(length(ref),length(targets))
+    tiers = fill(:unused,length(targets))
+    DB._curved_gl_near_rows!(rows,g,cache,targets,Val(:dt);tiers)
+    @test cache.box_batch[] !== nothing
+    @test all(==(:close),tiers)
+    @test maximum(row -> _near_review_l1(row,ref),eachcol(rows)) <= 2.5e-13
+end
+
 @testset "Leased box and strip buffers across curved sources" begin
     DB = DielectricBIE
     rule = DB.gl_tensor_rule(12)
