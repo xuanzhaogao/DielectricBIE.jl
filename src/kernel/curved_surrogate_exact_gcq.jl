@@ -298,17 +298,15 @@ end
 
 """
 Reuse one GCQ workspace and an original-chart foot. Pass `nothing` to find
-the foot. If the repaired foot fails the stationarity check, the checked
-quadrature fallback uses the clamped foot returned by the closest-point
-routine and verifies its own quadrature estimates.
+the foot. An invalid supplied foot is repaired once. If stationarity
+cannot be verified, throw before attempting foot-graded quadrature.
 """
 function _curved_gcq_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGCQExactWork,foot,x,n,
-                                    kernel::Val; xlow=(0.0,0.0,0.0))
+                                    kernel::Val; xlow=(0.0,0.0,0.0), closest=_curved_closest)
     _curved_gcq_exact_check(row,panel,kernel)
     work.ru === panel.ru && work.rv === panel.rv ||
         throw(ArgumentError("exact GCQ workspace needs the source density rules"))
-    target = _curved_exact_near_target(panel,foot,x,n,xlow;verify_repair=true)
-    target === nothing && return _curved_gcq_exact_near_row!(row,panel,x,n,kernel;xlow)
+    target = _curved_exact_near_target(panel,foot,x,n,xlow;closest)
     c = Tuple(Float64.(target.c))
     gap = _norm3(Float64.(target.w))
     rectangles = _curved_gcq_exact_rectangles(panel,c,gap,nothing)

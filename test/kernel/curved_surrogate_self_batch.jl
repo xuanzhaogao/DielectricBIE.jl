@@ -801,12 +801,12 @@ end
     @test isequal(rows,view(full,:,nodes))
 end
 
-@testset "Nonstationary repaired exact GL foot uses scalar quadrature" begin
+@testset "Exact GL rows reject a nonstationary constrained repair" begin
     DB = DielectricBIE
     rule = DB.gl_tensor_rule(8)
     panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u+0.5v,v,zero(u)),rule,rule)
-    # Clamping the unconstrained foot changes the stationarity condition
-    # on the free coordinate of this skew chart.
+    # Clamping the unconstrained foot gives (0, 0.8). Minimizing
+    # along the active edge gives (0, 0.72).
     x,n = (0.2,0.8,0.03),(0.0,0.0,1.0)
     foot = (0.0,0.95)
     scalar,stream = zeros(length(panel.points)),zeros(length(panel.points))
@@ -814,9 +814,14 @@ end
     failures = DB._curved_exact_foot_repair_failures()
     repairs = DB._curved_exact_foot_repairs()
     exits = DB._curved_gl_exact_composite_exits()
-    DB._curved_gl_exact_near_row!(scalar,panel,x,n,Val(:sl))
-    DB._curved_gl_exact_near_row!(stream,panel,work,foot,x,n,Val(:sl))
-    @test isequal(stream,scalar)
+    clamped(P,x) = (0.0,0.8,0.0)
+    @test_throws "could not verify a stationary foot" DB._curved_gl_exact_near_row!(
+        stream,panel,work,foot,x,n,Val(:sl);closest=clamped)
+    @test all(iszero,stream)
+    @test DB._curved_exact_foot_repairs() == repairs+1
+    @test DB._curved_exact_foot_repair_failures() == failures+1
+    DB._curved_gl_exact_near_row!(scalar,panel,work,(0.0,0.72),x,n,Val(:sl);closest=clamped)
+    @test all(isfinite,scalar) && sum(abs,scalar) > 0
     @test DB._curved_exact_foot_repairs() == repairs+1
     @test DB._curved_exact_foot_repair_failures() == failures+1
     @test DB._curved_gl_exact_composite_exits() == exits

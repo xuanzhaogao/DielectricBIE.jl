@@ -202,6 +202,51 @@ end
     end
 end
 
+@testset "Exact near rows fail when foot repair remains capped" begin
+    geometry = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
+    mesh = curved_gcq_mesh(geometry;nlev=1,n_quad=8,tol=1e-6)
+    panels = mesh.interface.panels
+    foot = (0.05,0.9)
+    first_gl = first(filter(DB.is_gl_panel,panels))
+    first_gcq = first(filter(!DB.is_gl_panel,panels))
+    for (panel,work,near_row) in
+        ((first_gl,DB._CurvedGLExactWork(first_gl),DB._curved_gl_exact_near_row!),
+         (first_gcq,DB._CurvedGCQExactWork(first_gcq),DB._curved_gcq_exact_near_row!))
+        corners = [panel.lmap(u,v) for u in (0.0,1.0), v in (0.0,1.0)]
+        diameter = maximum(norm(a.-b) for a in corners, b in corners)
+        _,_,normal,_ = DB.curved_frame(panel,foot...)
+        x = panel.lmap(foot...) .+ (1e-5diameter) .* normal
+        calls = Ref(0)
+        # Reproduce the review's cap at the nearest seed, regardless
+        # of the iteration budget of the retry.
+        function capped(P,target)
+            calls[] += 1
+            seed = argmin(i -> sum(abs2,target.-P.lpoints[i]),eachindex(P.lpoints))
+            nv = length(P.rv.x)
+            return P.ru.x[cld(seed,nv)],P.rv.x[mod1(seed,nv)],norm(target.-P.lpoints[seed])
+        end
+        u,v,_ = capped(panel,x)
+        @test (u,v) != foot
+        calls[] = 0
+        verified = DB._curved_exact_near_target(panel,foot,x,normal,(0.0,0.0,0.0);closest=capped)
+        @test verified.c == foot
+        @test calls[] == 0
+        row = fill(NaN,length(panel.points))
+        other_normal = Tuple(normalize([0.3,-0.5,0.81]))
+        for (kernel,n) in ((Val(:sl),normal),(Val(:dt),normal),(Val(:dt),other_normal)),
+            supplied_foot in ((u,v),nothing)
+            repairs = DB._curved_exact_foot_repairs()
+            failures = DB._curved_exact_foot_repair_failures()
+            calls[] = 0
+            @test_throws "could not verify a stationary foot" near_row(row,panel,work,supplied_foot,x,n,kernel;closest=capped)
+            @test calls[] == 1
+            @test all(isnan,row)
+            @test DB._curved_exact_foot_repairs() == repairs + (supplied_foot !== nothing)
+            @test DB._curved_exact_foot_repair_failures() == failures + 1
+        end
+    end
+end
+
 @testset "GCQ default radial order covers mismatched axes" begin
     z,w = gausslegendre(40)
     u = vcat((1 .+ z)./4,(3 .+ z)./4)
