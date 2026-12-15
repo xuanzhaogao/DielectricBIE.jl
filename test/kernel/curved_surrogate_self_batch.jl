@@ -21,6 +21,13 @@ end
         chart(u,v) = (u,v,0.09u^degree+0.07v^degree)
         panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
         g = DB._fit_curved_surrogate(panel)
+        direct = DB._curved_gl_self_panel_slices(g,radial,nothing)
+        batched = DB._curved_gl_self_panel_slices(g,radial,lease;contract=true)
+        for (a,b) in zip(direct,batched)
+            active = 1:a.rows
+            @test view(b.step,active,:) ≈ a.step rtol=32eps(Float64)
+            @test view(b.remainder,active,:) ≈ a.remainder rtol=32eps(Float64)
+        end
         for kernel in (Val(:dt),Val(:sl))
             DB._curved_gl_self_rows!(rows,panel,g,radial,lease,nodes,kernel)
             DB._curved_gl_self_rows!(reference,panel,g,radial,DB._CurvedGLSelfScratch(),nodes,kernel)

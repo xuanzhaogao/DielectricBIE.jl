@@ -1,7 +1,5 @@
 struct _CurvedGLSelfRadialInterpWork
     plan::_CurvedGLSelfRadialTransfer
-    samples::Matrix{Float64}
-    angular_samples::Matrix{Float64}
     high::Matrix{Float64}
     radial::Matrix{Float64}
     angular::Matrix{Float64}
@@ -26,7 +24,6 @@ struct _CurvedGLSelfEmbeddedCache
     angular_weights::Matrix{Vector{Float64}}
     radial_error::Vector{Float64}
     angular_error::Vector{Float64}
-    edge_error::Vector{Float64}
     along_error::Vector{Float64}
     rejected::BitVector
     interpolation::Union{Nothing,_CurvedGLSelfRadialInterpWork}
@@ -136,10 +133,8 @@ function _curved_gl_self_radial_transfer(p, order, coarse, scratch)
 end
 
 function _CurvedGLSelfRadialInterpWork(transfer,p)
-    ns = length(transfer.samples.nodes)
     nq = length(transfer.projection.nodes)
-    return _CurvedGLSelfRadialInterpWork(transfer,zeros(p,ns),zeros(p,ns),zeros(p,nq),
-                                       zeros(p,nq),zeros(p,nq),zeros(p))
+    return _CurvedGLSelfRadialInterpWork(transfer,zeros(p,nq),zeros(p,nq),zeros(p,nq),zeros(p))
 end
 
 _curved_gl_self_try_interpolation(panel,g) =
@@ -178,13 +173,13 @@ function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
         triangles,weights,nothing
     end
     jacobians = _curved_gl_self_jacobians(measure,radial,scratch)
-    slices = _curved_gl_self_panel_slices(g,radial,scratch,jacobians)
+    slices = _curved_gl_self_panel_slices(g,radial,scratch,jacobians;contract=true)
     stencils = _CurvedGLSelfStencils(radial, angular, slices, panel.normals,
                                      angular_state === nothing ? maximum(t -> length(t.weights),angular) : 0)
-    work = _CurvedGLSelfWorkspace(stencils)
+    work = _CurvedGLSelfWorkspace(stencils,scratch.tensor.angular_weights,scratch.tensor.angular_moments)
     interp = transfer === nothing ? nothing : _CurvedGLSelfRadialInterpWork(transfer,p)
     return _CurvedGLSelfEmbeddedCache(stencils, work, jacobians, radial_weights, angular_weights,
-                                     zeros(p^2), zeros(p^2), zeros(p), zeros(p), falses(p^2),interp,
+                                     zeros(p^2), zeros(p^2), zeros(p), falses(p^2),interp,
                                      panel,g,scratch.local_frame,angular_state)
 end
 
@@ -201,14 +196,19 @@ end
     return 1
 end
 
-@inline function _curved_gl_self_angular_moments(weights, basis, difference, p)
-    high, delta = 0.0, 0.0
-    @inbounds @simd for k in eachindex(difference)
-        term = weights[k]*basis[k,p]
-        high += term
-        delta = muladd(term,difference[k],delta)
+function _curved_gl_self_angular_samples!(dest,s,work,n,c,ib,tri,difference,side,swap,kernel,jacobian)
+    nr = length(s.radial.nodes)
+    weights = _curved_tensor_matrix!(work.angular_weights,length(difference),2nr)
+    for q in 1:nr
+        _curved_gl_self_point_weights!(s,work,n,c,ib,tri,side,swap,kernel,jacobian,q)
+        @inbounds @simd for k in eachindex(difference)
+            value = work.kernel[k]
+            weights[k,q] = value
+            weights[k,q+nr] = value*difference[k]
+        end
     end
-    return high,delta
+    mul!(dest,transpose(view(tri.basis,1:length(difference),:)),weights)
+    return nothing
 end
 
 @inline function _curved_gl_self_embedded_triangle!(row, cache, n, c, ia, ib, edge, node,
@@ -218,19 +218,17 @@ end
     p = length(work.along)
     tri = stencils.angular[edge, node]
     angular_difference = cache.angular_weights[edge, node]
-    @inbounds for q in eachindex(radial.nodes)
-        _curved_gl_self_point_weights!(stencils, work, n, c, ib, tri, side, swap, kernel, jacobian, q)
-        for j in 1:p
-            work.edge[j],cache.edge_error[j] =
-                _curved_gl_self_angular_moments(work.kernel,tri.basis,angular_difference,j)
-        end
+    nr = length(radial.nodes)
+    samples = _curved_tensor_matrix!(work.angular_moments,p,2nr)
+    _curved_gl_self_angular_samples!(samples,stencils,work,n,c,ib,tri,angular_difference,side,swap,kernel,jacobian)
+    @inbounds for q in 1:nr
         fill!(work.along, 0.0)
         fill!(cache.along_error, 0.0)
         for j in 1:p
             @simd for i in 1:p
                 basis = radial.along[i, j, q, ia]
-                work.along[i] = muladd(basis, work.edge[j], work.along[i])
-                cache.along_error[i] = muladd(basis, cache.edge_error[j], cache.along_error[i])
+                work.along[i] = muladd(basis,samples[j,q],work.along[i])
+                cache.along_error[i] = muladd(basis,samples[j,q+nr],cache.along_error[i])
             end
         end
         radial_difference = cache.radial_weights[q]
@@ -255,17 +253,14 @@ function _curved_gl_self_embedded_triangle!(row,cache,n,c,ia,ib,edge,node,side,s
     p = length(work.along)
     tri = stencils.angular[edge,node]
     difference = cache.angular_weights[edge,node]
-    @inbounds for q in eachindex(stencils.radial.nodes)
-        _curved_gl_self_point_weights!(stencils,work,n,c,ib,tri,side,swap,kernel,jacobian,q)
-        for j in 1:p
-            interp.samples[j,q],interp.angular_samples[j,q] =
-                _curved_gl_self_angular_moments(work.kernel,tri.basis,difference,j)
-        end
-    end
+    nr = length(stencils.radial.nodes)
+    samples = _curved_tensor_matrix!(work.angular_moments,p,2nr)
+    _curved_gl_self_angular_samples!(samples,stencils,work,n,c,ib,tri,difference,side,swap,kernel,jacobian)
     plan = interp.plan
-    mul!(interp.high,interp.samples,plan.high)
-    mul!(interp.radial,interp.samples,plan.difference)
-    mul!(interp.angular,interp.angular_samples,plan.high)
+    high = view(samples,:,1:nr)
+    mul!(interp.high,high,plan.high)
+    mul!(interp.radial,high,plan.difference)
+    mul!(interp.angular,view(samples,:,nr+1:2nr),plan.high)
     radial = plan.projection
     @inbounds for q in eachindex(radial.nodes)
         fill!(work.along,0.0)

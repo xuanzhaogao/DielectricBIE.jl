@@ -104,12 +104,90 @@ function _curved_gl_self_slices(C, Cb, nodes, radial,
     return slices
 end
 
+struct _CurvedGLSelfTensor
+    basis::Vector{Float64}
+    coefficients::Vector{Float64}
+    product::Vector{Float64}
+    angular_weights::Vector{Float64}
+    angular_moments::Vector{Float64}
+end
+
+_CurvedGLSelfTensor() = _CurvedGLSelfTensor(Float64[],Float64[],Float64[],Float64[],Float64[])
+
+# Form basis values and divided differences on every radial node. The
+# recurrence computes the linear and quadratic parts without subtracting
+# values at nearby points. These columns are shared by all coordinate
+# fields and both triangle orientations on the source.
+function _curved_gl_self_tensor_basis!(tensor,radial,degree)
+    nodes = radial.density_nodes
+    nr,p = length(radial.nodes),length(nodes)
+    columns = 2nr*p
+    B = _curved_tensor_matrix!(tensor.basis,degree,3columns)
+    @inbounds for side in 1:2, (i,c) in enumerate(nodes), (q,r) in enumerate(radial.nodes)
+        column = q+nr*((i-1)+p*(side-1))
+        x = _surrogate_coordinate(c)
+        dx = 2r*((side-1)-c)
+        B[1,column] = 1.0
+        B[1,column+columns] = B[1,column+2columns] = 0.0
+        base0,base1 = 1.0,x
+        linear0,linear1 = 0.0,dx
+        remainder0 = remainder1 = 0.0
+        for j in 2:degree
+            B[j,column] = base1+(linear1+remainder1)
+            B[j,column+columns] = (linear1+remainder1)/r
+            B[j,column+2columns] = remainder1/r^2
+            base0,base1 = base1,muladd(2x,base1,-base0)
+            linear0,linear1 = linear1,muladd(2x,linear1,muladd(2dx,base0,-linear0))
+            remainder0,remainder1 = remainder1,muladd(2(x+dx),remainder1,muladd(2dx,linear0,-remainder0))
+        end
+    end
+    return B
+end
+
+function _curved_gl_self_tensor_apply!(tensor,C,basis)
+    across,along = size(C)
+    packed = _curved_tensor_matrix!(tensor.coefficients,3along,across)
+    @inbounds for i in 1:across, j in 1:along
+        k = 3(j-1)
+        packed[k+1,i],packed[k+2,i],packed[k+3,i] = C[i,j]
+    end
+    dest = _curved_tensor_matrix!(tensor.product,3along,size(basis,2))
+    mul!(dest,packed,view(basis,1:across,:))
+    return dest
+end
+
+function _curved_gl_self_tensor_slices!(slices,tensor,C,Cb,basis,tangents)
+    m,columns = slices.rows,size(slices.y,2)
+    values = _curved_gl_self_tensor_apply!(tensor,C,basis)
+    @inbounds for q in 1:columns, i in 1:m
+        j = 3(i-1)
+        slices.y[i,q] = _CurvedCoeff(values[j+1,q],values[j+2,q],values[j+3,q])
+        k = q+columns
+        slices.step[i,q] = _CurvedCoeff(values[j+1,k],values[j+2,k],values[j+3,k])
+        k += columns
+        slices.remainder[i,q] = _CurvedCoeff(values[j+1,k],values[j+2,k],values[j+3,k])
+    end
+    derivative_rows = 1:max(1,m-1)
+    if tangents
+        values = _curved_gl_self_tensor_apply!(tensor,Cb,view(basis,:,1:columns))
+        @inbounds for q in 1:columns, i in 1:m
+            j = 3(i-1)
+            slices.yb[i,q] = _CurvedCoeff(values[j+1,q],values[j+2,q],values[j+3,q])
+        end
+        @views _surrogate_cheb_derivative!(slices.ya[derivative_rows,:],slices.y[1:m,:])
+    end
+    @views _surrogate_cheb_derivative!(slices.mixed[derivative_rows,:],slices.step[1:m,:])
+    return slices
+end
+
 struct _CurvedGLSelfWorkspace
     kernel::Vector{Float64}
     edge::Vector{Float64}
     along::Vector{Float64}
     first::Vector{_CurvedCoeff}
     normal_second::Vector{Float64}
+    angular_weights::Vector{Float64}
+    angular_moments::Vector{Float64}
 end
 
 struct _CurvedGLSelfJacobianSlices
@@ -160,6 +238,7 @@ struct _CurvedGLSelfScratch
     embedded_retries::Base.RefValue{Int}
     rule_store::Union{Nothing,_CurvedGLSelfRuleStore}
     local_frame::_CurvedGLSelfLocalCache
+    tensor::_CurvedGLSelfTensor
 end
 
 _CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices) =
@@ -176,7 +255,8 @@ _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,
 _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,embedded_angular,
                     radial_transfer,interpolated_retries,embedded_retries,rule_store) =
     _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,embedded_angular,
-                         radial_transfer,interpolated_retries,embedded_retries,rule_store,_CurvedGLSelfLocalCache())
+                         radial_transfer,interpolated_retries,embedded_retries,rule_store,_CurvedGLSelfLocalCache(),
+                         _CurvedGLSelfTensor())
 
 """
     _CurvedGLSelfScratch(; rule_store=nothing)
@@ -198,11 +278,11 @@ function _curved_gl_self_radial_table!(build,scratch,table,key)
     end
 end
 
-function _CurvedGLSelfWorkspace(s::_CurvedGLSelfStencils)
+function _CurvedGLSelfWorkspace(s::_CurvedGLSelfStencils,weights=Float64[],moments=Float64[])
     p = size(s.radial.across, 1)
     m = maximum(t -> t.rows, s.slices)
     return _CurvedGLSelfWorkspace(zeros(s.max_angular), zeros(p), zeros(p),
-                                  zeros(_CurvedCoeff, m + 2), zeros(m + 2))
+                                  zeros(_CurvedCoeff, m + 2), zeros(m + 2),weights,moments)
 end
 
 struct _CurvedGLSelfAngularEstimate end
@@ -338,8 +418,11 @@ function _curved_gl_self_angular_tables(ru, rv, g, angular_order, rules, scratch
     return angular
 end
 
-function _curved_gl_self_panel_slices(g, radial, scratch, jacobians=nothing)
+function _curved_gl_self_panel_slices(g,radial,scratch,jacobians=nothing;contract=false)
     nodes = radial.density_nodes
+    degree = maximum(size(g.coeffs))
+    basis = contract && degree <= 24 ?
+        _curved_gl_self_tensor_basis!(scratch.tensor,radial,degree) : nothing
     return ntuple(Val(2)) do axis
         C, Cb = axis == 1 ? (PermutedDimsArray(g.coeffs, (2,1)), PermutedDimsArray(g.cv, (2,1))) : (g.coeffs, g.cu)
         m, columns = size(C,2), 2length(radial.nodes)*length(nodes)
@@ -365,6 +448,7 @@ function _curved_gl_self_panel_slices(g, radial, scratch, jacobians=nothing)
         scratch.slices[key] = storage
         slices = _CurvedGLSelfSlices(storage.y,storage.ya,storage.yb,storage.step,
                                      storage.mixed,storage.remainder,m)
+        basis === nothing || return _curved_gl_self_tensor_slices!(slices,scratch.tensor,C,Cb,basis,tangents)
         return _curved_gl_self_slices(C,Cb,nodes,radial,slices;tangents)
     end
 end
