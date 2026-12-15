@@ -148,6 +148,44 @@ end
     end
 end
 
+@testset "Grazing GCQ strips retain original-chart normal derivatives" begin
+    geometry = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
+    for (nlev,p,tol,endpoint) in ((4,12,1e-12,1.0),(1,8,1e-6,0.0))
+        mesh = curved_gcq_mesh(geometry;nlev,n_quad=p,tol)
+        panel = first(P for P in mesh.interface.panels if !DB.is_gl_panel(P))
+        g = DB._fit_curved_surrogate(panel)
+        cache = DB._curved_gcq_near_cache(panel,g)
+        foot = (endpoint,endpoint)
+        a,b,normal,_ = DB.curved_frame(panel,foot...)
+        uout = normalize(collect(a .- (sum(a.*b)/sum(abs2,b)).*b))
+        vout = normalize(collect(b .- (sum(a.*b)/sum(abs2,a)).*a))
+        direction = (2endpoint-1).*normalize(uout+vout)
+        x = panel.lmap(big.(foot)...).+big.(Tuple(1e-7g.diameter.*direction))
+        hi = Float64.(x)
+        lo = Float64.(x.-big.(hi))
+        t = DB._curved_gl_near_physical_target(g,hi,lo,normal;remember_position=false)
+        target = DB._curved_gl_near_reanchor_target(panel,g,t,hi,lo)
+        @test target.c == foot
+        kernel = Val(:dt)
+        local_target = DB._CurvedGCQLocalTarget(panel,g,target,kernel)
+        u,v = big.(foot)
+        tu = DB._map_derivative(s -> panel.lmap(s,v),u)
+        tv = DB._map_derivative(s -> panel.lmap(u,s),v)
+        @test local_target.normal[1] ≈ Float64(sum(big.(normal).*big.(target.w))) rtol=2eps(Float64)
+        for (slope,tangent) in zip(local_target.normal[2:3],(tu,tv))
+            expected = sum(big.(normal).*tangent)
+            @test abs(slope-expected) <= eps(Float64)*norm(tangent)/4
+        end
+        row = zeros(length(panel.points),1)
+        batch = similar(row,length(panel.points),32)
+        tier = fill(:unset,1)
+        DB._curved_gcq_near_rows!(row,g,cache,[target],kernel;tiers=tier)
+        DB._curved_gcq_near_rows!(batch,g,cache,fill(target,32),kernel)
+        @test only(tier) === :mixed
+        @test batch == repeat(row,1,32)
+    end
+end
+
 @testset "Compensated exact GCQ near products" begin
     z,w = gausslegendre(6)
     cuts = [0.0,0.02,0.08,0.25,0.5,0.75,0.92,0.98,1.0]
@@ -805,7 +843,7 @@ end
         for work in (first.work,second.work,original.work)
             fill!(work.fine,0.0)
             fill!(work.grouped,0.0)
-            DB._curved_gcq_local_box!(work,g,DB._CurvedGCQLocalTarget(g,target,kernel),bounds,kernel,false)
+            DB._curved_gcq_local_box!(work,g,DB._CurvedGCQLocalTarget(panel,g,target,kernel),bounds,kernel,false)
         end
         @test first.work.fine == second.work.fine
         @test sum(abs,first.work.fine-original.work.fine) <= 1e-12sum(abs,original.work.fine)

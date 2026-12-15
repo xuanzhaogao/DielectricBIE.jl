@@ -678,7 +678,7 @@ function _curved_gcq_batch_local!(row,cache,t,kernel,on_chart,separation2=0.16)
     work.last_v = (NaN,NaN)
     g = cache.geometry
     if cache.monotone
-        target = _CurvedGCQLocalTarget(g,t,kernel,separation2)
+        target = _CurvedGCQLocalTarget(cache.panel,g,t,kernel,separation2)
         for bounds in cache.tail
             if on_chart || !_curved_gcq_grouped_tile!(work,target,bounds,kernel)
                 _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart)
@@ -687,7 +687,7 @@ function _curved_gcq_batch_local!(row,cache,t,kernel,on_chart,separation2=0.16)
     else
         xh,xl = _curved_gcq_dd_target(g,t)
         for bounds in cache.tail
-            _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,cache.hessian,kernel,on_chart)
+            _curved_gcq_nonmonotone_box!(work,cache.panel,g,t,xh,xl,bounds,cache.hessian,kernel,on_chart)
         end
     end
     mul!(cache.projected,work.fine,work.ru.P)
