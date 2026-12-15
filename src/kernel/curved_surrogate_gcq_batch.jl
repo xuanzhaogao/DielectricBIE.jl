@@ -349,6 +349,13 @@ function _curved_gcq_batch_root(g,hessian)
     return box
 end
 
+_curved_gcq_project_measure!(::Nothing,slices,basis) = slices*basis
+
+function _curved_gcq_project_measure!(buffer,slices,basis)
+    dest = _curved_tensor_matrix!(buffer,size(slices,1),size(basis,2))
+    return mul!(dest,slices,basis)
+end
+
 function _curved_gcq_admission_measure(g,P,box,rule,refs,candidate_v_order,workspace=nothing,axis_store=nothing)
     # The checked rule can already have substituted a finer transverse
     # rule. Raise both axes from the actual rule before comparison.
@@ -357,11 +364,16 @@ function _curved_gcq_admission_measure(g,P,box,rule,refs,candidate_v_order,works
     u,bu = _curved_gcq_batch_u(axis_store,P.ru,refs[1],refs[2],ua,ub)
     v,bv = _curved_gl_batch_axis(P.rv,ref_v...,va,vb)
     jac = _curved_gcq_batch_measure_geometry!(workspace,g,box,u,v)
-    buffer = workspace === nothing ? nothing : workspace.measure_reference
-    high = _curved_gcq_measure_slices!(buffer,bv,jac,length(u))*bu
-    buffer = workspace === nothing ? nothing : workspace.measure_candidate
-    candidate = _curved_gcq_measure_slices!(buffer,rule.v,rule.jac,size(rule.u,1))*rule.u
-    return sum(abs,candidate-high) <= 2e-14sum(abs,high)
+    reference = workspace === nothing ? nothing : workspace.measure_reference
+    high_buffer = workspace === nothing ? nothing : workspace.projected_reference
+    high = _curved_gcq_project_measure!(high_buffer,
+        _curved_gcq_measure_slices!(reference,bv,jac,length(u)),bu)
+    lower = workspace === nothing ? nothing : workspace.measure_candidate
+    candidate_buffer = workspace === nothing ? nothing : workspace.projected_candidate
+    candidate = _curved_gcq_project_measure!(candidate_buffer,
+        _curved_gcq_measure_slices!(lower,rule.v,rule.jac,size(rule.u,1)),rule.u)
+    error = sum(i -> abs(candidate[i]-high[i]),eachindex(candidate,high))
+    return error <= 2e-14sum(abs,high)
 end
 
 function _curved_gcq_self_order(panel,g,local_order)

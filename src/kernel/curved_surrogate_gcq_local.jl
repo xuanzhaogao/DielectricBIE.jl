@@ -37,8 +37,9 @@ function _curved_gcq_restrict(g,bounds,workspace=_CurvedGLBoxWorkspace(g))
         error += tail
         n = k-1
     end
-    C = C[1:m,1:n]
-    geometry = _CurvedGCQSeries(C,_surrogate_cheb_derivative(C),_surrogate_v_derivative(C))
+    coefficients = C[1:m,1:n]
+    geometry = _CurvedGCQSeries(coefficients,_surrogate_cheb_derivative(coefficients),
+                                _surrogate_v_derivative(coefficients))
     return _CurvedGCQPatch(bounds,geometry,_curved_gcq_swap(geometry))
 end
 

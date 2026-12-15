@@ -57,14 +57,13 @@ struct _CurvedGLSelfSlices
     ya::Matrix{_CurvedCoeff}
     yb::Matrix{_CurvedCoeff}
     step::Matrix{_CurvedCoeff}
-    mixed::Matrix{_CurvedCoeff}
     remainder::Matrix{_CurvedCoeff}
     rows::Int
     columns::Int
 end
 
-_CurvedGLSelfSlices(y,ya,yb,step,mixed,remainder) =
-    _CurvedGLSelfSlices(y,ya,yb,step,mixed,remainder,size(y)...)
+_CurvedGLSelfSlices(y,ya,yb,step,remainder) =
+    _CurvedGLSelfSlices(y,ya,yb,step,remainder,size(y)...)
 struct _CurvedGLSelfStencils
     radial::_CurvedGLSelfRadial
     angular::Matrix{_CurvedGLSelfTriangle}
@@ -75,10 +74,9 @@ end
 
 function _CurvedGLSelfSlices(m, columns; tangents=true)
     y = Matrix{_CurvedCoeff}(undef,m,columns)
-    mixed = Matrix{_CurvedCoeff}(undef,max(1,m-1),columns)
-    ya = tangents ? similar(mixed) : Matrix{_CurvedCoeff}(undef,0,0)
+    ya = tangents ? Matrix{_CurvedCoeff}(undef,max(1,m-1),columns) : Matrix{_CurvedCoeff}(undef,0,0)
     yb = tangents ? similar(y) : ya
-    return _CurvedGLSelfSlices(y,ya,yb,similar(y),mixed,similar(y))
+    return _CurvedGLSelfSlices(y,ya,yb,similar(y),similar(y))
 end
 
 function _curved_gl_self_slices(C, Cb, nodes, radial,
@@ -102,7 +100,6 @@ function _curved_gl_self_slices(C, Cb, nodes, radial,
     derivative_rows = 1:max(1,m-1)
     columns = 1:slices.columns
     tangents && (@views _surrogate_cheb_derivative!(slices.ya[derivative_rows,columns],slices.y[1:m,columns]))
-    @views _surrogate_cheb_derivative!(slices.mixed[derivative_rows,columns],slices.step[1:m,columns])
     return slices
 end
 
@@ -180,7 +177,6 @@ function _curved_gl_self_tensor_slices!(slices,tensor,C,Cb,basis,tangents)
         _curved_gl_self_tensor_apply!(slices.yb,tangent,view(basis,1:size(Cb,1),1:columns),m)
         @views _surrogate_cheb_derivative!(slices.ya[derivative_rows,1:columns],slices.y[1:m,1:columns])
     end
-    @views _surrogate_cheb_derivative!(slices.mixed[derivative_rows,1:columns],slices.step[1:m,1:columns])
     return slices
 end
 
@@ -449,12 +445,13 @@ function _curved_gl_self_panel_slices(g,radial,scratch,jacobians=nothing;contrac
             count = max(old_columns,slot == 0 ? columns : 64cld(columns,64))
             storage = _CurvedGLSelfSlices(rows,count;tangents)
         elseif tangents && isempty(storage.ya)
-            storage = _CurvedGLSelfSlices(storage.y,similar(storage.mixed),similar(storage.y),
-                                          storage.step,storage.mixed,storage.remainder)
+            rows,count = size(storage.y)
+            u = Matrix{_CurvedCoeff}(undef,max(1,rows-1),count)
+            storage = _CurvedGLSelfSlices(storage.y,u,similar(storage.y),storage.step,storage.remainder)
         end
         scratch.slices[key] = storage
         slices = _CurvedGLSelfSlices(storage.y,storage.ya,storage.yb,storage.step,
-                                     storage.mixed,storage.remainder,m,columns)
+                                     storage.remainder,m,columns)
         basis === nothing || return _curved_gl_self_tensor_slices!(slices,scratch.tensor,C,Cb,basis,tangents)
         return _curved_gl_self_slices(C,Cb,nodes,radial,slices;tangents)
     end
@@ -524,6 +521,22 @@ end
     return (b .* w .- c .* v, c .* u .- a .* w, a .* v .- b .* u)
 end
 
+# Generate the parameter derivative coefficient immediately before
+# consuming it in Clenshaw. This is the same derivative recurrence as
+# _surrogate_cheb_derivative!, without a matrix for every radial slice.
+@inline function _curved_gl_self_step_derivative(C,x,j,m)
+    a = b = d1 = d2 = zero(_CurvedCoeff)
+    @inbounds for k in m-1:-1:2
+        d = 4k*C[k+1,j]
+        k+2 < m && (d += d2)
+        a,b = muladd(2x,a,d-b),a
+        d1,d2 = d,d1
+    end
+    d = m > 1 ? 4*@inbounds(C[2,j]) : zero(_CurvedCoeff)
+    m > 3 && (d += d2)
+    return muladd(x,a,0.5d-b)
+end
+
 @inline function _curved_gl_self_point_weights!(s, work, n, c, ib, tri, side,
                                                 ::Val{Swap}, ::Val{K}, jacobian, q) where {Swap,K}
     radial = s.radial
@@ -541,7 +554,7 @@ end
         _surrogate_quotient!(work.first, slices.y, m, kslice, x0)
         if K === :dt
             _surrogate_normal_quotient!(work.normal_second, work.first, ma, n, x0)
-            mixed = _dot3(n, _surrogate_cheb_column(slices.mixed, x0, kslice, ma))
+            mixed = _dot3(n, _curved_gl_self_step_derivative(slices.step,x0,kslice,m))
             rem = _dot3(n, _surrogate_cheb_column(slices.remainder, x0, kslice, m))
         end
         for k in 1:_CURVED_SELF_LANES:length(tri.angular)
