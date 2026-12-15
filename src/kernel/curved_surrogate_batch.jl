@@ -433,13 +433,13 @@ panel-aligned child rules on demand. Use one cache for one source and one
 concurrent row stream. Streams on the same source can pass a common
 `rule_store` to share read-only child rules. An optional `scratch`
 lease supplies geometry and contraction buffers for one active cache at a time. Reuse
-it after the preceding stream has finished. The p12 defaults use order 16 and eight dyadic levels
+it after the preceding stream has finished. The p12 defaults use order 20 and eight dyadic levels
 for adjacent targets.
 """
 function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                smooth_order::Int=max(length(panel.ru.x)+2,12),
                                fine_order::Int=max(length(panel.ru.x)+8,18),
-                               box_order::Int=length(panel.ru.x) == 12 ? 16 :
+                               box_order::Int=length(panel.ru.x) == 12 ? 20 :
                                              max(cld(length(panel.ru.x),2)+4,10),
                                estimate_tol::Real=1e-11,
                                max_depth::Int=length(panel.ru.x) == 12 ? 8 : 5,

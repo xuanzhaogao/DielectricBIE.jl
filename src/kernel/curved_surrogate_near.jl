@@ -107,6 +107,26 @@ end
     @inbounds return _curved_gl_near_dd_step(x, a, b, (C[1,j][k], 0.0))
 end
 
+@inline function _two_sum(a::_CurvedCoeff,b::_CurvedCoeff)
+    s = a+b
+    bb = s-a
+    return s,(a-(s-bb))+(b-bb)
+end
+
+@inline function _two_prod(a::Float64,b::_CurvedCoeff)
+    p = a*b
+    return p,fma.(a,b,-p)
+end
+
+@inline function _curved_gl_near_dd_column(C, x, j)
+    zero_coeff = zero(_CurvedCoeff)
+    a = b = (zero_coeff,zero_coeff)
+    @inbounds for i in size(C,1):-1:2
+        a,b = _curved_gl_near_dd_step(2x,a,b,(C[i,j],zero_coeff)),a
+    end
+    @inbounds return _curved_gl_near_dd_step(x,a,b,(C[1,j],zero_coeff))
+end
+
 function _curved_gl_near_offset(g, c, xh, xl)
     x, ex = _two_sum(2c[1], -1.0)
     y, ey = _two_sum(2c[2], -1.0)
@@ -365,7 +385,6 @@ struct _CurvedGLStripOrder
     lower::Vector{Int}
     added::Vector{Int}
     transfer::Matrix{Float64}
-    selected::BitVector
     bu::Matrix{Float64}
     bv::Matrix{Float64}
     moment::Matrix{Float64}
@@ -384,7 +403,9 @@ struct _CurvedGLNearWorkspace
     bu::Matrix{Float64}
     bv::Matrix{Float64}
     kernel::Vector{Float64}
+    values::Matrix{Float64}
     moment::Matrix{Float64}
+    projection::Matrix{Float64}
     lu::Vector{Float64}
     lv::Vector{Float64}
     edge::Vector{Float64}
@@ -441,7 +462,7 @@ function _curved_gl_near_workspace(ru,rv,z,w,r,wr,m,panel=nothing)
     lanes = _CURVED_SELF_LANES
     padded = lanes*cld(order, lanes)
     return _CurvedGLNearWorkspace(ru,rv,z,w,r,wr,zeros(padded),zeros(padded),
-                                  zeros(order,p),zeros(padded,p),zeros(padded),zeros(p,order),
+                                  zeros(order,p),zeros(padded,p),zeros(padded),zeros(padded,order),zeros(p,order),zeros(p,p),
                                   zeros(p),zeros(p),zeros(p),zeros(_CurvedCoeff,m,padded),
                                   zeros(_CurvedCoeff,m,padded),zeros(m,padded),
                                   zeros(_CurvedCoeff,m,padded),zeros(_CurvedCoeff,m,padded),
@@ -453,7 +474,8 @@ end
 
 function _curved_gl_workspace_for_panel(w,panel)
     return _CurvedGLNearWorkspace(panel.ru,panel.rv,w.nodes,w.weights,w.radial,w.radial_weights,
-        w.du,w.dv,w.bu,w.bv,w.kernel,w.moment,w.lu,w.lv,w.edge,w.pos,w.step,w.second,w.tu,w.tv,
+        w.du,w.dv,w.bu,w.bv,w.kernel,w.values,w.moment,w.projection,w.lu,w.lv,w.edge,
+        w.pos,w.step,w.second,w.tu,w.tv,
         w.first,w.normal_second,w.local_u,w.local_v,w.local_tmp,w.local_coeffs,w.strip_refinements,
         w.strip_comparison,w.strip_candidate,_CurvedGLStripCaps(0,0),w.strip_order,panel)
 end
@@ -476,23 +498,42 @@ function _curved_gl_strip_order!(work)
         s = _barycentric!(column,coarse,bary,nodes[i])
         column ./= s
     end
-    selected = falses(q)
-    selected[lower] .= true
-    check = _CurvedGLStripOrder(lower,added,transfer,selected,similar(work.bu),similar(work.bv),
+    check = _CurvedGLStripOrder(lower,added,transfer,similar(work.bu),similar(work.bv),
                                similar(work.moment),zeros(p^2))
     work.strip_order[] = check
     return check
 end
 
 function _curved_gl_near_axis!(d, basis, L, rule, work, c, (a,b))
-    scale = b - a
-    @inbounds for l in eachindex(work.nodes)
-        h = muladd(scale, work.nodes[l], a)
-        d[l] = h
-        s = _barycentric!(L, rule.x, rule.bw, c + h)
-        weight = abs(scale)*work.weights[l]/s
-        @simd for i in eachindex(L)
-            basis[l,i] = weight*L[i]
+    scale = b-a
+    n = length(work.nodes)
+    # The kernel buffer is overwritten by the first column evaluation.
+    denominator = work.kernel
+    @inbounds @simd for l in 1:n
+        d[l] = muladd(scale,work.nodes[l],a)
+        denominator[l] = 0.0
+    end
+    @inbounds for i in eachindex(L)
+        node,weight = rule.x[i],rule.bw[i]
+        @simd for l in 1:n
+            value = weight/((c+d[l])-node)
+            basis[l,i] = value
+            denominator[l] += value
+        end
+    end
+    @inbounds for l in 1:n
+        s = denominator[l]
+        if !isfinite(s)
+            s = _barycentric!(L,rule.x,rule.bw,c+d[l])
+            for i in eachindex(L)
+                basis[l,i] = L[i]
+            end
+        end
+        denominator[l] = abs(scale)*work.weights[l]/s
+    end
+    @inbounds for i in eachindex(L)
+        @simd for l in 1:n
+            basis[l,i] *= denominator[l]
         end
     end
     # The padded lanes duplicate a valid displacement. Their density
@@ -775,42 +816,19 @@ function _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,
         else
             _curved_gl_near_kernel_column!(work,g,t,i,y,wn,nu,nv,kernel)
         end
-        # First contract along v, its quadrature index is contiguous.
-        for b in 1:p
-            z = 0.0
-            @simd for j in eachindex(work.dv)
-                z += work.kernel[j]*work.bv[j,b]
-            end
-            work.moment[b,i] = z
-        end
-        if order_check !== nothing && order_check.selected[i]
-            for b in 1:p
-                z = 0.0
-                @simd for j in eachindex(work.dv)
-                    z += work.kernel[j]*order_check.bv[j,b]
-                end
-                order_check.moment[b,i] = z
-            end
-        end
+        copyto!(work.values,(i-1)*length(work.kernel)+1,work.kernel,1,length(work.kernel))
     end
-    @inbounds for a in 1:p
-        offset = (a-1)*p
-        for i in eachindex(work.nodes)
-            s = work.bu[i,a]
-            @simd for b in 1:p
-                row[offset+b] += s*work.moment[b,i]
-            end
-        end
+    # The fine and embedded projections use the same kernel samples.
+    BLAS.gemm!('T','N',1.0,work.bv,work.values,0.0,work.moment)
+    BLAS.gemm!('N','N',1.0,work.moment,work.bu,0.0,work.projection)
+    @inbounds @simd for i in eachindex(row)
+        row[i] += work.projection[i]
     end
     if order_check !== nothing
-        @inbounds for a in 1:p
-            offset = (a-1)*p
-            for i in order_check.lower
-                s = order_check.bu[i,a]
-                @simd for b in 1:p
-                    order_check.row[offset+b] += s*order_check.moment[b,i]
-                end
-            end
+        BLAS.gemm!('T','N',1.0,order_check.bv,work.values,0.0,order_check.moment)
+        BLAS.gemm!('N','N',1.0,order_check.moment,order_check.bu,0.0,work.projection)
+        @inbounds @simd for i in eachindex(order_check.row)
+            order_check.row[i] += work.projection[i]
         end
     end
     return nothing

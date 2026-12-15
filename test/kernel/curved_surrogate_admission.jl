@@ -158,7 +158,8 @@ end
     DB = DielectricBIE
     panel = _review_panel(DB,Val(:rect4),12)
     g = DB._fit_curved_surrogate(panel)
-    cache = DB._curved_gl_near_cache(panel,g)
+    # Keep the target below the isotropic cutoff for the order-16 rule.
+    cache = DB._curved_gl_near_cache(panel,g;box_order=16)
     bounds = (0.75,1.0,0.75,1.0)
     box = DB._curved_gl_batch_box(g,cache.hessian,bounds,cache.gradient)
     h = 0.82
