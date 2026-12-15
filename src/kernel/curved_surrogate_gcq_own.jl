@@ -316,8 +316,11 @@ function _curved_gcq_own_axis(work,profile,index,rule,interval,weighted)
     shared = work.shared
     if shared !== nothing
         published = weighted ? shared.weighted : shared.unweighted
+        # Low-thread streams revisit the same unweighted intervals.
+        # Keep those moments once per shared density rule.
+        shared_limit = weighted ? keep : 4608
         axis,can_publish = lock(shared.lock) do
-            get(published,key,nothing),length(published) < keep
+            get(published,key,nothing),length(published) < shared_limit
         end
         if axis === nothing
             candidate = buffer[index]
@@ -328,7 +331,7 @@ function _curved_gcq_own_axis(work,profile,index,rule,interval,weighted)
             axis = lock(shared.lock) do
                 stored = get(published,key,nothing)
                 stored === nothing || return stored
-                length(published) < keep || return candidate
+                length(published) < shared_limit || return candidate
                 stored = _CurvedGCQOwnAxis(copy(candidate.fine),copy(candidate.lower))
                 published[key] = stored
                 return stored

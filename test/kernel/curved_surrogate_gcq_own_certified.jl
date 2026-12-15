@@ -84,6 +84,18 @@ end
         @test a === b
         @test isequal(a.fine,ref.fine) && isequal(a.lower,ref.lower)
     end
+    unweighted(tables,interval) =
+        DB._curved_gcq_own_axis(tables.moments,tables.profiles[1],1,rv,interval,false)
+    for i in 1:256
+        interval = (i/1024,(i+128)/1024)
+        unweighted(first,interval)
+        unweighted(baseline,interval)
+    end
+    interval = (257/1024,385/1024)
+    a,b,ref = map(tables -> unweighted(tables,interval),(first,second,baseline))
+    @test a === b
+    @test isequal(a.fine,ref.fine) && isequal(a.lower,ref.lower)
+    @test !haskey(baseline.moments.unweighted,(1,interval))
     changed = DB._curved_gcq_own_tables!(leases[2].own,weighted_rule(1.4),rv,24)
     @test first.moments.shared !== changed.moments.shared
 end
