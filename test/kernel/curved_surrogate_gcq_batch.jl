@@ -767,3 +767,23 @@ end
     end
     @test count(!isnothing,store.local_patches.slots) == 1
 end
+
+@testset "GCQ own-axis construction publishes complete moments" begin
+    u = DB.gcq_tensor_rule(DB.edge_gcq_rule([0.5];tol=1e-6))
+    v = DB.gl_tensor_rule(12)
+    shared = DB._CurvedGCQOwnAxisStore()
+    a = DB._CurvedGCQOwnTables(u,v,24,shared)
+    b = DB._CurvedGCQOwnTables(u,v,24,shared)
+    private = DB._CurvedGCQOwnTables(u,v,24)
+    interval = (0.0,0.0625)
+    moment(tables) = DB._curved_gcq_own_axis(tables.moments,tables.profiles[1],1,u,interval,true)
+    first = Threads.@spawn moment(a)
+    second = Threads.@spawn moment(b)
+    published = fetch(first)
+    expected = moment(private)
+    @test published === fetch(second)
+    @test published !== a.moments.u[1]
+    @test published !== b.moments.u[1]
+    @test published.fine == expected.fine
+    @test published.lower == expected.lower
+end
