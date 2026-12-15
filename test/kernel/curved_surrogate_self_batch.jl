@@ -382,6 +382,37 @@ end
     @test DB._curved_gl_self_original_chart_rows() == exact_before
 end
 
+@testset "Weak GL self on planar polar and graded charts" begin
+    DB = DielectricBIE
+    p = 12
+    rule = DB.gl_tensor_rule(p)
+    q = Matrix(qr([0.3 -0.8 0.52; 0.9 0.2 -0.39; -0.31 0.57 0.76]).Q)
+    rotate(x,y,z) = ntuple(i -> q[i,1]*x+q[i,2]*y+q[i,3]*z,3)
+    polar(u,v) = rotate((0.5+0.5v)*cos(π*u),(0.5+0.5v)*sin(π*u),zero(u))
+    function graded(u,v)
+        w = expm1(log(9.0)*u)/expm1(log(9.0))
+        x,y = w+0.3w*v,v-0.2w*v
+        return rotate(x,y,muladd(x,0.3,y))
+    end
+    for chart in (polar,graded)
+        panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+        fit = DB._fit_curved_surrogate(panel)
+        @test !DB._curved_gl_chart_is_planar(chart,fit)
+        local_panel = DB._curved_gl_self_local_panel(panel)
+        fine = DB._curved_gl_self_local_fit(local_panel,28,fit.diameter)
+        @test isinf(DB._curved_gl_self_zero_bound(local_panel,fine))
+        radial = DB._curved_gl_self_radial(p,DB._curved_gl_self_batch_radial_order(panel,fit))
+        rows = zeros(p^2,p^2)
+        before = DB._curved_gl_self_weak_routes().absolute_zero
+        original = DB._curved_gl_self_original_chart_rows()
+        DB._curved_gl_self_rows!(rows,panel,fit,radial,DB._CurvedGLSelfScratch(),axes(rows,2),Val(:dt))
+        @test iszero(rows)
+        @test DB._curved_gl_self_weak_routes().absolute_zero == before+p^2
+        @test DB._curved_gl_self_original_chart_rows() == original
+    end
+    @test !DB._curved_gl_chart_is_planar((u,v) -> (u,v,u/0.0))
+end
+
 @testset "Curved GL self keeps the action of small nonzero bumps" begin
     DB = DielectricBIE
     p = 8

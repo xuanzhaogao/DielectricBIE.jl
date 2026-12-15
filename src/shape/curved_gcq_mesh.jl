@@ -57,6 +57,11 @@ end
 # segment rule therefore preserves that plane after the anchor shift.
 _curved_gl_chart_is_planar(map::_CurvedGradedLocalMap,fit=nothing) = _curved_gl_chart_is_planar(map.patch,fit)
 
+# At lifted precision the patch itself supplies its position without
+# integrating the segment used to represent tiny Float64 offsets.
+_curved_gl_self_direct_lift(map::_CurvedGradedLocalMap) = (u,v) -> map.patch(map.parameter(u,v)...)
+
+
 include("curved_chart_precision.jl")
 
 # the side of the patch on a graded curve (gs[s]) that the parameter rectangle [U0, U1] × [V0, V1] touches, 0 if none
