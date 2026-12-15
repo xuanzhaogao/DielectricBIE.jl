@@ -124,11 +124,12 @@ function _curved_admission_direction(C, theta, direction, weights=nothing)
     # differs from norm(r) by at most norm(s). This follows by bounding its
     # real part between zero and norm(r) and expanding the squared modulus.
     # On the ellipse |T_k| ≤ cosh(kθ), and |Re T_k|+|Im T_k| ≤ √cosh(2kθ).
-    if weights !== nothing
-        @inbounds for k in 0:size(C,direction)-1
-            weights[k+1] = _curved_admission_weights(theta,k)
-        end
-    end
+    margin = _curved_admission_remainder(C,theta,direction,axis,weights)
+    return _CurvedAdmissionDirection(axis,b,transverse2 > 0 ? inv(transverse2) : 0.0,
+                                    inverse,difference,(1+inverse*margin)^2)
+end
+
+function _curved_admission_remainder(C,theta,direction,axis,weights)
     margin = 0.0
     @inbounds for j in axes(C,2), i in axes(C,1)
         i+j <= 3 && continue
@@ -136,11 +137,43 @@ function _curved_admission_direction(C, theta, direction, weights=nothing)
         c = C[i,j]
         along = dot(c,axis)
         across = norm(c-along*axis)
-        real_weight,complex_weight = weights === nothing ? _curved_admission_weights(theta,k) : weights[k+1]
+        real_weight,complex_weight = _curved_admission_weights(theta,k)
         margin += abs(along)*real_weight+across*complex_weight
     end
-    return _CurvedAdmissionDirection(axis,b,transverse2 > 0 ? inv(transverse2) : 0.0,
-                                    inverse,difference,(1+inverse*margin)^2)
+    return margin
+end
+
+function _curved_admission_remainder(C,theta,direction,axis,weights::Vector{NTuple{2,Float64}})
+    @inbounds for k in 0:size(C,direction)-1
+        weights[k+1] = _curved_admission_weights(theta,k)
+    end
+    margin = 0.0
+    tail = 0.0
+    # Keep the directional bound for low degrees. On a restricted box
+    # the higher degrees are small. Bound their full complex contribution
+    # by sqrt(2) * weight * the coefficient's Cartesian 1-norm:
+    # real_weight <= complex_weight and |along| + |across| <= sqrt(2)|c|.
+    # This retains all modes in the certificate without a projection and
+    # square root for each higher-degree coefficient.
+    @inbounds for j in axes(C,2)
+        last_low = min(size(C,1),8-j)
+        for i in max(1,4-j):last_low
+            k = direction == 1 ? i : j
+            c = C[i,j]
+            along = dot(c,axis)
+            across = norm(c-along*axis)
+            w1,w2 = weights[k]
+            margin += abs(along)*w1+across*w2
+        end
+        @simd for i in max(1,last_low+1):size(C,1)
+            k = direction == 1 ? i : j
+            c = C[i,j]
+            tail += (abs(c[1])+abs(c[2])+abs(c[3]))*weights[k][2]
+        end
+    end
+    # The contributions are nonnegative. Allow for summing this many
+    # coefficients, the normalized axis and the stored ellipse weights.
+    return (margin+sqrt(2.0)*tail)*(1+8length(C)*eps(Float64))
 end
 
 """
