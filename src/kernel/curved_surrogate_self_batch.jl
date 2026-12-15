@@ -210,7 +210,7 @@ function _curved_gl_self_measure_slices(A, scale, radial,
         @inbounds for j in axes(A,2)
             C[j,k] = _surrogate_cheb_column(A,x,j)
         end
-        col = view(C,:,k)
+        col = view(C,1:size(A,2),k)
         lower = 2col[1] - sum(abs,col)
         # Bound the real-axis value by the constant minus the remaining
         # coefficient mass. Near a degenerate tangent use the exact
@@ -236,8 +236,11 @@ function _curved_gl_self_jacobians(measure, radial, scratch=nothing)
         A = axis == 1 ? PermutedDimsArray(coefficients, (2,1)) : coefficients
         scratch === nothing && return _curved_gl_self_measure_slices(A, scale, radial)
         m, columns = size(A,2), 2length(radial.nodes)*length(radial.density_nodes)
-        slices = get!(scratch.measure_slices, (axis, m, columns)) do
-            _CurvedGLSelfJacobianSlices(m, columns)
+        key = (axis,0,columns)
+        slices = get(scratch.measure_slices,key,nothing)
+        if slices === nothing || size(slices.coeffs,1) < m
+            slices = _CurvedGLSelfJacobianSlices(4cld(m,4),columns)
+            scratch.measure_slices[key] = slices
         end
         return _curved_gl_self_measure_slices(A, scale, radial, slices)
     end
@@ -528,8 +531,12 @@ function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected,
                 floor = _curved_gl_self_roundoff!(state, high, work, node, finer.jacobians, kernel)
             end
             if excess <= something(floor, 0.0)
-                if K === :dt && floor !== nothing && !iszero(sum(abs,row))
-                    if !_curved_gl_self_recover_weak!(row,state.panel,state.surrogate,node,state.local_frame)
+                if K === :dt && state.local_frame.rules isa _CurvedGLSelfInputLimited
+                    if _curved_gl_self_weak(sum(abs,row))
+                        Threads.atomic_add!(_CURVED_GL_SELF_INPUT_LIMITED_ROWS,1)
+                    end
+                elseif K === :dt && floor !== nothing && !iszero(sum(abs,row))
+                    if !_curved_gl_self_recover_weak!(row,state.panel,state.surrogate,node,state.local_frame,true)
                         _curved_gl_self_fallback!(row,state,base,work,node,kernel)
                     end
                 end

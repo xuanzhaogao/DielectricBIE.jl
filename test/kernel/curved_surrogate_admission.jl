@@ -30,6 +30,15 @@ end
         @test child < root
         @test 2q*child-(p-1)*2asinh(0.5sinh(child/2)) ≈ logtol
 
+        for p in (8,12,16,20), q in (cld(p,2),p,p+8), width in (prevfloat(1.0),0.5,0.25,2.0^-8,2.0^-24)
+            theta = DB._curved_admission_gl_theta(logtol,p,q,width)
+            # Evaluate the actual density exponent at higher precision.
+            t = BigFloat(theta)
+            loss = 2(p-1)*asinh(sqrt(BigFloat(width))*sinh(t/2))
+            @test 2q*t-loss >= logtol
+            @test theta <= nextfloat(logtol/(2q-p+1))
+        end
+
         rule = DB.gl_tensor_rule(8)
         panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v)->(u,v,zero(u)),rule,rule)
         g = DB._fit_curved_surrogate(panel)

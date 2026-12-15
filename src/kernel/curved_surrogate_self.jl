@@ -72,14 +72,17 @@ struct _CurvedGLSelfStencils
     max_angular::Int
 end
 
-function _CurvedGLSelfSlices(m, columns)
-    y = Matrix{_CurvedCoeff}(undef, m, columns)
-    ya = Matrix{_CurvedCoeff}(undef, max(1, m-1), columns)
-    return _CurvedGLSelfSlices(y, ya, similar(y), similar(y), similar(ya), similar(y))
+function _CurvedGLSelfSlices(m, columns; tangents=true)
+    y = Matrix{_CurvedCoeff}(undef,m,columns)
+    mixed = Matrix{_CurvedCoeff}(undef,max(1,m-1),columns)
+    ya = tangents ? similar(mixed) : Matrix{_CurvedCoeff}(undef,0,0)
+    yb = tangents ? similar(y) : ya
+    return _CurvedGLSelfSlices(y,ya,yb,similar(y),mixed,similar(y))
 end
 
 function _curved_gl_self_slices(C, Cb, nodes, radial,
-                               slices=_CurvedGLSelfSlices(size(C, 2), 2length(nodes)*length(radial.nodes)))
+                               slices=_CurvedGLSelfSlices(size(C, 2), 2length(nodes)*length(radial.nodes));
+                               tangents=true)
     nr, p = length(radial.nodes), length(nodes)
     for side in 1:2, (i, c) in enumerate(nodes), (q, r) in enumerate(radial.nodes)
         k = q + nr*((i - 1) + p*(side - 1))
@@ -89,14 +92,14 @@ function _curved_gl_self_slices(C, Cb, nodes, radial,
             jet = _surrogate_jet_column(C, x0, dx, j)
             d = jet.linear + jet.remainder
             slices.y[j, k] = jet.base + d
-            slices.yb[j, k] = _surrogate_cheb_column(Cb, x0 + dx, j)
+            tangents && (slices.yb[j,k] = _surrogate_cheb_column(Cb,x0+dx,j))
             slices.step[j, k] = d / r
             slices.remainder[j, k] = jet.remainder / r^2
         end
     end
     m = slices.rows
     derivative_rows = 1:max(1,m-1)
-    @views _surrogate_cheb_derivative!(slices.ya[derivative_rows,:],slices.y[1:m,:])
+    tangents && (@views _surrogate_cheb_derivative!(slices.ya[derivative_rows,:],slices.y[1:m,:]))
     @views _surrogate_cheb_derivative!(slices.mixed[derivative_rows,:],slices.step[1:m,:])
     return slices
 end
@@ -126,8 +129,10 @@ struct _CurvedGLSelfRuleStore
     lock::ReentrantLock
     embedded_radial::Dict{Tuple{Int,Int},Tuple{_CurvedGLSelfRadial,Vector{Float64}}}
     radial_transfer::Dict{Tuple{Int,Int,Int},_CurvedGLSelfRadialTransfer}
+    embedded_angular::Dict{Int,NTuple{3,Vector{Float64}}}
 end
 
+_CurvedGLSelfRuleStore(lock,radial,transfer) = _CurvedGLSelfRuleStore(lock,radial,transfer,Dict())
 _CurvedGLSelfRuleStore() = _CurvedGLSelfRuleStore(ReentrantLock(),Dict(),Dict())
 
 abstract type _CurvedGLSelfFrameRules end
@@ -333,24 +338,34 @@ function _curved_gl_self_angular_tables(ru, rv, g, angular_order, rules, scratch
     return angular
 end
 
-function _curved_gl_self_panel_slices(g, radial, scratch)
+function _curved_gl_self_panel_slices(g, radial, scratch, jacobians=nothing)
     nodes = radial.density_nodes
     return ntuple(Val(2)) do axis
         C, Cb = axis == 1 ? (PermutedDimsArray(g.coeffs, (2,1)), PermutedDimsArray(g.cv, (2,1))) : (g.coeffs, g.cu)
-        scratch === nothing && return _curved_gl_self_slices(C, Cb, nodes, radial)
-        m, columns = size(C, 2), 2length(nodes)*length(radial.nodes)
+        m, columns = size(C,2), 2length(radial.nodes)*length(nodes)
+        # The positive degree comes from the lower bound on the actual
+        # squared measure. Build the vector tangents if any slice needs
+        # their cross product.
+        tangents = jacobians === nothing || any(iszero,jacobians[axis].degree)
+        if scratch === nothing
+            storage = _CurvedGLSelfSlices(m,columns;tangents)
+            return _curved_gl_self_slices(C,Cb,nodes,radial,storage;tangents)
+        end
         # A lease needs two live coordinate axes for a radial grid. Reuse
         # their backing matrices across polynomial degrees on later panels.
         key = (axis,0,columns)
         storage = get(scratch.slices,key,nothing)
         if storage === nothing || size(storage.y,1) < m
             capacity = cld(m,4)*4
-            storage = _CurvedGLSelfSlices(capacity,columns)
-            scratch.slices[key] = storage
+            storage = _CurvedGLSelfSlices(capacity,columns;tangents)
+        elseif tangents && isempty(storage.ya)
+            storage = _CurvedGLSelfSlices(storage.y,similar(storage.mixed),similar(storage.y),
+                                          storage.step,storage.mixed,storage.remainder)
         end
+        scratch.slices[key] = storage
         slices = _CurvedGLSelfSlices(storage.y,storage.ya,storage.yb,storage.step,
                                      storage.mixed,storage.remainder,m)
-        return _curved_gl_self_slices(C, Cb, nodes, radial, slices)
+        return _curved_gl_self_slices(C,Cb,nodes,radial,slices;tangents)
     end
 end
 
@@ -393,10 +408,18 @@ end
 # compete with the kernel's live vectors for registers.
 @noinline function _surrogate_cheb_lanes(C, m, offset, x)
     a = b = _surrogate_lane_zero(eltype(C))
-    @inbounds for i in m:-1:2
-        a, b = _surrogate_lane_step(2x, a, C[offset+i], b), a
+    twice = 2x
+    # Alternate which accumulator owns the newest coefficient so that
+    # the vector registers do not have to move at each recurrence step.
+    @inbounds for i in m:-2:3
+        b = _surrogate_lane_step(twice,a,C[offset+i],b)
+        a = _surrogate_lane_step(twice,b,C[offset+i-1],a)
     end
-    @inbounds return _surrogate_lane_step(x, a, C[offset+1], b)
+    if iseven(m)
+        @inbounds b = _surrogate_lane_step(twice,a,C[offset+2],b)
+        @inbounds return _surrogate_lane_step(x,b,C[offset+1],a)
+    end
+    @inbounds return _surrogate_lane_step(x,a,C[offset+1],b)
 end
 
 @inline _surrogate_cheb_lanes(C::Matrix, j, x) =

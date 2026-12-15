@@ -53,6 +53,10 @@ end
     return (map.patch(C[1],C[2]) .- map.anchor) .+ _segment_offset(map.patch,C,uv)
 end
 
+# A patch's chord and all its tangents lie in the same plane. The
+# segment rule therefore preserves that plane after the anchor shift.
+_curved_gl_chart_is_planar(map::_CurvedGradedLocalMap,fit=nothing) = _curved_gl_chart_is_planar(map.patch,fit)
+
 include("curved_chart_precision.jl")
 
 # the side of the patch on a graded curve (gs[s]) that the parameter rectangle [U0, U1] × [V0, V1] touches, 0 if none

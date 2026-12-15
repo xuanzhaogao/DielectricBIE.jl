@@ -230,6 +230,10 @@ end
     g = DB._fit_curved_surrogate(panel)
     store = DB._curved_gl_rule_store(panel,g)
     cache = DB._curved_gl_near_cache(panel,g;box_order=16,max_depth=6,rule_store=store)
+    @test pointer(cache.smooth_scratch.values) == pointer(cache.fine_scratch.values)
+    @test cache.smooth_scratch.moment === cache.fine_scratch.moment
+    @test size(cache.smooth_scratch.values,1) == size(cache.smooth.u,1)
+    @test size(cache.fine_scratch.values,1) == size(cache.fine.u,1)
     x = (1.04,0.5,0.03)
     target = DB._CurvedGLNearTarget(g,cache,x,(0.,0.,1.))
     @test !target.check_foot

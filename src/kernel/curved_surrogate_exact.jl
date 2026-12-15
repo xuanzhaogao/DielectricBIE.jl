@@ -313,7 +313,11 @@ function _curved_gl_exact_self_target(panel,node)
     return _curved_exact_target(panel,c,nothing,panel.normals[node],Val(true))
 end
 
-"""Fill one u-major cardinal row at the GL source node `node` on the original chart."""
+"""
+Fill one u-major cardinal row at the GL source node `node` on the original chart.
+The adaptive rule has an absolute stopping floor. For very weak Dᵀ rows
+this floor can be larger than a relative action tolerance scaled by the row.
+"""
 function _curved_gl_exact_self_row!(row,panel::CurvedPanel,node::Int,kernel::Val)
     return _curved_gl_exact_row!(row,panel,_curved_gl_exact_self_target(panel,node),kernel,_CurvedGLExactWork(panel))
 end
