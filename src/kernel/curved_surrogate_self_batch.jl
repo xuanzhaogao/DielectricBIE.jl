@@ -501,7 +501,10 @@ function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected,
         node = Int(index)
         rejected === nothing || rejected[node] || continue
         row = view(rows, :, column)
-        if try_zero && _curved_gl_self_recover_weak!(row,state.panel,state.surrogate,node,state.local_frame,false,false)
+        # The screen only schedules zero witnesses. Try a relative row once
+        # if the world rule later identifies a weak row.
+        if try_zero &&
+           _curved_gl_self_recover_weak!(row,state.panel,state.surrogate,node,state.local_frame,false,false,false)
             continue
         end
         radial, angular = 1, 1

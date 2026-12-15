@@ -475,7 +475,9 @@ position samples if both Float64 fits fail and the map supports them. For
 default GL fits, check the degree budget before precise sampling and limit
 the precise tangent retry to one fitting grid. Return
 `nothing` for an unsupported or unresolved chart so the caller can use
-the exact chart.
+the exact chart. Surrogate quadrature assumes the fit resolves the chart.
+Features narrower than the spacing of its fitting and validation samples
+are outside the supported input.
 For Float64 position samples the empirical residual tolerance is
 `geom_tol * diameter + 2eps(Float64) * norm(panel.anchor)`, allowing for
 charts that form local values by subtracting a rounded anchor.

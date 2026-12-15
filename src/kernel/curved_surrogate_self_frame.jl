@@ -226,14 +226,22 @@ end
 const _CURVED_GL_SELF_LOCAL_ROWS = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_LOCAL_REJECTS = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_PLANAR_ROWS = Threads.Atomic{Int}(0)
-const _CURVED_GL_SELF_ABSOLUTE_ZERO_ROWS = Threads.Atomic{Int}(0)
+const _CURVED_GL_SELF_ANALYTIC_ZERO_ROWS = Threads.Atomic{Int}(0)
+const _CURVED_GL_SELF_NUMERICAL_ZERO_ROWS = Threads.Atomic{Int}(0)
+const _CURVED_GL_SELF_DIRECT_ZERO_ROWS = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_INPUT_LIMITED_ROWS = Threads.Atomic{Int}(0)
 
 _curved_gl_self_local_frame_rows() =
     (rows=_CURVED_GL_SELF_LOCAL_ROWS[],rejected=_CURVED_GL_SELF_LOCAL_REJECTS[],planar=_CURVED_GL_SELF_PLANAR_ROWS[])
 
-_curved_gl_self_weak_routes() = (absolute_zero=_CURVED_GL_SELF_ABSOLUTE_ZERO_ROWS[],
-                                 input_limited=_CURVED_GL_SELF_INPUT_LIMITED_ROWS[])
+function _curved_gl_self_weak_routes()
+    analytic_zero = _CURVED_GL_SELF_ANALYTIC_ZERO_ROWS[]
+    numerical_zero = _CURVED_GL_SELF_NUMERICAL_ZERO_ROWS[]
+    direct_zero = _CURVED_GL_SELF_DIRECT_ZERO_ROWS[]
+    return (absolute_zero=analytic_zero+numerical_zero+direct_zero,
+            input_limited=_CURVED_GL_SELF_INPUT_LIMITED_ROWS[],
+            analytic_zero=analytic_zero,numerical_zero=numerical_zero,direct_zero=direct_zero)
+end
 
 function _curved_gl_self_local_embedded!(row,cache,node)
     jacobians = cache.jacobians === nothing ? (nothing,nothing) : cache.jacobians
@@ -366,6 +374,7 @@ end
                                                 original=true,retry_local=true)
     _curved_gl_self_local_frame!(cache,panel,g)
     if cache.planar
+        # The symbolic proof applies after the fit has resolved the chart.
         fill!(row,0.0)
         Threads.atomic_add!(_CURVED_GL_SELF_PLANAR_ROWS,1)
         return true
@@ -382,10 +391,21 @@ end
         end
         cache.rules = rules
     end
-    if rules isa Union{_CurvedGLSelfAbsoluteZero,_CurvedGLSelfDirectZero} ||
-       (rules isa _CurvedGLSelfLocalRules && _curved_gl_self_local_zero!(rules,node))
+    zero_counter = if rules isa _CurvedGLSelfAbsoluteZero
+        # The analytic row bound applies when the fit resolves the chart.
+        _CURVED_GL_SELF_ANALYTIC_ZERO_ROWS
+    elseif rules isa _CurvedGLSelfDirectZero
+        # The typed zero witness uses a patch fit that must resolve the stored chart.
+        _CURVED_GL_SELF_DIRECT_ZERO_ROWS
+    elseif rules isa _CurvedGLSelfLocalRules && _curved_gl_self_local_zero!(rules,node)
+        # Both numerical witnesses assume the lifted fits resolve the chart.
+        _CURVED_GL_SELF_NUMERICAL_ZERO_ROWS
+    else
+        nothing
+    end
+    if zero_counter !== nothing
         fill!(row,0.0)
-        Threads.atomic_add!(_CURVED_GL_SELF_ABSOLUTE_ZERO_ROWS,1)
+        Threads.atomic_add!(zero_counter,1)
         return true
     end
     if rules isa _CurvedGLSelfInputLimited

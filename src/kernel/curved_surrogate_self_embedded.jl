@@ -333,8 +333,9 @@ function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,
         node = Int(index)
         pending === nothing || pending[node] || continue
         row = view(rows,:,column)
+        # A relative attempt here belongs only to the local-first route.
         if try_zero &&
-           _curved_gl_self_recover_weak!(row,cache.panel,cache.surrogate,node,cache.local_frame,false,false)
+           _curved_gl_self_recover_weak!(row,cache.panel,cache.surrogate,node,cache.local_frame,false,false,local_first)
             continue
         end
         _curved_gl_self_embedded_node!(row,cache,node,kernel,interp,jac_u,jac_v)

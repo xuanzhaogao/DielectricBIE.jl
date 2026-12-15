@@ -403,14 +403,57 @@ end
         @test isinf(DB._curved_gl_self_zero_bound(local_panel,fine))
         radial = DB._curved_gl_self_radial(p,DB._curved_gl_self_batch_radial_order(panel,fit))
         rows = zeros(p^2,p^2)
-        before = DB._curved_gl_self_weak_routes().absolute_zero
+        before = DB._curved_gl_self_weak_routes()
         original = DB._curved_gl_self_original_chart_rows()
         DB._curved_gl_self_rows!(rows,panel,fit,radial,DB._CurvedGLSelfScratch(),axes(rows,2),Val(:dt))
         @test iszero(rows)
-        @test DB._curved_gl_self_weak_routes().absolute_zero == before+p^2
+        after = DB._curved_gl_self_weak_routes()
+        @test after.absolute_zero == before.absolute_zero+p^2
+        @test after.numerical_zero == before.numerical_zero+p^2
+        @test after.analytic_zero == before.analytic_zero
+        @test after.direct_zero == before.direct_zero
         @test DB._curved_gl_self_original_chart_rows() == original
     end
     @test !DB._curved_gl_chart_is_planar((u,v) -> (u,v,u/0.0))
+end
+
+@testset "Weak GL self analytic certificate and rejected rows" begin
+    DB = DielectricBIE
+    p = 12
+    rule = DB.gl_tensor_rule(p)
+    c,s = cos(0.7),sin(0.7)
+    a,b = cos(1.1),sin(1.1)
+    rotate(x,y,z) = (c*x-s*y,a*(s*x+c*y)-b*z,b*(s*x+c*y)+a*z)
+    bilinear(u,v) = (u+0.3u*v,v-0.2u*v)
+    nodes = [1,66,144]
+    rows = zeros(p^2,length(nodes))
+    for amplitude in (0.0,1e-13,1e-14,1e-15,1e-16)
+        function chart(u,v)
+            x,y = bilinear(u,v)
+            z = iszero(amplitude) ? muladd(x,0.3,y) : amplitude*sin(20u)*sin(20v)
+            return rotate(x,y,z)
+        end
+        panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+        fit = DB._fit_curved_surrogate(panel)
+        radial = DB._curved_gl_self_radial(p,DB._curved_gl_self_batch_radial_order(panel,fit))
+        before = DB._curved_gl_self_weak_routes()
+        original = DB._curved_gl_self_original_chart_rows().rows
+        rejected = DB._curved_gl_self_local_frame_rows().rejected
+        DB._curved_gl_self_rows!(rows,panel,fit,radial,DB._CurvedGLSelfScratch(),nodes,Val(:dt))
+        after = DB._curved_gl_self_weak_routes()
+        if iszero(amplitude)
+            @test iszero(rows)
+            @test after.analytic_zero == before.analytic_zero+length(nodes)
+            @test DB._curved_gl_self_original_chart_rows().rows == original
+            @test DB._curved_gl_self_local_frame_rows().rejected == rejected
+        else
+            @test all(row -> sum(abs,row) > 0,eachcol(rows))
+            @test after.absolute_zero == before.absolute_zero
+            # The same per-row counts as the B16 fallback for zh13–zh16.
+            @test DB._curved_gl_self_original_chart_rows().rows == original+length(nodes)
+            @test DB._curved_gl_self_local_frame_rows().rejected == rejected+length(nodes)
+        end
+    end
 end
 
 @testset "Curved GL self keeps the action of small nonzero bumps" begin
