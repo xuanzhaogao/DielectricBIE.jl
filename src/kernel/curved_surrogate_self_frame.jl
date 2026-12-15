@@ -119,8 +119,10 @@ mutable struct _CurvedGLSelfLocalRules <: _CurvedGLSelfFrameRules
     embedded::Union{Nothing,_CurvedGLSelfEmbeddedCache}
     witness::Union{Nothing,_CurvedGLSelfLocalWitness}
     gaussian::Union{Nothing,_CurvedGLSelfLocalGauss}
+    refined::Union{Nothing,_CurvedGLSelfLocalGauss}
     tried_coarse::Bool
     tried_gaussian::Bool
+    tried_refined::Bool
     row::Vector{Float64}
     comparison::Vector{Float64}
 end
@@ -176,7 +178,7 @@ function _curved_gl_self_local_fit_rules(panel,local_panel,g;zero_only=false)
     zero_only && return nothing
     embedded = _curved_gl_self_batch_variation(fine) <= 0.85 ?
         _curved_gl_self_embedded_cache(local_panel,fine,_CurvedGLSelfScratch();stream=true) : nothing
-    return _CurvedGLSelfLocalRules(local_panel,fine,coarse_order,coarse,zero_witnesses,embedded,nothing,nothing,false,false,
+    return _CurvedGLSelfLocalRules(local_panel,fine,coarse_order,coarse,zero_witnesses,embedded,nothing,nothing,nothing,false,false,false,
                                   zeros(length(panel.points)),zeros(length(panel.points)))
 end
 
@@ -208,23 +210,49 @@ function _curved_gl_self_local_gauss(rules)
     _curved_gl_self_local_prepare_coarse!(rules)
     panel,coarse_fit,fine_fit = rules.panel,rules.coarse,rules.fine
     coarse_fit === nothing && return nothing
+    return _curved_gl_self_checked_gauss(panel,fine_fit,coarse_fit,
+        _CURVED_GL_SELF_RADIAL_PADDING+4,_CURVED_GL_SELF_RADIAL_PADDING,24,12)
+end
+
+function _curved_gl_self_checked_gauss(panel,fine,coarse,high_radial,low_radial,high_angle,low_angle)
     p = length(panel.ru.x)
-    radial = _curved_gl_self_radial(p,p+_CURVED_GL_SELF_RADIAL_PADDING+4)
-    lower_radial = _curved_gl_self_radial(p,p+_CURVED_GL_SELF_RADIAL_PADDING)
-    high = _curved_gl_self_stencils(panel,fine_fit,radial;angular_order=_CurvedGLSelfAngularRefinement(24))
-    lower_angles = _curved_gl_self_angular_tables(panel.ru,panel.rv,fine_fit,_CurvedGLSelfAngularRefinement(12),
+    radial = _curved_gl_self_radial(p,p+high_radial)
+    lower_radial = _curved_gl_self_radial(p,p+low_radial)
+    high = _curved_gl_self_stencils(panel,fine,radial;angular_order=_CurvedGLSelfAngularRefinement(high_angle))
+    lower_angles = _curved_gl_self_angular_tables(panel.ru,panel.rv,fine,_CurvedGLSelfAngularRefinement(low_angle),
         Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}(),nothing,0)
     angular = _curved_gl_self_with_angular(high,(lower_angles,maximum(a -> length(a.weights),lower_angles)))
     radial_check = _CurvedGLSelfStencils(lower_radial,high.angular,
-        _curved_gl_self_panel_slices(fine_fit,lower_radial,nothing),high.normals,high.max_angular)
+        _curved_gl_self_panel_slices(fine,lower_radial,nothing),high.normals,high.max_angular)
     geometry = _CurvedGLSelfStencils(radial,high.angular,
-        _curved_gl_self_panel_slices(coarse_fit,radial,nothing),high.normals,high.max_angular)
+        _curved_gl_self_panel_slices(coarse,radial,nothing),high.normals,high.max_angular)
     largest = maximum(s -> s.rows,geometry.slices) > maximum(s -> s.rows,high.slices) ? geometry : high
     return _CurvedGLSelfLocalGauss(high,(radial_check,angular,geometry),_CurvedGLSelfWorkspace(largest))
 end
 
+function _curved_gl_self_refined_gauss!(rules)
+    if !rules.tried_refined
+        rules.tried_refined = true
+        # Fit the original chart on two larger lifted grids once per panel.
+        # The independent fit and both quadrature axes witness each row.
+        rules.refined = try
+            panel,diameter = rules.panel,rules.fine.diameter
+            fine = _curved_gl_self_local_fit(panel,52,diameter)
+            coarse = _curved_gl_self_local_fit(panel,44,diameter)
+            if fine !== nothing && coarse !== nothing
+                _curved_gl_self_checked_gauss(panel,fine,coarse,32,24,32,16)
+            end
+        catch err
+            _surrogate_chart_error(err) || rethrow()
+            nothing
+        end
+    end
+    return rules.refined
+end
+
 const _CURVED_GL_SELF_LOCAL_ROWS = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_LOCAL_REJECTS = Threads.Atomic{Int}(0)
+const _CURVED_GL_SELF_REFINED_ROWS = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_PLANAR_ROWS = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_ANALYTIC_ZERO_ROWS = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_NUMERICAL_ZERO_ROWS = Threads.Atomic{Int}(0)
@@ -239,7 +267,7 @@ function _curved_gl_self_weak_routes()
     numerical_zero = _CURVED_GL_SELF_NUMERICAL_ZERO_ROWS[]
     direct_zero = _CURVED_GL_SELF_DIRECT_ZERO_ROWS[]
     return (absolute_zero=analytic_zero+numerical_zero+direct_zero,
-            input_limited=_CURVED_GL_SELF_INPUT_LIMITED_ROWS[],
+            input_limited=_CURVED_GL_SELF_INPUT_LIMITED_ROWS[],refined=_CURVED_GL_SELF_REFINED_ROWS[],
             analytic_zero=analytic_zero,numerical_zero=numerical_zero,direct_zero=direct_zero)
 end
 
@@ -315,7 +343,10 @@ function _curved_gl_self_local_row!(row,rules::_CurvedGLSelfLocalRules,node,worl
             end
         end
     end
-    extended = _curved_gl_self_local_gauss!(rules)
+    return _curved_gl_self_checked_row!(row,rules,_curved_gl_self_local_gauss!(rules),node)
+end
+
+function _curved_gl_self_checked_row!(row,rules,extended,node)
     extended === nothing && return false
     _curved_gl_self_row!(rules.row,extended.high,extended.work,node,Val(:dt))
     scale = sum(abs,rules.row)
@@ -417,5 +448,11 @@ end
         return true
     end
     retry_local && Threads.atomic_add!(_CURVED_GL_SELF_LOCAL_REJECTS,1)
-    return original && _curved_gl_self_original_chart!(row,panel,node)
+    original || return false
+    if rules isa _CurvedGLSelfLocalRules &&
+       _curved_gl_self_checked_row!(row,rules,_curved_gl_self_refined_gauss!(rules),node)
+        Threads.atomic_add!(_CURVED_GL_SELF_REFINED_ROWS,1)
+        return true
+    end
+    return _curved_gl_self_original_chart!(row,panel,node)
 end

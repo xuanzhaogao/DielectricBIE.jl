@@ -456,9 +456,20 @@ end
         else
             @test all(row -> sum(abs,row) > 0,eachcol(rows))
             @test after.absolute_zero == before.absolute_zero
-            # The same per-row counts as the B16 fallback for zh13–zh16.
-            @test DB._curved_gl_self_original_chart_rows().rows == original+length(nodes)
+            @test after.refined == before.refined+length(nodes)
+            @test DB._curved_gl_self_original_chart_rows().rows == original
             @test DB._curved_gl_self_local_frame_rows().rejected == rejected+length(nodes)
+            # Refine the original-chart quadrature beyond its small-action floor.
+            target = DB._curved_gl_exact_self_target(panel,nodes[1])
+            triangles = DB._curved_gl_exact_triangles(panel,target)
+            work = DB._CurvedGLExactWork(panel)
+            reference = zeros(p^2)
+            confirmation = similar(reference)
+            DB._curved_gl_exact_integrate!(reference,panel,target,triangles,work,Val(:dt),44,28,1,1)
+            DB._curved_gl_exact_integrate!(confirmation,panel,target,triangles,work,Val(:dt),56,36,2,2)
+            scale = sum(abs,confirmation)
+            @test sum(abs,reference-confirmation) <= 1e-13scale
+            @test sum(abs,view(rows,:,1)-confirmation) <= 1e-12scale
         end
     end
 end
