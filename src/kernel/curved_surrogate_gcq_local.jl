@@ -80,6 +80,7 @@ mutable struct _CurvedGCQLocalWork
     bu::Matrix{Float64}
     bv::Matrix{Float64}
     kernel::Vector{Float64}
+    values::Matrix{Float64}
     moment::Matrix{Float64}
     lu::Vector{Float64}
     lv::Vector{Float64}
@@ -124,7 +125,7 @@ function _CurvedGCQLocalWork(ru,rv,g,order,radial_order,local_geometry,restricti
     geometry = _CurvedGCQSeries(g)
     return _CurvedGCQLocalWork(ru,rv,nodes,weights,_curved_gcq_jacobi01(order,ru.pw),
         _curved_gl_near_gauss01(radial_order),_curved_gcq_jacobi01(radial_order,ru.pw),
-        zeros(q),zeros(q),zeros(order,n),zeros(q,p),zeros(q),zeros(p,order),
+        zeros(q),zeros(q),zeros(order,n),zeros(q,p),zeros(q),zeros(q,order),zeros(p,order),
         zeros(n),zeros(p),zeros(p,size(ru.P,1)),zeros(p,length(ru.x)),
         Vector{Union{Nothing,Tuple{Vector{Float64},Matrix{Float64}}}}(nothing,length(ru.segs)),
         Dict{NTuple{2,Float64},Tuple{Vector{Float64},Matrix{Float64}}}(),
@@ -276,29 +277,19 @@ function _curved_gcq_local_rectangle!(work,eval,target,u,v,k,kernel,mapped)
         work.dv .*= eval.inverse_widths[2]
         work.last_v = v
     end
-    p = length(work.lv)
     @inbounds for i in eachindex(work.nodes)
         _curved_gl_near_kernel_column!(work,eval.geometry,eval.t,i,y,wn,nu,nv,kernel)
-        for b in 1:p
-            z = 0.0
-            @simd for j in eachindex(work.dv)
-                z += work.kernel[j]*work.bv[j,b]
-            end
-            work.moment[b,i] = eval.inverse_area*z
-        end
+        copyto!(work.values,(i-1)*length(work.kernel)+1,work.kernel,1,length(work.kernel))
     end
+    BLAS.gemm!('T','N',eval.inverse_area,work.bv,work.values,0.0,work.moment)
     if mapped !== nothing
         _,basis = mapped
         mul!(work.grouped,work.moment,basis,1.0,1.0)
         return nothing
     end
-    offset = (k-1)*length(work.lu)
-    @inbounds for a in eachindex(work.lu), i in eachindex(work.nodes)
-        z = work.bu[i,a]
-        @simd for b in 1:p
-            work.fine[b,offset+a] += z*work.moment[b,i]
-        end
-    end
+    count = length(work.lu)
+    offset = (k-1)*count
+    BLAS.gemm!('N','N',1.0,work.moment,work.bu,1.0,view(work.fine,:,offset+1:offset+count))
     return nothing
 end
 
