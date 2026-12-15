@@ -60,8 +60,7 @@ _CurvedGLTileBuffers() = _CurvedGLTileBuffers(fill((NaN,NaN,NaN,NaN),_CURVED_GL_
     Vector{_CurvedGLTileGeometry}(undef,_CURVED_GL_TILE_SLOTS),falses(_CURVED_GL_TILE_SLOTS÷2),
     Ref{Union{Nothing,_CurvedSurrogate}}(nothing))
 
-# Publish one immutable value with identity so per-stream dictionaries
-# can retain a pointer into the store instead of copying the whole ellipse.
+# Share a pointer to the prepared ellipse between stream-local tiles.
 mutable struct _CurvedGLChildAdmission
     const cutoff::Float64
     const ellipse::_CurvedAdmissionEllipse
@@ -124,6 +123,8 @@ mutable struct _CurvedGLBatchBox
     extent::_CurvedCoeff
     scale::Float64
     rule::Union{Nothing,_CurvedGLTileRule}
+    admission::Union{Nothing,_CurvedGLChildAdmission}
+    split_axis::UInt8
 end
 
 mutable struct _CurvedGLHigherWhole
@@ -158,7 +159,6 @@ struct _CurvedGLNearCache
     higher_whole::Vector{_CurvedGLHigherWhole}
     higher_area::Base.RefValue{Matrix{Float64}}
     box_limits::Vector{Float64}
-    box_admission::Dict{Int,_CurvedGLChildAdmission}
     box_logtol::Float64
     box_theta::Vector{Float64}
     hessian::NTuple{3,Float64}
@@ -197,7 +197,7 @@ function _curved_gl_batch_box(g, hessian, bounds, gradient=(Inf,Inf))
     center = _CurvedCoeff(_curved_surrogate_value(g,c))
     yu, yv = map(_CurvedCoeff,_curved_surrogate_tangents(g,c))
     normal = cross(yu,yv)
-    a, n = norm(yu), norm(normal)
+    a, b, n = norm(yu), norm(yv), norm(normal)
     axes = if a > 0 && n > 0
         unit_u, unit_n = yu/a, normal/n
         (unit_u, cross(unit_n,unit_u), unit_n)
@@ -218,8 +218,10 @@ function _curved_gl_batch_box(g, hessian, bounds, gradient=(Inf,Inf))
         end
         extent = min.(extent,_CurvedCoeff(spectral))
     end
-    scale = max(hu*min(a+uu*hu+uv*hv,gradient[1]), hv*min(norm(yv)+uv*hu+vv*hv,gradient[2]))
-    return _CurvedGLBatchBox(bounds,center,axes,extent,scale,nothing)
+    scale = max(hu*min(a+uu*hu+uv*hv,gradient[1]), hv*min(b+uv*hu+vv*hv,gradient[2]))
+    lu,lv = (u1-u0)*_norm3(yu),(v1-v0)*_norm3(yv)
+    split_axis = lu > 2lv ? 0x01 : lv > 2lu ? 0x02 : 0x00
+    return _CurvedGLBatchBox(bounds,center,axes,extent,scale,nothing,nothing,split_axis)
 end
 
 @inline function _curved_gl_batch_distance2(box, x)
@@ -233,14 +235,29 @@ function _curved_gl_batch_axis(rule, z, w, a, b)
     x = muladd.(b-a, z, a)
     basis = Matrix{Float64}(undef,q,p)
     cardinals = zeros(p)
-    for i in 1:q
+    _curved_gl_batch_axis_basis!(basis,cardinals,rule,x,w,b-a)
+    return x, basis
+end
+
+function _curved_gl_batch_axis_basis!(basis,cardinals,rule,x,w,width)
+    q,p = size(basis)
+    @inbounds for i in 1:q
         s = _barycentric!(cardinals,rule.x,rule.bw,x[i])
-        weight = (b-a)*w[i]/s
+        weight = width*w[i]/s
         for j in 1:p
             basis[i,j] = weight*cardinals[j]
         end
     end
-    return x, basis
+    return basis
+end
+
+function _curved_gl_box_axis_basis!(work,rule,z,w,a,b)
+    q,p = length(z),length(rule.x)
+    x = resize!(work.geometry_u,q)
+    x .= muladd.(b-a,z,a)
+    cardinals = resize!(work.cardinals,p)
+    basis = Matrix{Float64}(undef,q,p)
+    return _curved_gl_batch_axis_basis!(basis,cardinals,rule,x,w,b-a)
 end
 
 function _curved_batch_geometry(g,u,v,workspace=nothing)
@@ -454,7 +471,7 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     higher_whole = _curved_gl_higher_whole(g,p,fine_order,box_order,directional_logtol)
     smooth_scratch,fine_scratch = _curved_gl_whole_scratch(scratch,p,smooth_order,fine_order,block_size)
     return _CurvedGLNearCache(g,panel,origin,work,close_work,root,small,fine,limits,whole_admission,
-                              higher_whole,Ref(zeros(0,0)),box_limits,Dict{Int,_CurvedGLChildAdmission}(),
+                              higher_whole,Ref(zeros(0,0)),box_limits,
                               box_logtol,box_theta,hessian,gradient,boxes,z,w,box_workspace,
                               Ref{Union{Nothing,_CurvedGLTileBuffers}}(tile_buffers),scratch,rule_store,
                               box_measure_rule,box_measure_weights,rejected_boxes,min_box_depth,max_depth,placement_limit2,
@@ -608,8 +625,8 @@ function _curved_gl_box_rule_bases(cache, bounds, z, weights)
     a,b,c,d = bounds
     q = length(z)
     workspace = cache.box_workspace
-    u = get!(() -> last(_curved_gl_batch_axis(w.ru,z,weights,a,b)),workspace.u_basis,(a,b,q))
-    v = get!(() -> last(_curved_gl_batch_axis(w.rv,z,weights,c,d)),workspace.v_basis,(c,d,q))
+    u = get!(() -> _curved_gl_box_axis_basis!(workspace,w.ru,z,weights,a,b),workspace.u_basis,(a,b,q))
+    v = get!(() -> _curved_gl_box_axis_basis!(workspace,w.rv,z,weights,c,d),workspace.v_basis,(c,d,q))
     return u,v
 end
 
@@ -744,10 +761,12 @@ end
     # Cache setup already checks the whole-panel remainder at depth zero.
     depth == 0 && return distance2 > cache.box_limits[1]*box.scale^2
     distance2 > 0 || return false
-    certificate = get!(cache.box_admission,index) do
+    certificate = box.admission
+    if certificate === nothing
         store = cache.rule_store
-        store === nothing ? _curved_gl_batch_child_certificate(cache,box,depth) :
-                            _curved_gl_batch_child_certificate(cache,box,depth,store)
+        certificate = store === nothing ? _curved_gl_batch_child_certificate(cache,box,depth) :
+                                          _curved_gl_batch_child_certificate(cache,box,depth,store)
+        box.admission = certificate
     end
     ellipse = certificate.ellipse
     return (distance2 > certificate.cutoff && _curved_admission_legacy_remainder(ellipse)) ||
@@ -759,12 +778,10 @@ function _curved_gl_batch_children!(cache,box,index)
     if cache.boxes[first] === nothing
         a,b,c,d = box.bounds
         u,v = (a+b)/2,(c+d)/2
-        yu,yv = _curved_surrogate_tangents(cache.geometry,(u,v))
-        lu,lv = (b-a)*_norm3(yu),(d-c)*_norm3(yv)
         # Bisect the long physical direction of an elongated tile.
-        regions = if lu > 2lv
+        regions = if box.split_axis == 0x01
             ((a,u,c,d),(u,b,c,d))
-        elseif lv > 2lu
+        elseif box.split_axis == 0x02
             ((a,b,c,v),(a,b,v,d))
         else
             ((a,u,c,v),(u,b,c,v),(a,u,v,d),(u,b,v,d))

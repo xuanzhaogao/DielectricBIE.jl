@@ -281,8 +281,11 @@ end
     @test only(tiers) === :boxes
     @test reinterpret(UInt64,vec(replay)) == reinterpret(UInt64,vec(rows))
     @test (length(store.admission),length(store.boxes)) == (certificates,rules)
-    @test keys(cache.box_admission) == keys(second.box_admission)
-    @test all(i -> cache.box_admission[i] === second.box_admission[i],keys(cache.box_admission))
+    admissions(state) = Dict(box.bounds => box.admission for page in state.boxes.pages if page !== nothing
+                             for box in page if box !== nothing && box.admission !== nothing)
+    first_admissions,second_admissions = admissions(cache),admissions(second)
+    @test keys(first_admissions) == keys(second_admissions)
+    @test all(b -> first_admissions[b] === second_admissions[b],keys(first_admissions))
 end
 
 @testset "Cached curved GL rows" begin

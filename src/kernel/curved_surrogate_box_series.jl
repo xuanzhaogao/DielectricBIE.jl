@@ -66,6 +66,7 @@ mutable struct _CurvedGLBoxWorkspace
     measure_jac::Vector{Float64}
     measure_candidate::Vector{Float64}
     measure_reference::Vector{Float64}
+    cardinals::Vector{Float64}
     admission_weights::Vector{NTuple{2,Float64}}
 end
 
@@ -78,7 +79,7 @@ function _CurvedGLBoxWorkspace(g;
     return _CurvedGLBoxWorkspace(components,Dict{_CurvedBoxInterval,typeof(components)}(),
         v_transform,u_basis,v_basis,
         (NaN,NaN,NaN,NaN),Matrix{_CurvedCoeff}(undef,0,0),nothing,
-        Float64[],Float64[],geometry,Float64[],Float64[],Float64[],
+        Float64[],Float64[],geometry,Float64[],Float64[],Float64[],Float64[],
         Vector{NTuple{2,Float64}}(undef,maximum(size(g.coeffs))))
 end
 
