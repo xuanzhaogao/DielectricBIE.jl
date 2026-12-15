@@ -561,7 +561,9 @@ function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, c
             u, v, w, capped = _recorded_curved_point(P, x, placement, placement_audit, placement_iterations)
             if capped && !isempty(routes)
                 routes[r] = _CURVED_CAP_ROUTE
-                u, v, w = 0.5, 0.5, x .- curved_lpoint(P, 0.5, 0.5)
+                if _curved_exact_kind(P) === :walk
+                    u, v, w = 0.5, 0.5, x .- curved_lpoint(P, 0.5, 0.5)
+                end
             end
             ur[r], vr[r] = u, v
             W[1, r], W[2, r], W[3, r] = w
@@ -665,7 +667,9 @@ function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P::CurvedPanel, g::
                           _recorded_curved_point(P, x, placement, placement_audit, placement_iterations)
         if capped && !isempty(routes)
             routes[r] = _CURVED_CAP_ROUTE
-            u, v, w = 0.5, 0.5, x .- curved_lpoint(P, 0.5, 0.5)
+            if _curved_exact_kind(P) === :walk
+                u, v, w = 0.5, 0.5, x .- curved_lpoint(P, 0.5, 0.5)
+            end
         elseif hon >= 0 && _norm3(w) <= hon
             u, v, cell[r] = _curved_surface_cell(P, u, v, hon, t)
             w = (0.0, 0.0, 0.0)
@@ -931,6 +935,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     _check_admission(cf.admission); _check_gcq_far(cf.gcq_far)
     kernel in (:dt, :sl, :dl) || throw(ArgumentError("near builder: kernel must be :dt, :sl or :dl, got :$kernel"))
     ps = itf.panels; np = length(ps)
+    dd_start = (_CURVED_DD_PLACEMENTS[], _CURVED_DD_PLACEMENT_FALLBACKS[])
     X = Matrix{Float64}(X); m = size(X, 2)
     size(X, 1) == 3 || throw(DimensionMismatch("near builder: the targets must be 3 × m, got $(size(X))"))
     length(owners) == m || throw(DimensionMismatch("near builder: $(length(owners)) owner lists for $m targets"))
@@ -1182,6 +1187,10 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         t_curved_gcq_own_fallbacks = (_curved_gcq_own_fallback_ns() - gcq_fallback_start) * 1e-9
         stats = merge(stats, (; curved_exact_rows = exact_inputs.counts[], curved_certificate_exits,
                               curved_certificate_work, t_curved_exact_rows, t_curved_gcq_own_fallbacks))
+    elseif any(k -> ps[k] isa CurvedPanel, prod)
+        curved_certificate_work = (; dd_placed_feet = _CURVED_DD_PLACEMENTS[] - dd_start[1],
+                                   dd_placement_fallbacks = _CURVED_DD_PLACEMENT_FALLBACKS[] - dd_start[2])
+        stats = merge(stats, (; curved_certificate_work))
     end
     # (the planar quadrature's log keys, which the study harness reads: near_rows, in_plane, distinct, ...)
     cf.verbose && @info "near builder" kernel near_rows = nrows in_plane = nzero distinct = pc.computed exact = pc.exact gated = pc.gated uncertified = pc.uncertified keys = pc.keys entries = stats.entries t_lists t_keys t_rows t_assembly = t_asm t_total = stats.t_total

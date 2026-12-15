@@ -3,6 +3,7 @@
 const _CurvedExactCounts = NamedTuple{
     (:gl_self, :gl_near, :gcq_self, :gcq_near), NTuple{4, Int}}
 const _EMPTY_CURVED_EXACT = _CurvedExactCounts((0, 0, 0, 0))
+const _CURVED_EXACT_FOOT_FREE_ROWS = Threads.Atomic{Int}(0)
 
 _exact_gl_rule(r) = !is_gcq(r) && iszero(r.pw) && isone(r.P)
 _curved_exact_kind(P) = :walk
@@ -41,6 +42,7 @@ function _curved_certificate_work()
             gl_self_planar_rows = local_frame.planar,
             gl_self_original_chart_rows = original.rows,
             gl_self_original_chart_failures = original.failures,
+            exact_foot_free_rows = _CURVED_EXACT_FOOT_FREE_ROWS[],
             exact_foot_repairs = _curved_exact_foot_repairs(),
             exact_foot_repair_failures = _curved_exact_foot_repair_failures())
 end
@@ -109,29 +111,55 @@ function _curved_exact_gcq_contact!(row, P, c, n, cell, kernel::Val{K}) where K
     return nothing
 end
 
-# Retry a capped placement from the nearest node and, if needed, from a
-# second part of the panel. Keep the closest attempted foot for quadrature
-# if neither bounded search can certify it.
-function _curved_exact_retry_foot(P, x, xlow)
+# Recover from the capped iterate without repeating the original search.
+# Before grading a rule at a foot, exclude every cell outside its convex
+# neighborhood using the original chart's interval bounds.
+function _curved_exact_retry_target(P, x, xlow, n, foot)
     Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIRS, 1)
+    lifted_x = map((hi, lo) -> BigFloat(hi) + BigFloat(lo), x, xlow)
+    position = map((hi, lo) -> IA.interval(hi) + IA.interval(lo), x, xlow)
+    function verified(c)
+        c === nothing && return nothing
+        trial = _curved_exact_target(P, c, x, n, Val(false); xlow)
+        return _curved_recovery_verified(P, trial, position) ? trial : nothing
+    end
+    trial = verified(_curved_placement_recover_lifted(P, lifted_x, foot, BigFloat))
+    trial === nothing || return trial
     local_x = x .+ xlow
     seed = _curved_nearest_node(P, local_x)
-    u, v, distance, capped, _ = _curved_closest_status(P, local_x, seed)
-    foot = (u, v)
-    capped || return foot
-
     nu, nv = length(P.ru.x), length(P.rv.x)
     center = (cld(nu, 2) - 1) * nv + cld(nv, 2)
     alternate = center == seed ? nu * nv : center
     if alternate != seed
-        ua, va, da, alternate_capped, _ = _curved_closest_status(P, local_x, alternate)
-        if da <= distance
-            foot = (ua, va)
-            alternate_capped || return foot
-        end
+        u, v, _, _, _ = _curved_closest_status(P, local_x, alternate)
+        trial = verified((u, v))
+        trial === nothing || return trial
+    end
+    grid = 0.0:0.25:1.0
+    seeds = [(u, v) for u in grid for v in grid if (u, v) != foot]
+    sort!(seeds; by = c -> sum(abs2, local_x .- curved_lpoint(P, c...)))
+    for c in Iterators.take(seeds, 4)
+        trial = verified(_curved_placement_recover_lifted(P, lifted_x, c, BigFloat))
+        trial === nothing || return trial
     end
     Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIR_FAILURES, 1)
-    return foot
+    return nothing
+end
+
+_curved_exact_cap_exits(::_CurvedGLExactWork) = _curved_gl_exact_composite_exits()
+_curved_exact_cap_exits(::_CurvedGCQExactWork) = _curved_gcq_exact_composite_exits()
+
+function _curved_exact_capped_row!(row, P, work::_CurvedGLExactWork, target, kernel)
+    if all(iszero, target.w)
+        c = Tuple(Float64.(target.c))
+        target = _curved_exact_target(P, c, nothing, target.n, Val(true))
+    end
+    return _curved_gl_exact_row!(row, P, target, kernel, work)
+end
+
+function _curved_exact_capped_row!(row, P, work::_CurvedGCQExactWork, target, kernel)
+    _curved_gcq_exact_check(row, P, kernel)
+    return _curved_gcq_exact_target_row!(row, P, work, target, kernel)
 end
 
 function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K},
@@ -182,9 +210,20 @@ function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K}
                 x, xlow = _curved_exact_offset(P, inputs, k, t)
                 foot = (T.ur[t], T.vr[t])
                 if _curved_target_route(T, t) == _CURVED_CAP_ROUTE
-                    foot = _curved_exact_retry_foot(P, x, xlow)
-                end
-                if kind === :exact_gl
+                    target = _curved_exact_retry_target(P, x, xlow, n, foot)
+                    exits = _curved_exact_cap_exits(near_work)
+                    if target !== nothing
+                        _curved_exact_capped_row!(row, P, near_work, target, kernel)
+                    end
+                    if target === nothing || _curved_exact_cap_exits(near_work) != exits
+                        Threads.atomic_add!(_CURVED_EXACT_FOOT_FREE_ROWS, 1)
+                        if !_curved_exact_foot_free!(row, P, x, xlow, n, kernel)
+                            source = inputs.sources[k]
+                            id = inputs.targets[source][inputs.row_positions[k][t]]
+                            throw(ArgumentError("could not certify curved near row for source panel $source and target $id"))
+                        end
+                    end
+                elseif kind === :exact_gl
                     _curved_gl_exact_near_row!(row, P, near_work::_CurvedGLExactWork, foot, x, n, kernel; xlow)
                 else
                     _curved_gcq_exact_near_row!(row, P, near_work::_CurvedGCQExactWork, foot, x, n, kernel; xlow)

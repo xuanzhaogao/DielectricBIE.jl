@@ -11,6 +11,7 @@ using ForwardDiff
 using TOML
 
 import FFTW, FINUFFT
+import IntervalArithmetic as IA
 # SCTL supplies the particle far field and the curved engine's GL×GL element rows.
 import SCTL
 using SCTL: ParticleFMM, set_sources!, set_targets!, set_density!, fmm_evaluate!, fmm_eval, Laplace3D_FxU,
@@ -161,6 +162,7 @@ include("utils/xsf_reader.jl")
 
 # # solvers
 include("solver/backends.jl") # operator backends: far field x near quadrature
+include("solver/curved_exact_recovery.jl")
 include("solver/curved_exact_near.jl")
 include("solver/curved_batch_near.jl")
 include("solver/product_near.jl") # the near builder's pairs: guarded reuse of rows (above kernel/product_near.jl)

@@ -304,6 +304,88 @@ end
     end
 end
 
+struct _PlacementCappedStarts
+    all::Bool
+    starts::Vector{Tuple{Int, Int}}
+    lifted::Vector{NTuple{2, Float64}}
+    enclosure::Bool
+end
+
+(::_PlacementCappedStarts)(u, v) = _PlacementNoFitChart()(u, v)
+function (chart::_PlacementCappedStarts)(u::BI.IA.Interval, v::BI.IA.Interval)
+    chart.enclosure || throw(ArgumentError("interval chart deliberately unavailable"))
+    return _PlacementNoFitChart()(u, v)
+end
+BI._fit_builder_surrogate(g::BI._CurvedGeom{<:CurvedPanel{_PlacementCappedStarts}}, ::BI._BatchCurvedNear) = g
+function BI._curved_placement_recover_lifted(P::CurvedPanel{_PlacementCappedStarts}, x, foot, ::Type{BigFloat})
+    push!(P.lmap.lifted, foot)
+    return nothing
+end
+
+function BI._curved_closest_status(P::CurvedPanel{_PlacementCappedStarts}, x, seed,
+                                    iterations::Int = BI._CURVED_CLOSEST_ITERATIONS)
+    push!(P.lmap.starts, (seed, iterations))
+    nearest = seed == BI._curved_nearest_node(P, x)
+    if P.lmap.all || nearest
+        u, v = nearest ? (0.3, 0.3) : (0.07, 0.9)
+        return u, v, norm(x .- P.lmap(u, v)), true, false
+    end
+    return invoke(BI._curved_closest_status, Tuple{Any, Any, Any, Int}, P, x, seed, iterations)
+end
+
+@testset "Capped exact rows use one distinct retry and keep the best center" begin
+    r = BI.gl_tensor_rule(4)
+    z, wz = gausslegendre(4)
+    u = vcat((1 .+ z) ./ 4, (3 .+ z) ./ 4)
+    gcq = BI.TensorRule1D(u, vcat(wz, wz) .* u.^(-1 / 3) ./ 4, [(0.0, 0.5), (0.5, 1.0)],
+                         z, wz, Matrix(Diagonal(u.^(1 / 3))), -1 / 3)
+    c = (0.05, 0.9)
+    y = _PlacementNoFitChart()(c...)
+    n = Tuple(normalize([-c[1] / 4, -c[2] / 4, 1.0]))
+    x = y .+ 0.04 .* n
+    X = reshape(collect(x), 3, 1)
+    q = BI._BatchCurvedNear(GCQNearQuad(reuse = false, quad_tol = 1e-12))
+    for (ru, kind) in ((r, :gl), (gcq, :edge))
+        reference_panel = CurvedPanel((0.0, 0.0, 0.0), _PlacementNoFitChart(), ru, r; kind)
+        reference = zeros(length(reference_panel.points))
+        if kind === :gl
+            BI._curved_gl_exact_near_row!(reference, reference_panel, x, n, Val(:sl))
+        else
+            BI._curved_gcq_exact_near_row!(reference, reference_panel, x, n, Val(:sl))
+        end
+        for all_cap in (false, true)
+            chart = _PlacementCappedStarts(all_cap, Tuple{Int, Int}[], NTuple{2, Float64}[], true)
+            panel = CurvedPanel((0.0, 0.0, 0.0), chart, ru, r; kind)
+            itf = DielectricInterface([panel], [4.0], [1.0])
+            _, blocks, stats = BI._near_panel_blocks(itf, :sl, X, nothing, [BI._Owner[]];
+                q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
+            @test length(chart.starts) == 2
+            @test chart.starts[1][1] == BI._curved_nearest_node(panel, x)
+            @test chart.starts[2][1] != chart.starts[1][1]
+            @test all(start -> last(start) == BI._CURVED_CLOSEST_ITERATIONS, chart.starts)
+            @test first(chart.lifted) == (0.3, 0.3)
+            @test length(unique(chart.lifted)) == (all_cap ? 5 : 1)
+            @test stats.curved_placement_fallbacks == 1
+            @test stats.curved_certificate_work.exact_foot_repairs == 1
+            @test stats.curved_certificate_work.exact_foot_repair_failures == all_cap
+            @test stats.curved_certificate_work.exact_foot_free_rows == all_cap
+            @test all(iszero, values(stats.curved_certificate_exits))
+            @test sum(abs, vec(only(blocks)) .- reference) <= 1e-12 * sum(abs, reference)
+            if all_cap
+                empty!(chart.starts)
+                target = BI._curved_exact_retry_target(panel, x, (0.0, 0.0, 0.0), n, (0.3, 0.3))
+                @test target === nothing
+                @test length(chart.starts) == 1
+            end
+        end
+        unavailable = _PlacementCappedStarts(true, Tuple{Int, Int}[], NTuple{2, Float64}[], false)
+        panel = CurvedPanel((0.0, 0.0, 0.0), unavailable, ru, r; kind)
+        itf = DielectricInterface([panel], [4.0], [1.0])
+        @test_throws ArgumentError BI._near_panel_blocks(itf, :sl, X, nothing, [BI._Owner[]];
+            q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
+    end
+end
+
 @testset "Batch builder retains Duffy exclusions on affine self fallback" begin
     rule = BI.gl_tensor_rule(4)
     panel = BI.TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),

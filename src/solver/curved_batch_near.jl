@@ -198,7 +198,8 @@ end
         if capped
             isempty(T.curved_routes) && fill!(resize!(T.curved_routes, length(T.ur)), 0)
             T.curved_routes[t] = _CURVED_CAP_ROUTE
-        else
+        end
+        if !capped || _curved_exact_kind(g.P) !== :walk
             T.ur[t], T.vr[t] = u, v
             T.w[1, t], T.w[2, t], T.w[3, t] = w
         end
