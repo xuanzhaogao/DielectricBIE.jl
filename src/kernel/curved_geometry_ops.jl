@@ -213,33 +213,31 @@ function _curved_closest_status(P::Panel, x::Point, i, iterations::Int = _CURVED
         # Only inspect the rounding floor when the linearized change in
         # squared distance is at the resolution of the residual.
         distance2 = _dot3(d, d)
-        small = _dot3(motion, motion) <= eps(distance2)
+        full_motion2 = _dot3(motion, motion)
+        small = full_motion2 <= eps(distance2)
         yn = curved_lpoint(P, un, vn)
         next_distance2 = sum(abs2, x .- yn)
         if (small || iterations == _CURVED_CLOSEST_ITERATIONS) && next_distance2 >= distance2 &&
-                _dot3(motion, motion) <= _curved_placement_rounding2(P.anchor, y, yn)
+                full_motion2 <= _curved_placement_rounding2(P.anchor, y, yn)
             return u, v, sqrt(distance2), false, true
         end
         if !small && next_distance2 > distance2
-            # Backtrack a resolved uphill step on the original chart.
-            # Preserve the ordinary projected step at the rounding floor.
+            # A tie on a halved step does not certify the full
+            # projected step. Resolve the tie on the lifted chart.
             for _ in 1:12
                 du, dv = du / 2, dv / 2
                 un, vn = u + du, v + dv
                 yn = curved_lpoint(P, un, vn)
-                sum(abs2, x .- yn) <= distance2 && break
+                next_distance2 = sum(abs2, x .- yn)
+                next_distance2 <= distance2 && break
             end
             motion = du .* yu .+ dv .* yv
             small = _dot3(motion, motion) <= eps(distance2)
-            if sum(abs2, x .- yn) > distance2 || (un, vn) == (u, v)
+            if next_distance2 >= distance2 || (un, vn) == (u, v)
                 foot = iterations == _CURVED_CLOSEST_ITERATIONS ? _curved_placement_recover(P, x, (u, v)) : nothing
                 foot === nothing && return u, v, sqrt(distance2), true, false
                 return foot..., sqrt(sum(abs2, x .- curved_lpoint(P, foot...))), false, true
             end
-        end
-        if small && sum(abs2, x .- yn) >= sum(abs2, d) &&
-                    _dot3(motion, motion) <= _curved_placement_rounding2(P.anchor, y, yn)
-            return u, v, sqrt(sum(abs2, d)), false, true
         end
         yun, yvn = _tangents(P, un, vn)
         # An unresolved chart derivative cannot certify a stationary foot.
@@ -249,8 +247,7 @@ function _curved_closest_status(P::Panel, x::Point, i, iterations::Int = _CURVED
             if foot === nothing && iterations == _CURVED_CLOSEST_ITERATIONS
                 # A near-zero residual can resolve a descent direction
                 # below the coordinate rounding floor.
-                if _dot3(motion, motion) <= _curved_placement_rounding2(P.anchor, y, yn) &&
-                        sum(abs2, x .- yn) >= distance2
+                if full_motion2 <= _curved_placement_rounding2(P.anchor, y, yn) && next_distance2 >= distance2
                     return u, v, sqrt(distance2), false, true
                 end
                 foot = _curved_placement_recover(P, x, (un, vn))

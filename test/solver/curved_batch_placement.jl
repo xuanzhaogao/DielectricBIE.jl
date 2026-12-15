@@ -269,3 +269,37 @@ end
     @test stats.self_rows == 1
     @test all(isfinite, only(blocks)) && sum(only(blocks)) > 0
 end
+
+@testset "Capped GL and GCQ rows repair the foot before quadrature" begin
+    r = BI.gl_tensor_rule(4)
+    z, wz = gausslegendre(4)
+    u = vcat((1 .+ z) ./ 4, (3 .+ z) ./ 4)
+    wu = vcat(wz, wz) .* u.^(-1 / 3) ./ 4
+    gcq = BI.TensorRule1D(u, wu, [(0.0, 0.5), (0.5, 1.0)], z, wz,
+                         Matrix(Diagonal(u.^(1 / 3))), -1 / 3)
+    c = (0.05, 0.9)
+    y = (c..., sum(abs2, c) / 8)
+    n = Tuple(normalize([-c[1] / 4, -c[2] / 4, 1.0]))
+    q = BI._BatchCurvedNear(GCQNearQuad(reuse = false, quad_tol = 1e-12))
+    for (ru, kind, h, kernel) in ((r, :gl, 1e-5, :sl), (r, :gl, 1e-5, :dt), (gcq, :edge, 1e-3, :sl))
+        panel = CurvedPanel((0.0, 0.0, 0.0), _PlacementNoFitChart(), ru, r; kind)
+        itf = DielectricInterface([panel], [4.0], [1.0])
+        x = y .+ h .* n
+        X = reshape(collect(x), 3, 1)
+        normals = kernel === :dt ? reshape(collect(n), 3, 1) : nothing
+        _, blocks, stats = BI._near_panel_blocks(itf, kernel, X, normals, [BI._Owner[]];
+            q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0, placement_iterations = 1)
+        row = view(only(blocks), 1, :)
+        reference = similar(row)
+        if kind === :gl
+            BI._curved_gl_exact_near_row!(reference, panel, x, n, Val(kernel))
+        else
+            BI._curved_gcq_exact_near_row!(reference, panel, x, n, Val(kernel))
+        end
+        @test stats.curved_placement_fallbacks == 1
+        @test stats.curved_certificate_work.exact_foot_repairs == 1
+        @test stats.curved_certificate_work.exact_foot_repair_failures == 0
+        @test all(iszero, values(stats.curved_certificate_exits))
+        @test sum(abs, row .- reference) <= 1e-12 * sum(abs, reference)
+    end
+end

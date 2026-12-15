@@ -147,3 +147,23 @@ end
         @test abs(distance - nearest) <= eps(Float64(nearest))
     end
 end
+
+@testset "Backtracking ties recover a stationary foot" begin
+    warp(q) = q + 0.95q * (1 - q) * (2q - 1)
+    function sphere(u, v)
+        at = (warp(u) / 8 - 1, warp(v) / 8 - 1, one(u))
+        return at ./ BI._norm3(at)
+    end
+    anchor = sphere(0.0, 0.0)
+    chart(u, v) = sphere(u, v) .- sphere(zero(u), zero(v))
+    rule = BI.gl_tensor_rule(12)
+    panel = CurvedPanel(anchor, chart, rule, rule)
+    x = (-0.584860260469271, -0.5620234035185337, 0.5848641240889856) .- anchor
+    u, v, _, capped, _ = BI._curved_closest_status(panel, x, BI._curved_nearest_node(panel, x))
+    lifted = big.(u), big.(v)
+    w = big.(x) .- chart(lifted...)
+    yu, yv = BI._tangents_at(panel, lifted...)
+    @test !capped
+    @test 0 < u < 1 && 0 < v < 1
+    @test max(abs(BI._dot3(w, yu)) / BI._norm3(yu), abs(BI._dot3(w, yv)) / BI._norm3(yv)) <= 1e-16
+end

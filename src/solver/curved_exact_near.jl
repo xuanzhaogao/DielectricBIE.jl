@@ -103,6 +103,31 @@ function _curved_exact_gcq_contact!(row, P, c, n, cell, kernel::Val{K}) where K
     return nothing
 end
 
+# Retry a capped placement from the nearest node and, if needed, from a
+# second part of the panel. Keep the closest attempted foot for quadrature
+# if neither bounded search can certify it.
+function _curved_exact_retry_foot(P, x, xlow)
+    Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIRS, 1)
+    local_x = x .+ xlow
+    seed = _curved_nearest_node(P, local_x)
+    u, v, distance, capped, _ = _curved_closest_status(P, local_x, seed)
+    foot = (u, v)
+    capped || return foot
+
+    nu, nv = length(P.ru.x), length(P.rv.x)
+    center = (cld(nu, 2) - 1) * nv + cld(nv, 2)
+    alternate = center == seed ? nu * nv : center
+    if alternate != seed
+        ua, va, da, alternate_capped, _ = _curved_closest_status(P, local_x, alternate)
+        if da <= distance
+            foot = (ua, va)
+            alternate_capped || return foot
+        end
+    end
+    Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIR_FAILURES, 1)
+    return foot
+end
+
 function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K},
                               row_buffer, inputs, kind, own) where {F, K}
     started = time_ns()
@@ -151,17 +176,9 @@ function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K}
                 x, xlow = _curved_exact_offset(P, inputs, k, t)
                 foot = (T.ur[t], T.vr[t])
                 if _curved_target_route(T, t) == _CURVED_CAP_ROUTE
-                    # Center the checked quadrature at a fixed chart point
-                    # after an exhausted search. Its error checks cover
-                    # the actual target displacement from that center.
-                    center = (0.5, 0.5)
-                    target = _curved_exact_target(P, center, x, n, Val(false); xlow)
-                    if kind === :exact_gl
-                        _curved_gl_exact_row!(row, P, target, kernel, near_work::_CurvedGLExactWork)
-                    else
-                        _curved_gcq_exact_target_row!(row, P, near_work::_CurvedGCQExactWork, target, kernel)
-                    end
-                elseif kind === :exact_gl
+                    foot = _curved_exact_retry_foot(P, x, xlow)
+                end
+                if kind === :exact_gl
                     _curved_gl_exact_near_row!(row, P, near_work::_CurvedGLExactWork, foot, x, n, kernel; xlow)
                 else
                     _curved_gcq_exact_near_row!(row, P, near_work::_CurvedGCQExactWork, foot, x, n, kernel; xlow)
