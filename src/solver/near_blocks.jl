@@ -497,12 +497,13 @@ panel); any other point by its foot (_near_point), on a TensorPanel or a curved 
 (`hon` ≥ 0, the on-surface tolerance) at its foot on the panel when it lies on it (_place_points!). The normals
 Nrm[:, ts] for Dᵀ. The targets go by runs of one owner panel through _place!, a function barrier: the panels of a
 polyhedron mesh differ in their closures' types, so a vector of them is abstract, and placing each target through it
-dispatched dynamically.
+dispatched dynamically. A caller that hands the targets to `_sub_targets` can use `compact_exclusions` to defer
+allocating the writable exclusion buffer.
 """
 function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm, owners, kernel::Symbol;
                         hon::Float64 = -1.0, deferred_curved::Bool = false,
                         placement = nothing, placement_audit = nothing, placement_iterations = _CURVED_CLOSEST_ITERATIONS,
-                        far_cache = nothing, share_normals::Bool = false)
+                        far_cache = nothing, share_normals::Bool = false, compact_exclusions::Bool = false)
     nt = length(ts)
     ur = zeros(nt); vr = zeros(nt); W = zeros(3, nt); cell = fill((0, 0), nt)
     P = ps[k]; g = gs[k]
@@ -524,7 +525,8 @@ function _panel_targets(ps, gs, k::Int, ts::Vector{Int}, X::Matrix{Float64}, Nrm
     end
     normals = kernel === :dl ? repeat(collect(_dl_panel_normal(P)), 1, nt) :
               kernel !== :dt ? nothing : share_normals ? view(Nrm, :, ts) : Nrm[:, ts]
-    return _NearTargets(ur, vr, W, normals, cell, NTuple{4, Float64}[], Float64[], deferred_curved, routes)
+    excl = compact_exclusions ? NTuple{4, Float64}[] : fill(_NO_EXCL, nt)
+    return _NearTargets(ur, vr, W, normals, cell, excl, Float64[], deferred_curved, routes)
 end
 
 # the panel whose node places a target on panel k: k when k owns it (its self row), else its first owner's; 0 for none
@@ -1050,7 +1052,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             rpos[i] = rows
             placement = placement_counts === nothing ? nothing : placement_counts[i].nondeferred
             Ts[i] = _panel_targets(ps, gs, k, has_zero ? ts[rows] : ts, X, Nrm, owners, kernel;
-                                   hon, deferred_curved, placement, placement_audit, placement_iterations, far_cache, share_normals)
+                                   hon, deferred_curved, placement, placement_audit, placement_iterations,
+                                   far_cache, share_normals, compact_exclusions = true)
         end
     end
     unowned_dt && _place_contact_normals!(Ts, ps, prod, tsl, rpos, owners, hb)

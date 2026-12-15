@@ -320,4 +320,13 @@ end
     @test blocks == rows
     @test stats.self_rows == length(panel.points)
     @test stats.batch_walk.noncurved == length(panel.points)
+
+    cfg = BI._near_config(q, itf)
+    geom = BI._builder_geom(panel, cfg)
+    direct_targets = BI._panel_targets(itf.panels, [geom], 1, [1], X, nothing, owners, :sl)
+    direct = zeros(length(rule.x), 1, length(rule.x))
+    BI._self_rows!(direct, geom, rule, rule, direct_targets, BI._NearWS();
+        η_leaf = cfg.η_leaf, max_depth = cfg.max_depth, panel = 1)
+    @test [direct[i, 1, j] for i in eachindex(rule.x) for j in eachindex(rule.x)] == rows[1][1, :]
+    @test isequal(direct_targets.excl, [BI._NO_EXCL])
 end
