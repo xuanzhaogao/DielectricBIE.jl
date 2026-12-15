@@ -5,6 +5,36 @@ end
 
 using SpecialFunctions: besselj
 
+@testset "Tensor geometry on rectangular quadrature rules" begin
+    DB = DielectricBIE
+    rule = DB.gl_tensor_rule(12)
+    chart(u,v) = (u,v,0.2sin(u+v)*cos(v^2)-0.1u^3*v)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    work = DB._CurvedGLBoxWorkspace(g)
+    bounds = (0.375,0.5,0.25,0.5)
+    z = first(DB._curved_gl_near_gauss01(16))
+    u,v = DB._curved_gl_box_nodes!(work,bounds,z)
+    y = v[1:13]
+    points,jac = DB._curved_batch_geometry(g,u,y,work)
+    for (i,a) in enumerate(u), (j,b) in enumerate(y)
+        k = (i-1)*length(y)+j
+        tu,tv = DB._curved_surrogate_tangents(g,(a,b))
+        @test norm(points[k,:]-collect(DB._curved_surrogate_value(g,(a,b))),Inf) <= 8eps(Float64)
+        @test jac[k] ≈ norm(cross(collect(tu),collect(tv)))/(4π) rtol=16eps(Float64)
+    end
+    only_points = similar(points)
+    only_jac = similar(jac)
+    DB._curved_box_geometry!(only_points,nothing,work,g,bounds,u,y)
+    DB._curved_box_geometry!(nothing,only_jac,work,g,bounds,u,y)
+    @test only_points ≈ points rtol=8eps(Float64)
+    @test only_jac ≈ jac rtol=8eps(Float64)
+    series = DB._curved_gl_box_series!(work,g,bounds)
+    restricted_points,restricted_jac = DB._curved_batch_geometry(series,z,z[1:13],work)
+    @test restricted_points ≈ points rtol=16eps(Float64)
+    @test restricted_jac ≈ jac rtol=16eps(Float64)
+end
+
 function _review_arc_ripple(p, frequency, amplitude)
     cx = [besselj(2m,amplitude)/(m*frequency) for m in 1:8]
     cz = [2besselj(m,amplitude)/(m*frequency) for m in 1:2:15]

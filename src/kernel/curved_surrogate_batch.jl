@@ -93,12 +93,13 @@ struct _CurvedGLNearScratch
     projections::Dict{NTuple{2,Int},Array{Float64,3}}
     axes::Dict{Tuple{Vector{Float64},Vector{Float64}},Dict{_CurvedBoxRuleInterval,Matrix{Float64}}}
     transforms::Dict{Int,Dict{_CurvedBoxInterval,Matrix{Float64}}}
+    geometry::_CurvedTensorGeometry
     in_use::Threads.Atomic{Bool}
 end
 
 _CurvedGLNearScratch() = _CurvedGLNearScratch(Dict(),Dict(),Dict(),Dict(),Dict())
 _CurvedGLNearScratch(tiles,batches,projections,axes,transforms) =
-    _CurvedGLNearScratch(tiles,batches,projections,axes,transforms,Threads.Atomic{Bool}(false))
+    _CurvedGLNearScratch(tiles,batches,projections,axes,transforms,_CurvedTensorGeometry(),Threads.Atomic{Bool}(false))
 
 _curved_gl_same_axis(ru,rv) = ru === rv || (ru.x == rv.x && ru.bw == rv.bw)
 
@@ -113,7 +114,7 @@ function _curved_gl_near_box_workspace(scratch::_CurvedGLNearScratch,g,ru,rv)
     # The right restriction matrix depends on the polynomial dimension.
     bases(rule) = get!(() -> Dict{_CurvedBoxRuleInterval,Matrix{Float64}}(),scratch.axes,(rule.x,rule.bw))
     transform = get!(() -> Dict{_CurvedBoxInterval,Matrix{Float64}}(),scratch.transforms,size(g.coeffs,2))
-    return _CurvedGLBoxWorkspace(g;u_basis=bases(ru),v_basis=bases(rv),v_transform=transform)
+    return _CurvedGLBoxWorkspace(g;u_basis=bases(ru),v_basis=bases(rv),v_transform=transform,geometry=scratch.geometry)
 end
 
 mutable struct _CurvedGLBatchBox
@@ -242,31 +243,6 @@ function _curved_gl_batch_axis(rule, z, w, a, b)
     return x, basis
 end
 
-function _curved_batch_geometry_column!(points,jac,slices,vy,offset,::Val{false})
-    @inbounds for j in eachindex(vy)
-        l = offset+j
-        y,yu,yv = map(slice -> _curved_gl_near_slice(slice,vy[j],length(slice)),slices)
-        points[l,1],points[l,2],points[l,3] = y
-        jac[l] = _norm3(_cross3(yu,yv))/(4π)
-    end
-    return nothing
-end
-
-function _curved_batch_geometry_column!(points,jac,slices,vy,offset,::Val{true})
-    @inbounds for j in 1:_CURVED_SELF_LANES:length(vy)
-        z = _CurvedSelfLane(ntuple(k -> vy[j+k-1],Val(_CURVED_SELF_LANES)))
-        y,yu,yv = map(s -> _surrogate_cheb_lanes(s,length(s),0,z),slices)
-        area2 = _surrogate_lane_norm2(_surrogate_lane_cross(yu,yv))
-        J = @. Core.Intrinsics.sqrt_llvm(area2)/(4π)
-        for k in 1:_CURVED_SELF_LANES
-            l = offset+j+k-1
-            points[l,1],points[l,2],points[l,3] = y[1][k],y[2][k],y[3][k]
-            jac[l] = J[k]
-        end
-    end
-    return nothing
-end
-
 function _curved_batch_geometry(g,u,v,workspace=nothing)
     points = Matrix{Float64}(undef,length(u)*length(v),3)
     jac = Vector{Float64}(undef,size(points,1))
@@ -275,32 +251,16 @@ function _curved_batch_geometry(g,u,v,workspace=nothing)
 end
 
 function _curved_batch_geometry!(points,jac,g,u,v,workspace)
-    q = length(v)
-    coeffs = (g.coeffs,g.cu,g.cv)
-    slices = if workspace === nothing
-        map(C -> Vector{_CurvedCoeff}(undef,size(C,2)),coeffs)
-    else
-        map((buf,C) -> resize!(buf,size(C,2)),workspace.geometry_slices,coeffs)
-    end
-    vy = workspace === nothing ? Vector{Float64}(undef,q) : resize!(workspace.geometry_y,q)
-    vy .= _surrogate_coordinate.(v)
-    vectorized = Val(iszero(rem(q,_CURVED_SELF_LANES)))
-    @inbounds for i in eachindex(u)
-        ux = _surrogate_coordinate(u[i])
-        for (slice,C) in zip(slices,coeffs), j in eachindex(slice)
-            slice[j] = _surrogate_cheb_column(C,ux,j)
-        end
-        _curved_batch_geometry_column!(points,jac,slices,vy,(i-1)*q,vectorized)
-    end
-    return nothing
+    work = workspace === nothing ? _CurvedTensorGeometry() : workspace.geometry
+    return _curved_tensor_geometry!(points,jac,work,g,u,v)
 end
 
-function _curved_gl_batch_rule(g, ru, rv, z, w, box, zv=z, wv=w)
+function _curved_gl_batch_rule(g,ru,rv,z,w,box,zv=z,wv=w;workspace=nothing)
     u0, u1, v0, v1 = box.bounds
     u, bu = _curved_gl_batch_axis(ru,z,w,u0,u1)
     v,bv = (u0,u1) == (v0,v1) && z === zv && w === wv && _curved_gl_same_axis(ru,rv) ?
         (u,bu) : _curved_gl_batch_axis(rv,zv,wv,v0,v1)
-    points, jac = _curved_batch_geometry(g,u,v)
+    points, jac = _curved_batch_geometry(g,u,v,workspace)
     return _CurvedBatchRule(points,jac,bu,bv)
 end
 
@@ -350,7 +310,8 @@ function _curved_gl_batch_area(u,v,jac)
     return transpose(v)*reshape(jac,size(v,1),size(u,1))*u
 end
 
-function _curved_gl_batch_whole_limits(g,panel,root,small,fine,logtol,directional_logtol,hessian,yu,yv)
+function _curved_gl_batch_whole_limits(g,panel,root,small,fine,logtol,directional_logtol,hessian,yu,yv,
+                                       workspace=nothing)
     uu,uv,vv = hessian
     variation = max((uu+uv)/(2*_norm3(yu)),(uv+vv)/(2*_norm3(yv)))
     p = length(panel.ru.x)
@@ -359,7 +320,7 @@ function _curved_gl_batch_whole_limits(g,panel,root,small,fine,logtol,directiona
     # Verify the measure independently on every panel, including charts
     # whose old geometry-only cutoff had rejected both whole tiers.
     z,w = _curved_gl_near_gauss01(orders[2]+10)
-    reference = _curved_gl_batch_area(_curved_gl_batch_rule(g,panel.ru,panel.rv,z,w,root))
+    reference = _curved_gl_batch_area(_curved_gl_batch_rule(g,panel.ru,panel.rv,z,w,root;workspace))
     tolerance = 2e-14sum(abs,reference)
     sum(abs,_curved_gl_batch_area(fine)-reference) <= tolerance ||
         return (Inf,Inf),(_CURVED_ADMISSION_DISABLED,_CURVED_ADMISSION_DISABLED)
@@ -430,14 +391,15 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     gradient = map(C -> sum(norm,C), (g.cu,g.cv))
     root = _curved_gl_batch_box(g,hessian,(0.0,1.0,0.0,1.0),gradient)
     ru, rv = panel.ru, panel.rv
-    small = _curved_gl_batch_rule(g,ru,rv,_curved_gl_near_gauss01(smooth_order)...,root)
-    fine = _curved_gl_batch_rule(g,ru,rv,_curved_gl_near_gauss01(fine_order)...,root)
+    box_workspace = _curved_gl_near_box_workspace(scratch,g,ru,rv)
+    small = _curved_gl_batch_rule(g,ru,rv,_curved_gl_near_gauss01(smooth_order)...,root;workspace=box_workspace)
+    fine = _curved_gl_batch_rule(g,ru,rv,_curved_gl_near_gauss01(fine_order)...,root;workspace=box_workspace)
     z, w = _curved_gl_near_gauss01(box_order)
     whole_logtol = -Float64(log(min(estimate_tol,4e-14)))
     aspect_margin = _curved_admission_aspect_margin(g)
     directional_logtol = max(whole_logtol,32.0)+aspect_margin
     limits, whole_admission = _curved_gl_batch_whole_limits(g,panel,root,small,fine,
-        whole_logtol+aspect_margin,directional_logtol,hessian,yu,yv)
+        whole_logtol+aspect_margin,directional_logtol,hessian,yu,yv,box_workspace)
     # A rejected whole-panel rule must not re-enter through the root box.
     # When even the fine rule fails, split off another level before using
     # the lower-order box rule on the smaller chart intervals.
@@ -482,7 +444,6 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     deepest = placement_cutoff*(ldexp(root.scale,-max_depth))^2
     box_place_limit2 = max_depth >= min_box_depth ? max(deepest,min_gap^2) : min_gap^2
     placement_limit2 = min(limits[2]*root.scale^2,box_place_limit2)
-    box_workspace = _curved_gl_near_box_workspace(scratch,g,ru,rv)
     tile_buffers = if scratch === nothing
         nothing
     else
@@ -587,12 +548,12 @@ function _curved_gl_prepare_higher_whole!(cache, group)
     ru,rv = cache.work.ru,cache.work.rv
     qu,qv = group.orders
     rule = _curved_gl_batch_rule(cache.geometry,ru,rv,_curved_gl_near_gauss01(qu)...,
-                                 cache.root,_curved_gl_near_gauss01(qv)...)
+                                 cache.root,_curved_gl_near_gauss01(qv)...;workspace=cache.box_workspace)
     area = cache.higher_area[]
     if isempty(area)
         qref = maximum(last(cache.higher_whole).orders)+10
         area = _curved_gl_batch_area(_curved_gl_batch_rule(cache.geometry,ru,rv,
-                                    _curved_gl_near_gauss01(qref)...,cache.root))
+                                    _curved_gl_near_gauss01(qref)...,cache.root;workspace=cache.box_workspace))
         cache.higher_area[] = area
     end
     if !(sum(abs,_curved_gl_batch_area(rule)-area) <= 2e-14sum(abs,area))

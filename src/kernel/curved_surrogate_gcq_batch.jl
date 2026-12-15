@@ -43,10 +43,12 @@ _CurvedGCQPointBuffers() = _CurvedGCQPointBuffers(
 struct _CurvedGCQNearScratch
     own::_CurvedGCQOwnScratch
     points::Dict{Int,_CurvedGCQPointBuffers}
+    geometry::_CurvedTensorGeometry
     in_use::Threads.Atomic{Bool}
 end
 
-_CurvedGCQNearScratch(own,points) = _CurvedGCQNearScratch(own,points,Threads.Atomic{Bool}(false))
+_CurvedGCQNearScratch(own,points) =
+    _CurvedGCQNearScratch(own,points,_CurvedTensorGeometry(),Threads.Atomic{Bool}(false))
 
 _CurvedGCQNearScratch(;own_rule_store=nothing) =
     _CurvedGCQNearScratch(_CurvedGCQOwnScratch(;rule_store=own_rule_store),Dict{Int,_CurvedGCQPointBuffers}())
@@ -423,7 +425,8 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     rules = _CurvedNearPages{_CurvedGCQBoxRule}(tree_size)
     root = _curved_gcq_batch_root(g,hessian)
     boxes[1] = root
-    workspace = _CurvedGLBoxWorkspace(g)
+    workspace = scratch === nothing ? _CurvedGLBoxWorkspace(g) :
+        _CurvedGLBoxWorkspace(g;geometry=scratch.geometry)
     axes = rule_store.axes
     rule = _curved_gcq_published_rule!(rule_store,root,legendre,transverse,transverse_reference) do
         _curved_gcq_batch_checked_rule(g,panel,legendre,jacobi,root,transverse,transverse_reference,
