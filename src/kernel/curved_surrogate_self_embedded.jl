@@ -14,6 +14,7 @@ struct _CurvedGLSelfEmbeddedAngular
     rule_store::Union{Nothing,_CurvedGLSelfRuleStore}
     basis::Vector{Float64}
     node::Base.RefValue{Int}
+    compact::Union{Nothing,_CurvedGLSelfAngularScratch}
 end
 
 struct _CurvedGLSelfEmbeddedCache
@@ -46,12 +47,12 @@ function _curved_gl_self_embedded_radial(p, order, scratch)
     end
 end
 
-function _curved_gl_self_embedded_angular!(triangles,weights,rule,g,margin,rules,rule_store=nothing)
+function _curved_gl_self_embedded_angular!(triangles,weights,rule,g,margin,rules,rule_store=nothing,compact=nothing)
     p = length(rule.x)
     L = Vector{Float64}(undef, p)
     for (i, u) in enumerate(rule.x), (j, v) in enumerate(rule.x)
         node = (i - 1)*p + j
-        _curved_gl_self_embedded_angular_node!(triangles,weights,rule,g,margin,rules,L,node,(u,v),rule_store)
+        _curved_gl_self_embedded_angular_node!(triangles,weights,rule,g,margin,rules,L,node,(u,v),rule_store,compact)
     end
     return nothing
 end
@@ -71,7 +72,104 @@ function _curved_gl_self_embedded_angular_rule(order,store::_CurvedGLSelfRuleSto
     end
 end
 
-function _curved_gl_self_embedded_angular_node!(triangles,weights,rule,g,margin,rules,L,column,(u,v),rule_store=nothing)
+function _curved_gl_self_angular_transfer(order)
+    reference,weights,_ = kronrod(order,-1.0,1.0)
+    count = max(17,length(reference)-13)
+    samples,_ = gausslegendre(count)
+    kept = round.(Int,range(1,count;length=count-2))
+    omitted = setdiff(1:count,kept)
+    high = _curved_gl_self_radial_cardinals(samples,reference)
+    predict = _curved_gl_self_radial_cardinals(samples[kept],samples[omitted])
+    padded = _CURVED_SELF_LANES*cld(count,_CURVED_SELF_LANES)
+    # The two interpolants agree at the kept nodes. Only the two
+    # omitted-node residuals contribute to their difference.
+    residual = zeros(2,padded)
+    residual[:,kept] .= -transpose(predict)
+    residual[1,omitted[1]] = residual[2,omitted[2]] = 1.0
+    projection = zeros(padded+2,length(reference))
+    projection[1:count,:] .= high .* transpose(weights)
+    projection[padded+1:end,:] .= high[omitted,:] .* transpose(weights)
+    append!(samples,fill(first(samples),padded-count))
+    return _CurvedGLSelfAngularTransfer(samples,count,reference,projection,vec(residual))
+end
+
+_curved_gl_self_shared_angular_transfer(::Nothing,order) = _curved_gl_self_angular_transfer(order)
+
+function _curved_gl_self_shared_angular_transfer(store::_CurvedGLSelfRuleStore,order)
+    return lock(store.lock) do
+        plan = store.compact_angular[order]
+        if plan === nothing
+            plan = _curved_gl_self_angular_transfer(order)
+            store.compact_angular[order] = plan
+        end
+        return plan
+    end
+end
+
+function _curved_gl_self_angular_transfer!(work,store,order)
+    plan = work.plans[order]
+    if plan === nothing
+        plan = _curved_gl_self_shared_angular_transfer(store,order)
+        work.plans[order] = plan
+    end
+    return plan
+end
+
+function _curved_gl_self_compact_angular!(previous,rule,alpha,beta,metric,L,work,store,order)
+    plan = _curved_gl_self_angular_transfer!(work,store,order)
+    p,n,q = length(rule.x),length(plan.reference),length(plan.samples)
+    mapped = resize!(work.coordinate,n)
+    denominator = resize!(work.denominator,n)
+    fill!(denominator,0.0)
+    basis_at_reference = _curved_tensor_matrix!(work.basis,n,p)
+    (;center,scale,lo,hi) = metric
+    half = (hi-lo)/2
+    @inbounds for i in 1:n
+        mapped[i] = center+scale*sinh(lo+(1+plan.reference[i])*half)
+    end
+    # Evaluate a contiguous column of the unnormalized density
+    # cardinal basis at a time. The denominator still sums in cardinal order.
+    @inbounds for j in 1:p
+        node,weight = rule.x[j],rule.bw[j]
+        @simd for i in 1:n
+            entry = weight/(mapped[i]-node)
+            basis_at_reference[i,j] = entry
+            denominator[i] += entry
+        end
+    end
+    @inbounds for i in 1:n
+        if !isfinite(denominator[i])
+            denominator[i] = _barycentric!(L,rule.x,rule.bw,mapped[i])
+            for j in 1:p
+                basis_at_reference[i,j] = L[j]
+            end
+        end
+        denominator[i] = inv(denominator[i])
+    end
+    @inbounds for j in 1:p
+        @simd for i in 1:n
+            basis_at_reference[i,j] *= denominator[i]
+        end
+    end
+    offsets,weights = previous === nothing ?
+        (Vector{Float64}(undef,q),Vector{Float64}(undef,q)) :
+        (resize!(previous.angular,q),resize!(previous.weights,q))
+    basis = previous === nothing || size(previous.basis,1)<q+2 ?
+        Matrix{Float64}(undef,q+2,p) : previous.basis
+    mul!(view(basis,1:q+2,:),plan.projection,basis_at_reference)
+    # The interpolation acts on the kernel times the Jacobian of the
+    # sinh coordinate. The transfer carries the original Kronrod weights.
+    jac = abs(beta)*scale*half
+    @inbounds for i in eachindex(offsets)
+        t = lo+(1+plan.samples[i])*half
+        offsets[i] = center+scale*sinh(t)-alpha
+        weights[i] = i <= plan.count ? jac*cosh(t) : 0.0
+    end
+    return _CurvedGLSelfTriangle(offsets,weights,basis),plan.residual
+end
+
+function _curved_gl_self_embedded_angular_node!(triangles,weights,rule,g,margin,rules,L,column,(u,v),
+                                                 rule_store=nothing,compact=nothing)
     p = length(rule.x)
     yu, yv = _curved_surrogate_tangents(g, (u, v))
     for (edge, alpha, beta, ya, yb) in ((1, u, -v, yu, yv),
@@ -83,12 +181,17 @@ function _curved_gl_self_embedded_angular_node!(triangles,weights,rule,g,margin,
         # differences still determine whether to accept it.
         span = metric.hi - metric.lo
         order = max(p + 2, _curved_gl_self_angular_order(_CurvedGLSelfAngularEstimate(), p, span) + margin)
+        previous = isassigned(triangles, edge, column) ? triangles[edge, column] : nothing
+        if compact !== nothing && order <= _CURVED_GL_SELF_COMPACT_MAX_ORDER
+            triangles[edge,column],weights[edge,column] =
+                _curved_gl_self_compact_angular!(previous,rule,alpha,beta,metric,L,compact,rule_store,order)
+            continue
+        end
         # The order depends on the actual target metric. Only the
         # untransformed Kronrod rule can be shared by other leases.
         nodes,high,difference = get!(rules,order) do
             _curved_gl_self_embedded_angular_rule(order,rule_store)
         end
-        previous = isassigned(triangles, edge, column) ? triangles[edge, column] : nothing
         triangles[edge, column] = _curved_gl_self_angular_values(rule,nodes,high,alpha,beta,metric,previous,L)
         weights[edge, column] = difference
     end
@@ -154,24 +257,27 @@ function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
     transfer = interpolate ? _curved_gl_self_radial_transfer(p,sample_order,lower_order,scratch) : nothing
     radial, radial_weights = transfer === nothing ? _curved_gl_self_embedded_radial(p,order,scratch) :
                                                     (transfer.samples,Float64[])
-    angular,angular_weights,angular_state = if angular_source !== nothing
-        # The companion for this panel changes only the radial rule.
-        angular_source.stencils.angular,angular_source.angular_weights,angular_source.stream_angular
-    elseif stream
+    compact = reduced ? scratch.compact_angular : nothing
+    borrowed = angular_source === nothing ? nothing : angular_source.stream_angular
+    share_angles = angular_source !== nothing && !reduced && (borrowed === nothing || borrowed.compact === nothing)
+    angular,angular_weights,angular_state = if share_angles
+        # A companion with the same angular rule changes only the radial rule.
+        angular_source.stencils.angular,angular_source.angular_weights,borrowed
+    elseif stream || borrowed !== nothing
         # A stream consumes a single target's four triangles at a time.
-        triangles = get!(scratch.angular, (p, -2)) do
+        triangles = get!(scratch.angular, (p, reduced ? -3 : -2)) do
             Matrix{_CurvedGLSelfTriangle}(undef, 4, 1)
         end
         state = _CurvedGLSelfEmbeddedAngular(g,panel.ru,margin,scratch.embedded_angular,
-                                             scratch.rule_store,zeros(p),Ref(0))
+                                             scratch.rule_store,zeros(p),Ref(0),compact)
         triangles,Matrix{Vector{Float64}}(undef,4,1),state
     else
-        triangles = get!(scratch.angular, (p, -1)) do
+        triangles = get!(scratch.angular, (p, reduced ? -4 : -1)) do
             Matrix{_CurvedGLSelfTriangle}(undef, 4, p^2)
         end
         weights = Matrix{Vector{Float64}}(undef, 4, p^2)
         _curved_gl_self_embedded_angular!(triangles,weights,panel.ru,g,margin,
-                                           scratch.embedded_angular,scratch.rule_store)
+                                           scratch.embedded_angular,scratch.rule_store,compact)
         triangles,weights,nothing
     end
     slot = reduced ? 3 : interpolate ? 2 : 1
@@ -191,7 +297,7 @@ end
     angular === nothing && return node
     if angular.node[] != node
         _curved_gl_self_embedded_angular_node!(cache.stencils.angular,cache.angular_weights,angular.rule,
-            angular.geometry,angular.margin,angular.rules,angular.basis,1,c,angular.rule_store)
+            angular.geometry,angular.margin,angular.rules,angular.basis,1,c,angular.rule_store,angular.compact)
         angular.node[] = node
     end
     needed = maximum(t -> length(t.weights), cache.stencils.angular)
@@ -201,7 +307,11 @@ end
 
 function _curved_gl_self_angular_samples!(dest,s,work,n,c,ib,tri,difference,side,swap,kernel,jacobian)
     nr = length(s.radial.nodes)
-    weights = _curved_tensor_matrix!(work.angular_weights,length(difference),2nr)
+    q = length(tri.angular)
+    if length(difference) == 2q
+        return _curved_gl_self_compact_samples!(dest,s,work,n,c,ib,tri,difference,side,swap,kernel,jacobian,nr,q)
+    end
+    weights = _curved_tensor_matrix!(work.angular_weights,q,2nr)
     for q in 1:nr
         _curved_gl_self_point_weights!(s,work,n,c,ib,tri,side,swap,kernel,jacobian,q)
         @inbounds @simd for k in eachindex(difference)
@@ -211,6 +321,25 @@ function _curved_gl_self_angular_samples!(dest,s,work,n,c,ib,tri,difference,side
         end
     end
     mul!(dest,transpose(view(tri.basis,1:length(difference),:)),weights)
+    return nothing
+end
+
+function _curved_gl_self_compact_samples!(dest,s,work,n,c,ib,tri,residual,side,swap,kernel,jacobian,nr,q)
+    weights = _curved_tensor_matrix!(work.angular_weights,q,nr)
+    p = size(dest,1)
+    for i in 1:nr
+        _curved_gl_self_point_weights!(s,work,n,c,ib,tri,side,swap,kernel,jacobian,i)
+        copyto!(weights,(i-1)*q+1,work.kernel,1,q)
+        first = second = 0.0
+        @inbounds @simd for j in 1:q
+            first += residual[2j-1]*work.kernel[j]
+            second += residual[2j]*work.kernel[j]
+        end
+        @inbounds for j in 1:p
+            dest[j,i+nr] = muladd(first,tri.basis[q+1,j],second*tri.basis[q+2,j])
+        end
+    end
+    mul!(view(dest,:,1:nr),transpose(view(tri.basis,1:q,:)),weights)
     return nothing
 end
 

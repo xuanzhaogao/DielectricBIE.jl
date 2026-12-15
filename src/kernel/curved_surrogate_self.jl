@@ -203,14 +203,39 @@ struct _CurvedGLSelfRadialTransfer
     weighted_across::Array{Float64,4}
 end
 
+const _CURVED_GL_SELF_COMPACT_MAX_ORDER = 80
+
+struct _CurvedGLSelfAngularTransfer
+    samples::Vector{Float64}
+    count::Int
+    reference::Vector{Float64}
+    projection::Matrix{Float64}
+    residual::Vector{Float64}
+end
+
+_curved_gl_self_angular_transfers() =
+    Vector{Union{Nothing,_CurvedGLSelfAngularTransfer}}(nothing,_CURVED_GL_SELF_COMPACT_MAX_ORDER)
+
+struct _CurvedGLSelfAngularScratch
+    plans::Vector{Union{Nothing,_CurvedGLSelfAngularTransfer}}
+    basis::Vector{Float64}
+    coordinate::Vector{Float64}
+    denominator::Vector{Float64}
+end
+
+_CurvedGLSelfAngularScratch() =
+    _CurvedGLSelfAngularScratch(_curved_gl_self_angular_transfers(),Float64[],Float64[],Float64[])
+
 struct _CurvedGLSelfRuleStore
     lock::ReentrantLock
     embedded_radial::Dict{Tuple{Int,Int},Tuple{_CurvedGLSelfRadial,Vector{Float64}}}
     radial_transfer::Dict{Tuple{Int,Int,Int},_CurvedGLSelfRadialTransfer}
     embedded_angular::Dict{Int,NTuple{3,Vector{Float64}}}
+    compact_angular::Vector{Union{Nothing,_CurvedGLSelfAngularTransfer}}
 end
 
-_CurvedGLSelfRuleStore(lock,radial,transfer) = _CurvedGLSelfRuleStore(lock,radial,transfer,Dict())
+_CurvedGLSelfRuleStore(lock,radial,transfer) =
+    _CurvedGLSelfRuleStore(lock,radial,transfer,Dict(),_curved_gl_self_angular_transfers())
 _CurvedGLSelfRuleStore() = _CurvedGLSelfRuleStore(ReentrantLock(),Dict(),Dict())
 
 abstract type _CurvedGLSelfFrameRules end
@@ -240,6 +265,7 @@ struct _CurvedGLSelfScratch
     rule_store::Union{Nothing,_CurvedGLSelfRuleStore}
     local_frame::_CurvedGLSelfLocalCache
     tensor::_CurvedGLSelfTensor
+    compact_angular::_CurvedGLSelfAngularScratch
 end
 
 _CurvedGLSelfScratch(radial, gauss, angular, slices, measure_slices) =
@@ -257,7 +283,7 @@ _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,
                     radial_transfer,interpolated_retries,embedded_retries,rule_store) =
     _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,embedded_angular,
                          radial_transfer,Ref(0),interpolated_retries,embedded_retries,rule_store,_CurvedGLSelfLocalCache(),
-                         _CurvedGLSelfTensor())
+                         _CurvedGLSelfTensor(),_CurvedGLSelfAngularScratch())
 
 """
     _CurvedGLSelfScratch(; rule_store=nothing)
