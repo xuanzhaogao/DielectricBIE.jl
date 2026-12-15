@@ -385,8 +385,30 @@ function _curved_gcq_own_profile(strips,ratio)
     return lastindex(strips.profiles)
 end
 
+function _curved_gcq_own_lower_profile(strips,index,ratio)
+    index == 1 && return index
+    profile = strips.profiles[index-1]
+    # Sample one lower nested pair where the strip is separated enough
+    # for its coarser interpolant to resolve the kernel. This estimate
+    # chooses work only. Both directional and joint row checks still
+    # gate acceptance, independently of the other direction's order.
+    (length(profile.lower)-1)*asinh(2sqrt(ratio)) >= 20 || return index
+    return index-1
+end
+
 function _curved_gcq_own_rectangle!(work,strips,eval,target,u,v,kernel,ratios)
-    ui,vi = map(ratio -> _curved_gcq_own_profile(strips,ratio),ratios)
+    ui = _curved_gcq_own_profile(strips,ratios[1])
+    vi = _curved_gcq_own_profile(strips,ratios[2])
+    ulo = _curved_gcq_own_lower_profile(strips,ui,ratios[1])
+    vlo = _curved_gcq_own_lower_profile(strips,vi,ratios[2])
+    if (ulo,vlo) != (ui,vi)
+        pass,split_u = _curved_gcq_own_rule!(work,strips,eval,target,u,v,kernel,ulo,vlo)
+        pass && return true,split_u
+    end
+    return _curved_gcq_own_rule!(work,strips,eval,target,u,v,kernel,ui,vi)
+end
+
+function _curved_gcq_own_rule!(work,strips,eval,target,u,v,kernel,ui,vi)
     up,vp = strips.profiles[ui],strips.profiles[vi]
     bu = _curved_gcq_own_axis(strips.moments,up,ui,work.ru,u,true)
     bu === nothing && return false,true

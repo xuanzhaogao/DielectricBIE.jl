@@ -15,6 +15,28 @@ struct _CurvedGCQPatch
     reversed::_CurvedGCQSeries
 end
 
+const _CURVED_GCQ_PATCH_SLOTS = 64
+
+struct _CurvedGCQPatchStore
+    lock::ReentrantLock
+    slots::Vector{Union{Nothing,_CurvedGCQPatch}}
+end
+
+_CurvedGCQPatchStore() = _CurvedGCQPatchStore(ReentrantLock(),
+    Vector{Union{Nothing,_CurvedGCQPatch}}(nothing,_CURVED_GCQ_PATCH_SLOTS))
+
+function _curved_gcq_exact_patch!(store,g,bounds,workspace)
+    slot = Int(hash(bounds) & (_CURVED_GCQ_PATCH_SLOTS-1))+1
+    return lock(store.lock) do
+        patch = store.slots[slot]
+        if patch === nothing || patch.bounds != bounds
+            patch = _curved_gcq_restrict(g,bounds,workspace)
+            store.slots[slot] = patch
+        end
+        return patch
+    end
+end
+
 function _curved_gcq_restrict(g,bounds,workspace=_CurvedGLBoxWorkspace(g))
     a,b,c,d = bounds
     u,v = b-a,d-c
@@ -66,6 +88,7 @@ mutable struct _CurvedGCQLocalWork
     prefixes::Vector{Union{Nothing,Tuple{Vector{Float64},Matrix{Float64}}}}
     thin_rules::Dict{NTuple{2,Float64},Tuple{Vector{Float64},Matrix{Float64}}}
     patches::Dict{NTuple{4,Float64},_CurvedGCQPatch}
+    exact_patches::Union{Nothing,_CurvedGCQPatchStore}
     restriction::Union{Nothing,_CurvedGLBoxWorkspace}
     geometry::_CurvedGCQSeries
     reversed::_CurvedGCQSeries
@@ -90,7 +113,8 @@ function _curved_gcq_jacobi01(order,power)
     return (1 .+ x)./2, w./2^(1+power)
 end
 
-function _CurvedGCQLocalWork(ru,rv,g,order,radial_order,local_geometry,restriction=nothing)
+function _CurvedGCQLocalWork(ru,rv,g,order,radial_order,local_geometry,restriction=nothing;
+                             exact_patches=nothing)
     n, p = length(ru.z0), length(rv.x)
     nodes, weights = _curved_gl_near_gauss01(order)
     lanes = _CURVED_SELF_LANES
@@ -103,7 +127,7 @@ function _CurvedGCQLocalWork(ru,rv,g,order,radial_order,local_geometry,restricti
         zeros(n),zeros(p),zeros(p,size(ru.P,1)),zeros(p,length(ru.x)),
         Vector{Union{Nothing,Tuple{Vector{Float64},Matrix{Float64}}}}(nothing,length(ru.segs)),
         Dict{NTuple{2,Float64},Tuple{Vector{Float64},Matrix{Float64}}}(),
-        Dict{NTuple{4,Float64},_CurvedGCQPatch}(),restriction,geometry,_curved_gcq_swap(geometry),local_geometry,
+        Dict{NTuple{4,Float64},_CurvedGCQPatch}(),exact_patches,restriction,geometry,_curved_gcq_swap(geometry),local_geometry,
         _has_clusters(ru),(0,NaN,NaN),(NaN,NaN),Float64[],Float64[],zeros(max(n,p)),
         zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m,q),zeros(m,q),
         zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m,q),zeros(_CurvedCoeff,m+1),zeros(m+1))
@@ -509,6 +533,14 @@ function _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart,own=nothing
         hu,hv = b-a,d-c
         width = max(hu,hv)
         compact = width <= 0.125
+        if compact && !on_chart && work.exact_patches !== nothing && a <= u0 <= b && c <= v0 <= d
+            # Use the same rectangle for every stream of this source.
+            # The stable displacement remains relative to this target's
+            # own foot, which must lie in the restricted polynomial's
+            # domain. The enclosing tree still admits each target.
+            patch = _curved_gcq_exact_patch!(work.exact_patches,g,bounds,work.restriction)
+            return _curved_gcq_local_box!(work,_CurvedGCQEval(patch,target),target,bounds,kernel,on_chart,own)
+        end
         if compact || (on_chart && min(hu,hv) <= 0.125)
             # An elongated tile can still use the series of its short
             # axis when the actual target lies in that extended interval.

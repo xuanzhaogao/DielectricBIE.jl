@@ -742,3 +742,28 @@ end
         @test DB._curved_gcq_near_lease_rejections() == rejected+count(==(:rejected),results)
     end
 end
+
+@testset "GCQ local rectangle shares a stable source expansion" begin
+    u = DB.gcq_tensor_rule(DB.edge_gcq_rule([0.5];tol=1e-6))
+    v = DB.gl_tensor_rule(12)
+    chart(s,t) = (s,t,0.08sin(5s)*sin(3t))
+    panel = DB.CurvedPanel((0.0,0.0,0.0),chart,u,v;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    @test maximum(size(g.coeffs)) > 8
+    store = DB._curved_gcq_rule_store(panel,g)
+    first = DB._curved_gcq_near_cache(panel,g;rule_store=store)
+    second = DB._curved_gcq_near_cache(panel,g;rule_store=store)
+    original = DB._curved_gcq_near_cache(panel,g;local_geometry=false)
+    bounds = (0.0,0.0625,0.5,0.5625)
+    target = DB._CurvedGLNearTarget((0.0,0.53),(0.0,0.0,1e-4),(0.0,0.0,1.0))
+    for kernel in (Val(:sl),Val(:dt))
+        for work in (first.work,second.work,original.work)
+            fill!(work.fine,0.0)
+            fill!(work.grouped,0.0)
+            DB._curved_gcq_local_box!(work,g,DB._CurvedGCQLocalTarget(g,target,kernel),bounds,kernel,false)
+        end
+        @test first.work.fine == second.work.fine
+        @test sum(abs,first.work.fine-original.work.fine) <= 1e-12sum(abs,original.work.fine)
+    end
+    @test count(!isnothing,store.local_patches.slots) == 1
+end

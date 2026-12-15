@@ -61,11 +61,13 @@ struct _CurvedGCQRuleStore
     lock::ReentrantLock
     rules::Dict{_CurvedGCQRuleKey,_CurvedGCQBoxRule}
     measures::Dict{_CurvedGCQRuleKey,Bool}
+    local_patches::_CurvedGCQPatchStore
 end
 
 function _curved_gcq_rule_store(panel,g)
     return _CurvedGCQRuleStore(g,panel.ru,panel.rv,_CurvedGCQAxisRules(),ReentrantLock(),
-                               Dict{_CurvedGCQRuleKey,_CurvedGCQBoxRule}(),Dict{_CurvedGCQRuleKey,Bool}())
+                               Dict{_CurvedGCQRuleKey,_CurvedGCQBoxRule}(),Dict{_CurvedGCQRuleKey,Bool}(),
+                               _CurvedGCQPatchStore())
 end
 
 _curved_gcq_rule_key(box,order,transverse,refined) =
@@ -466,7 +468,8 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     root_legacy = _curved_admission_legacy_remainder(root_admission)
     origin = _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.0)))
     global_scale = max(sum(norm,g.cu),sum(norm,g.cv))/2
-    work = _CurvedGCQLocalWork(panel.ru,panel.rv,g,local_order,radial_order,local_geometry,workspace)
+    work = _CurvedGCQLocalWork(panel.ru,panel.rv,g,local_order,radial_order,local_geometry,workspace;
+                              exact_patches=rule_store.local_patches)
     self_work = self_order == local_order ? work :
         _CurvedGCQLocalWork(panel.ru,panel.rv,g,self_order,radial_order,local_geometry,workspace)
     self_work.patches = work.patches
