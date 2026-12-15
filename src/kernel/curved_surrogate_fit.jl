@@ -8,15 +8,15 @@
     return p.dmap(u,v)
 end
 
-function _surrogate_fit_hessian(p, u, v)
+function _surrogate_fit_hessian(p,u,v,::Type{R}=Float64) where R
     tangents = t -> begin
         a, b = _surrogate_fit_tangents(p,t[1],t[2])
         SVector(a...,b...)
     end
     D = ForwardDiff.jacobian(tangents, SVector(u,v))
-    uu = _CurvedCoeff(D[1,1],D[2,1],D[3,1])
-    uv = _CurvedCoeff((D[4,1]+D[1,2])/2,(D[5,1]+D[2,2])/2,(D[6,1]+D[3,2])/2)
-    vv = _CurvedCoeff(D[4,2],D[5,2],D[6,2])
+    uu = SVector{3,R}(D[1,1],D[2,1],D[3,1])
+    uv = SVector{3,R}((D[4,1]+D[1,2])/2,(D[5,1]+D[2,2])/2,(D[6,1]+D[3,2])/2)
+    vv = SVector{3,R}(D[4,2],D[5,2],D[6,2])
     return uu, uv, vv
 end
 
@@ -106,7 +106,7 @@ function _surrogate_numerical_hessian(p, uv, tangents, nodes)
     return uu,(uvderivative+vu)/2,vv
 end
 
-function _surrogate_curvature_checks(p)
+function _surrogate_curvature_checks(p,::Type{R}=Float64;corners=false) where R
     interior = ((0.0011,0.0027), (0.0013,0.9984), (0.9972,0.9981),
                 (0.9973,0.0019), (0.2491,0.8827), (0.6129,0.5431), (0.8117,0.2497))
     ulo,uhi = extrema(p.ru.x)
@@ -116,30 +116,37 @@ function _surrogate_curvature_checks(p)
     coarse_roots = _surrogate_roots(16)
     fine_roots = _surrogate_roots(20)
     function sample(uv)
-        tu,tv = map(_CurvedCoeff,_surrogate_fit_tangents(p,uv...))
+        u,v = R.(uv)
+        tangents = _surrogate_fit_tangents(p,u,v)
+        R === Float64 || any(t -> any(x -> x isa R,t),tangents) || return nothing
+        tu,tv = map(SVector{3,R},tangents)
         normal = _cross3(tu,tv)
         a,b = _norm3(tu),_norm3(tv)
         scale = (a*a,a*b,b*b)
         hessian = try
-            _surrogate_fit_hessian(p,uv...)
+            _surrogate_fit_hessian(p,u,v,R)
         catch err
             _surrogate_chart_error(err) || rethrow()
             nothing
         end
         if hessian === nothing
+            R === Float64 || return nothing
             coarse = _surrogate_numerical_hessian(p,uv,(tu,tv),coarse_roots)
             hessian = _surrogate_numerical_hessian(p,uv,(tu,tv),fine_roots)
             return (;uv,normal,scale,hessian,increment=hessian.-coarse)
         end
-        return (;uv,normal,scale,hessian,increment=(zero(_CurvedCoeff),zero(_CurvedCoeff),zero(_CurvedCoeff)))
+        z = zero(SVector{3,R})
+        return (;uv,normal,scale,hessian,increment=(z,z,z))
     end
     points = (interior...,
               ((u,v) for u in uedge for v in (0.25,0.5,0.75))...,
               ((u,v) for v in vedge for u in (0.25,0.5,0.75))...)
-    return [sample(uv) for uv in points]
+    corners && (points = (points...,(0.0,0.0),(0.0,1.0),(1.0,0.0),(1.0,1.0)))
+    checks = [sample(uv) for uv in points]
+    return any(isnothing,checks) ? nothing : checks
 end
 
-function _surrogate_curvature_resolved(g, checks, geom_tol)
+function _surrogate_curvature_resolved(g,checks,geom_tol)
     original = view(checks,1:7)
     global_scale = ntuple(k -> max(1e-3g.diameter,maximum(c -> _norm3(c.hessian[k]),original)),3)
     tolerance = max(96eps(Float64),256geom_tol)
