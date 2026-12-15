@@ -567,6 +567,8 @@ end
     cache = DB._curved_gl_self_batch_cache(panel,g,radial)
     trial = cache.interpolated
     @test trial !== nothing
+    @test cache.reduced !== nothing
+    @test length(cache.reduced.stencils.radial.nodes)+5 == length(trial.stencils.radial.nodes)
     @test trial.angular_weights === cache.embedded.angular_weights
     @test length(trial.stencils.radial.nodes) < length(cache.embedded.stencils.radial.nodes)
     rows = zeros(n,n)
@@ -613,9 +615,11 @@ end
     DB._curved_gl_self_rows!(dest,plane,flat,radial,scratch,nodes,Val(:dt))
     @test all(iszero,dest)
     @test DB._curved_gl_self_rule_retries(scratch) ==
-        (interpolated=prior.interpolated+length(nodes),embedded=prior.embedded+length(nodes))
+        (reduced=prior.reduced+length(nodes),
+         interpolated=prior.interpolated+length(nodes),embedded=prior.embedded+length(nodes))
     @test DB._curved_gl_self_rule_retries() ==
-        (interpolated=process_prior.interpolated+length(nodes),embedded=process_prior.embedded+length(nodes))
+        (reduced=process_prior.reduced+length(nodes),
+         interpolated=process_prior.interpolated+length(nodes),embedded=process_prior.embedded+length(nodes))
 end
 
 @testset "Direct exact-chart GL self and off-panel rows" begin

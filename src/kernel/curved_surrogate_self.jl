@@ -238,6 +238,7 @@ struct _CurvedGLSelfScratch
     embedded_radial::Dict{Tuple{Int,Int},Tuple{_CurvedGLSelfRadial,Vector{Float64}}}
     embedded_angular::Dict{Int,NTuple{3,Vector{Float64}}}
     radial_transfer::Dict{Tuple{Int,Int,Int},_CurvedGLSelfRadialTransfer}
+    reduced_retries::Base.RefValue{Int}
     interpolated_retries::Base.RefValue{Int}
     embedded_retries::Base.RefValue{Int}
     rule_store::Union{Nothing,_CurvedGLSelfRuleStore}
@@ -259,7 +260,7 @@ _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,
 _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,embedded_angular,
                     radial_transfer,interpolated_retries,embedded_retries,rule_store) =
     _CurvedGLSelfScratch(radial,gauss,angular,slices,measure_slices,embedded_radial,embedded_angular,
-                         radial_transfer,interpolated_retries,embedded_retries,rule_store,_CurvedGLSelfLocalCache(),
+                         radial_transfer,Ref(0),interpolated_retries,embedded_retries,rule_store,_CurvedGLSelfLocalCache(),
                          _CurvedGLSelfTensor())
 
 """

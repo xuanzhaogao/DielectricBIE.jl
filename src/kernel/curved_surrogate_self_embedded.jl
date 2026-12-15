@@ -143,13 +143,15 @@ _curved_gl_self_try_interpolation(panel,g) =
 function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
                                         measure=maximum(size(g.coeffs)) <= 20 ?
                                             _curved_gl_self_measure_coefficients(g) : nothing;
-                                       interpolate=false,angular_source=nothing,stream=false)
+                                       interpolate=false,angular_source=nothing,stream=false,reduced=false)
     p = length(panel.ru.x)
     m = maximum(size(g.coeffs))
     order = p + (m <= 15 ? 4 : m <= 20 ? 8 : 10)
     margin = m <= 20 ? -4 : -2
     sample_order = p + (m <= 15 ? 5 : m <= 20 ? 9 : 13)
-    transfer = interpolate ? _curved_gl_self_radial_transfer(p,sample_order,sample_order-4,scratch) : nothing
+    reduced && (sample_order -= 5)
+    lower_order = sample_order-(reduced ? 2 : 4)
+    transfer = interpolate ? _curved_gl_self_radial_transfer(p,sample_order,lower_order,scratch) : nothing
     radial, radial_weights = transfer === nothing ? _curved_gl_self_embedded_radial(p,order,scratch) :
                                                     (transfer.samples,Float64[])
     angular,angular_weights,angular_state = if angular_source !== nothing
@@ -172,7 +174,7 @@ function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
                                            scratch.embedded_angular,scratch.rule_store)
         triangles,weights,nothing
     end
-    slot = interpolate ? 2 : 1
+    slot = reduced ? 3 : interpolate ? 2 : 1
     jacobians = measure === nothing ? nothing : _curved_gl_self_jacobians(measure,radial,scratch;slot)
     slices = _curved_gl_self_panel_slices(g,radial,scratch,jacobians;contract=true,slot)
     stencils = _CurvedGLSelfStencils(radial, angular, slices, panel.normals,
@@ -290,14 +292,15 @@ function _curved_gl_self_embedded_triangle!(row,cache,n,c,ia,ib,edge,node,side,s
 end
 
 function _curved_gl_self_embedded_rows!(rows, cache, kernel::Val{K},
-                                        nodes=Base.OneTo(length(cache.stencils.normals)), pending=nothing) where K
+                                        nodes=Base.OneTo(length(cache.stencils.normals)), pending=nothing;
+                                        preliminary=false) where K
     K in (:sl, :dt) || throw(ArgumentError("kernel must be :sl or :dt"))
     _curved_gl_self_check_rows(rows, length(cache.stencils.normals), length(nodes))
     jacobians = cache.jacobians
     if jacobians === nothing
-        return _curved_gl_self_embedded_rows!(rows,cache,kernel,nodes,pending,cache.interpolation,nothing,nothing)
+        return _curved_gl_self_embedded_rows!(rows,cache,kernel,nodes,pending,cache.interpolation,nothing,nothing,preliminary)
     end
-    return _curved_gl_self_embedded_rows!(rows,cache,kernel,nodes,pending,cache.interpolation,jacobians...)
+    return _curved_gl_self_embedded_rows!(rows,cache,kernel,nodes,pending,cache.interpolation,jacobians...,preliminary)
 end
 
 @inline function _curved_gl_self_embedded_node!(row,cache,node,kernel::Val{K},
@@ -321,7 +324,7 @@ end
     return nothing
 end
 
-function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,interp::I,jac_u::J,jac_v::J) where {K,I,J}
+function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,interp::I,jac_u::J,jac_v::J,preliminary) where {K,I,J}
     fill!(cache.rejected,false)
     local_first = K === :dt && _curved_gl_self_local_first(cache.surrogate)
     try_zero = local_first || (K === :dt && _curved_gl_self_try_zero_first(cache.surrogate))
@@ -330,7 +333,7 @@ function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,
         pending === nothing || pending[node] || continue
         row = view(rows,:,column)
         # A relative attempt here belongs only to the local-first route.
-        if try_zero &&
+        if !preliminary && try_zero &&
            _curved_gl_self_recover_weak!(row,cache.panel,cache.surrogate,node,cache.local_frame,false,false,local_first)
             continue
         end
@@ -340,6 +343,10 @@ function _curved_gl_self_embedded_rows!(rows,cache,kernel::Val{K},nodes,pending,
         checked = isfinite(scale) && (K !== :dt || scale > 64eps(Float64)) &&
                   sum(abs,cache.radial_error) <= allowed && sum(abs,cache.angular_error) <= allowed
         if K === :dt && _curved_gl_self_weak(scale)
+            if preliminary
+                cache.rejected[node] = true
+                continue
+            end
             if !checked && scale > 64eps(Float64)
                 _curved_gl_self_local_frame!(cache.local_frame,cache.panel,cache.surrogate)
                 rules = cache.local_frame.rules

@@ -63,8 +63,10 @@ struct _CurvedGLSelfBatchCache
     convergence::Union{Nothing,_CurvedGLSelfConvergence}
     embedded::Union{Nothing,_CurvedGLSelfEmbeddedCache}
     interpolated::Union{Nothing,_CurvedGLSelfEmbeddedCache}
+    reduced::Union{Nothing,_CurvedGLSelfEmbeddedCache}
 end
 
+const _CURVED_GL_SELF_REDUCED_RETRIES = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_INTERPOLATED_RETRIES = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_EMBEDDED_RETRIES = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_ORIGINAL_CHART = Threads.Atomic{Int}(0)
@@ -76,21 +78,22 @@ _curved_gl_self_original_chart_rows() =
 """
     _curved_gl_self_rule_retries()
 
-Count rejected interpolated and embedded GL self evaluations process-wide,
+Count rejected reduced, interpolated and embedded GL self evaluations process-wide,
 including prepared batches and streams. Repeated node IDs count once per
 rejected evaluation of the output row.
 """
-_curved_gl_self_rule_retries() = (interpolated=_CURVED_GL_SELF_INTERPOLATED_RETRIES[],
+_curved_gl_self_rule_retries() = (reduced=_CURVED_GL_SELF_REDUCED_RETRIES[],
+                                 interpolated=_CURVED_GL_SELF_INTERPOLATED_RETRIES[],
                                  embedded=_CURVED_GL_SELF_EMBEDDED_RETRIES[])
 
 """
     _curved_gl_self_rule_retries(scratch)
 
-Count the rejected interpolated and embedded evaluations in streams that
+Count the rejected reduced, interpolated and embedded evaluations in streams that
 use this scratch. The prepared batch-cache entry updates the process totals.
 """
 _curved_gl_self_rule_retries(scratch::_CurvedGLSelfScratch) =
-    (interpolated=scratch.interpolated_retries[], embedded=scratch.embedded_retries[])
+    (reduced=scratch.reduced_retries[],interpolated=scratch.interpolated_retries[], embedded=scratch.embedded_retries[])
 
 function _curved_gl_self_rule_retry!(rejected,nodes,stream,process)
     any(rejected) || return false
@@ -106,7 +109,7 @@ _CurvedGLSelfBatchCache(stencils, work, jacobians) =
 _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence) =
     _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence, nothing)
 _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence, embedded) =
-    _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence, embedded, nothing)
+    _CurvedGLSelfBatchCache(stencils, work, jacobians, convergence, embedded, nothing, nothing)
 
 # A constant tangent matrix bounds the metric variation only on smooth
 # charts. Use the full Duffy rule when the two tangent fields vary enough
@@ -120,6 +123,12 @@ function _curved_gl_self_batch_variation(g)
     v = (sum(_norm3,g.cv) - _norm3(g.cv[1,1]))/sv
     return max(u,v)*su*sv/area
 end
+
+# The chart's tangent-mode mass relative to its midpoint metric
+# screens the smaller radial interpolant. Its angular rule still uses
+# the metric at each target, and both action witnesses must pass.
+_curved_gl_self_try_reduced(panel,g) =
+    _curved_gl_self_try_interpolation(panel,g) && _curved_gl_self_batch_variation(g) <= 0.85
 
 # The smaller radial rule is calibrated on affine and spherical panels.
 # An isotropic second fundamental form with constant curvature identifies
@@ -415,7 +424,11 @@ function _curved_gl_self_batch_cache(panel, g, radial, scratch; embedded=true)
         embedded_cache = _curved_gl_self_embedded_cache(panel,g,embedded_scratch,measure)
         interpolated_cache = _curved_gl_self_try_interpolation(panel,g) ?
             _curved_gl_self_embedded_cache(panel,g,embedded_scratch,measure;interpolate=true,angular_source=embedded_cache) : nothing
-        return _CurvedGLSelfBatchCache(stencils,work,jacobians,convergence,embedded_cache,interpolated_cache)
+        reduced_cache = _curved_gl_self_try_reduced(panel,g) ?
+            _curved_gl_self_embedded_cache(panel,g,embedded_scratch,measure;
+                interpolate=true,angular_source=embedded_cache,reduced=true) : nothing
+        return _CurvedGLSelfBatchCache(stencils,work,jacobians,convergence,
+                                       embedded_cache,interpolated_cache,reduced_cache)
     end
     return _CurvedGLSelfBatchCache(stencils,work,jacobians,convergence)
 end
@@ -456,6 +469,7 @@ struct _CurvedGLSelfStreamPlan
     measure::Union{Nothing,Tuple{Matrix{Float64},Float64}}
     first::_CurvedGLSelfEmbeddedCache
     interpolate::Bool
+    reduced::Bool
 end
 
 function _curved_gl_self_stream_plan(panel,g,radial,scratch)
@@ -464,8 +478,9 @@ function _curved_gl_self_stream_plan(panel,g,radial,scratch)
     end
     measure = maximum(size(g.coeffs)) <= 20 ? _curved_gl_self_measure_coefficients(g,scratch.tensor) : nothing
     interpolate = _curved_gl_self_try_interpolation(panel,g)
-    first = _curved_gl_self_embedded_cache(panel,g,scratch,measure;interpolate,stream=true)
-    return _CurvedGLSelfStreamPlan(panel,g,radial,scratch,measure,first,interpolate)
+    reduced = interpolate && _curved_gl_self_try_reduced(panel,g)
+    first = _curved_gl_self_embedded_cache(panel,g,scratch,measure;interpolate,stream=true,reduced)
+    return _CurvedGLSelfStreamPlan(panel,g,radial,scratch,measure,first,interpolate,reduced)
 end
 
 function _curved_gl_self_stream_rows!(rows,cache::_CurvedGLSelfBatchCache,nodes,kernel)
@@ -474,7 +489,16 @@ end
 
 function _curved_gl_self_stream_rows!(rows,plan::_CurvedGLSelfStreamPlan,nodes,kernel)
     (;panel,geometry,radial,scratch,measure) = plan
-    rejected = _curved_gl_self_embedded_rows!(rows,plan.first,kernel,nodes)
+    first = plan.first
+    rejected = nothing
+    if plan.reduced
+        rejected = _curved_gl_self_embedded_rows!(rows,first,kernel,nodes;preliminary=true)
+        _curved_gl_self_rule_retry!(rejected,nodes,scratch.reduced_retries,
+                                   _CURVED_GL_SELF_REDUCED_RETRIES) || return rows
+        first = _curved_gl_self_embedded_cache(panel,geometry,scratch,measure;interpolate=true,
+                                               angular_source=first)
+    end
+    rejected = _curved_gl_self_embedded_rows!(rows,first,kernel,nodes,rejected)
     if plan.interpolate
         _curved_gl_self_rule_retry!(rejected,nodes,scratch.interpolated_retries,
                                    _CURVED_GL_SELF_INTERPOLATED_RETRIES) || return rows
@@ -491,8 +515,12 @@ function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSe
                                kernel::Val)
     rejected = nothing
     nodes = Base.OneTo(length(cache.stencils.normals))
+    if cache.reduced !== nothing
+        rejected = _curved_gl_self_embedded_rows!(rows,cache.reduced,kernel,nodes;preliminary=true)
+        _curved_gl_self_rule_retry!(rejected,nodes,nothing,_CURVED_GL_SELF_REDUCED_RETRIES) || return rows
+    end
     if cache.interpolated !== nothing
-        rejected = _curved_gl_self_embedded_rows!(rows,cache.interpolated,kernel,nodes)
+        rejected = _curved_gl_self_embedded_rows!(rows,cache.interpolated,kernel,nodes,rejected)
         _curved_gl_self_rule_retry!(rejected,nodes,nothing,_CURVED_GL_SELF_INTERPOLATED_RETRIES) || return rows
     end
     if cache.embedded !== nothing
