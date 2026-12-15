@@ -1078,11 +1078,14 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     gl_near_rows = 0
     batch_state = if q isa _BatchCurvedNear
         kinds = map(_curved_batch_kind, gsub)
+        # Large pools keep axis moments in their existing private leases.
+        # A shared store otherwise puts all GCQ own jobs behind one lock.
+        own_rule_store = _tforeach_nthreads() < 32 ? _CurvedGCQOwnRuleStore() : nothing
         (; kinds, q.stream_rows, counts = fill(_EMPTY_CURVED_BATCH, length(prod)),
            streams = zeros(Int, length(prod)), max_stream_rows = zeros(Int, length(prod)),
            max_stream_points = zeros(Int, length(prod)), placement_audit, placement_iterations, placement_counts,
            planning_ns = Ref(UInt64(0)), self_rule_store = _CurvedGLSelfRuleStore(),
-           own_rule_store = _CurvedGCQOwnRuleStore())
+           own_rule_store)
     else
         nothing
     end
