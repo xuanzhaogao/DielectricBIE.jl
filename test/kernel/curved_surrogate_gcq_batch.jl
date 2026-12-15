@@ -70,6 +70,45 @@ function weighted_flat_reference(c, h, pw, kernel)
     end
 end
 
+@testset "Centred GCQ boxes preserve grazing double-layer rows" begin
+    function rotate(y,angle)
+        T = typeof(angle)
+        axis = (one(angle),T(2),T(3))./sqrt(T(14))
+        s,c = sincos(angle)
+        return c.*y .+ s.*Tuple(cross(collect(axis),collect(y))) .+
+               ((1-c)*dot(axis,y)).*axis
+    end
+    cylinder(u,v) = (100sin((u-1//2)/100),v-1//2,200sin((u-1//2)/200)^2)
+    chart(u,v) = rotate(cylinder(u,v),one(u))
+    local_chart(u,v) = chart(u,v) .- chart(zero(u),zero(v))
+    geometry = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
+    mesh = curved_gcq_mesh(geometry;nlev=1,n_quad=12,tol=1e-6)
+    template = first(P for P in mesh.interface.panels if !DB.is_gl_panel(P))
+    anchor = chart(0.0,0.0)
+    panel = DB.CurvedPanel(anchor,local_chart,template.ru,template.rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gcq_near_cache(panel,g)
+    u,v = big(0.37),big(1.02)
+    target = Float64.(big.(anchor).+local_chart(u,v))
+    s,c = sincos((u-1//2)/100)
+    normal = Float64.(rotate((-s,zero(u),c),one(u)))
+    t = DB._CurvedGLNearTarget(g,cache,target,normal)
+    rows = zeros(length(panel.points),32)
+    tiers = fill(:unset,32)
+    DB._curved_gcq_near_rows!(rows,g,cache,fill(t,32),Val(:dt);tiers)
+    @test all(==(:boxes),tiers)
+    x = panel.lmap(big.(t.c)...) .+ big.(t.w)
+    xhi = Float64.(x)
+    xlo = Float64.(x .- big.(xhi))
+    reference = zeros(length(panel.points))
+    work = DB._CurvedGCQExactWork(panel)
+    DB._curved_gcq_exact_near_row!(reference,panel,work,t.c,xhi,normal,Val(:dt);xlow=xlo)
+    @test sum(abs,view(rows,:,1)-reference) <= 1e-12sum(abs,reference)
+    scalar = similar(rows,length(panel.points),1)
+    DB._curved_gcq_near_rows!(scalar,g,cache,[t],Val(:dt))
+    @test isequal(vec(scalar),view(rows,:,1))
+end
+
 @testset "Certified exact-chart GCQ rows" begin
     z,w = gausslegendre(6)
     u = vcat((1 .+ z)./4,(3 .+ z)./4)
