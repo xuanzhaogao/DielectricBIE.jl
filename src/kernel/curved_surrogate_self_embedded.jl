@@ -3,7 +3,6 @@ struct _CurvedGLSelfRadialInterpWork
     high::Matrix{Float64}
     radial::Matrix{Float64}
     angular::Matrix{Float64}
-    radial_along::Vector{Float64}
 end
 
 struct _CurvedGLSelfEmbeddedAngular
@@ -237,7 +236,7 @@ end
 
 function _CurvedGLSelfRadialInterpWork(transfer,p)
     nq = length(transfer.projection.nodes)
-    return _CurvedGLSelfRadialInterpWork(transfer,zeros(p,nq),zeros(p,nq),zeros(p,nq),zeros(p))
+    return _CurvedGLSelfRadialInterpWork(transfer,zeros(p,nq),zeros(p,nq),zeros(p,nq))
 end
 
 _curved_gl_self_try_interpolation(panel,g) =
@@ -396,27 +395,30 @@ function _curved_gl_self_embedded_triangle!(row,cache,n,c,ia,ib,edge,node,side,s
     mul!(interp.radial,high,plan.difference)
     mul!(interp.angular,view(samples,:,nr+1:2nr),plan.high)
     radial = plan.projection
-    @inbounds for q in eachindex(radial.nodes)
-        fill!(work.along,0.0)
-        fill!(interp.radial_along,0.0)
-        fill!(cache.along_error,0.0)
+    nq = length(radial.nodes)
+    along = _curved_tensor_matrix!(work.angular_weights,3p,nq)
+    fill!(along,0.0)
+    @inbounds for q in 1:nq
         for j in 1:p
+            high,radial_error,angular_error = interp.high[j,q],interp.radial[j,q],interp.angular[j,q]
             @simd for i in 1:p
                 basis = radial.along[i,j,q,ia]
-                work.along[i] = muladd(basis,interp.high[j,q],work.along[i])
-                interp.radial_along[i] = muladd(basis,interp.radial[j,q],interp.radial_along[i])
-                cache.along_error[i] = muladd(basis,interp.angular[j,q],cache.along_error[i])
+                along[i,q] = muladd(basis,high,along[i,q])
+                along[i+p,q] = muladd(basis,radial_error,along[i+p,q])
+                along[i+2p,q] = muladd(basis,angular_error,along[i+2p,q])
             end
         end
-        for i in 1:p
-            @simd for j in 1:p
-                a,b = Swap ? (j,i) : (i,j)
-                k = (i-1)*p+j
-                scale = plan.weighted_across[b,q,ib,side]
-                row[k] = muladd(work.along[a],scale,row[k])
-                cache.radial_error[k] = muladd(interp.radial_along[a],scale,cache.radial_error[k])
-                cache.angular_error[k] = muladd(cache.along_error[a],scale,cache.angular_error[k])
-            end
+    end
+    # All three angular moments share the across-edge density map.
+    projected = _curved_tensor_matrix!(work.angular_moments,3p,p)
+    mul!(projected,along,transpose(view(plan.weighted_across,:,:,ib,side)))
+    @inbounds for i in 1:p
+        @simd for j in 1:p
+            a,b = Swap ? (j,i) : (i,j)
+            k = (i-1)*p+j
+            row[k] += projected[a,b]
+            cache.radial_error[k] += projected[a+p,b]
+            cache.angular_error[k] += projected[a+2p,b]
         end
     end
     return nothing
