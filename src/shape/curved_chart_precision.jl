@@ -105,3 +105,21 @@ _curved_gcq_dd_anchor_fallbacks() = _CURVED_GCQ_DD_ANCHOR_FALLBACKS[]
     Threads.atomic_add!(_CURVED_GCQ_DD_ANCHOR_FALLBACKS,1)
     return nothing
 end
+
+const _CurvedMeshLocalMap = Union{_CurvedPatchLocalMap, _CurvedGradedLocalMap}
+
+_curved_placement_recover(P::CurvedPanel{<:_CurvedMeshLocalMap}, x, c) =
+    _curved_mesh_lifted_placement(_curved_placement_recover_lifted, P, x, c)
+
+_curved_placement_refine(P::CurvedPanel{<:_CurvedMeshLocalMap}, x, u, v) =
+    _curved_mesh_lifted_placement(_curved_placement_refine_lifted, P, x, (u, v))
+
+function _curved_mesh_lifted_placement(solve::F, P, x, c) where F
+    foot = solve(P, x, c, _DD)
+    if foot !== nothing
+        Threads.atomic_add!(_CURVED_DD_PLACEMENTS, 1)
+        return foot
+    end
+    Threads.atomic_add!(_CURVED_DD_PLACEMENT_FALLBACKS, 1)
+    return solve(P, x, c, BigFloat)
+end

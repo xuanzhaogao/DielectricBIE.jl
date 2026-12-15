@@ -167,3 +167,35 @@ end
     @test 0 < u < 1 && 0 < v < 1
     @test max(abs(BI._dot3(w, yu)) / BI._norm3(yu), abs(BI._dot3(w, yv)) / BI._norm3(yv)) <= 1e-16
 end
+
+@testset "Mesh patch recovery checks the rounded foot and counts its fallback" begin
+    rule = BI.gl_tensor_rule(8)
+    anchor = (0.0, 0.0, 0.0)
+    chart(u, v) = (u, v, (u^2 + v^2) / 8)
+    function precision_limited(u, v)
+        v isa BI._DD && throw(MethodError(precision_limited, (u, v)))
+        return chart(u, v)
+    end
+    tangents(u, v) = ((one(u), zero(u), u / 4), (zero(v), one(v), v / 4))
+    expected = (0.25, 0.75)
+    normal = (-expected[1] / 4, -expected[2] / 4, 1.0)
+    x = chart(expected...) .+ 2.0^-16 .* normal
+    seed = expected .+ (2.0^-20, -2.0^-20)
+    parameter(u, v) = (u, v)
+    for (patch, routes) in ((chart, (1, 0)), (precision_limited, (0, 1)))
+        maps = (BI._CurvedGradedLocalMap(patch, parameter, (0.0, 0.0), anchor, true),
+                BI._CurvedPatchLocalMap(patch, parameter, anchor))
+        for local_chart in maps
+            panel = CurvedPanel(anchor, local_chart, rule, rule; dmap = tangents)
+            counters() = (BI._CURVED_DD_PLACEMENTS[], BI._CURVED_DD_PLACEMENT_FALLBACKS[])
+            before = counters()
+            foot = BI._curved_placement_recover(panel, x, seed)
+            @test foot === expected
+            @test counters() .- before == routes
+            @test foot === BI._curved_placement_recover_lifted(panel, x, seed, BigFloat)
+            before = counters()
+            @test BI._curved_placement_refine(panel, x, expected...) === expected
+            @test counters() .- before == routes
+        end
+    end
+end

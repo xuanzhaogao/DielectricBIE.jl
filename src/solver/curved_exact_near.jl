@@ -31,6 +31,8 @@ function _curved_certificate_work()
             gcq_near_lease_rejections = _curved_gcq_near_lease_rejections(),
             gl_float64_anchors = _curved_gl_float64_anchors(),
             gcq_dd_anchor_fallbacks = _curved_gcq_dd_anchor_fallbacks(),
+            dd_placed_feet = _CURVED_DD_PLACEMENTS[],
+            dd_placement_fallbacks = _CURVED_DD_PLACEMENT_FALLBACKS[],
             gl_self_input_limited = weak.input_limited,
             gl_self_absolute_zero = weak.absolute_zero,
             admission_angle_fallbacks = _curved_admission_angle_fallbacks(),

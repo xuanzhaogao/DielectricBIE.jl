@@ -87,26 +87,40 @@ end
 # At a residual plateau, a chart that supports BigFloat can resolve a
 # correction smaller than the Float64 map evaluation. Bound the work
 # even when the projected iteration does not converge.
-function _curved_placement_refine(P, x, u, v)
-    c = (BigFloat(u), BigFloat(v))
-    target = BigFloat.(x)
+_curved_placement_refine(P, x, u, v) = _curved_placement_refine_lifted(P, x, (u, v), BigFloat)
+
+function _curved_placement_refine_lifted(P, x, seed, ::Type{R}) where R
+    c = R.(seed)
+    target = R.(x)
+    seed_distance2 = R === _DD ? zero(_DD) : 0.0
     try
-        for _ in 1:12
+        for iteration in 1:12
             y = P.lmap(c...)
             yu, yv = _tangents_at(P, c...)
             all(isfinite, y) && all(isfinite, yu) && all(isfinite, yv) || return nothing
-            trial = _curved_gl_near_foot_step(c, target .- y, yu, yv)
+            w = target .- y
+            if R === _DD && iteration == 1
+                any(t -> t isa R, y) || return nothing
+                seed_distance2 = _dot3(w, w)
+            end
+            trial = _curved_gl_near_foot_step(c, w, yu, yv)
             rounded = Float64.(c)
             # A step inside the half-spacing leaves no resolved update
             # in the returned parameter type. Use the smaller spacing
             # at a power-of-two boundary.
             radius = map(t -> min(t - prevfloat(t), nextfloat(t) - t), rounded)
-            all(i -> 2abs(trial[i] - c[i]) <= radius[i], 1:2) && return rounded
-            c = BigFloat.(trial)
+            if 2abs(trial[1] - c[1]) <= radius[1] && 2abs(trial[2] - c[2]) <= radius[2]
+                return _curved_recovery_accept(P, target, rounded, seed_distance2, R)
+            end
+            c = R.(trial)
         end
     catch err
         # A valid Float64 chart may not implement higher precision.
-        err isa MethodError || err isa InexactError || rethrow()
+        if R === _DD
+            _surrogate_chart_error(err) || rethrow()
+        else
+            err isa MethodError || err isa InexactError || rethrow()
+        end
     end
     return nothing
 end
@@ -115,13 +129,51 @@ end
 # distance to resolve a slowly contracting projected Gauss–Newton step.
 # The lifted objective permits a descent test even when its represented
 # Float64 residual ties. Keep a cap when recovery cannot certify a stop.
-@noinline function _curved_placement_recover(P, x, c)
-    target = BigFloat.(x)
-    c = BigFloat.(c)
+const _CURVED_DD_PLACEMENTS = Threads.Atomic{Int}(0)
+const _CURVED_DD_PLACEMENT_FALLBACKS = Threads.Atomic{Int}(0)
+
+_curved_placement_recover(P, x, c) = _curved_placement_recover_lifted(P, x, c, BigFloat)
+
+function _curved_recovery_accept(P, target, foot, distance2, ::Type{BigFloat})
+    return foot
+end
+
+function _curved_recovery_accept(P, target, foot, distance2, ::Type{_DD})
+    c = _DD.(foot)
+    y = P.lmap(c...)
+    yu, yv = _tangents_at(P, c...)
+    all(isfinite, y) && all(isfinite, yu) && all(isfinite, yv) || return nothing
+    a, d = _dot3(yu, yu), _dot3(yv, yv)
+    area = _cross3(yu, yv)
+    # A degenerate tangent metric can make a tiny chart arithmetic error
+    # look stationary. Resolve those cases with variable precision.
+    _dot3(area, area) > 64eps(Float64) * a * d || return nothing
+    w = target .- y
+    rounded_y = curved_lpoint(P, foot...)
+    rounding2 = _curved_placement_rounding2(P.anchor, rounded_y, rounded_y)
+    # Check the squared distance against the seed, with slack for the
+    # physical rounding of the returned foot.
+    current2 = _dot3(w, w)
+    slack = _DD(rounding2) + 2sqrt(_DD(rounding2) * current2)
+    current2 <= distance2 + slack || return nothing
+    next = _curved_gl_near_foot_step(c, w, yu, yv)
+    du, dv = next .- c
+    motion = du .* yu .+ dv .* yv
+    return 16 * _dot3(motion, motion) <= rounding2 ? foot : nothing
+end
+
+@noinline function _curved_placement_recover_lifted(P, x, seed, ::Type{R})::Union{Nothing,NTuple{2,Float64}} where R
+    target = R.(x)
+    c = R.(seed)
     try
         y = P.lmap(c...)
-        any(t -> t isa BigFloat, y) || return nothing
+        any(t -> t isa R, y) && all(isfinite, y) || return nothing
         w = target .- y
+        seed_distance2 = _dot3(w, w)
+        if R === _DD
+            foot = _curved_recovery_accept(P, target, seed, seed_distance2, R)
+            foot === nothing || return foot
+        end
         # A constrained corner can be approached by a strictly decreasing
         # sequence. Test its normal cone directly.
         for u in (zero(c[1]), one(c[1])), v in (zero(c[2]), one(c[2]))
@@ -131,7 +183,7 @@ end
             yu, yv = _tangents_at(P, q...)
             e, f = _dot3(yu, r), _dot3(yv, r)
             (iszero(u) ? e <= 0 : e >= 0) && (iszero(v) ? f <= 0 : f >= 0) &&
-                return Float64.(q)
+                return _curved_recovery_accept(P, target, Float64.(q), seed_distance2, R)
         end
         for _ in 1:16
             yu, yv = _tangents_at(P, c...)
@@ -139,7 +191,8 @@ end
             next = _curved_gl_near_foot_step(c, w, yu, yv)
             rounded = Float64.(c)
             radius = map(t -> min(t - prevfloat(t), nextfloat(t) - t), rounded)
-            all(i -> 2abs(next[i] - c[i]) <= radius[i], 1:2) && return rounded
+            2abs(next[1] - c[1]) <= radius[1] && 2abs(next[2] - c[2]) <= radius[2] &&
+                return _curved_recovery_accept(P, target, rounded, seed_distance2, R)
             z, o = zero(c[1]), one(c[1])
             e, f = _dot3(yu, w), _dot3(yv, w)
             fixed_u = iszero(c[1]) ? e <= 0 : isone(c[1]) && e >= 0
@@ -180,6 +233,7 @@ end
         # physical rounding floor while spanning many parameter ulps.
         # Check the actual rounded foot after the bounded lifted search.
         foot = Float64.(c)
+        R === _DD && return _curved_recovery_accept(P, target, foot, seed_distance2, R)
         lifted = BigFloat.(foot)
         y = P.lmap(lifted...)
         yu, yv = _tangents_at(P, lifted...)

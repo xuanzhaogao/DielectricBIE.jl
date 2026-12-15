@@ -29,6 +29,14 @@ function _segment_offset(f::F, a, b) where F
     return acc
 end
 
+struct _CurvedPatchLocalMap{F,P}
+    patch::F
+    parameter::P
+    anchor::NTuple{3,Float64}
+end
+
+@inline (map::_CurvedPatchLocalMap)(u, v) = map.patch(map.parameter(u, v)...) .- map.anchor
+
 # Keep the definition of the graded offset available to the lifted
 # near-target placement. The Float64 chart still integrates the patch
 # derivative to retain the tiny offsets across a graded edge.
@@ -166,7 +174,7 @@ function curved_gcq_mesh(g::CurvedGeometry; nlev::Int = 4, n_quad::Int = 16, m::
                                   s == 4 ? (((u, v) -> (U0 + v * dU, 1 - u * dV)), (U0, 1.0), false, 1) :
                                            (((u, v) -> (U0 + u * dU, V0 + v * dV)), (U0, V0), true, 1)
             anchor = NTuple{3, Float64}(f(A...))
-            lmap = s == 0 ? ((u, v) -> f(pa(u, v)...) .- anchor) :
+            lmap = s == 0 ? _CurvedPatchLocalMap(f, pa, anchor) :
                            _CurvedGradedLocalMap(f,pa,A,anchor,along_v)
             # tangents of the panel from the patch map's (x_U, x_V), by the chain rule through pa
             cu, cv = s == 1 || s == 0 ? ((dU, 0.0), (0.0, dV)) : s == 2 ? ((-dU, 0.0), (0.0, dV)) :
