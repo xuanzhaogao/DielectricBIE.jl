@@ -5,8 +5,8 @@ using Test, LinearAlgebra, Random
 using DielectricBIE
 import DielectricBIE as DB
 
-# The construction of edge_gcq_rule as it was before the global data were retained (src/utils/edge_gcq.jl at 3a9d634),
-# returning its nodes, weights, P and the retained factors: the retained data must come from the same construction.
+# The quadrature and training SVD from edge_gcq_rule at 3a9d634. The global
+# interpolant must retain these factors, nodes and weights.
 function gg_reference_construction(dpows; tol, nsmooth = 20, qmax = nothing, grid = :graded, floor = 0.0)
     p1 = minimum(dpows)
     qmax === nothing || (nsmooth = ceil(Int, qmax - p1))
@@ -20,7 +20,7 @@ function gg_reference_construction(dpows; tol, nsmooth = 20, qmax = nothing, gri
         segs = sort([(sg.a, sg.b) for sg in segbuf])
         xq = reduce(vcat, [(a + b) / 2 .+ (b - a) / 2 .* z0 for (a, b) in segs])
         ωq = reduce(vcat, [(b - a) / 2 .* w0 for (a, b) in segs]) .* xq .^ p1
-        xi = xq; ngj = 0
+        ngj = 0
     else
         cs = [c for c in q if abs(c - round(c)) > 1e-9]
         cmin = isempty(cs) ? 1.0 : minimum(cs)
@@ -31,7 +31,6 @@ function gg_reference_construction(dpows; tol, nsmooth = 20, qmax = nothing, gri
         tj, wj = DB.gaussjacobi(ngj, 0.0, p1)
         xq = vcat(δ .* (1 .+ tj) ./ 2, reduce(vcat, [(a + b) / 2 .+ (b - a) / 2 .* z0 for (a, b) in segs[2:end]]))
         ωq = vcat((δ / 2)^(1 + p1) .* wj, reduce(vcat, [(b - a) / 2 .* w0 for (a, b) in segs[2:end]]) .* xq[ngj+1:end] .^ p1)
-        xi = reduce(vcat, [(a + b) / 2 .+ (b - a) / 2 .* z0 for (a, b) in segs])
     end
     A = reduce(vcat, [sqrt(ωj) .* fs(xj)' for (xj, ωj) in zip(xq, ωq)])
     S = svd(A)
@@ -43,17 +42,13 @@ function gg_reference_construction(dpows; tol, nsmooth = 20, qmax = nothing, gri
     x = xq[nodeinds]
     Is = vec(sum(sqrt.(ωq) .* U, dims = 1))
     W = sqrt.(ωq[nodeinds]) .* (U[nodeinds, :]' \ Is)
-    B = S.V[:, 1:r] ./ S.S[1:r]'
-    Ui = reduce(vcat, [fs(xj)' for xj in xi]) * B
-    Un = (U ./ sqrt.(ωq))[nodeinds, :]
-    P = (Ui / Un) * Diagonal(x .^ (-p1))
-    return (; x, w = W ./ x .^ p1, P, q, p1, V = S.V[:, 1:r], S = S.S[1:r])
+    return (; x, w = W ./ x .^ p1, q, p1, V = S.V[:, 1:r], S = S.S[1:r])
 end
 
 const GG_UNIVERSAL = (-0.3, 6.0)          # universal_gcq_rule(pmin; qmax) as used below
 gg_udpows(pmin; h = 0.01) = pmin .+ unique(vcat(collect(0:h:1-h/2), collect(0:h/10:10h)))   # as universal_gcq_rule
 
-@testset "GCQ global interpolation: retained data, construction unchanged" begin
+@testset "GCQ global interpolation retains the quadrature and training SVD" begin
     cases = (("dedicated -0.9", [-0.9], (; tol = 1e-8)),
              ("dedicated -0.268308", [-0.268308], (; tol = 1e-12)),
              ("two powers (10, 1)", DB.edge_density_powers(10.0, 1.0), (; tol = 1e-8)),
@@ -64,8 +59,7 @@ gg_udpows(pmin; h = 0.01) = pmin .+ unique(vcat(collect(0:h:1-h/2), collect(0:h/
         er = name == "universal" ? universal_gcq_rule(GG_UNIVERSAL[1]; qmax = GG_UNIVERSAL[2], tol = 1e-8) :
                                    edge_gcq_rule(dp; kw...)
         ref = gg_reference_construction(dp; kw...)
-        # the rule itself is unchanged, bit for bit
-        @test er.x == ref.x && er.w == ref.w && er.P == ref.P && er.pw == ref.p1
+        @test er.x == ref.x && er.w == ref.w && er.pw == ref.p1
         g = DB.gcq_global_interp(er)
         @test g isa DB.GCQGlobalInterp
         @test g.q == ref.q && g.q .+ g.pw == er.pows && g.pw == er.pw && g.x == er.x

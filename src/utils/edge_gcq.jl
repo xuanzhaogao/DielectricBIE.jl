@@ -374,7 +374,13 @@ function edge_gcq_rule(dpows::AbstractVector; tol::Real = 1e-10, nsmooth::Int = 
     Fi = reduce(vcat, [fs(xj)' for xj in xi])
     scale = x .^ (-p1)
     P = if ninterp == 14 && density_tol === nothing
-        _gcq_float_density_map(A, Fi, nodeinds, ωq, r, scale)
+        if size(A, 1) < size(A, 2)
+            basis = _gcq_wide_density_basis(A, r)
+            Fn = reduce(vcat, [fs(xj)' for xj in x])
+            _gcq_float_density_map(Fi, basis, _gcq_ordered_product(Fn, basis), scale)
+        else
+            _gcq_tall_density_map(A, Fi, nodeinds, ωq, r, scale)
+        end
     else
         # Preliminary Float64 map for the optional density certificate.
         # The rule in these modes samples the retained space below.
@@ -421,7 +427,7 @@ function _gcq_ordered_product(A, B)
     return product
 end
 
-function _gcq_float_density_map(A, Fi, nodeinds, weights, rank, nodal_scale)
+function _gcq_tall_density_map(A, Fi, nodeinds, weights, rank, nodal_scale)
     # Separate the training QR and the reduced SVD so the final Q * U
     # contraction at the selected nodes has a fixed accumulation order.
     # The rule's nodes and weights still use the original training SVD.
@@ -432,6 +438,58 @@ function _gcq_float_density_map(A, Fi, nodeinds, weights, rank, nodal_scale)
     basis = reduced_svd.V[:, 1:rank] ./ reduced_svd.S[1:rank]'
     nodes = _gcq_ordered_product(view(Q, nodeinds, :), view(reduced_svd.U, :, 1:rank))
     nodes ./= sqrt.(weights[nodeinds])
+    return _gcq_float_density_map(Fi, basis, nodes, nodal_scale)
+end
+
+function _gcq_wide_density_basis(A, rank)
+    # For a wide training matrix, the dense factorizations can change both
+    # singular vector sets with BLAS threads. Reduce A' to bidiagonal form
+    # with fixed-order Householder contractions. Its left vectors are the
+    # right basis of A, evaluated at both grids by the same contractions.
+    factors = Matrix(transpose(A))
+    m, n = size(factors)
+    indices = collect(1:m)
+    diagonal, off_diagonal = zeros(n), zeros(n - 1)
+    left_coefficients = zeros(n)
+    for j in 1:n
+        # The indexed view dispatches reflector! to its generic vector norm.
+        left = view(factors, view(indices, j:m), j)
+        left_coefficients[j] = LinearAlgebra.reflector!(left)
+        diagonal[j] = first(left)
+        j == n && break
+        _gcq_apply_reflector!(view(factors, j:m, j+1:n), left, left_coefficients[j])
+        right = view(factors, j, view(indices, j+1:n))
+        coefficient = LinearAlgebra.reflector!(right)
+        off_diagonal[j] = first(right)
+        _gcq_apply_reflector!(transpose(view(factors, j+1:m, j+1:n)), right, coefficient)
+    end
+    # Implicit bidiagonal QR updates only the left vectors needed here.
+    left_vectors = Matrix{Float64}(I, n, n)
+    LAPACK.bdsqr!('U', diagonal, off_diagonal, zeros(n, 0), left_vectors, zeros(n, 0))
+    basis = zeros(m, rank)
+    basis[1:n, :] .= view(left_vectors, :, 1:rank)
+    for j in n:-1:1
+        _gcq_apply_reflector!(view(basis, j:m, :), view(factors, j:m, j), left_coefficients[j])
+    end
+    return basis
+end
+
+function _gcq_apply_reflector!(A, v, coefficient)
+    @inbounds for j in axes(A, 2)
+        projection = A[1, j]
+        for i in 2:length(v)
+            projection = muladd(v[i], A[i, j], projection)
+        end
+        projection *= coefficient
+        A[1, j] -= projection
+        for i in 2:length(v)
+            A[i, j] = muladd(-projection, v[i], A[i, j])
+        end
+    end
+    return A
+end
+
+function _gcq_float_density_map(Fi, basis, nodes, nodal_scale)
     P = _gcq_ordered_product(Fi, basis)
     # Solve P * nodes = Fi * basis as a left solve on transposed views.
     # These views select generic pivoted LU and triangular solves in Float64.

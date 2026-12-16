@@ -52,6 +52,19 @@ gf_f(s) = s^GF_DP[1] * (1 + 0.3s) + 0.5 * s^GF_DP[2] * (1 - s) - 0.25 * s^GF_DP[
     end
 end
 
+@testset "Wide GCQ training gives a bitwise Float64 density map" begin
+    previous = BLAS.get_num_threads()
+    try
+        BLAS.set_num_threads(1)
+        serial = edge_gcq_rule(GF_DP; tol = 1e-12)
+        BLAS.set_num_threads(4)
+        threaded = edge_gcq_rule(GF_DP; tol = 1e-12)
+        @test serial.x == threaded.x && reinterpret(UInt64, serial.P) == reinterpret(UInt64, threaded.P)
+    finally
+        BLAS.set_num_threads(previous)
+    end
+end
+
 @testset "GCQ fine interpolation: degree-13 cells miss 1e-12, cells of 20 and 28 points do not" begin
     e0 = edge_gcq_rule(GF_DP; tol = 1e-12); r0 = gcq_tensor_rule(e0)
     σ = gf_f.(r0.x)
