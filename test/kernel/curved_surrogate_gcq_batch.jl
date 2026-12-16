@@ -187,6 +187,57 @@ end
     end
 end
 
+@testset "GCQ grazing normal fallback and rejection" begin
+    function removable(u,v)
+        r = sqrt((1-u)^2+v^2)
+        return u,v,(r*r-1)/8
+    end
+    regular(u,v) = (u,v,((1-u)^2+v^2-1)/8)
+    float_position(u::Float64,v::Float64) = regular(u,v)
+    regular_tangent(u,v) = ((one(u),zero(u),(u-1)/4),(zero(v),one(v),v/4))
+    float_tangent(u::Float64,v::Float64) = regular_tangent(u,v)
+    ru = DB.gcq_tensor_rule(DB.edge_gcq_rule([0.5];tol=1e-6))
+    rv = DB.gl_tensor_rule(8)
+    anchor = (0.0,0.0,0.0)
+    reference_panel = DB.CurvedPanel(anchor,regular,ru,rv;kind=:edge)
+    panel = DB.CurvedPanel(anchor,removable,ru,rv;kind=:edge)
+    with_callbacks(f,d) = DB.CurvedPanel{typeof(f),typeof(d)}(
+        reference_panel.anchor,f,d,ru,rv,reference_panel.kind,reference_panel.flip,
+        reference_panel.lpoints,reference_panel.points,reference_panel.normals,reference_panel.weights)
+    c,w = (1.0,0.0),(2e-4,-2e-4,3e-6)
+    normal = Tuple(normalize([0.1,-0.2,0.97]))
+    t = DB._CurvedGLNearTarget(c,w,normal)
+    kernel = Val(:dt)
+    matched = regular(big.(c)...) .+ big.(w)
+    hi = Float64.(matched)
+    lo = Float64.(matched.-big.(hi))
+    reference = zeros(length(panel.points))
+    DB._curved_gcq_exact_near_row!(reference,reference_panel,DB._CurvedGCQExactWork(reference_panel),
+                                  c,hi,normal,kernel;xlow=lo)
+    rows = zeros(length(panel.points),1)
+    for source in (panel,reference_panel,with_callbacks(float_position,regular_tangent))
+        g = DB._fit_curved_surrogate(source)
+        cache = DB._curved_gcq_near_cache(source,g)
+        tiers = [:unset]
+        DB._curved_gcq_near_rows!(rows,g,cache,[t],kernel;tiers)
+        @test only(tiers) === :mixed
+        @test sum(abs,vec(rows).-reference) <= 1e-12sum(abs,reference)
+    end
+    before = DB._curved_near_normal_stats()
+    g = DB._fit_curved_surrogate(reference_panel)
+    for tangent in (float_tangent,nothing)
+        source = with_callbacks(float_position,tangent)
+        cache = DB._curved_gcq_near_cache(source,g)
+        @test_throws ArgumentError DB._curved_gcq_near_rows!(rows,g,cache,[t],kernel)
+    end
+    @test_throws ArgumentError DB._curved_near_check_rows([1.0 NaN; 0.0 2.0])
+    after = DB._curved_near_normal_stats()
+    @test after.float_normals == before.float_normals+1
+    @test after.jet_normals == before.jet_normals+1
+    @test after.normal_rejections == before.normal_rejections+2
+    @test after.nonfinite_rows == before.nonfinite_rows+1
+end
+
 @testset "Grazing GCQ strips retain original-chart normal derivatives" begin
     geometry = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
     for (nlev,p,tol,endpoint) in ((4,12,1e-12,1.0),(1,8,1e-6,0.0))

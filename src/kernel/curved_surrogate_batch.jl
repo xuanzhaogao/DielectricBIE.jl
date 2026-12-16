@@ -1110,6 +1110,8 @@ An on-chart target uses the B2 Duffy row.
 
 Use a cache and its optional scratch in one active row call at a time.
 Overlapping calls that share either object throw `ArgumentError`.
+For a non-affine boundary strip, Dᵀ needs a chart or derivative that
+can supply verifiable BigFloat normal tangents.
 """
 function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogate,
                                cache::_CurvedGLNearCache, targets::AbstractVector{_CurvedGLNearTarget},
@@ -1119,7 +1121,8 @@ function _curved_gl_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurrogat
         throw(ArgumentError("GL near cache or scratch lease is already in use"))
     end
     try
-        return _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
+        _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
+        return _curved_near_check_rows(rows)
     finally
         cache.in_use[] = false
     end
