@@ -549,6 +549,9 @@ function _surrogate_lifted_geometry(p,g,coeffs,node_tangents,geom_tol,sample_ato
     C = SVector{3,R}.(coeffs)
     cu,cv = _surrogate_cheb_derivative(C),_surrogate_v_derivative(C)
     cuu,cuv,cvv = _surrogate_cheb_derivative(cu),_surrogate_v_derivative(cu),_surrogate_v_derivative(cv)
+    candidate = _CurvedSurrogate(g.anchor,g.diameter,g.flip,g.source_lpoints,g.collapsed_edge,true,coeffs,
+                                 map(A -> _CurvedCoeff.(A),(cu,cv,cuu,cuv,cvv))...)
+    _surrogate_nodes_resolved(candidate,p,node_tangents,geom_tol,R;sample_atol) || return nothing
     checks = try
         _surrogate_curvature_checks(p,R;corners=true)
     catch err
@@ -556,10 +559,7 @@ function _surrogate_lifted_geometry(p,g,coeffs,node_tangents,geom_tol,sample_ato
         nothing
     end
     checks === nothing && return nothing
-    candidate = _CurvedSurrogate(g.anchor,g.diameter,g.flip,g.source_lpoints,g.collapsed_edge,true,coeffs,
-                                 map(A -> _CurvedCoeff.(A),(cu,cv,cuu,cuv,cvv))...)
     _surrogate_curvature_resolved(candidate,checks,geom_tol) || return nothing
-    _surrogate_nodes_resolved(candidate,p,node_tangents,geom_tol,R;sample_atol) || return nothing
     return candidate
 end
 

@@ -513,7 +513,7 @@ function _curved_gl_self_stream_rows!(rows,plan::_CurvedGLSelfStreamPlan,nodes,k
                                    _CURVED_GL_SELF_INTERPOLATED_RETRIES) || return rows
         plan.refresh = true
         fine = _curved_gl_self_embedded_cache(panel,geometry,scratch,measure;angular_source=plan.first)
-        rejected = _curved_gl_self_embedded_rows!(rows,fine,kernel,nodes,rejected)
+        rejected = _curved_gl_self_embedded_rows!(rows,fine,kernel,nodes,rejected;local_attempted=true)
     end
     _curved_gl_self_rule_retry!(rejected,nodes,scratch.embedded_retries,
                                _CURVED_GL_SELF_EMBEDDED_RETRIES) || return rows
@@ -534,7 +534,8 @@ function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSe
         _curved_gl_self_rule_retry!(rejected,nodes,nothing,_CURVED_GL_SELF_INTERPOLATED_RETRIES) || return rows
     end
     if cache.embedded !== nothing
-        rejected = _curved_gl_self_embedded_rows!(rows,cache.embedded,kernel,nodes,rejected)
+        rejected = _curved_gl_self_embedded_rows!(rows,cache.embedded,kernel,nodes,rejected;
+                                                  local_attempted=cache.interpolated !== nothing)
         _curved_gl_self_rule_retry!(rejected,nodes,nothing,_CURVED_GL_SELF_EMBEDDED_RETRIES) || return rows
     end
     return _curved_gl_self_gauss_rows!(rows, cache, kernel, rejected)

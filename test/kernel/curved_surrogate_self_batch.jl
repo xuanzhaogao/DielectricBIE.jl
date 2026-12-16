@@ -434,7 +434,7 @@ end
     bilinear(u,v) = (u+0.3u*v,v-0.2u*v)
     nodes = [1,66,144]
     rows = zeros(p^2,length(nodes))
-    for (amplitude,wave) in ((0.0,20),(1e-13,20),(1e-14,20),(1e-15,20),(1e-16,20),(1e-13,48))
+    for (amplitude,wave) in ((0.0,20),(1e-13,20),(1e-14,20),(1e-15,20),(1e-16,20),(1e-13,48),(1e-15,92))
         function chart(u,v)
             x,y = bilinear(u,v)
             z = iszero(amplitude) ? muladd(x,0.3,y) : amplitude*sin(wave*u)*sin(wave*v)
@@ -466,7 +466,8 @@ end
             reference = zeros(p^2)
             confirmation = similar(reference)
             coarse,fine = wave == 20 ? ((44,28,1,1),(56,36,2,2)) :
-                                       ((60,40,2,2),(80,56,4,4))
+                          wave == 48 ? ((60,40,2,2),(80,56,4,4)) :
+                                       ((76,56,2,2),(96,72,4,4))
             DB._curved_gl_exact_integrate!(reference,panel,target,triangles,work,Val(:dt),coarse...)
             DB._curved_gl_exact_integrate!(confirmation,panel,target,triangles,work,Val(:dt),fine...)
             scale = sum(abs,confirmation)
@@ -779,6 +780,26 @@ end
     end
 end
 
+
+@testset "GL self retries a local-first node without repeating the local fit check" begin
+    DB = DielectricBIE
+    a = 0.0001160438728527675
+    chart(u,v) = (u,v/4,a*sinpi(3u)*sinpi(v)+0.009v^2)
+    rule = DB.gl_tensor_rule(12)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    radial = DB._curved_gl_self_radial(12,DB._curved_gl_self_batch_radial_order(panel,g))
+    nodes = [3,4,124]
+    rows = zeros(144,length(nodes))
+    before = DB._curved_gl_self_local_frame_rows().rejected
+    DB._curved_gl_self_rows!(rows,panel,g,radial,DB._CurvedGLSelfScratch(),nodes,Val(:dt))
+    @test DB._curved_gl_self_local_frame_rows().rejected-before == length(nodes)
+    @test all(row -> isfinite(sum(abs,row)) && sum(abs,row) > 1e-3,eachcol(rows))
+    cache = DB._curved_gl_self_batch_cache(panel,g,radial)
+    full = zeros(144,144)
+    DB._curved_gl_self_rows!(full,cache,Val(:dt))
+    @test isequal(rows,view(full,:,nodes))
+end
 
 @testset "Nonstationary repaired exact GL foot uses scalar quadrature" begin
     DB = DielectricBIE
