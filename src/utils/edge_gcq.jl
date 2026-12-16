@@ -371,11 +371,17 @@ function edge_gcq_rule(dpows::AbstractVector; tol::Real = 1e-10, nsmooth::Int = 
     x = xq[nodeinds]
     Is = vec(sum(sqrt.(ωq) .* U, dims = 1))
     W = sqrt.(ωq[nodeinds]) .* (U[nodeinds, :]' \ Is)
-    # unweighted basis F V Σ^-1 at the interpolation nodes and at the rule nodes
-    B = S.V[:, 1:r] ./ S.S[1:r]'
-    Ui = reduce(vcat, [fs(xj)' for xj in xi]) * B
-    Un = (U ./ sqrt.(ωq))[nodeinds, :]
-    P = (Ui / Un) * Diagonal(x .^ (-p1))
+    Fi = reduce(vcat, [fs(xj)' for xj in xi])
+    scale = x .^ (-p1)
+    P = if ninterp == 14 && density_tol === nothing
+        _gcq_float_density_map(A, Fi, nodeinds, ωq, r, scale)
+    else
+        # Preliminary Float64 map for the optional density certificate.
+        # The rule in these modes samples the retained space below.
+        B = S.V[:, 1:r] ./ S.S[1:r]'
+        Un = (U ./ sqrt.(ωq))[nodeinds, :]
+        ((Fi * B) / Un) * Diagonal(scale)
+    end
     if density_tol !== nothing
         wts = W ./ x .^ p1
         cert["min_weight"] = minimum(wts); cert["cond_U_selected"] = cond(U[nodeinds, :])
@@ -401,6 +407,37 @@ function edge_gcq_rule(dpows::AbstractVector; tol::Real = 1e-10, nsmooth::Int = 
     rule = EdgeGCQRule(x, W ./ x .^ p1, p1, segs, zf, wf, P, q .+ p1, Float64(tol))
     _gcq_global_register!(P, gdata)
     return rule
+end
+
+function _gcq_ordered_product(A, B)
+    # The basis can amplify rounding from different BLAS reduction orders.
+    product = zeros(size(A, 1), size(B, 2))
+    @inbounds for j in axes(B, 2), k in axes(B, 1)
+        scale = B[k, j]
+        for i in axes(A, 1)
+            product[i, j] = muladd(A[i, k], scale, product[i, j])
+        end
+    end
+    return product
+end
+
+function _gcq_float_density_map(A, Fi, nodeinds, weights, rank, nodal_scale)
+    # Separate the training QR and the reduced SVD so the final Q * U
+    # contraction at the selected nodes has a fixed accumulation order.
+    # The rule's nodes and weights still use the original training SVD.
+    reflectors, tau = LAPACK.geqrf!(copy(A))
+    reduced = length(tau)
+    reduced_svd = svd!(triu(reflectors[1:reduced, :]))
+    Q = LAPACK.orgqr!(view(reflectors, :, 1:reduced), tau)
+    basis = reduced_svd.V[:, 1:rank] ./ reduced_svd.S[1:rank]'
+    nodes = _gcq_ordered_product(view(Q, nodeinds, :), view(reduced_svd.U, :, 1:rank))
+    nodes ./= sqrt.(weights[nodeinds])
+    P = _gcq_ordered_product(Fi, basis)
+    # Solve P * nodes = Fi * basis as a left solve on transposed views.
+    # These views select generic pivoted LU and triangular solves in Float64.
+    ldiv!(lu!(transpose(nodes)), transpose(P))
+    P .*= transpose(nodal_scale)
+    return P
 end
 
 # max |R(x_i) - e_i| of the regularized local interpolant (cells of the GL points z, weights w) through P at the nodes x

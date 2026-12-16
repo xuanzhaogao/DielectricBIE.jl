@@ -91,6 +91,23 @@ using Test
     @test length(ra2.x) == length(ra.x) && edge_gcq_family_error(ra2) < 1e-11
 end
 
+@testset "Float64 GCQ density map is independent of BLAS threads" begin
+    previous = BLAS.get_num_threads()
+    try
+        curved = edge_density_powers(4.0, 1.0; gmax = 20.0)
+        planar = BI._junction_density_powers([π / 2, 3π / 2], [4.0, 1.0]; gmax = 20.0)
+        for (powers, tol, grid_tol) in ((curved, 1e-12, nothing), (planar, 1e-10, 1e-10))
+            BLAS.set_num_threads(1)
+            serial = edge_gcq_rule(powers; tol, grid_tol)
+            BLAS.set_num_threads(4)
+            threaded = edge_gcq_rule(powers; tol, grid_tol)
+            @test reinterpret(UInt64, serial.P) == reinterpret(UInt64, threaded.P)
+        end
+    finally
+        BLAS.set_num_threads(previous)
+    end
+end
+
 @testset "edge GCQ rule without the integer powers" begin
     # the edge of a regular tetrahedron (opening arccos(1/3), an irrational multiple of π): no density power is an
     # integer; integers = false drops exactly the chain s^n, n = 0..nsmooth (study 109 of dielectric_edge_singularity)
