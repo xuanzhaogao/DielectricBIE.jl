@@ -146,20 +146,17 @@ function _curved_exact_retry_target(P, x, xlow, n, foot)
     return nothing
 end
 
-_curved_exact_cap_exits(::_CurvedGLExactWork) = _curved_gl_exact_composite_exits()
-_curved_exact_cap_exits(::_CurvedGCQExactWork) = _curved_gcq_exact_composite_exits()
-
 function _curved_exact_capped_row!(row, P, work::_CurvedGLExactWork, target, kernel)
     if all(iszero, target.w)
         c = Tuple(Float64.(target.c))
         target = _curved_exact_target(P, c, nothing, target.n, Val(true))
     end
-    return _curved_gl_exact_row!(row, P, target, kernel, work)
+    return _curved_gl_exact_row!(row, P, target, kernel, work, Val(true))
 end
 
 function _curved_exact_capped_row!(row, P, work::_CurvedGCQExactWork, target, kernel)
     _curved_gcq_exact_check(row, P, kernel)
-    return _curved_gcq_exact_target_row!(row, P, work, target, kernel)
+    return _curved_gcq_exact_target_row!(row, P, work, target, kernel, Val(true))
 end
 
 function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K},
@@ -211,11 +208,7 @@ function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K}
                 foot = (T.ur[t], T.vr[t])
                 if _curved_target_route(T, t) == _CURVED_CAP_ROUTE
                     target = _curved_exact_retry_target(P, x, xlow, n, foot)
-                    exits = _curved_exact_cap_exits(near_work)
-                    if target !== nothing
-                        _curved_exact_capped_row!(row, P, near_work, target, kernel)
-                    end
-                    if target === nothing || _curved_exact_cap_exits(near_work) != exits
+                    if target === nothing || !_curved_exact_capped_row!(row, P, near_work, target, kernel)
                         Threads.atomic_add!(_CURVED_EXACT_FOOT_FREE_ROWS, 1)
                         recovery_start = time_ns()
                         certified = _curved_exact_foot_free!(row, P, x, xlow, n, kernel; cell_count = inputs.foot_free_cells)

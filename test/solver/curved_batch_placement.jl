@@ -309,7 +309,12 @@ struct _PlacementCappedStarts
     starts::Vector{Tuple{Int, Int}}
     lifted::Vector{NTuple{2, Float64}}
     enclosure::Bool
+    exit_mode::Symbol
+    exit_injected::Base.RefValue{Bool}
 end
+
+_PlacementCappedStarts(all, starts, lifted, enclosure, exit_mode = :none) =
+    _PlacementCappedStarts(all, starts, lifted, enclosure, exit_mode, Ref(false))
 
 function (chart::_PlacementCappedStarts)(u, v)
     chart.enclosure && return _PlacementNoFitChart()(u, v)
@@ -333,6 +338,18 @@ function BI._curved_closest_status(P::CurvedPanel{_PlacementCappedStarts}, x, se
         return u, v, norm(x .- P.lmap(u, v)), true, false
     end
     return invoke(BI._curved_closest_status, Tuple{Any, Any, Any, Int}, P, x, seed, iterations)
+end
+
+function BI._curved_gl_exact_error!(row, P::CurvedPanel{_PlacementCappedStarts}, target, triangles,
+                                   work, kernel, nr, na, sr, sa)
+    chart = P.lmap
+    chart.exit_mode === :row && return Inf
+    if chart.exit_mode === :other && !chart.exit_injected[]
+        # Simulate a different task logging an exit during our check.
+        Threads.atomic_add!(BI._CURVED_GL_EXACT_COMPOSITE_EXITS, 1)
+        chart.exit_injected[] = true
+    end
+    return invoke(BI._curved_gl_exact_error!, NTuple{10, Any}, row, P, target, triangles, work, kernel, nr, na, sr, sa)
 end
 
 @testset "Capped exact rows use one distinct retry and keep the best center" begin
@@ -392,6 +409,21 @@ end
         @test stats.t_curved_exact_foot_free > 0
         @test all(iszero, values(stats.curved_certificate_exits))
         @test sum(abs, vec(only(blocks)) .- reference) <= 1e-12 * sum(abs, reference)
+
+        if kind === :gl
+            for exit_mode in (:row, :other)
+                chart = _PlacementCappedStarts(false, Tuple{Int, Int}[], NTuple{2, Float64}[], true, exit_mode)
+                panel = CurvedPanel((0.0, 0.0, 0.0), chart, ru, r; kind)
+                itf = DielectricInterface([panel], [4.0], [1.0])
+                _, blocks, stats = BI._near_panel_blocks(itf, :sl, X, nothing, [BI._Owner[]];
+                    q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
+                @test stats.curved_certificate_work.exact_foot_repairs == 1
+                @test stats.curved_certificate_work.exact_foot_repair_failures == 0
+                @test stats.curved_certificate_work.exact_foot_free_rows == (exit_mode === :row)
+                @test stats.curved_certificate_exits.gl_composite == (exit_mode === :other)
+                @test sum(abs, vec(only(blocks)) .- reference) <= 1e-12 * sum(abs, reference)
+            end
+        end
     end
 end
 

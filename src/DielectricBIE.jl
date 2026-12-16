@@ -194,6 +194,11 @@ include("visualization/viz_3d.jl")
 
 include("precompile.jl")
 
-__init__() = _install_fftw_spawnloop()
+function __init__()
+    # Interval recovery can run from several Julia workers. Its private
+    # BLAS pool must stay small independently of the process BLAS pool.
+    IA.configure(; nthreads = 1)
+    _install_fftw_spawnloop()
+end
 
 end

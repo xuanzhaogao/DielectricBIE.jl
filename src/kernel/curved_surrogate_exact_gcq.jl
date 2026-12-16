@@ -313,10 +313,16 @@ function _curved_gcq_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGCQExac
 end
 
 function _curved_gcq_exact_target_row!(row,panel,work,target,kernel)
+    _curved_gcq_exact_target_row!(row, panel, work, target, kernel, Val(false))
+    return row
+end
+
+function _curved_gcq_exact_target_row!(row, panel, work, target, kernel, ::Val{Checked}) where Checked
     c = Tuple(Float64.(target.c))
     gap = _norm3(Float64.(target.w))
     rectangles = _curved_gcq_exact_rectangles(panel,c,gap,nothing)
     error = _curved_gcq_exact_products!(row,work,panel,target,c,rectangles,kernel)
-    isfinite(error) || Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS,1)
-    return row
+    isfinite(error) && return true
+    Checked || Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS,1)
+    return false
 end
