@@ -206,6 +206,24 @@ end
     @test displacement === Float64.(near.w)
     @test numerator === Float64(DB._dot3(near.n,near.w))
 
+    # A row reuses its working limbs. Match the allocating operations
+    # even when an internal caller changes the active MPFR precision.
+    for prec in (128,precision(BigFloat)), rounding in (RoundNearest,RoundUp)
+        setprecision(BigFloat,prec) do
+            setrounding(BigFloat,rounding) do
+                for delta in (offset,(0.003,-0.018),offset)
+                    y = evaluation.chart((evaluation.c .+ delta)...)
+                    chord = evaluation.w .- (y .- evaluation.origin)
+                    for kernel in (Val(:sl),Val(:dt))
+                        nd = kernel === Val(:dt) ? Float64(DB._dot3(evaluation.n,chord)) : 0.0
+                        @test DB._curved_exact_displacement(panel,evaluation,delta,kernel) ===
+                              (Float64.(chord),nd)
+                    end
+                end
+            end
+        end
+    end
+
     common = DB._curved_gcq_exact_rectangles(panel,c,1e-7,nothing)
     banded = DB._curved_gcq_exact_rectangles(panel,c,1e-7,nothing;banded=true)
     @test length(banded) < length(common)

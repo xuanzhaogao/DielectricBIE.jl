@@ -27,6 +27,8 @@ struct _CurvedGCQGradedEvaluation{F}
     origin::NTuple{3,BigFloat}
     w::NTuple{3,BigFloat}
     n::NTuple{3,BigFloat}
+    displacement::NTuple{3,BigFloat}
+    numerator::NTuple{2,BigFloat}
 end
 
 _curved_gcq_exact_evaluation(panel,target) = target
@@ -44,14 +46,50 @@ function _curved_gcq_exact_evaluation(panel,target::_CurvedExactTarget{BigFloat}
         n = cross ./ _norm3(cross)
         _dot3(n,target.n) < 0 && (n = .-n)
     end
-    return _CurvedGCQGradedEvaluation(chart,target.c,BigFloat.(origin),target.w,n)
+    displacement = ntuple(_ -> BigFloat(),Val(3))
+    numerator = ntuple(_ -> BigFloat(),Val(2))
+    return _CurvedGCQGradedEvaluation(chart,target.c,BigFloat.(origin),target.w,n,displacement,numerator)
 end
+
+# These are the operations Base uses for BigFloat, with row-owned result
+# storage. MPFR permits the result to alias an operand of each operation.
+for (name,op) in ((:_curved_gcq_mpfr_sub!,:mpfr_sub),(:_curved_gcq_mpfr_mul!,:mpfr_mul),
+                  (:_curved_gcq_mpfr_add!,:mpfr_add))
+    @eval @inline function $name(result,a,b,rounding)
+        ccall(($(QuoteNode(op)),Base.MPFR.libmpfr),Cint,
+              (Ref{BigFloat},Ref{BigFloat},Ref{BigFloat},Base.MPFR.MPFRRoundingMode),result,a,b,rounding)
+        return nothing
+    end
+end
+
+@inline function _curved_gcq_graded_numerator!(target,d,::Val{:dt},rounding)
+    sum,term = target.numerator
+    _curved_gcq_mpfr_mul!(sum,target.n[1],d[1],rounding)
+    for i in 2:3
+        _curved_gcq_mpfr_mul!(term,target.n[i],d[i],rounding)
+        _curved_gcq_mpfr_add!(sum,sum,term,rounding)
+    end
+    return Float64(sum)
+end
+
+_curved_gcq_graded_numerator!(target,d,::Val{:sl},rounding) = 0.0
 
 @inline function _curved_exact_displacement(panel,target::_CurvedGCQGradedEvaluation,Δ,::Val{K}) where K
     y = target.chart(target.c[1]+Δ[1],target.c[2]+Δ[2])
-    d = target.w .- (y .- target.origin)
-    nd = K === :dt ? Float64(_dot3(target.n,d)) : 0.0
-    return Tuple(Float64.(d)),nd
+    # Keep scratch out of the chart callback. If its output arithmetic
+    # differs from the row's working precision, use the ordinary formula.
+    d = target.displacement
+    if !(y isa NTuple{3,BigFloat}) || precision(d[1]) != precision(BigFloat)
+        chord = target.w .- (y .- target.origin)
+        nd = K === :dt ? Float64(_dot3(target.n,chord)) : 0.0
+        return Tuple(Float64.(chord)),nd
+    end
+    rounding = Base.MPFR.rounding_raw(BigFloat)
+    for i in 1:3
+        _curved_gcq_mpfr_sub!(d[i],y[i],target.origin[i],rounding)
+        _curved_gcq_mpfr_sub!(d[i],target.w[i],d[i],rounding)
+    end
+    return Float64.(d),_curved_gcq_graded_numerator!(target,d,Val(K),rounding)
 end
 
 function _CurvedGCQExactWork(panel)
