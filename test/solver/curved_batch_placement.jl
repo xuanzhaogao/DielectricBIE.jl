@@ -305,7 +305,7 @@ end
 end
 
 struct _PlacementCappedStarts
-    all::Bool
+    mode::Symbol
     starts::Vector{Tuple{Int, Int}}
     lifted::Vector{NTuple{2, Float64}}
     enclosure::Bool
@@ -313,8 +313,8 @@ struct _PlacementCappedStarts
     exit_injected::Base.RefValue{Bool}
 end
 
-_PlacementCappedStarts(all, starts, lifted, enclosure, exit_mode = :none) =
-    _PlacementCappedStarts(all, starts, lifted, enclosure, exit_mode, Ref(false))
+_PlacementCappedStarts(mode, starts, lifted, enclosure, exit_mode = :none) =
+    _PlacementCappedStarts(mode, starts, lifted, enclosure, exit_mode, Ref(false))
 
 function (chart::_PlacementCappedStarts)(u, v)
     chart.enclosure && return _PlacementNoFitChart()(u, v)
@@ -333,9 +333,10 @@ function BI._curved_closest_status(P::CurvedPanel{_PlacementCappedStarts}, x, se
                                     iterations::Int = BI._CURVED_CLOSEST_ITERATIONS)
     push!(P.lmap.starts, (seed, iterations))
     nearest = seed == BI._curved_nearest_node(P, x)
-    if P.lmap.all || nearest
+    mode = P.lmap.mode
+    if mode === :all_cap || (nearest && mode !== :verified)
         u, v = nearest ? (0.3, 0.3) : (0.07, 0.9)
-        return u, v, norm(x .- P.lmap(u, v)), true, false
+        return u, v, norm(x .- P.lmap(u, v)), mode !== :unverified, false
     end
     return invoke(BI._curved_closest_status, Tuple{Any, Any, Any, Int}, P, x, seed, iterations)
 end
@@ -352,7 +353,7 @@ function BI._curved_gl_exact_error!(row, P::CurvedPanel{_PlacementCappedStarts},
     return invoke(BI._curved_gl_exact_error!, NTuple{10, Any}, row, P, target, triangles, work, kernel, nr, na, sr, sa)
 end
 
-@testset "Capped exact rows use one distinct retry and keep the best center" begin
+@testset "Exact builder verifies supplied feet and bounds recovery" begin
     r = BI.gl_tensor_rule(4)
     z, wz = gausslegendre(4)
     u = vcat((1 .+ z) ./ 4, (3 .+ z) ./ 4)
@@ -364,28 +365,39 @@ end
     x = y .+ 0.04 .* n
     X = reshape(collect(x), 3, 1)
     q = BI._BatchCurvedNear(GCQNearQuad(reuse = false, quad_tol = 1e-12))
-    for (ru, kind) in ((r, :gl), (gcq, :edge))
+    for (ru, kind) in ((r, :gl), (gcq, :edge)), kernel in (:sl, :dt)
         reference_panel = CurvedPanel((0.0, 0.0, 0.0), _PlacementNoFitChart(), ru, r; kind)
         reference = zeros(length(reference_panel.points))
+        normals = kernel === :dt ? reshape(collect(n), 3, 1) : nothing
         if kind === :gl
-            BI._curved_gl_exact_near_row!(reference, reference_panel, x, n, Val(:sl))
+            BI._curved_gl_exact_near_row!(reference, reference_panel, x, n, Val(kernel))
         else
-            BI._curved_gcq_exact_near_row!(reference, reference_panel, x, n, Val(:sl))
+            BI._curved_gcq_exact_near_row!(reference, reference_panel, x, n, Val(kernel))
         end
-        for all_cap in (false, true)
-            chart = _PlacementCappedStarts(all_cap, Tuple{Int, Int}[], NTuple{2, Float64}[], true)
+        # A nonstationary repair is terminal for the standalone entry point.
+        # The same initial foot below must instead reach the builder's recovery.
+        wrong = (0.3, 0.3)
+        failed_search(P, x) = (wrong..., norm(x .- P.lmap(wrong...)))
+        @test_throws "could not verify a stationary foot" BI._curved_exact_near_target(
+            reference_panel, wrong, x, n, (0.0, 0.0, 0.0); closest = failed_search)
+        for mode in (:verified, :unverified, :alternate, :all_cap)
+            chart = _PlacementCappedStarts(mode, Tuple{Int, Int}[], NTuple{2, Float64}[], true)
             panel = CurvedPanel((0.0, 0.0, 0.0), chart, ru, r; kind)
             itf = DielectricInterface([panel], [4.0], [1.0])
-            _, blocks, stats = BI._near_panel_blocks(itf, :sl, X, nothing, [BI._Owner[]];
+            _, blocks, stats = BI._near_panel_blocks(itf, kernel, X, normals, [BI._Owner[]];
                 q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
-            @test length(chart.starts) == 2
+            retry = mode !== :verified
+            all_cap = mode === :all_cap
+            @test length(chart.starts) == 1 + retry
             @test chart.starts[1][1] == BI._curved_nearest_node(panel, x)
-            @test chart.starts[2][1] != chart.starts[1][1]
             @test all(start -> last(start) == BI._CURVED_CLOSEST_ITERATIONS, chart.starts)
-            @test first(chart.lifted) == (0.3, 0.3)
-            @test length(unique(chart.lifted)) == (all_cap ? 5 : 1)
-            @test stats.curved_placement_fallbacks == 1
-            @test stats.curved_certificate_work.exact_foot_repairs == 1
+            if retry
+                @test chart.starts[2][1] != chart.starts[1][1]
+                @test first(chart.lifted) == (0.3, 0.3)
+            end
+            @test length(unique(chart.lifted)) == (all_cap ? 5 : Int(retry))
+            @test stats.curved_placement_fallbacks == (mode in (:alternate, :all_cap))
+            @test stats.curved_certificate_work.exact_foot_repairs == retry
             @test stats.curved_certificate_work.exact_foot_repair_failures == all_cap
             @test stats.curved_certificate_work.exact_foot_free_rows == all_cap
             @test all(iszero, values(stats.curved_certificate_exits))
@@ -397,12 +409,12 @@ end
                 @test length(chart.starts) == 1
             end
         end
-        unavailable = _PlacementCappedStarts(true, Tuple{Int, Int}[], NTuple{2, Float64}[], false)
+        unavailable = _PlacementCappedStarts(:all_cap, Tuple{Int, Int}[], NTuple{2, Float64}[], false)
         dmap(u, v) = ((1.0, 0.0, u / 4), (0.0, 1.0, v / 4))
         panel = CurvedPanel((0.0, 0.0, 0.0), unavailable, ru, r; kind, dmap)
         itf = DielectricInterface([panel], [4.0], [1.0])
         @test BI._curved_recovery_image(panel, (0.0, 1.0, 0.0, 1.0)) === nothing
-        _, blocks, stats = BI._near_panel_blocks(itf, :sl, X, nothing, [BI._Owner[]];
+        _, blocks, stats = BI._near_panel_blocks(itf, kernel, X, normals, [BI._Owner[]];
             q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
         @test stats.curved_certificate_work.exact_foot_free_rows == 1
         @test stats.curved_certificate_work.exact_foot_free_cells > 0
@@ -410,9 +422,9 @@ end
         @test all(iszero, values(stats.curved_certificate_exits))
         @test sum(abs, vec(only(blocks)) .- reference) <= 1e-12 * sum(abs, reference)
 
-        if kind === :gl
+        if kind === :gl && kernel === :sl
             for exit_mode in (:row, :other)
-                chart = _PlacementCappedStarts(false, Tuple{Int, Int}[], NTuple{2, Float64}[], true, exit_mode)
+                chart = _PlacementCappedStarts(:alternate, Tuple{Int, Int}[], NTuple{2, Float64}[], true, exit_mode)
                 panel = CurvedPanel((0.0, 0.0, 0.0), chart, ru, r; kind)
                 itf = DielectricInterface([panel], [4.0], [1.0])
                 _, blocks, stats = BI._near_panel_blocks(itf, :sl, X, nothing, [BI._Owner[]];

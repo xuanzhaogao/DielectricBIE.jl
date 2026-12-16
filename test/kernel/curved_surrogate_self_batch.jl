@@ -801,25 +801,37 @@ end
     @test isequal(rows,view(full,:,nodes))
 end
 
-@testset "Nonstationary repaired exact GL foot uses scalar quadrature" begin
+@testset "Exact GL rows reject a nonstationary constrained repair" begin
     DB = DielectricBIE
-    rule = DB.gl_tensor_rule(4)
-    # At the active u=1 side the projected step in v contracts slowly.
-    # This Float64-only map leaves the lifted recovery unavailable.
-    chart(u::Float64, v::Float64) = (u, v, (v - 0.5)^2 / 2)
-    tangents(u, v) = ((1.0, 0.0, 0.0), (0.0, 1.0, v - 0.5))
-    panel = DB.CurvedPanel((0.0, 0.0, 0.0), chart, rule, rule; dmap = tangents)
-    x, n = (1.2, 0.5, 0.95), (0.0, 0.0, 1.0)
-    foot = (0.0, 0.95)
-    scalar, stream = zeros(length(panel.points)), zeros(length(panel.points))
+    rule = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),(u,v) -> (u+0.5v,v,zero(u)),rule,rule)
+    # Clamping the unconstrained foot gives (0, 0.8). Minimizing
+    # along the active edge gives (0, 0.72).
+    x,n = (0.2,0.8,0.03),(0.0,0.0,1.0)
+    foot = (0.0,0.95)
+    scalar,stream = zeros(length(panel.points)),zeros(length(panel.points))
     work = DB._CurvedGLExactWork(panel)
     failures = DB._curved_exact_foot_repair_failures()
     repairs = DB._curved_exact_foot_repairs()
     exits = DB._curved_gl_exact_composite_exits()
-    DB._curved_gl_exact_near_row!(scalar, panel, x, n, Val(:sl))
-    DB._curved_gl_exact_near_row!(stream, panel, work, foot, x, n, Val(:sl))
-    @test isequal(stream, scalar)
-    @test DB._curved_exact_foot_repairs() == repairs + 1
-    @test DB._curved_exact_foot_repair_failures() == failures + 1
+    clamped(P,x) = (0.0,0.8,0.0)
+    @test_throws "could not verify a stationary foot" DB._curved_gl_exact_near_row!(
+        stream,panel,work,foot,x,n,Val(:sl);closest=clamped)
+    @test all(iszero,stream)
+    @test DB._curved_exact_foot_repairs() == repairs+1
+    @test DB._curved_exact_foot_repair_failures() == failures+1
+    DB._curved_gl_exact_near_row!(scalar,panel,work,(0.0,0.72),x,n,Val(:sl);closest=clamped)
+    @test all(isfinite,scalar) && sum(abs,scalar) > 0
+    @test DB._curved_exact_foot_repairs() == repairs+1
+    @test DB._curved_exact_foot_repair_failures() == failures+1
     @test DB._curved_gl_exact_composite_exits() == exits
+
+    u,v,_ = DB._curved_closest(panel,x)
+    @test iszero(u) && v ≈ 0.72
+    for supplied in (nothing,foot)
+        DB._curved_gl_exact_near_row!(stream,panel,work,supplied,x,n,Val(:sl))
+        @test sum(abs,stream.-scalar) <= 1e-12sum(abs,scalar)
+    end
+    @test DB._curved_exact_foot_repairs() == repairs+2
+    @test DB._curved_exact_foot_repair_failures() == failures+1
 end

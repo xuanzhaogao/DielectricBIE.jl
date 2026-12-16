@@ -252,7 +252,34 @@ end
 
 const _CURVED_CLOSEST_ITERATIONS = 50
 
-function _curved_closest_status(P::Panel, x::Point, i, iterations::Int = _CURVED_CLOSEST_ITERATIONS)::Tuple{Float64, Float64, Float64, Bool, Bool} where {Panel, Point}
+# Preserve the historical objective comparisons for the legacy walk and
+# potential contact classification. Checked placement uses the signed
+# change in the residual norm from the active-set line search.
+@inline function _curved_placement_descent(::Val{false}, P, foot, trial, point, next, residual, x, distance2)
+    next_distance2 = sum(abs2, x .- next)
+    return next_distance2 > distance2, next_distance2 >= distance2, next_distance2 <= distance2
+end
+
+@inline function _curved_placement_descent(::Val{true}, P, foot, trial, point, next, residual, x, distance2)
+    step = next .- point
+    change = _dot3(step, step .- 2 .* residual)
+    if change > 0
+        step = _curved_diff(P, foot, trial)
+        change = _dot3(step, step .- 2 .* residual)
+    end
+    return change > 0, change >= 0, change <= 0
+end
+
+function _curved_closest_status(P::Panel, x::Point, i, iterations::Int = _CURVED_CLOSEST_ITERATIONS) where {Panel, Point}
+    return _curved_placement_status(P, x, i, iterations, Val(true))
+end
+
+function _curved_legacy_closest(P, x, i = _curved_nearest_node(P, x))
+    u, v, distance, _, _ = _curved_placement_status(P, x, i, _CURVED_CLOSEST_ITERATIONS, Val(false))
+    return u, v, distance
+end
+
+function _curved_placement_status(P::Panel, x::Point, i, iterations, checked::Mode)::Tuple{Float64, Float64, Float64, Bool, Bool} where {Panel, Point, Mode}
     nv = length(P.rv.x)
     u, v = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     yu, yv = _tangents(P, u, v)
@@ -270,24 +297,24 @@ function _curved_closest_status(P::Panel, x::Point, i, iterations::Int = _CURVED
         full_motion2 = _dot3(motion, motion)
         small = full_motion2 <= eps(distance2)
         yn = curved_lpoint(P, un, vn)
-        next_distance2 = sum(abs2, x .- yn)
-        if (small || iterations == _CURVED_CLOSEST_ITERATIONS) && next_distance2 >= distance2 &&
+        uphill, no_descent, accepted = _curved_placement_descent(checked, P, (u, v), (un, vn), y, yn, d, x, distance2)
+        if (small || iterations == _CURVED_CLOSEST_ITERATIONS) && no_descent &&
                 full_motion2 <= _curved_placement_rounding2(P.anchor, y, yn)
             return u, v, sqrt(distance2), false, true
         end
-        if !small && next_distance2 > distance2
+        if !small && uphill
             # A tie on a halved step does not certify the full
             # projected step. Resolve the tie on the lifted chart.
             for _ in 1:12
                 du, dv = du / 2, dv / 2
                 un, vn = u + du, v + dv
                 yn = curved_lpoint(P, un, vn)
-                next_distance2 = sum(abs2, x .- yn)
-                next_distance2 <= distance2 && break
+                uphill, no_descent, accepted = _curved_placement_descent(checked, P, (u, v), (un, vn), y, yn, d, x, distance2)
+                accepted && break
             end
             motion = du .* yu .+ dv .* yv
             small = _dot3(motion, motion) <= eps(distance2)
-            if next_distance2 >= distance2 || (un, vn) == (u, v)
+            if no_descent || (un, vn) == (u, v)
                 foot = iterations == _CURVED_CLOSEST_ITERATIONS ? _curved_placement_recover(P, x, (u, v)) : nothing
                 foot === nothing && return u, v, sqrt(distance2), true, false
                 return foot..., sqrt(sum(abs2, x .- curved_lpoint(P, foot...))), false, true
@@ -301,7 +328,7 @@ function _curved_closest_status(P::Panel, x::Point, i, iterations::Int = _CURVED
             if foot === nothing && iterations == _CURVED_CLOSEST_ITERATIONS
                 # A near-zero residual can resolve a descent direction
                 # below the coordinate rounding floor.
-                if full_motion2 <= _curved_placement_rounding2(P.anchor, y, yn) && next_distance2 >= distance2
+                if full_motion2 <= _curved_placement_rounding2(P.anchor, y, yn) && no_descent
                     return u, v, sqrt(distance2), false, true
                 end
                 foot = _curved_placement_recover(P, x, (un, vn))
@@ -322,26 +349,28 @@ end
 # within the radius of the first node about an exact chart anchor, start at the anchor to avoid the rounding in that
 # node's chart evaluation. Else use the nearest node, whose local position is especially useful at a graded edge.
 function _curved_target(P::Panel, x::NTuple{3, Float64}) where Panel
-    u, v, distance, w, _ = _curved_target_status(P, x)
-    return u, v, distance, w
+    i = _curved_nearest_node(P, x)
+    u, v, distance, capped, _ = _curved_placement_status(P, x, i, _CURVED_CLOSEST_ITERATIONS, Val(false))
+    return u, v, distance, _curved_target_displacement(P, x, i, u, v, capped)
 end
 
 function _curved_target_status(P::Panel, x::NTuple{3, Float64}, iterations::Int = _CURVED_CLOSEST_ITERATIONS) where Panel
-    nv = length(P.rv.x)
     i = _curved_nearest_node(P, x)
-    us, vs, dist, capped, stagnated = _curved_closest_status(P, x, i, iterations)
-    if capped
-        return us, vs, dist, x .- curved_lpoint(P, us, vs), true, false
-    end
+    u, v, distance, capped, stagnated = _curved_closest_status(P, x, i, iterations)
+    w = _curved_target_displacement(P, x, i, u, v, capped)
+    return u, v, distance, w, capped, !capped && stagnated
+end
+
+function _curved_target_displacement(P, x, i, us, vs, capped)
+    capped && return x .- curved_lpoint(P, us, vs)
+    nv = length(P.rv.x)
     ui, vi = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
     if i == 1 && is_gl_panel(P) && us^2 + vs^2 <= ui^2 + vi^2 && all(iszero, curved_lpoint(P, 0.0, 0.0))
         step = _curved_step(P, (0.0, 0.0), (us, vs))
-        w = x .- step
-    else
-        step = _curved_step(P, (us, vs), (ui - us, vi - vs))
-        w = (x .- P.lpoints[i]) .+ step
+        return x .- step
     end
-    return us, vs, dist, w, capped, stagnated
+    step = _curved_step(P, (us, vs), (ui - us, vi - vs))
+    return (x .- P.lpoints[i]) .+ step
 end
 
 # y(b) - y(a) for parameter points a, b of panel P: ∫ of the tangents along the straight segment, so accurate

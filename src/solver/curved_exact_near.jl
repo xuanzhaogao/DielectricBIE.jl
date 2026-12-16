@@ -146,17 +146,43 @@ function _curved_exact_retry_target(P, x, xlow, n, foot)
     return nothing
 end
 
-function _curved_exact_capped_row!(row, P, work::_CurvedGLExactWork, target, kernel)
+function _curved_exact_placed_row!(row, P, work::_CurvedGLExactWork, target, kernel, checked)
     if all(iszero, target.w)
         c = Tuple(Float64.(target.c))
         target = _curved_exact_target(P, c, nothing, target.n, Val(true))
     end
-    return _curved_gl_exact_row!(row, P, target, kernel, work, Val(true))
+    return _curved_gl_exact_row!(row, P, target, kernel, work, checked)
 end
 
-function _curved_exact_capped_row!(row, P, work::_CurvedGCQExactWork, target, kernel)
+function _curved_exact_placed_row!(row, P, work::_CurvedGCQExactWork, target, kernel, checked)
     _curved_gcq_exact_check(row, P, kernel)
-    return _curved_gcq_exact_target_row!(row, P, work, target, kernel, Val(true))
+    return _curved_gcq_exact_target_row!(row, P, work, target, kernel, checked)
+end
+
+# The builder owns placement and recovery. The exact quadrature receives
+# a checked target directly and never searches again for its foot.
+function _curved_exact_offsurface_row!(row, P, T, k, t, n, kernel, work, inputs)
+    x, xlow = _curved_exact_offset(P, inputs, k, t)
+    foot = (T.ur[t], T.vr[t])
+    if _curved_target_route(T, t) != _CURVED_CAP_ROUTE && all(u -> 0.0 <= u <= 1.0, foot)
+        target = _curved_exact_target(P, foot, x, n, Val(false); xlow)
+        if _curved_exact_foot_stationary(P, target)
+            _curved_exact_placed_row!(row, P, work, target, kernel, Val(false))
+            return nothing
+        end
+    end
+    target = _curved_exact_retry_target(P, x, xlow, n, foot)
+    if target !== nothing && _curved_exact_placed_row!(row, P, work, target, kernel, Val(true))
+        return nothing
+    end
+    Threads.atomic_add!(_CURVED_EXACT_FOOT_FREE_ROWS, 1)
+    recovery_start = time_ns()
+    certified = _curved_exact_foot_free!(row, P, x, xlow, n, kernel; cell_count = inputs.foot_free_cells)
+    Threads.atomic_add!(inputs.foot_free_ns, time_ns() - recovery_start)
+    certified && return nothing
+    source = inputs.sources[k]
+    id = inputs.targets[source][inputs.row_positions[k][t]]
+    throw(ArgumentError("could not certify curved near row for source panel $source and target $id"))
 end
 
 function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K},
@@ -204,26 +230,7 @@ function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K}
                 end
                 self_rows += 1
             else
-                x, xlow = _curved_exact_offset(P, inputs, k, t)
-                foot = (T.ur[t], T.vr[t])
-                if _curved_target_route(T, t) == _CURVED_CAP_ROUTE
-                    target = _curved_exact_retry_target(P, x, xlow, n, foot)
-                    if target === nothing || !_curved_exact_capped_row!(row, P, near_work, target, kernel)
-                        Threads.atomic_add!(_CURVED_EXACT_FOOT_FREE_ROWS, 1)
-                        recovery_start = time_ns()
-                        certified = _curved_exact_foot_free!(row, P, x, xlow, n, kernel; cell_count = inputs.foot_free_cells)
-                        Threads.atomic_add!(inputs.foot_free_ns, time_ns() - recovery_start)
-                        if !certified
-                            source = inputs.sources[k]
-                            id = inputs.targets[source][inputs.row_positions[k][t]]
-                            throw(ArgumentError("could not certify curved near row for source panel $source and target $id"))
-                        end
-                    end
-                elseif kind === :exact_gl
-                    _curved_gl_exact_near_row!(row, P, near_work::_CurvedGLExactWork, foot, x, n, kernel; xlow)
-                else
-                    _curved_gcq_exact_near_row!(row, P, near_work::_CurvedGCQExactWork, foot, x, n, kernel; xlow)
-                end
+                _curved_exact_offsurface_row!(row, P, T, k, t, n, kernel, near_work, inputs)
             end
         end
     end

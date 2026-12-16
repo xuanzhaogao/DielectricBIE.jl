@@ -5,6 +5,71 @@ end
 
 using SpecialFunctions: besselj
 
+@testset "Grazing double layer on a rotated saddle" begin
+    DB = DielectricBIE
+    function rotate(y, angle)
+        axis = (one(angle),oftype(angle,2),oftype(angle,3))./sqrt(oftype(angle,14))
+        s,c = sincos(angle)
+        return c.*y .+ s.*DB._cross3(axis,y) .+ ((1-c)*DB._dot3(axis,y)).*axis
+    end
+    function chart(u,v)
+        x,y = u-1//2,v-1//2
+        return rotate((x,y,oftype(u,0.02)*(x*x-y*y)/2),one(u))
+    end
+    local_chart(u,v) = chart(u,v) .- chart(zero(u),zero(v))
+    rule = DB.gl_tensor_rule(12)
+    panel = DB.CurvedPanel(chart(0.0,0.0),local_chart,rule,rule)
+    geometry = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,geometry)
+    q = BigFloat(1+1e-6)
+    slope = big(0.02)*(q-1//2)
+    unit_normal = (-slope,slope,one(q))./sqrt(1+2slope^2)
+    normal = Float64.(rotate(unit_normal,one(q)))
+    x = Float64.(big.(panel.anchor).+local_chart(q,q))
+    target = DB._CurvedGLNearTarget(geometry,cache,x,normal)
+    kernel = Val(:dt)
+    rows = zeros(length(panel.points),32)
+    scalar = similar(rows,length(panel.points),1)
+    DB._curved_gl_near_rows!(scalar,geometry,cache,[target],kernel)
+    DB._curved_gl_near_rows!(rows,geometry,cache,fill(target,size(rows,2)),kernel)
+    @test all(col -> isequal(col,vec(scalar)),eachcol(rows))
+
+    matched = local_chart(big.(target.c)...) .+ big.(target.w)
+    hi = Float64.(matched)
+    lo = Float64.(matched.-big.(hi))
+    reference = similar(vec(scalar))
+    DB._curved_gl_exact_near_row!(reference,panel,DB._CurvedGLExactWork(panel),
+                                 target.c,hi,normal,kernel;xlow=lo)
+    @test sum(abs,vec(scalar).-reference) <= 1e-12sum(abs,reference)
+end
+
+@testset "Grazing double layer at a corner with a nonfinite chart derivative" begin
+    DB = DielectricBIE
+    function chart(u,v)
+        r = sqrt((1-u)^2+v^2)
+        return u,v,(r*r-1)/8
+    end
+    regular_chart(u,v) = (u,v,((1-u)^2+v^2-1)/8)
+    rule = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+    reference_panel = DB.CurvedPanel(panel.anchor,regular_chart,rule,rule)
+    surrogate = DB._fit_curved_surrogate(panel)
+    normal = Tuple(normalize([0.1,-0.2,0.97]))
+    target = DB._CurvedGLNearTarget((1.0,0.0),(0.02,-0.02,0.0003),normal)
+    kernel = Val(:dt)
+    @test !all(tangent -> all(isfinite,tangent),DB._surrogate_fit_tangents(panel,target.c...))
+    row = zeros(length(panel.points))
+    DB._curved_gl_near_row!(row,surrogate,DB._CurvedGLNearWorkspace(panel),target,kernel)
+
+    matched = regular_chart(big.(target.c)...) .+ big.(target.w)
+    hi = Float64.(matched)
+    lo = Float64.(matched.-big.(hi))
+    reference = similar(row)
+    DB._curved_gl_exact_near_row!(reference,reference_panel,DB._CurvedGLExactWork(reference_panel),
+                                 target.c,hi,normal,kernel;xlow=lo)
+    @test sum(abs,row.-reference) <= 1e-12sum(abs,reference)
+end
+
 @testset "Tensor geometry on rectangular quadrature rules" begin
     DB = DielectricBIE
     rule = DB.gl_tensor_rule(12)

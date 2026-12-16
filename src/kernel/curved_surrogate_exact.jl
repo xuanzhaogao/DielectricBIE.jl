@@ -55,6 +55,7 @@ _curved_exact_foot_repair_failures() = _CURVED_EXACT_FOOT_REPAIR_FAILURES[]
 @inline function _curved_exact_foot_stationary(u,w,tangent,tol)
     e = _dot3(w,tangent)
     allowed = tol*_norm3(tangent)
+    isfinite(e) && isfinite(allowed) || return false
     # At either endpoint only the inward parameter direction is feasible.
     return u == 0 ? e <= allowed : u == 1 ? e >= -allowed : abs(e) <= allowed
 end
@@ -67,7 +68,7 @@ function _curved_exact_foot_stationary(panel,target)
            _curved_exact_foot_stationary(c[2],target.w,yv,tol)
 end
 
-function _curved_exact_near_target(panel,foot,x,n,xlow;verify_repair=false)
+function _curved_exact_near_target(panel,foot,x,n,xlow;closest=_curved_closest)
     xh,xl = Tuple(Float64.(x)),Tuple(Float64.(xlow))
     normal = Tuple(Float64.(n))
     if foot !== nothing
@@ -77,13 +78,11 @@ function _curved_exact_near_target(panel,foot,x,n,xlow;verify_repair=false)
         _curved_exact_foot_stationary(panel,target) && return target
         Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIRS,1)
     end
-    u,v,_ = _curved_closest(panel,xh .+ xl)
+    u,v,_ = closest(panel,xh .+ xl)
     target = _curved_exact_target(panel,(u,v),xh,normal,Val(false);xlow=xl)
-    if verify_repair && foot !== nothing && !_curved_exact_foot_stationary(panel,target)
-        Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIR_FAILURES,1)
-        return nothing
-    end
-    return target
+    _curved_exact_foot_stationary(panel,target) && return target
+    Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIR_FAILURES,1)
+    error("exact curved near row could not verify a stationary foot at $(target.c)")
 end
 
 @inline function _curved_exact_displacement(panel, target::_CurvedExactTarget{BigFloat}, Δ, ::Val{K}) where K
@@ -351,17 +350,16 @@ function _curved_gl_exact_near_row!(row,panel::CurvedPanel,x,normal,kernel::Val;
 end
 
 """
-Reuse one GL workspace and an original-chart foot. Pass `nothing` to find
-the foot. If the repaired foot fails the stationarity check, the checked
-quadrature fallback uses the clamped foot returned by the closest-point
-routine and verifies its own quadrature estimates.
+Reuse one GL workspace and an original-chart foot. The caller supplies
+the nearest foot when known. Pass `nothing` to search the chart. A
+supplied foot that fails constrained stationarity is repaired once.
+Failure to verify stationarity throws before foot-graded quadrature.
 """
 function _curved_gl_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGLExactWork,foot,x,normal,
-                                   kernel::Val; xlow=(0.0,0.0,0.0))
+                                   kernel::Val; xlow=(0.0,0.0,0.0), closest=_curved_closest)
     work.ru === panel.ru && work.rv === panel.rv ||
         throw(ArgumentError("exact GL workspace needs the source density rules"))
-    target = _curved_exact_near_target(panel,foot,x,normal,xlow;verify_repair=true)
-    target === nothing && return _curved_gl_exact_near_row!(row,panel,x,normal,kernel;xlow)
+    target = _curved_exact_near_target(panel,foot,x,normal,xlow;closest)
     if all(iszero,target.w)
         c = Tuple(Float64.(target.c))
         target = _curved_exact_target(panel,c,nothing,Tuple(Float64.(normal)),Val(true))

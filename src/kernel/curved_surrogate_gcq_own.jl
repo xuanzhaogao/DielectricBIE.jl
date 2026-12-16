@@ -528,13 +528,13 @@ function _curved_gcq_own_pass!(row,cache,t,kernel,own,remaining,tol,floor)
     fill!(work.grouped,0.0)
     g = cache.geometry
     if cache.monotone
-        target = _CurvedGCQLocalTarget(g,t,kernel)
+        target = _CurvedGCQLocalTarget(cache.panel,g,t,kernel)
         for bounds in cache.tail
             _curved_gcq_local_box!(work,g,target,bounds,kernel,true,own) || return false
         end
     else
         xh,xl = _curved_gcq_dd_target(g,t)
-        target = strips.chord_projection ? _CurvedGCQLocalTarget(g,t,kernel) : nothing
+        target = strips.chord_projection ? _CurvedGCQLocalTarget(cache.panel,g,t,kernel) : nothing
         u,v = t.c
         for bounds in cache.tail
             a,b,c,d = bounds
@@ -543,7 +543,7 @@ function _curved_gcq_own_pass!(row,cache,t,kernel,own,remaining,tol,floor)
                 # The singular fan keeps the original locally graded tiles.
                 _curved_gcq_local_box!(work,g,target,bounds,kernel,false,own) || return false
             else
-                _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,cache.hessian,kernel,true,own) || return false
+                _curved_gcq_nonmonotone_box!(work,cache.panel,g,t,xh,xl,bounds,cache.hessian,kernel,true,own) || return false
             end
         end
     end

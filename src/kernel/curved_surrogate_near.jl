@@ -738,7 +738,16 @@ function _curved_gl_near_local_series!(work,g,c)
     return 1
 end
 
-function _curved_gl_local_slices!(work,t,degree,::Val{K}) where K
+@inline function _curved_gl_strip_boundary(t)
+    u,v = t.c
+    return iszero(u) || isone(u) || iszero(v) || isone(v)
+end
+
+_curved_near_affine_geometry(g) = all(C -> all(iszero,C),(g.cuu,g.cuv,g.cvv))
+
+_curved_gl_strip_lift_normal(g,t) = _curved_gl_strip_boundary(t) && !_curved_near_affine_geometry(g)
+
+function _curved_gl_local_slices!(work,t,degree,nu,nv,lift_normal,::Val{K}) where K
     C = work.local_coeffs
     @inbounds for i in eachindex(work.du)
         s = work.du[i]/_CURVED_GL_LOCAL_RADIUS
@@ -751,7 +760,23 @@ function _curved_gl_local_slices!(work,t,degree,::Val{K}) where K
             step = muladd(s,a,C[1,j])
             work.step[j,i] = step
             work.tu[j,i] = b
-            K === :dt && (work.second[j,i] = _dot3(t.n,step))
+            if K === :dt
+                if !lift_normal
+                    work.second[j,i] = _dot3(t.n,step)
+                elseif j == 1
+                    # The constant vanishes at the foot. Evaluate the
+                    # second-order remainder without its fitted tangent.
+                    quadratic = 0.0
+                    for k in (degree+1):-1:3
+                        quadratic = muladd(s,quadratic,_dot3(t.n,C[k,1]))
+                    end
+                    work.second[j,i] = muladd(s*s,quadratic,work.du[i]*nu)
+                elseif j == 2
+                    work.second[j,i] = muladd(s,_dot3(t.n,a),_CURVED_GL_LOCAL_RADIUS*nv)
+                else
+                    work.second[j,i] = _dot3(t.n,step)
+                end
+            end
         end
     end
     return nothing
@@ -805,7 +830,7 @@ function _curved_gl_near_rectangle!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,
     end
     if u != prev_u || use_local != was_local
         if use_local
-            _curved_gl_local_slices!(work,t,degree,kernel)
+            _curved_gl_local_slices!(work,t,degree,nu,nv,_curved_gl_strip_lift_normal(g,t),kernel)
         else
             _curved_gl_near_slices_u!(work,g,t,x,kernel)
         end
@@ -904,16 +929,135 @@ function _curved_gl_strip_partition!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv
     return _curved_gl_strip_subrectangles!(row,g,work,t,u,v,prev_u,prev_v,x,y,wn,nu,nv,kernel,degree,pieces,order_check)
 end
 
+_curved_near_normal_dot(n,a) = Float64(_dot3(_DD.(n),_DD.(Float64.(a))))
+
+_curved_near_surrogate_normal(g,t) = (_dot3(t.n,_surrogate_jet(g,t.c,(1.0,0.0)).linear),
+                                    _dot3(t.n,_surrogate_jet(g,t.c,(0.0,1.0)).linear))
+
+const _CURVED_NEAR_FLOAT_NORMALS = Threads.Atomic{Int}(0)
+const _CURVED_NEAR_JET_NORMALS = Threads.Atomic{Int}(0)
+const _CURVED_NEAR_NORMAL_REJECTIONS = Threads.Atomic{Int}(0)
+const _CURVED_NEAR_NONFINITE_ROWS = Threads.Atomic{Int}(0)
+
+_curved_near_normal_stats() =
+    (float_normals=_CURVED_NEAR_FLOAT_NORMALS[],jet_normals=_CURVED_NEAR_JET_NORMALS[],
+     normal_rejections=_CURVED_NEAR_NORMAL_REJECTIONS[],nonfinite_rows=_CURVED_NEAR_NONFINITE_ROWS[])
+
+function _curved_near_check_rows(rows)
+    if !all(isfinite,rows)
+        rejected = count(column -> !all(isfinite,column),eachcol(rows))
+        Threads.atomic_add!(_CURVED_NEAR_NONFINITE_ROWS,rejected)
+        throw(ArgumentError("curved near quadrature produced a nonfinite row"))
+    end
+    return rows
+end
+
+function _curved_near_lifted_normal(tangents,n)
+    tangents === nothing && return nothing
+    all(tangent -> all(isfinite,tangent) &&
+                   any(x -> x isa BigFloat && !iszero(x),tangent),tangents) || return nothing
+    projected = map(tangent -> Float64(_dot3(n,tangent)),tangents)
+    return all(isfinite,projected) ? projected : nothing
+end
+
+function _curved_near_position_normal(chart,c,n,axis,h)
+    origin = chart(c...)
+    h = c[axis] <= 1//2 ? h : -h
+    coeffs = (48,-36,16,-3)
+    projected = zero(h)
+    for i in eachindex(coeffs)
+        uv = axis == 1 ? (c[1]+i*h,c[2]) : (c[1],c[2]+i*h)
+        point = chart(uv...)
+        any(x -> x isa BigFloat,point) && all(isfinite,point) || return oftype(h,NaN)
+        projected += coeffs[i]*_dot3(n,point .- origin)
+    end
+    return projected/(12h)
+end
+
+@noinline function _curved_near_checked_normal(panel,chart,g,t,c,n)
+    tangents = try
+        _surrogate_fit_tangents(panel,t.c...)
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    candidate = if tangents !== nothing && all(tangent -> all(isfinite,tangent),tangents)
+        Threads.atomic_add!(_CURVED_NEAR_FLOAT_NORMALS,1)
+        map(tangent -> _curved_near_normal_dot(t.n,tangent),tangents)
+    else
+        Threads.atomic_add!(_CURVED_NEAR_JET_NORMALS,1)
+        _curved_near_surrogate_normal(g,t)
+    end
+    # A supplied derivative can lift even when the position callback
+    # refuses BigFloat or automatic differentiation.
+    witness = try
+        panel.dmap === nothing ? nothing : _curved_near_lifted_normal(panel.dmap(c...),n)
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    if witness === nothing
+        witness = try
+            # Compare two one-sided derivatives of the original positions.
+            # Both stencils stay in the chart, even at an undefined corner
+            # derivative of a position formula with a removable singularity.
+            h = ldexp(one(c[1]),-22)
+            coarse = ntuple(i -> _curved_near_position_normal(chart,c,n,i,h),Val(2))
+            fine = ntuple(i -> _curved_near_position_normal(chart,c,n,i,h/2),Val(2))
+            budget = ldexp(BigFloat(g.diameter)*_norm3(n),-72)
+            maximum(abs,coarse .- fine) <= budget ? Float64.(fine) : nothing
+        catch err
+            _surrogate_chart_error(err) || rethrow()
+            nothing
+        end
+    end
+    if witness === nothing || !all(isfinite,witness)
+        Threads.atomic_add!(_CURVED_NEAR_NORMAL_REJECTIONS,1)
+        throw(ArgumentError("grazing curved Dᵀ strips require a chart or derivative with verifiable BigFloat tangents"))
+    end
+    return candidate == witness ? candidate : witness
+end
+
+function _curved_near_normal_linear(panel,g,t)
+    # An affine surrogate already has constant tangents. Keep prepared
+    # affine rows independent of the chart callbacks.
+    if panel === nothing || _curved_near_affine_geometry(g)
+        return _curved_near_surrogate_normal(g,t)
+    end
+    # A graded panel can differentiate its patch directly. The anchor
+    # shift in its local position has zero derivative.
+    direct = _curved_gl_self_direct_lift(panel.lmap)
+    chart = direct === nothing ? panel.lmap : direct
+    u,v = BigFloat.(t.c)
+    n = BigFloat.(t.n)
+    lifted = try
+        _map_derivative(s -> chart(s,v),u),_map_derivative(s -> chart(u,s),v)
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    projected = _curved_near_lifted_normal(lifted,n)
+    projected !== nothing && return projected
+    return _curved_near_checked_normal(panel,chart,g,t,(u,v),n)
+end
+
 function _curved_gl_near_strip_setup!(g,work,t,kernel,local_geometry)
     yu, yv = _curved_surrogate_tangents(g,t.c)
     x, y = _surrogate_coordinate.(t.c)
     wn = _dot3(t.n,t.w)
-    # Use the position polynomial's tangents in the displacement identity,
-    # including when the separately fitted metric has its own coefficients.
+    # A constrained boundary foot can have a grazing displacement.
+    # Project the original chart tangents before rounding their small
+    # normal components, and use the surrogate for the quadratic remainder.
     nu = nv = 0.0
     if kernel isa Val{:dt}
-        nu = _dot3(t.n,_surrogate_jet(g,t.c,(1.0,0.0)).linear)
-        nv = _dot3(t.n,_surrogate_jet(g,t.c,(0.0,1.0)).linear)
+        panel = work.panel
+        lift_normal = _curved_gl_strip_lift_normal(g,t)
+        lift_normal && (wn = _curved_near_normal_dot(t.n,t.w))
+        if lift_normal && panel !== nothing && panel.lpoints === g.source_lpoints
+            nu,nv = _curved_near_normal_linear(panel,g,t)::NTuple{2,Float64}
+        else
+            nu,nv = _curved_near_surrogate_normal(g,t)
+        end
     end
     a, b, d = _dot3(yu,yu), _dot3(yu,yv), _dot3(yv,yv)
     e, f = _dot3(yu,t.w), _dot3(yv,t.w)
@@ -982,7 +1126,7 @@ function _curved_gl_near_strip_refinement!(work,increment)
         length(candidate.nodes) == order && return candidate
     end
     z,w = _curved_gl_near_gauss01(order)
-    fine = _curved_gl_near_workspace(work.ru,work.rv,z,w,work.radial,work.radial_weights,size(work.pos,1))
+    fine = _curved_gl_near_workspace(work.ru,work.rv,z,w,work.radial,work.radial_weights,size(work.pos,1),work.panel)
     push!(refinements,fine)
     return fine
 end
@@ -1171,6 +1315,7 @@ function _curved_gl_near_row!(row::AbstractVector{Float64}, g::_CurvedSurrogate,
     _curved_gl_near_validate_target(g,t,kernel)
     fill!(row, 0.0)
     normal = t.normal_at_foot ? Val(true) : Val(false)
-    return on ? _curved_gl_near_fan!(row,g,work,t,kernel,normal) :
-                _curved_gl_near_certified_strips!(row,g,work,t,kernel)
+    on ? _curved_gl_near_fan!(row,g,work,t,kernel,normal) :
+         _curved_gl_near_certified_strips!(row,g,work,t,kernel)
+    return _curved_near_check_rows(row)
 end

@@ -70,6 +70,45 @@ function weighted_flat_reference(c, h, pw, kernel)
     end
 end
 
+@testset "Centred GCQ boxes preserve grazing double-layer rows" begin
+    function rotate(y,angle)
+        T = typeof(angle)
+        axis = (one(angle),T(2),T(3))./sqrt(T(14))
+        s,c = sincos(angle)
+        return c.*y .+ s.*Tuple(cross(collect(axis),collect(y))) .+
+               ((1-c)*dot(axis,y)).*axis
+    end
+    cylinder(u,v) = (100sin((u-1//2)/100),v-1//2,200sin((u-1//2)/200)^2)
+    chart(u,v) = rotate(cylinder(u,v),one(u))
+    local_chart(u,v) = chart(u,v) .- chart(zero(u),zero(v))
+    geometry = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
+    mesh = curved_gcq_mesh(geometry;nlev=1,n_quad=12,tol=1e-6)
+    template = first(P for P in mesh.interface.panels if !DB.is_gl_panel(P))
+    anchor = chart(0.0,0.0)
+    panel = DB.CurvedPanel(anchor,local_chart,template.ru,template.rv;kind=:edge)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gcq_near_cache(panel,g)
+    u,v = big(0.37),big(1.02)
+    target = Float64.(big.(anchor).+local_chart(u,v))
+    s,c = sincos((u-1//2)/100)
+    normal = Float64.(rotate((-s,zero(u),c),one(u)))
+    t = DB._CurvedGLNearTarget(g,cache,target,normal)
+    rows = zeros(length(panel.points),32)
+    tiers = fill(:unset,32)
+    DB._curved_gcq_near_rows!(rows,g,cache,fill(t,32),Val(:dt);tiers)
+    @test all(==(:boxes),tiers)
+    x = panel.lmap(big.(t.c)...) .+ big.(t.w)
+    xhi = Float64.(x)
+    xlo = Float64.(x .- big.(xhi))
+    reference = zeros(length(panel.points))
+    work = DB._CurvedGCQExactWork(panel)
+    DB._curved_gcq_exact_near_row!(reference,panel,work,t.c,xhi,normal,Val(:dt);xlow=xlo)
+    @test sum(abs,view(rows,:,1)-reference) <= 1e-12sum(abs,reference)
+    scalar = similar(rows,length(panel.points),1)
+    DB._curved_gcq_near_rows!(scalar,g,cache,[t],Val(:dt))
+    @test isequal(vec(scalar),view(rows,:,1))
+end
+
 @testset "Certified exact-chart GCQ rows" begin
     z,w = gausslegendre(6)
     u = vcat((1 .+ z)./4,(3 .+ z)./4)
@@ -148,6 +187,95 @@ end
     end
 end
 
+@testset "GCQ grazing normal fallback and rejection" begin
+    function removable(u,v)
+        r = sqrt((1-u)^2+v^2)
+        return u,v,(r*r-1)/8
+    end
+    regular(u,v) = (u,v,((1-u)^2+v^2-1)/8)
+    float_position(u::Float64,v::Float64) = regular(u,v)
+    regular_tangent(u,v) = ((one(u),zero(u),(u-1)/4),(zero(v),one(v),v/4))
+    float_tangent(u::Float64,v::Float64) = regular_tangent(u,v)
+    ru = DB.gcq_tensor_rule(DB.edge_gcq_rule([0.5];tol=1e-6))
+    rv = DB.gl_tensor_rule(8)
+    anchor = (0.0,0.0,0.0)
+    reference_panel = DB.CurvedPanel(anchor,regular,ru,rv;kind=:edge)
+    panel = DB.CurvedPanel(anchor,removable,ru,rv;kind=:edge)
+    with_callbacks(f,d) = DB.CurvedPanel{typeof(f),typeof(d)}(
+        reference_panel.anchor,f,d,ru,rv,reference_panel.kind,reference_panel.flip,
+        reference_panel.lpoints,reference_panel.points,reference_panel.normals,reference_panel.weights)
+    c,w = (1.0,0.0),(2e-4,-2e-4,3e-6)
+    normal = Tuple(normalize([0.1,-0.2,0.97]))
+    t = DB._CurvedGLNearTarget(c,w,normal)
+    kernel = Val(:dt)
+    matched = regular(big.(c)...) .+ big.(w)
+    hi = Float64.(matched)
+    lo = Float64.(matched.-big.(hi))
+    reference = zeros(length(panel.points))
+    DB._curved_gcq_exact_near_row!(reference,reference_panel,DB._CurvedGCQExactWork(reference_panel),
+                                  c,hi,normal,kernel;xlow=lo)
+    rows = zeros(length(panel.points),1)
+    for source in (panel,reference_panel,with_callbacks(float_position,regular_tangent))
+        g = DB._fit_curved_surrogate(source)
+        cache = DB._curved_gcq_near_cache(source,g)
+        tiers = [:unset]
+        DB._curved_gcq_near_rows!(rows,g,cache,[t],kernel;tiers)
+        @test only(tiers) === :mixed
+        @test sum(abs,vec(rows).-reference) <= 1e-12sum(abs,reference)
+    end
+    before = DB._curved_near_normal_stats()
+    g = DB._fit_curved_surrogate(reference_panel)
+    for tangent in (float_tangent,nothing)
+        source = with_callbacks(float_position,tangent)
+        cache = DB._curved_gcq_near_cache(source,g)
+        @test_throws ArgumentError DB._curved_gcq_near_rows!(rows,g,cache,[t],kernel)
+    end
+    @test_throws ArgumentError DB._curved_near_check_rows([1.0 NaN; 0.0 2.0])
+    after = DB._curved_near_normal_stats()
+    @test after.float_normals == before.float_normals+1
+    @test after.jet_normals == before.jet_normals+1
+    @test after.normal_rejections == before.normal_rejections+2
+    @test after.nonfinite_rows == before.nonfinite_rows+1
+end
+
+@testset "Grazing GCQ strips retain original-chart normal derivatives" begin
+    geometry = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
+    for (nlev,p,tol,endpoint) in ((4,12,1e-12,1.0),(1,8,1e-6,0.0))
+        mesh = curved_gcq_mesh(geometry;nlev,n_quad=p,tol)
+        panel = first(P for P in mesh.interface.panels if !DB.is_gl_panel(P))
+        g = DB._fit_curved_surrogate(panel)
+        cache = DB._curved_gcq_near_cache(panel,g)
+        foot = (endpoint,endpoint)
+        a,b,normal,_ = DB.curved_frame(panel,foot...)
+        uout = normalize(collect(a .- (sum(a.*b)/sum(abs2,b)).*b))
+        vout = normalize(collect(b .- (sum(a.*b)/sum(abs2,a)).*a))
+        direction = (2endpoint-1).*normalize(uout+vout)
+        x = panel.lmap(big.(foot)...).+big.(Tuple(1e-7g.diameter.*direction))
+        hi = Float64.(x)
+        lo = Float64.(x.-big.(hi))
+        t = DB._curved_gl_near_physical_target(g,hi,lo,normal;remember_position=false)
+        target = DB._curved_gl_near_reanchor_target(panel,g,t,hi,lo)
+        @test target.c == foot
+        kernel = Val(:dt)
+        local_target = DB._CurvedGCQLocalTarget(panel,g,target,kernel)
+        u,v = big.(foot)
+        tu = DB._map_derivative(s -> panel.lmap(s,v),u)
+        tv = DB._map_derivative(s -> panel.lmap(u,s),v)
+        @test local_target.normal[1] ≈ Float64(sum(big.(normal).*big.(target.w))) rtol=2eps(Float64)
+        for (slope,tangent) in zip(local_target.normal[2:3],(tu,tv))
+            expected = sum(big.(normal).*tangent)
+            @test abs(slope-expected) <= eps(Float64)*norm(tangent)/4
+        end
+        row = zeros(length(panel.points),1)
+        batch = similar(row,length(panel.points),32)
+        tier = fill(:unset,1)
+        DB._curved_gcq_near_rows!(row,g,cache,[target],kernel;tiers=tier)
+        DB._curved_gcq_near_rows!(batch,g,cache,fill(target,32),kernel)
+        @test only(tier) === :mixed
+        @test batch == repeat(row,1,32)
+    end
+end
+
 @testset "Compensated exact GCQ near products" begin
     z,w = gausslegendre(6)
     cuts = [0.0,0.02,0.08,0.25,0.5,0.75,0.92,0.98,1.0]
@@ -199,6 +327,51 @@ end
         DB._curved_gcq_exact_near_row!(row,plane,work,(ufoot+0.05,vfoot),x,normal,Val(kernel);xlow)
         @test isequal(row,reference)
         @test DB._curved_exact_foot_repairs() == repairs+1
+    end
+end
+
+@testset "Exact near rows fail when foot repair remains capped" begin
+    geometry = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
+    mesh = curved_gcq_mesh(geometry;nlev=1,n_quad=8,tol=1e-6)
+    panels = mesh.interface.panels
+    foot = (0.05,0.9)
+    first_gl = first(filter(DB.is_gl_panel,panels))
+    first_gcq = first(filter(!DB.is_gl_panel,panels))
+    for (panel,work,near_row) in
+        ((first_gl,DB._CurvedGLExactWork(first_gl),DB._curved_gl_exact_near_row!),
+         (first_gcq,DB._CurvedGCQExactWork(first_gcq),DB._curved_gcq_exact_near_row!))
+        corners = [panel.lmap(u,v) for u in (0.0,1.0), v in (0.0,1.0)]
+        diameter = maximum(norm(a.-b) for a in corners, b in corners)
+        _,_,normal,_ = DB.curved_frame(panel,foot...)
+        x = panel.lmap(foot...) .+ (1e-5diameter) .* normal
+        calls = Ref(0)
+        # Reproduce the review's cap at the nearest seed, regardless
+        # of the iteration budget of the retry.
+        function capped(P,target)
+            calls[] += 1
+            seed = argmin(i -> sum(abs2,target.-P.lpoints[i]),eachindex(P.lpoints))
+            nv = length(P.rv.x)
+            return P.ru.x[cld(seed,nv)],P.rv.x[mod1(seed,nv)],norm(target.-P.lpoints[seed])
+        end
+        u,v,_ = capped(panel,x)
+        @test (u,v) != foot
+        calls[] = 0
+        verified = DB._curved_exact_near_target(panel,foot,x,normal,(0.0,0.0,0.0);closest=capped)
+        @test verified.c == foot
+        @test calls[] == 0
+        row = fill(NaN,length(panel.points))
+        other_normal = Tuple(normalize([0.3,-0.5,0.81]))
+        for (kernel,n) in ((Val(:sl),normal),(Val(:dt),normal),(Val(:dt),other_normal)),
+            supplied_foot in ((u,v),nothing)
+            repairs = DB._curved_exact_foot_repairs()
+            failures = DB._curved_exact_foot_repair_failures()
+            calls[] = 0
+            @test_throws "could not verify a stationary foot" near_row(row,panel,work,supplied_foot,x,n,kernel;closest=capped)
+            @test calls[] == 1
+            @test all(isnan,row)
+            @test DB._curved_exact_foot_repairs() == repairs + (supplied_foot !== nothing)
+            @test DB._curved_exact_foot_repair_failures() == failures + 1
+        end
     end
 end
 
@@ -760,7 +933,7 @@ end
         for work in (first.work,second.work,original.work)
             fill!(work.fine,0.0)
             fill!(work.grouped,0.0)
-            DB._curved_gcq_local_box!(work,g,DB._CurvedGCQLocalTarget(g,target,kernel),bounds,kernel,false)
+            DB._curved_gcq_local_box!(work,g,DB._CurvedGCQLocalTarget(panel,g,target,kernel),bounds,kernel,false)
         end
         @test first.work.fine == second.work.fine
         @test sum(abs,first.work.fine-original.work.fine) <= 1e-12sum(abs,original.work.fine)

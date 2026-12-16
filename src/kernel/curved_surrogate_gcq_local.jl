@@ -80,6 +80,7 @@ mutable struct _CurvedGCQLocalWork
     bu::Matrix{Float64}
     bv::Matrix{Float64}
     kernel::Vector{Float64}
+    values::Matrix{Float64}
     moment::Matrix{Float64}
     lu::Vector{Float64}
     lv::Vector{Float64}
@@ -124,7 +125,7 @@ function _CurvedGCQLocalWork(ru,rv,g,order,radial_order,local_geometry,restricti
     geometry = _CurvedGCQSeries(g)
     return _CurvedGCQLocalWork(ru,rv,nodes,weights,_curved_gcq_jacobi01(order,ru.pw),
         _curved_gl_near_gauss01(radial_order),_curved_gcq_jacobi01(radial_order,ru.pw),
-        zeros(q),zeros(q),zeros(order,n),zeros(q,p),zeros(q),zeros(p,order),
+        zeros(q),zeros(q),zeros(order,n),zeros(q,p),zeros(q),zeros(q,order),zeros(p,order),
         zeros(n),zeros(p),zeros(p,size(ru.P,1)),zeros(p,length(ru.x)),
         Vector{Union{Nothing,Tuple{Vector{Float64},Matrix{Float64}}}}(nothing,length(ru.segs)),
         Dict{NTuple{2,Float64},Tuple{Vector{Float64},Matrix{Float64}}}(),
@@ -166,7 +167,11 @@ struct _CurvedGCQLocalTarget
     separation2::Float64
 end
 
-function _CurvedGCQLocalTarget(g,t,kernel,separation2=0.16)
+_CurvedGCQLocalTarget(g::_CurvedSurrogate,t,kernel::Val,separation2=0.16) =
+    _CurvedGCQLocalTarget(nothing,g,t,kernel,separation2)
+
+function _CurvedGCQLocalTarget(panel::Union{Nothing,CurvedPanel},g::_CurvedSurrogate,
+                              t::_CurvedGLNearTarget,kernel::Val,separation2=0.16)
     yu,yv = _curved_surrogate_tangents(g,t.c)
     a,b,d = _dot3(yu,yu),_dot3(yu,yv),_dot3(yv,yv)
     e,f = _dot3(yu,t.w),_dot3(yv,t.w)
@@ -174,10 +179,16 @@ function _CurvedGCQLocalTarget(g,t,kernel,separation2=0.16)
     det = _dot3(n,n)
     det > 0 || throw(ArgumentError("singular chart metric at curved GCQ target"))
     metric = (a,b,d,det,(d*e-b*f)/det,(a*f-b*e)/det,_dot3(n,t.w)^2/det)
-    linear = kernel isa Val{:dt} && !(t.normal_at_foot && all(iszero,t.w)) ?
-        (_dot3(t.n,_surrogate_jet(g,t.c,(1.0,0.0)).linear),
-         _dot3(t.n,_surrogate_jet(g,t.c,(0.0,1.0)).linear)) : (0.0,0.0)
-    return _CurvedGCQLocalTarget(t,metric,_surrogate_coordinate.(t.c),(_dot3(t.n,t.w),linear...),separation2)
+    # A tangent error of the surrogate can dominate a grazing Dᵀ
+    # numerator. Form the first-order normal terms on the original
+    # chart and let the surrogate supply the quadratic remainder.
+    linear = if kernel isa Val{:dt} && !(t.normal_at_foot && all(iszero,t.w))
+        _curved_near_normal_linear(panel,g,t)
+    else
+        (0.0,0.0)
+    end
+    wn = kernel isa Val{:dt} ? _curved_near_normal_dot(t.n,t.w) : 0.0
+    return _CurvedGCQLocalTarget(t,metric,_surrogate_coordinate.(t.c),(wn,linear...),separation2)
 end
 
 function _curved_gcq_fine_axis!(work,c,u,k)
@@ -230,29 +241,19 @@ function _curved_gcq_local_rectangle!(work,eval,target,u,v,k,kernel,mapped)
         work.dv .*= eval.inverse_widths[2]
         work.last_v = v
     end
-    p = length(work.lv)
     @inbounds for i in eachindex(work.nodes)
         _curved_gl_near_kernel_column!(work,eval.geometry,eval.t,i,y,wn,nu,nv,kernel)
-        for b in 1:p
-            z = 0.0
-            @simd for j in eachindex(work.dv)
-                z += work.kernel[j]*work.bv[j,b]
-            end
-            work.moment[b,i] = eval.inverse_area*z
-        end
+        copyto!(work.values,(i-1)*length(work.kernel)+1,work.kernel,1,length(work.kernel))
     end
+    BLAS.gemm!('T','N',eval.inverse_area,work.bv,work.values,0.0,work.moment)
     if mapped !== nothing
         _,basis = mapped
         mul!(work.grouped,work.moment,basis,1.0,1.0)
         return nothing
     end
-    offset = (k-1)*length(work.lu)
-    @inbounds for a in eachindex(work.lu), i in eachindex(work.nodes)
-        z = work.bu[i,a]
-        @simd for b in 1:p
-            work.fine[b,offset+a] += z*work.moment[b,i]
-        end
-    end
+    count = length(work.lu)
+    offset = (k-1)*count
+    BLAS.gemm!('N','N',1.0,work.moment,work.bu,1.0,view(work.fine,:,offset+1:offset+count))
     return nothing
 end
 
@@ -526,7 +527,7 @@ function _curved_gcq_box_foot(g,t,xh,xl,bounds)
     return _CurvedGLNearTarget(point,w,t.n)
 end
 
-function _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,hessian,kernel,on_chart,own=nothing)
+function _curved_gcq_nonmonotone_box!(work,panel,g,t,xh,xl,bounds,hessian,kernel,on_chart,own=nothing)
     a,b,c,d = bounds
     hu,hv = (b-a)/2,(d-c)/2
     u,v = a+hu,c+hv
@@ -542,23 +543,23 @@ function _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,bounds,hessian,kernel,on_ch
                 own === nothing && throw(ArgumentError("unresolved curved GCQ chart tile"))
                 return false
             end
-            first = _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,u,c,d),hessian,kernel,on_chart,own)
+            first = _curved_gcq_nonmonotone_box!(work,panel,g,t,xh,xl,(a,u,c,d),hessian,kernel,on_chart,own)
             first === false && return false
-            return _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(u,b,c,d),hessian,kernel,on_chart,own)
+            return _curved_gcq_nonmonotone_box!(work,panel,g,t,xh,xl,(u,b,c,d),hessian,kernel,on_chart,own)
         end
         if !(c < v < d)
             own === nothing && throw(ArgumentError("unresolved curved GCQ chart tile"))
             return false
         end
-        first = _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,b,c,v),hessian,kernel,on_chart,own)
+        first = _curved_gcq_nonmonotone_box!(work,panel,g,t,xh,xl,(a,b,c,v),hessian,kernel,on_chart,own)
         first === false && return false
-        return _curved_gcq_nonmonotone_box!(work,g,t,xh,xl,(a,b,v,d),hessian,kernel,on_chart,own)
+        return _curved_gcq_nonmonotone_box!(work,panel,g,t,xh,xl,(a,b,v,d),hessian,kernel,on_chart,own)
     end
     same_foot = a <= t.c[1] <= b && c <= t.c[2] <= d
     placed = same_foot ? t : _curved_gcq_box_foot(g,t,xh,xl,bounds)
     !same_foot && all(iszero,placed.w) &&
         throw(ArgumentError("curved GCQ target has coincident chart branches"))
-    target = _CurvedGCQLocalTarget(g,placed,kernel)
+    target = _CurvedGCQLocalTarget(panel,g,placed,kernel)
     return _curved_gcq_local_box!(work,g,target,bounds,kernel,on_chart && same_foot,own)
 end
 
