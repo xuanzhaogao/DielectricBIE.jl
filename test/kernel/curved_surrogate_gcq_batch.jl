@@ -48,6 +48,45 @@ end
     @test DB._curved_gl_float64_anchors() == count+1
 end
 
+@testset "Graded mesh and exact placement use the original patch" begin
+    mesh = DB._precompile_sphere_mesh()
+    panel = first(P for P in mesh.interface.panels if P.lmap isa DB._CurvedGradedLocalMap)
+    chart = DB._curved_gl_self_direct_lift(panel.lmap)
+    for c in ((1.0,0.5),(0.9,0.9),(0.002,0.5))
+        physical = chart(big.(c)...)
+        local_point = physical .- big.(panel.anchor)
+        @test panel.lmap(big.(c)...) == local_point
+        @test DB._norm3(panel.lmap(c...) .- Float64.(local_point)) <= 4eps(Float64)
+
+        normal = Float64.(physical)
+        x = local_point .+ big(1e-9).*physical
+        hi = Float64.(x)
+        lo = Float64.(x .- big.(hi))
+        expected = (big.(hi) .- local_point) .+ big.(lo)
+        target = DB._curved_exact_target(panel,c,hi,normal,Val(false);xlow=lo)
+        @test target.w == expected
+        @test DB._curved_exact_foot_stationary(panel,target)
+        @test DB._curved_near_big_displacement(panel.lmap,c,hi,lo) === Float64.(expected)
+        dd = DB._curved_near_dd_displacement(panel.lmap,c,hi,lo)
+        @test DB._norm3(dd .- Float64.(expected)) <= 8eps(Float64)*DB._norm3(expected)
+    end
+end
+
+@testset "Float64-only graded offsets stay within chart resolution" begin
+    float64(u::Float64) = u
+    float64(u::DB.ForwardDiff.Dual) = (float64(DB.ForwardDiff.value(u)); u)
+    origin = (0.0,0.0)
+    parameters = (u,v) -> (u,v)
+    smooth(u,v) = (100+float64(u),float64(v),0.0)
+    resolved = DB._CurvedGradedLocalMap(smooth,parameters,origin,smooth(origin...),true)
+    @test resolved.lift === Val(:float)
+    @test resolved(1e-15,0.3)[1] ≈ 1e-15 rtol=4eps(Float64)
+
+    rippled(u,v) = (float64(u),float64(v),sin(100*float64(u)))
+    underresolved = DB._CurvedGradedLocalMap(rippled,parameters,origin,rippled(origin...),true)
+    @test underresolved(0.75,0.6) === rippled(0.75,0.6)
+end
+
 function weighted_flat_reference(c, h, pw, kernel)
     f(s) = begin
         # With u = s^3, u^pw du is 3s ds when pw = -1/3.
