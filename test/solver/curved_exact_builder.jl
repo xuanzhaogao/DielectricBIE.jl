@@ -42,7 +42,7 @@
             gl_self_local_frame_rows = 0, gl_self_local_frame_rejections = 0, gl_self_planar_rows = 0,
             gl_self_original_chart_rows = 0, gl_self_original_chart_failures = 0,
             exact_foot_free_rows = 0, exact_foot_repairs = 0, exact_foot_repair_failures = 0,
-            exact_foot_free_cells = 0)
+            exact_foot_free_cells = 0, interval_exceptions = Dict{DataType, Int}())
         @test stats.t_curved_exact_rows > 0
         @test stats.t_curved_exact_foot_free == 0
         @test stats.t_curved_gcq_own_fallbacks == 0

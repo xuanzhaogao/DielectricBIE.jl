@@ -114,14 +114,14 @@ end
 # Recover from the capped iterate without repeating the original search.
 # Before grading a rule at a foot, exclude every cell outside its convex
 # neighborhood using the original chart's interval bounds.
-function _curved_exact_retry_target(P, x, xlow, n, foot)
+function _curved_exact_retry_target(P, x, xlow, n, foot, exceptions = nothing)
     Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIRS, 1)
     lifted_x = map((hi, lo) -> BigFloat(hi) + BigFloat(lo), x, xlow)
     position = map((hi, lo) -> IA.interval(hi) + IA.interval(lo), x, xlow)
     function verified(c)
         c === nothing && return nothing
         trial = _curved_exact_target(P, c, x, n, Val(false); xlow)
-        return _curved_recovery_verified(P, trial, position) ? trial : nothing
+        return _curved_recovery_verified(P, trial, position, exceptions) ? trial : nothing
     end
     trial = verified(_curved_placement_recover_lifted(P, lifted_x, foot, BigFloat))
     trial === nothing || return trial
@@ -171,13 +171,14 @@ function _curved_exact_offsurface_row!(row, P, T, k, t, n, kernel, work, inputs)
             return nothing
         end
     end
-    target = _curved_exact_retry_target(P, x, xlow, n, foot)
+    target = _curved_exact_retry_target(P, x, xlow, n, foot, inputs.interval_exceptions)
     if target !== nothing && _curved_exact_placed_row!(row, P, work, target, kernel, Val(true))
         return nothing
     end
     Threads.atomic_add!(_CURVED_EXACT_FOOT_FREE_ROWS, 1)
     recovery_start = time_ns()
-    certified = _curved_exact_foot_free!(row, P, x, xlow, n, kernel; cell_count = inputs.foot_free_cells)
+    certified = _curved_exact_foot_free!(row, P, x, xlow, n, kernel;
+        cell_count = inputs.foot_free_cells, exceptions = inputs.interval_exceptions)
     Threads.atomic_add!(inputs.foot_free_ns, time_ns() - recovery_start)
     certified && return nothing
     source = inputs.sources[k]

@@ -2,6 +2,38 @@ using DielectricBIE, LinearAlgebra, Test
 using FastGaussQuadrature: gausslegendre
 import DielectricBIE as BI
 
+@testset "Interval recovery enclosures on curved mesh panels" begin
+    isdefined(@__MODULE__, :lens_patches) || include("../shape/lens_patches.jl")
+    geometry = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
+    gcq = curved_gcq_mesh(geometry; nlev = 1, n_quad = 8, tol = 1e-6)
+    gl = curved_gcq_mesh(geometry; nlev = 1, n_quad = 8, tol = 1e-6, edge = :gl)
+    sphere = BI._precompile_sphere_mesh()
+    graded(mesh) = first(filter(p -> p.lmap isa BI._CurvedGradedLocalMap, mesh.interface.panels))
+    side = (0.0, 0.25, 0.25, 0.5)
+    for panel in (graded(gcq), graded(gl), graded(sphere))
+        image = BI._curved_recovery_image(panel, side)
+        @test image !== nothing && all(i -> isfinite(BI.IA.inf(i)) && isfinite(BI.IA.sup(i)), image)
+    end
+
+    pole = gcq.interface.panels[findfirst(==(5), gcq.panel_patch)]
+    @test BI._curved_recovery_image(pole, (0.25, 0.5, 0.25, 0.5)) !== nothing
+    @test BI._curved_recovery_image(pole, (0.75, 1.0, 0.75, 1.0)) === nothing
+end
+
+@testset "Interval recovery counts expected exceptions and propagates programming errors" begin
+    exceptions = BI._CurvedIntervalExceptions()
+    expected = (BI.IA.InconclusiveBooleanOperation("test", "none"), MethodError(sin, ("test",)),
+                DomainError(-1), ArgumentError("test"))
+    for err in expected
+        @test BI._curved_recovery_interval(() -> throw(err), exceptions) === nothing
+    end
+    @test exceptions.counts == Dict(typeof(err) => 1 for err in expected)
+    for err in (BoundsError(), AssertionError("test"), ErrorException("test"))
+        @test_throws typeof(err) BI._curved_recovery_interval(() -> throw(err), exceptions)
+    end
+    @test length(exceptions.counts) == length(expected)
+end
+
 @testset "Curved batched node placement skips exact charts on separated inputs" begin
     gl = BI.gl_tensor_rule(4)
     z, wz = gausslegendre(4)
@@ -418,6 +450,7 @@ end
             q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
         @test stats.curved_certificate_work.exact_foot_free_rows == 1
         @test stats.curved_certificate_work.exact_foot_free_cells > 0
+        @test sum(values(stats.curved_certificate_work.interval_exceptions)) > 0
         @test stats.t_curved_exact_foot_free > 0
         @test all(iszero, values(stats.curved_certificate_exits))
         @test sum(abs, vec(only(blocks)) .- reference) <= 1e-12 * sum(abs, reference)

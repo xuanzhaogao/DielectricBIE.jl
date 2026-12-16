@@ -1100,7 +1100,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     exact_inputs = if q isa Union{_BatchCurvedNear, _ExactCurvedNear} && kernel !== :dl
         (; anchors = map(p -> p.anchor, ps), sources = prod, targets = tsl, row_positions = rpos, coordinates = X, owners,
            counts = Ref(_EMPTY_CURVED_EXACT), elapsed_ns = Threads.Atomic{UInt64}(0),
-           foot_free_cells = Threads.Atomic{Int}(0), foot_free_ns = Threads.Atomic{UInt64}(0))
+           foot_free_cells = Threads.Atomic{Int}(0), foot_free_ns = Threads.Atomic{UInt64}(0),
+           interval_exceptions = _CurvedIntervalExceptions())
     else
         nothing
     end
@@ -1184,7 +1185,10 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         # B's counters are process-wide. The A exact-row timer sums job times.
         curved_certificate_exits = map(-, _curved_certificate_exits(), certificate_start)
         curved_certificate_work = map(-, _curved_certificate_work(), work_start)
-        curved_certificate_work = merge(curved_certificate_work, (; exact_foot_free_cells = exact_inputs.foot_free_cells[]))
+        curved_certificate_work = merge(curved_certificate_work,
+            (; exact_foot_free_cells = exact_inputs.foot_free_cells[],
+               interval_exceptions = exact_inputs.interval_exceptions.counts))
+        cf.verbose && @info "curved interval recovery" interval_exceptions=curved_certificate_work.interval_exceptions
         t_curved_exact_rows = exact_inputs.elapsed_ns[] * 1e-9
         t_curved_exact_foot_free = exact_inputs.foot_free_ns[] * 1e-9
         t_curved_gcq_own_fallbacks = (_curved_gcq_own_fallback_ns() - gcq_fallback_start) * 1e-9

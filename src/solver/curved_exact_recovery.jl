@@ -3,19 +3,34 @@
 # a bound on its remainder cannot exclude part of that chart.
 const _CurvedRecoveryCell = NTuple{4, Float64}
 
-function _curved_recovery_interval(f)
+struct _CurvedIntervalExceptions
+    lock::ReentrantLock
+    counts::Dict{DataType, Int}
+end
+
+_CurvedIntervalExceptions() = _CurvedIntervalExceptions(ReentrantLock(), Dict{DataType, Int}())
+
+function _curved_recovery_interval(f, exceptions = nothing)
     try
         f()
     catch err
         # The enclosure is optional. Chart evaluation can fail on a
         # particular interval even when all pointwise evaluations work.
-        err isa Union{InterruptException, OutOfMemoryError, StackOverflowError} && rethrow()
+        type = typeof(err)
+        (err isa Union{IA.InconclusiveBooleanOperation, MethodError, DomainError, ArgumentError} ||
+         parentmodule(type) === IA) || rethrow()
+        if exceptions !== nothing
+            lock(exceptions.lock) do
+                counts = exceptions.counts
+                counts[type] = get(counts, type, 0) + 1
+            end
+        end
         return nothing
     end
 end
 
-function _curved_recovery_image(P, (a, b, c, d)::_CurvedRecoveryCell)
-    return _curved_recovery_interval() do
+function _curved_recovery_image(P, (a, b, c, d)::_CurvedRecoveryCell, exceptions = nothing)
+    return _curved_recovery_interval(exceptions) do
         values = P.lmap(IA.interval(a, b), IA.interval(c, d))
         image = map(IA.interval, values)
         return all(z -> isfinite(IA.inf(z)) && isfinite(IA.sup(z)), image) ? image : nothing
@@ -31,8 +46,8 @@ function _curved_recovery_split((a, b, c, d)::_CurvedRecoveryCell, first_axis)
     return ((a, b, c, m), (a, b, m, d))
 end
 
-function _curved_recovery_convex(P, position, (a, b, c, d)::_CurvedRecoveryCell)
-    verified = _curved_recovery_interval() do
+function _curved_recovery_convex(P, position, (a, b, c, d)::_CurvedRecoveryCell, exceptions = nothing)
+    verified = _curved_recovery_interval(exceptions) do
         distance2(z) = sum(abs2, P.lmap(z...) .- position)
         H = ForwardDiff.hessian(distance2, SVector(IA.interval(a, b), IA.interval(c, d)))
         return IA.inf(H[1, 1]) > 0 && IA.inf(H[2, 2]) > 0 &&
@@ -41,21 +56,21 @@ function _curved_recovery_convex(P, position, (a, b, c, d)::_CurvedRecoveryCell)
     return verified === true
 end
 
-function _curved_recovery_local_cell(P, position, foot)
+function _curved_recovery_local_cell(P, position, foot, exceptions)
     u, v = foot
     for r in (1/8, 1/16, 1/32, 1/64, 1/128)
         cell = (max(0.0, u - r), min(1.0, u + r), max(0.0, v - r), min(1.0, v + r))
-        _curved_recovery_convex(P, position, cell) && return cell
+        _curved_recovery_convex(P, position, cell, exceptions) && return cell
     end
     return nothing
 end
 
-function _curved_recovery_verified(P, target, position)
+function _curved_recovery_verified(P, target, position, exceptions = nothing)
     _curved_exact_foot_stationary(P, target) || return false
     foot = Tuple(Float64.(target.c))
-    local_cell = _curved_recovery_local_cell(P, position, foot)
+    local_cell = _curved_recovery_local_cell(P, position, foot, exceptions)
     local_cell === nothing && return false
-    point = _curved_recovery_image(P, (foot[1], foot[1], foot[2], foot[2]))
+    point = _curved_recovery_image(P, (foot[1], foot[1], foot[2], foot[2]), exceptions)
     point === nothing && return false
     upper = IA.sup(sum(abs2, point .- position))
     a, b, c, d = local_cell
@@ -65,7 +80,7 @@ function _curved_recovery_verified(P, target, position)
     for _ in 1:2048
         isempty(pending) && return true
         cell = pop!(pending)
-        image = _curved_recovery_image(P, cell)
+        image = _curved_recovery_image(P, cell, exceptions)
         image !== nothing && IA.inf(sum(abs2, image .- position)) >= upper && continue
         u0, u1, v0, v1 = cell
         width_u, width_v = u1 - u0, v1 - v0
@@ -98,7 +113,8 @@ function _curved_recovery_sample_distance(P, (a, b, c, d), center, x, xlow, uwid
     return max(0.0, distance - hypot(uwidth, vwidth) / 4)^2
 end
 
-function _curved_exact_foot_free_pass!(row, fine, compensation, work, P, position, x, xlow, n, kernel, order)
+function _curved_exact_foot_free_pass!(row, fine, compensation, work, P, position, x, xlow, n, kernel, order,
+                                       exceptions = nothing)
     fill!(row, 0.0)
     fill!(compensation, 0.0)
     pending = [(i, (a, b, 0.0, 1.0)) for (i, (a, b)) in enumerate(P.ru.segs)]
@@ -111,7 +127,7 @@ function _curved_exact_foot_free_pass!(row, fine, compensation, work, P, positio
         center = ((a + b) / 2, (c + d) / 2)
         yu, yv = _surrogate_fit_tangents(P, center...)
         uwidth, vwidth = (b - a) * _norm3(yu), (d - c) * _norm3(yv)
-        image = _curved_recovery_image(P, cell)
+        image = _curved_recovery_image(P, cell, exceptions)
         distance2 = if image === nothing
             _curved_recovery_sample_distance(P, cell, center, x, xlow, uwidth, vwidth)
         else
@@ -148,19 +164,20 @@ function _curved_exact_foot_free_pass!(row, fine, compensation, work, P, positio
     return certified, complete, tested
 end
 
-function _curved_exact_foot_free!(row, P, x, xlow, n, kernel; cell_count = nothing)
+function _curved_exact_foot_free!(row, P, x, xlow, n, kernel; cell_count = nothing, exceptions = nothing)
     position = map((high, low) -> IA.interval(high) + IA.interval(low), x, xlow)
     work = _CurvedGCQExactWork(P)
     fine = similar(row)
     compensation = zero(row)
     order = max(16, length(P.rv.x) + 4)
     certified, complete, tested =
-        _curved_exact_foot_free_pass!(row, fine, compensation, work, P, position, x, xlow, n, kernel, order)
+        _curved_exact_foot_free_pass!(row, fine, compensation, work, P, position, x, xlow, n, kernel, order, exceptions)
     if !certified && complete
         # Cancellation can make the assembled row stricter than any cell.
         # Recheck with a higher base order before reporting an unresolved row.
         certified, _, extra =
-            _curved_exact_foot_free_pass!(row, fine, compensation, work, P, position, x, xlow, n, kernel, order + 8)
+            _curved_exact_foot_free_pass!(row, fine, compensation, work, P, position, x, xlow, n, kernel, order + 8,
+                                           exceptions)
         tested += extra
     end
     cell_count === nothing || Threads.atomic_add!(cell_count, tested)
