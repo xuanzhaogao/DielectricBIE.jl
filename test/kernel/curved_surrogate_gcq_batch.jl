@@ -367,7 +367,7 @@ end
     @test witnessed.stencil_witnesses > before.stencil_witnesses
     before = DB._curved_near_normal_stats()
     warning = Threads.Atomic{Bool}(false)
-    @test_logs (:warn,"Grazing Dᵀ accuracy is limited by Float64 chart evaluation") DB._with_curved_normal_warning(warning) do
+    @test_logs (:warn,r"Grazing Dᵀ accuracy is limited by Float64 chart evaluation.*4e-6") DB._with_curved_normal_warning(warning) do
         for tangent in (float_tangent,nothing,regular_tangent,rounded_tangent)
             source = with_callbacks(float_position,tangent)
             cache = DB._curved_gcq_near_cache(source,g)
@@ -375,7 +375,10 @@ end
             @test sum(abs,vec(rows).-reference) <= 1e-11sum(abs,reference)
         end
     end
-    bad_tangent(u,v) = ((one(u),zero(u),10one(u)),(zero(v),one(v),v/4))
+    function bad_tangent(u,v)
+        a,b = regular_tangent(u,v)
+        return a .+ (0.0,0.0,1e-9),b
+    end
     bad = DB._curved_gcq_near_cache(with_callbacks(float_position,bad_tangent),g)
     @test_throws "derivatives disagree" DB._curved_gcq_near_rows!(rows,g,bad,[t],kernel)
     @test_throws "targets [2]" DB._curved_near_check_rows([1.0 NaN; 0.0 2.0],panel,[1,2])
@@ -385,6 +388,15 @@ end
     @test after.float_chart_normals == before.float_chart_normals+4
     @test after.normal_rejections == before.normal_rejections+1
     @test after.nonfinite_rows == before.nonfinite_rows+1
+
+    shift = (1000.0,-100.0,300.0)
+    translated = DB.CurvedPanel(shift,float_position,ru,rv;kind=:edge,dmap=float_tangent)
+    absolute(u::Float64,v::Float64) = shift .+ float_position(u,v)
+    warning[] = true
+    DB._with_curved_normal_warning(warning) do
+        derivatives = DB._curved_near_float_chart_normal(translated,absolute,g,t,float_tangent(c...))
+        @test derivatives === map(a -> DB._curved_near_normal_dot(normal,a),float_tangent(c...))
+    end
 end
 
 @testset "Grazing GCQ strips retain original-chart normal derivatives" begin

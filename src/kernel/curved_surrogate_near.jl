@@ -1140,15 +1140,26 @@ end
 _curved_near_finite_tangents(tangents) =
     tangents !== nothing && all(tangent -> all(isfinite,tangent),tangents)
 
-function _curved_near_float_stencil(chart,c,origin,axis,h)
+_curved_near_float_stencil(chart,c,origin,axis,h) =
+    first(_curved_near_float_stencil_error(chart,c,origin,axis,h))
+
+function _curved_near_float_stencil_error(chart,c,origin,axis,h)
     h = c[axis] <= 0.5 ? h : -h
     uv = axis == 1 ? (h,0.0) : (0.0,h)
     derivative = (0.0,0.0,0.0)
+    input_scale = 0.0
     for (i,coefficient) in enumerate((48,-36,16,-3))
         point = chart(muladd.(i,uv,c)...)
-        derivative = muladd.(coefficient,point .- origin,derivative)
+        offset = point .- origin
+        derivative = muladd.(coefficient,offset,derivative)
+        input_scale += abs(coefficient)*(_norm3(point)+_norm3(origin)+_norm3(offset))
     end
-    return derivative ./ (12h)
+    tangent = derivative ./ (12h)
+    # Scale roundoff by the translated positions and the parameter step.
+    # Include the rounding of the displaced parameters in addition to
+    # the position differences and the weighted sum.
+    rounding = 8eps(Float64)*(input_scale/12+_norm3(tangent))/abs(h)
+    return tangent,rounding
 end
 
 @noinline function _curved_near_float_chart_normal(panel,chart,g,t,tangents)
@@ -1160,14 +1171,16 @@ end
         nothing
     end
     best = _curved_near_finite_tangents(jet) ? jet : tangents
-    origin = chart(u,v)
-    coarse = ntuple(i -> _curved_near_float_stencil(chart,t.c,origin,i,0x1p-10),Val(2))
-    fine = ntuple(i -> _curved_near_float_stencil(chart,t.c,origin,i,0x1p-11),Val(2))
+    positions = panel.lmap
+    origin = positions(u,v)
+    coarse_samples = ntuple(i -> _curved_near_float_stencil_error(positions,t.c,origin,i,0x1p-10),Val(2))
+    fine_samples = ntuple(i -> _curved_near_float_stencil_error(positions,t.c,origin,i,0x1p-11),Val(2))
+    coarse,fine = map(first,coarse_samples),map(first,fine_samples)
     if _curved_near_finite_tangents(best) && _curved_near_finite_tangents(fine) && _curved_near_finite_tangents(coarse)
         # This comparison detects broken derivative rules. Float64
         # positions do not certify the small grazing normal projection.
         for i in 1:2
-            allowance = 8*_norm3(coarse[i].-fine[i]) + 1e-7*max(g.diameter,_norm3(fine[i]))
+            allowance = 8*_norm3(coarse[i].-fine[i]) + last(coarse_samples[i]) + last(fine_samples[i])
             if !(_norm3(best[i].-fine[i]) <= allowance)
                 Threads.atomic_add!(_CURVED_NEAR_NORMAL_REJECTIONS,1)
                 throw(ArgumentError("grazing curved Dᵀ chart derivatives disagree with Float64 positions for $(_curved_near_source(panel)), target $t"))
@@ -1182,12 +1195,15 @@ end
     return map(tangent -> _curved_near_normal_dot(t.n,tangent),best)
 end
 
+const _CURVED_FLOAT_CHART_WARNING =
+    "Grazing Dᵀ accuracy is limited by Float64 chart evaluation. Relative row errors reached about 4e-6 on a Float64-only lens."
+
 @noinline function _warn_curved_float_chart()
     warning = _curved_normal_warning()
     if warning === nothing
-        @warn "Grazing Dᵀ accuracy is limited by Float64 chart evaluation" maxlog=1
+        @warn _CURVED_FLOAT_CHART_WARNING maxlog=1
     elseif !Threads.atomic_cas!(warning,false,true)
-        @warn "Grazing Dᵀ accuracy is limited by Float64 chart evaluation"
+        @warn _CURVED_FLOAT_CHART_WARNING
     end
     return nothing
 end
