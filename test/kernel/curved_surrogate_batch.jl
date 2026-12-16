@@ -43,6 +43,33 @@ using SpecialFunctions: besselj
     @test sum(abs,vec(scalar).-reference) <= 1e-12sum(abs,reference)
 end
 
+@testset "Grazing double layer at a corner with a nonfinite chart derivative" begin
+    DB = DielectricBIE
+    function chart(u,v)
+        r = sqrt((1-u)^2+v^2)
+        return u,v,(r*r-1)/8
+    end
+    regular_chart(u,v) = (u,v,((1-u)^2+v^2-1)/8)
+    rule = DB.gl_tensor_rule(8)
+    panel = DB.CurvedPanel((0.0,0.0,0.0),chart,rule,rule)
+    reference_panel = DB.CurvedPanel(panel.anchor,regular_chart,rule,rule)
+    surrogate = DB._fit_curved_surrogate(panel)
+    normal = Tuple(normalize([0.1,-0.2,0.97]))
+    target = DB._CurvedGLNearTarget((1.0,0.0),(0.02,-0.02,0.0003),normal)
+    kernel = Val(:dt)
+    @test !all(tangent -> all(isfinite,tangent),DB._surrogate_fit_tangents(panel,target.c...))
+    row = zeros(length(panel.points))
+    DB._curved_gl_near_row!(row,surrogate,DB._CurvedGLNearWorkspace(panel),target,kernel)
+
+    matched = regular_chart(big.(target.c)...) .+ big.(target.w)
+    hi = Float64.(matched)
+    lo = Float64.(matched.-big.(hi))
+    reference = similar(row)
+    DB._curved_gl_exact_near_row!(reference,reference_panel,DB._CurvedGLExactWork(reference_panel),
+                                 target.c,hi,normal,kernel;xlow=lo)
+    @test sum(abs,row.-reference) <= 1e-12sum(abs,reference)
+end
+
 @testset "Tensor geometry on rectangular quadrature rules" begin
     DB = DielectricBIE
     rule = DB.gl_tensor_rule(12)

@@ -949,7 +949,8 @@ function _curved_near_normal_linear(panel,g,t)
     if lifted !== nothing && all(tangent -> all(isfinite,tangent) &&
                                            any(x -> x isa BigFloat && !iszero(x),tangent),lifted)
         n = BigFloat.(t.n)
-        return map(tangent -> Float64(_dot3(n,tangent)),lifted)
+        projected = map(tangent -> Float64(_dot3(n,tangent)),lifted)
+        all(isfinite,projected) && return projected
     end
     tangents = try
         _surrogate_fit_tangents(panel,t.c...)
@@ -957,7 +958,9 @@ function _curved_near_normal_linear(panel,g,t)
         _surrogate_chart_error(err) || rethrow()
         return _curved_near_surrogate_normal(g,t)
     end
-    return map(tangent -> _curved_near_normal_dot(t.n,tangent),tangents)
+    projected = map(tangent -> _curved_near_normal_dot(t.n,tangent),tangents)
+    # Some regular corner positions have a singular chart derivative.
+    return all(isfinite,projected) ? projected : _curved_near_surrogate_normal(g,t)
 end
 
 function _curved_gl_near_strip_setup!(g,work,t,kernel,local_geometry)
