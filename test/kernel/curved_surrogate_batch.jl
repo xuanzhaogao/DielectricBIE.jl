@@ -903,6 +903,43 @@ end
     @test DB._curved_gl_close_window_retries(cache) == 1 + DB._curved_gl_close_window_retries(scalar_cache)
 end
 
+@testset "Lifted p8 cubic sphere uses a checked interior window" begin
+    DB = DielectricBIE
+    warp(t) = t+0.95t*(1-t)*(2t-1)
+    function chart(u,v)
+        x,y = warp(u)/8-1,warp(v)/8-1
+        return (x,y,one(u))./sqrt(x*x+y*y+1)
+    end
+    anchor = chart(0.0,0.0)
+    rule = DB.gl_tensor_rule(8)
+    panel = CurvedPanel(anchor,(u,v)->chart(u,v).-anchor,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    @test g.lifted_curvature
+    cache = DB._curved_gl_near_cache(panel,g)
+    c = (0.21,0.83)
+    lifted_normal = chart(big.(c)...)
+    n = Float64.(lifted_normal)
+    w = Float64.((big(1e-5)*g.diameter).*lifted_normal)
+    t = DB._CurvedGLNearTarget(c,w,n)
+    physical = panel.lmap(big.(c)...).+big.(w)
+    hi = Float64.(physical)
+    lo = Float64.(physical.-big.(hi))
+    rows = zeros(length(panel.points),1)
+    tiers = [:unset]
+    ref = similar(vec(rows))
+    exact = DB._CurvedGLExactWork(panel)
+    retries = DB._curved_gl_close_window_retries(cache)
+    caps = DB._curved_gl_strip_stats(cache)
+    for kernel in (Val(:sl),Val(:dt))
+        DB._curved_gl_near_rows!(rows,g,cache,[t],kernel;tiers)
+        @test only(tiers) === :close
+        DB._curved_gl_exact_near_row!(ref,panel,exact,c,hi,n,kernel;xlow=lo)
+        @test sum(abs,vec(rows).-ref) <= 1e-12sum(abs,ref)
+    end
+    @test DB._curved_gl_close_window_retries(cache) == retries
+    @test DB._curved_gl_strip_stats(cache) == caps
+end
+
 @testset "A recovered GL strip trial counts only a retry" begin
     DB = DielectricBIE
     λ = log(9.0)

@@ -422,6 +422,12 @@ function _curved_gl_batch_box_limit(logtol, p, q, depth)
     return (1.2sinh(theta))^2
 end
 
+const _CURVED_GL_LIFTED_P8_BOX_ORDER = 20
+const _CURVED_GL_LIFTED_P8_DEPTH = 6
+const _CURVED_GL_LIFTED_P8_WINDOW_DEPTH = 4
+
+_curved_gl_lifted_p8(p,g) = p == 8 && g.lifted_curvature
+
 """
     _curved_gl_near_cache(panel, g; smooth_order, fine_order, box_order,
                          estimate_tol=1e-11, max_depth, block_size=64)
@@ -441,9 +447,11 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                smooth_order::Int=max(length(panel.ru.x)+2,12),
                                fine_order::Int=max(length(panel.ru.x)+8,18),
                                box_order::Int=length(panel.ru.x) == 12 ? 20 :
+                                             _curved_gl_lifted_p8(length(panel.ru.x),g) ? _CURVED_GL_LIFTED_P8_BOX_ORDER :
                                              max(cld(length(panel.ru.x),2)+4,10),
                                estimate_tol::Real=1e-11,
-                               max_depth::Int=length(panel.ru.x) == 12 ? 8 : 5,
+                               max_depth::Int=length(panel.ru.x) == 12 ? 8 :
+                                             _curved_gl_lifted_p8(length(panel.ru.x),g) ? _CURVED_GL_LIFTED_P8_DEPTH : 5,
                                block_size::Int=64,group_boxes::Bool=length(panel.ru.x)==12,
                                rule_store::Union{Nothing,_CurvedGLRuleStore}=nothing,
                                scratch::Union{Nothing,_CurvedGLNearScratch}=nothing)
@@ -1156,6 +1164,8 @@ function _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
     batch = size(cache.projection,3)
     ns = nf = 0
     grouped = cache.group_boxes && length(targets) >= _CURVED_GL_BOX_BLOCK
+    checked_p8 = _curved_gl_lifted_p8(size(cache.projection,1),g) && cache.max_depth == _CURVED_GL_LIFTED_P8_DEPTH &&
+                 length(cache.box_nodes) == _CURVED_GL_LIFTED_P8_BOX_ORDER
     box_batch = grouped ? cache.box_batch[] : nothing
     if box_batch !== nothing
         empty!(box_batch.targets)
@@ -1191,7 +1201,7 @@ function _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
             # A single target-centered rule avoids integrating each tail.
             interior = all(c -> 0 < c < 1,t.c)
             gap2 = _dot3(t.w,t.w)
-            can_window = cache.max_depth > _CURVED_GL_CLOSE_DEPTH && sum(size(g.coeffs)) >= 8
+            can_window = !checked_p8 && cache.max_depth > _CURVED_GL_CLOSE_DEPTH && sum(size(g.coeffs)) >= 8
             # At grazing incidence even a well-resolved box can lose the
             # small normal numerator when it subtracts cached positions.
             close_edge_dt = can_window && t.chart_anchored && !interior && kernel isa Val{:dt} &&
@@ -1199,7 +1209,15 @@ function _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
             close = iszero(gap2) || close_edge_dt || (interior && gap2 < (0.02g.diameter)^2)
             use_window = close && can_window && !iszero(gap2) &&
                          (close_edge_dt || gap2 < (2e-3g.diameter)^2)
-            if grouped && (!close || use_window)
+            if checked_p8 && t.chart_anchored && interior && 0 < gap2 < (2e-3g.diameter)^2
+                # Every exterior tile must pass its box checks before the
+                # window's order and width witnesses can certify the row.
+                window = _curved_gl_close_bounds(t,kernel,_CURVED_GL_LIFTED_P8_WINDOW_DEPTH)
+                exterior = _curved_gl_batch_walk!(row,cache,cache.root,1,0,x,n,t,kernel,distance2,window)
+                tier = exterior === :boxes ?
+                       _curved_gl_batch_close_strips!(row,cache,t,kernel,window,3,false) : :fallback
+                tier === :fallback && _curved_gl_close_retry!(cache)
+            elseif grouped && (!close || use_window)
                 if box_batch === nothing
                     box_batch = _CurvedGLBoxBatch(cache)
                     cache.box_batch[] = box_batch
