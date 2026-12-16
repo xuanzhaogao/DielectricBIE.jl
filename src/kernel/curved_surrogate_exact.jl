@@ -288,7 +288,7 @@ const _CURVED_GL_EXACT_COMPOSITE_EXITS = Threads.Atomic{Int}(0)
 
 _curved_gl_exact_composite_exits() = _CURVED_GL_EXACT_COMPOSITE_EXITS[]
 
-function _curved_gl_exact_row!(row,panel,target,kernel::Val{K},work) where K
+function _curved_gl_exact_row!(row,panel,target,kernel::Val{K},work,::Val{Checked}=Val(false)) where {K,Checked}
     Base.require_one_based_indexing(row)
     length(row) == length(panel.points) || throw(DimensionMismatch("a curved GL row must contain every cardinal"))
     K in (:sl,:dt) || throw(ArgumentError("kernel must be :sl or :dt"))
@@ -324,10 +324,12 @@ function _curved_gl_exact_row!(row,panel,target,kernel::Val{K},work) where K
             sa *= 2
             continue
         end
-        return _curved_near_check_rows(row,panel,target.x)
+        _curved_near_check_rows(row,panel,target.x)
+        return Checked ? true : row
     end
     # Retain a finer composite Duffy row when consecutive estimates
     # cannot be distinguished at the requested numerical tolerance.
+    Checked && return false
     Threads.atomic_add!(_CURVED_GL_EXACT_COMPOSITE_EXITS,1)
     _curved_gl_exact_integrate!(row,panel,target,triangles,work,kernel,
                                max(nr,56),max(na,48),max(sr,4),max(sa,4))

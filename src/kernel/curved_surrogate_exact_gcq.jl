@@ -308,10 +308,20 @@ function _curved_gcq_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGCQExac
     work.ru === panel.ru && work.rv === panel.rv ||
         throw(ArgumentError("exact GCQ workspace needs the source density rules"))
     target = _curved_exact_near_target(panel,foot,x,n,xlow;closest)
+    _curved_gcq_exact_target_row!(row,panel,work,target,kernel,Val(false))
+    return row
+end
+
+function _curved_gcq_exact_target_row!(row,panel,work,target,kernel,::Val{Checked}) where Checked
     c = Tuple(Float64.(target.c))
     gap = _norm3(Float64.(target.w))
     rectangles = _curved_gcq_exact_rectangles(panel,c,gap,nothing)
     error = _curved_gcq_exact_products!(row,work,panel,target,c,rectangles,kernel)
-    isfinite(error) || Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS,1)
-    return _curved_near_check_rows(row,panel,target.x)
+    if isfinite(error)
+        _curved_near_check_rows(row,panel,target.x)
+        return true
+    end
+    Checked || Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS,1)
+    Checked || _curved_near_check_rows(row,panel,target.x)
+    return false
 end

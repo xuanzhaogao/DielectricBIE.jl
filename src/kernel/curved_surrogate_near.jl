@@ -236,6 +236,10 @@ _curved_gl_near_chart_target(t,w) =
 
 const _CURVED_GL_UNANCHORED_REJECTIONS = Threads.Atomic{Int}(0)
 _curved_gl_unanchored_rejections() = _CURVED_GL_UNANCHORED_REJECTIONS[]
+const _CURVED_DEFERRED_REANCHORS = Threads.Atomic{Int}(0)
+const _CURVED_DEFERRED_EXACT_ROWS = Threads.Atomic{Int}(0)
+_curved_near_deferred_stats() =
+    (reanchors=_CURVED_DEFERRED_REANCHORS[],exact_rows=_CURVED_DEFERRED_EXACT_ROWS[])
 
 @inline _curved_gl_near_has_position(t) = !isnan(t.position.high[1])
 @inline _curved_gl_near_unplaced(t) = !t.check_foot && t.c == (0.0,0.0)
@@ -264,14 +268,84 @@ function _curved_gl_near_anchor_target(panel,g,t)::_CurvedGLNearTarget
     return _curved_gl_near_reanchor_target(panel,g,t,position.high,position.low)
 end
 
-@inline function _curved_gl_near_anchor_targets(cache,targets)
-    all(_curved_gl_near_anchor_ready,targets) && return targets
-    return _curved_gl_near_pending_targets(cache,targets)
+@inline _curved_near_deferred_close(cache,t) =
+    !t.chart_anchored && !t.normal_at_foot && _curved_gl_near_unplaced(t) &&
+    (_curved_gl_near_has_position(t) || !all(iszero,t.w)) &&
+    _curved_near_inside_placement_limit(cache,cache.origin+_CurvedCoeff(t.w))
+
+@inline function _curved_gl_near_anchor_targets(lease!,rows,cache,targets,kernel,tiers)
+    all(t -> _curved_gl_near_anchor_ready(t) && !_curved_near_deferred_close(cache,t),targets) && return targets
+    return _curved_gl_near_pending_targets!(lease!,rows,cache,targets,kernel,tiers)
 end
 
-@noinline function _curved_gl_near_pending_targets(cache,targets)::Vector{_CurvedGLNearTarget}
-    return _CurvedGLNearTarget[_curved_gl_near_anchor_ready(t) ? t :
-                               _curved_gl_near_anchor_target(cache.panel,cache.geometry,t) for t in targets]
+function _curved_near_deferred_position(cache,t)
+    _curved_gl_near_has_position(t) && return t.position
+    # Position-free deferred callers supply a rounded offset from the
+    # surrogate origin. Retain the exact sum of those two Float64 inputs.
+    parts = map(_two_sum,Tuple(cache.origin),t.w)
+    return _CurvedGLPhysicalPosition(map(first,parts),map(last,parts))
+end
+
+@noinline function _curved_gl_near_pending_targets!(lease!,rows,cache,targets,kernel,
+                                                    tiers)::Union{Nothing,Vector{_CurvedGLNearTarget}}
+    g = cache.geometry
+    placed = collect(targets)
+    exact = Int[]
+    for j in eachindex(placed)
+        t = placed[j]
+        if _curved_near_deferred_close(cache,t)
+            kernel isa Val{:dt} && all(iszero,t.n) &&
+                throw(ArgumentError("curved near Dᵀ requires a target normal"))
+            x = _curved_near_deferred_position(cache,t)
+            pending = _curved_gl_near_unplaced_target(t.w,t.n,x.high,x.low)
+            trial = try
+                anchored = _curved_gl_near_anchor_target(cache.panel,g,pending)
+                if anchored.check_foot
+                    _curved_gl_near_validate_target(g,anchored,kernel)
+                    anchored
+                else
+                    nothing
+                end
+            catch err
+                _surrogate_chart_error(err) || rethrow()
+                nothing
+            end
+            if trial === nothing
+                push!(exact,j)
+            else
+                placed[j] = trial
+                Threads.atomic_add!(_CURVED_DEFERRED_REANCHORS,1)
+            end
+        elseif !_curved_gl_near_anchor_ready(t)
+            placed[j] = _curved_gl_near_anchor_target(cache.panel,g,t)
+        end
+    end
+    isempty(exact) && return placed
+    # Keep exact rows out of both the scalar and grouped surrogate walks.
+    start = firstindex(placed)
+    for j in exact
+        range = start:j-1
+        if !isempty(range)
+            tags = tiers === nothing ? nothing : view(tiers,range)
+            lease!(view(rows,:,range),g,cache,view(placed,range),kernel,tags)
+        end
+        Threads.atomic_add!(_CURVED_DEFERRED_EXACT_ROWS,1)
+        t = placed[j]
+        x = _curved_near_deferred_position(cache,t)
+        target = _curved_exact_near_target(cache.panel,nothing,x.high,t.n,x.low)
+        all(iszero,target.w) &&
+            throw(ArgumentError("could not certify a coincident deferred row for $(_curved_near_source(cache.panel)), target $t"))
+        _curved_near_checked_deferred!(view(rows,:,j),cache,target,kernel) ||
+            throw(ArgumentError("could not certify a deferred curved row for $(_curved_near_source(cache.panel)), target $t"))
+        tiers === nothing || (tiers[j] = :exact_near)
+        start = j+1
+    end
+    range = start:lastindex(placed)
+    if !isempty(range)
+        tags = tiers === nothing ? nothing : view(tiers,range)
+        lease!(view(rows,:,range),g,cache,view(placed,range),kernel,tags)
+    end
+    return nothing
 end
 
 function _curved_gl_near_recover_anchor(cache,t)::_CurvedGLNearTarget

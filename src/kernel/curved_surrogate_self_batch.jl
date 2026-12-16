@@ -16,12 +16,12 @@ function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, stencils::_CurvedG
     _curved_gl_self_check_rows(rows, n, n)
     nodes = Base.OneTo(n)
     _curved_gl_self_fixed_rows!(rows,stencils,workspace,kernel,jacobians,nodes)
-    return _curved_near_check_rows(rows,nothing,nodes)
+    return _curved_near_check_rows(rows,stencils,nodes)
 end
 
 function _curved_gl_self_fixed_rows!(rows, stencils, workspace, kernel, jacobians, nodes)
     for (column, node) in enumerate(nodes)
-        _curved_gl_self_row!(view(rows, :, column), stencils, workspace, Int(node), kernel, jacobians)
+        _curved_gl_self_integrate_row!(view(rows, :, column), stencils, workspace, Int(node), kernel, jacobians)
     end
     return rows
 end
@@ -68,10 +68,7 @@ struct _CurvedGLSelfBatchCache
     reduced::Union{Nothing,_CurvedGLSelfEmbeddedCache}
 end
 
-function _curved_near_source(cache::_CurvedGLSelfBatchCache)
-    state = cache.convergence
-    return _curved_near_source(state === nothing ? nothing : state.panel)
-end
+_curved_near_source(cache::_CurvedGLSelfBatchCache) = _curved_near_source(cache.stencils)
 
 const _CURVED_GL_SELF_REDUCED_RETRIES = Threads.Atomic{Int}(0)
 const _CURVED_GL_SELF_INTERPOLATED_RETRIES = Threads.Atomic{Int}(0)
@@ -293,7 +290,8 @@ function _curved_gl_self_refinement(stencils, g, measure, level, scratch=nothing
     radial = _curved_gl_self_stream_radial(length(nodes), nr, scratch)
     # The physical angular transform is independent of the radial order.
     slices = _curved_gl_self_panel_slices(g, radial, scratch)
-    refined = _CurvedGLSelfStencils(radial, stencils.angular, slices, stencils.normals, stencils.max_angular)
+    refined = _CurvedGLSelfStencils(radial, stencils.angular, slices, stencils.normals,
+                                    stencils.max_angular, stencils.source)
     return _CurvedGLSelfRefinement(refined, _curved_gl_self_jacobians(measure, radial, scratch))
 end
 
@@ -317,7 +315,7 @@ function _curved_gl_self_angular_level!(state, stencils, level)
 end
 
 function _curved_gl_self_with_angular(s, (angles, n))
-    return _CurvedGLSelfStencils(s.radial, angles, s.slices, s.normals, n)
+    return _CurvedGLSelfStencils(s.radial, angles, s.slices, s.normals, n, s.source)
 end
 
 function _curved_gl_self_excess(coarse, fine)
@@ -334,7 +332,7 @@ end
 # action of the same rule divided by a length to scale that noise.
 function _curved_gl_self_roundoff!(state, high, work, node, jacobians, ::Val{K}) where K
     K === :dt || return 0.0
-    _curved_gl_self_row!(state.comparison, high, work, node, Val(:sl), jacobians)
+    _curved_gl_self_integrate_row!(state.comparison, high, work, node, Val(:sl), jacobians)
     return 4eps(Float64) * sum(abs, state.comparison) / state.surrogate.diameter
 end
 
@@ -381,12 +379,12 @@ function _curved_gl_self_fallback!(row, state, base, work, node, kernel)
         g = state.surrogate
         angular = _curved_gl_self_angular_tables(panel.ru, panel.rv, g, 4na, rules, nothing, 0)
         slices = _curved_gl_self_panel_slices(g, radial, nothing)
-        stencils = _CurvedGLSelfStencils(radial, angular, slices, base.normals, 4na)
+        stencils = _CurvedGLSelfStencils(radial, angular, slices, base.normals, 4na, base.source)
         state.fallback[] = stencils
     end
     length(work.kernel) < stencils.max_angular && resize!(work.kernel, stencils.max_angular)
     # Evaluate the vector Jacobian on the composite rule.
-    return _curved_gl_self_row!(row, stencils, work, node, kernel)
+    return _curved_gl_self_integrate_row!(row, stencils, work, node, kernel)
 end
 
 """
@@ -587,11 +585,11 @@ function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected,
             length(work.kernel) < high_angles[2] && resize!(work.kernel, high_angles[2])
             high = _curved_gl_self_with_angular(finer.stencils, high_angles)
             low_radial = _curved_gl_self_with_angular(coarser.stencils, high_angles)
-            _curved_gl_self_row!(row, high, work, node, kernel, finer.jacobians)
+            _curved_gl_self_integrate_row!(row, high, work, node, kernel, finer.jacobians)
             if K === :dt && radial == 1 && angular == 1 && _curved_gl_self_weak(sum(abs,row))
                 _curved_gl_self_recover_weak!(row,state.panel,state.surrogate,node,state.local_frame) && break
             end
-            _curved_gl_self_row!(state.comparison, low_radial, work, node, kernel, coarser.jacobians)
+            _curved_gl_self_integrate_row!(state.comparison, low_radial, work, node, kernel, coarser.jacobians)
             excess = _curved_gl_self_excess(state.comparison, row)
             floor = excess <= 0 ? nothing : _curved_gl_self_roundoff!(state, high, work, node, finer.jacobians, kernel)
             if !(excess <= something(floor, 0.0))
@@ -604,7 +602,7 @@ function _curved_gl_self_gauss_rows!(rows, cache, kernel::Val{K}, rejected,
             end
             low_angles = _curved_gl_self_angular_level!(state, base, angular-1)
             low_angular = _curved_gl_self_with_angular(finer.stencils, low_angles)
-            _curved_gl_self_row!(state.comparison, low_angular, work, node, kernel, finer.jacobians)
+            _curved_gl_self_integrate_row!(state.comparison, low_angular, work, node, kernel, finer.jacobians)
             excess = _curved_gl_self_excess(state.comparison, row)
             if excess > 0 && floor === nothing
                 floor = _curved_gl_self_roundoff!(state, high, work, node, finer.jacobians, kernel)

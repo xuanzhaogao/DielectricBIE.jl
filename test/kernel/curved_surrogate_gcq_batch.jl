@@ -125,6 +125,22 @@ end
             @test sum(abs,vec(scalar).-reference) <= 1e-12sum(abs,reference)
         end
     end
+
+    physical = local_chart(big(0.37),1+big(0.0004))
+    hi = Float64.(physical)
+    lo = Float64.(physical.-big.(hi))
+    w = (DB._CurvedCoeff(hi)-cache.origin)+DB._CurvedCoeff(lo)
+    placed = DB._curved_gl_near_unplaced_target(w,normal,hi,lo)
+    position_free = DB._CurvedGLNearTarget((0.0,0.0),w,normal;check_foot=false)
+    for t in (placed,position_free)
+        @test DB._curved_near_deferred_close(cache,t)
+        target = DB._curved_gl_near_recover_anchor(cache,t)
+        before = DB._curved_near_deferred_stats()
+        DB._curved_gcq_near_rows!(scalar,g,cache,[t],Val(:dt))
+        @test DB._curved_near_deferred_stats().reanchors == before.reanchors+1
+        DB._curved_gcq_near_rows!(view(rows,:,1:1),g,cache,[target],Val(:dt))
+        @test isequal(vec(scalar),view(rows,:,1))
+    end
 end
 
 @testset "Certified exact-chart GCQ rows" begin

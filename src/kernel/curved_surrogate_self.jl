@@ -70,6 +70,16 @@ struct _CurvedGLSelfStencils
     slices::NTuple{2, _CurvedGLSelfSlices}
     normals::Vector{NTuple{3, Float64}}
     max_angular::Int
+    source::Union{Nothing,NTuple{2,NTuple{3,Float64}}}
+end
+
+_CurvedGLSelfStencils(radial,angular,slices,normals,max_angular) =
+    _CurvedGLSelfStencils(radial,angular,slices,normals,max_angular,nothing)
+
+function _curved_near_source(s::_CurvedGLSelfStencils)
+    s.source === nothing && return "self stencils without a source panel"
+    anchor, first_point = s.source
+    return "panel at $anchor, first node $first_point"
 end
 
 function _CurvedGLSelfSlices(m, columns; tangents=true)
@@ -413,7 +423,8 @@ function _curved_gl_self_stencils(panel::CurvedPanel, g::_CurvedSurrogate, radia
     rules = scratch === nothing ? Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}() : scratch.gauss
     angular = _curved_gl_self_angular_tables(panel.ru, panel.rv, g, angular_order, rules, scratch, 0)
     slices = _curved_gl_self_panel_slices(g, radial, scratch)
-    return _CurvedGLSelfStencils(radial, angular, slices, panel.normals, maximum(t -> length(t.weights), angular))
+    return _CurvedGLSelfStencils(radial, angular, slices, panel.normals,
+                                maximum(t -> length(t.weights), angular), (panel.anchor,first(panel.points)))
 end
 
 function _curved_gl_self_matches_rules(panel, radial)
@@ -655,6 +666,12 @@ using the existing Laplace SL or Dᵀ sign convention. The caller owns the
 workspace and may share the stencils across threads.
 """
 function _curved_gl_self_row!(row, s::_CurvedGLSelfStencils, work::_CurvedGLSelfWorkspace,
+                              node::Int, kernel::Val, jacobians=nothing; angular_column::Int=node)
+    _curved_gl_self_integrate_row!(row,s,work,node,kernel,jacobians;angular_column)
+    return _curved_near_check_rows(row,s,node)
+end
+
+function _curved_gl_self_integrate_row!(row, s::_CurvedGLSelfStencils, work::_CurvedGLSelfWorkspace,
                               node::Int, kernel::Val{K}, jacobians=nothing; angular_column::Int=node) where K
     K in (:sl, :dt) || throw(ArgumentError("kernel must be :sl or :dt"))
     x = s.radial.density_nodes

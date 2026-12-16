@@ -84,6 +84,44 @@ using SpecialFunctions: besselj
             @test sum(abs,vec(scalar).-ref) <= 1e-12sum(abs,ref)
         end
     end
+
+    # The rotation and a close grazing edge foot made the residual of
+    # the corner translation visible in the unplaced Dᵀ row.
+    for step in (0.004,0.006)
+        foot = (1.0,0.15)
+        physical = panel.lmap(1+big(step),big(foot[2]))
+        _,_,n,_ = DB.curved_frame(panel,1+step,foot[2])
+        hi = Float64.(physical)
+        lo = Float64.(physical.-big.(hi))
+        w = (DB._CurvedCoeff(hi)-cache.origin)+DB._CurvedCoeff(lo)
+        deferred = DB._curved_gl_near_unplaced_target(w,n,hi,lo)
+        anchored = DB._curved_gl_near_anchor_target(panel,g,deferred)
+        @test DB._curved_near_deferred_close(cache,deferred)
+        kernel = Val(:dt)
+        before = DB._curved_near_deferred_stats()
+        DB._curved_gl_near_rows!(scalar,g,cache,[deferred],kernel)
+        @test DB._curved_near_deferred_stats().reanchors == before.reanchors+1
+        DB._curved_gl_near_rows!(view(rows,:,1:1),g,cache,[anchored],kernel)
+        @test isequal(vec(scalar),view(rows,:,1))
+        DB._curved_gl_exact_near_row!(ref,panel,work,foot,hi,n,kernel;xlow=lo)
+        @test sum(abs,vec(scalar).-ref) <= 1e-12sum(abs,ref)
+        if step == 0.004
+            # Keep the prepared enclosure, but make surrogate placement
+            # fail so the deferred row has to use the checked chart rule.
+            coefficient = g.coeffs[1,1]
+            g.coeffs[1,1] = DB._CurvedCoeff(NaN,NaN,NaN)
+            exact_tier = [:unset]
+            before = DB._curved_near_deferred_stats()
+            try
+                DB._curved_gl_near_rows!(scalar,g,cache,[deferred],kernel;tiers=exact_tier)
+            finally
+                g.coeffs[1,1] = coefficient
+            end
+            @test only(exact_tier) === :exact_near
+            @test DB._curved_near_deferred_stats().exact_rows == before.exact_rows+1
+            @test sum(abs,vec(scalar).-ref) <= 1e-12sum(abs,ref)
+        end
+    end
 end
 
 @testset "Grazing double layer on a rotated saddle" begin

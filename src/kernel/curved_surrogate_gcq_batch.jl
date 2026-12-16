@@ -527,16 +527,23 @@ function _CurvedGLNearTarget(g::_CurvedSurrogate,cache::_CurvedGCQNearCache,x,
     g === cache.geometry || throw(ArgumentError("GCQ target needs the cache's surrogate"))
     hi, lo = _curved_gl_near_local_position(g,x,owner)
     w = (_CurvedCoeff(hi)-cache.origin)+_CurvedCoeff(lo)
-    root = cache.boxes[1]::_CurvedGLBatchBox
-    # The panel distance lower bound applies to every child. If it clears
-    # the largest threshold at maximum depth, no local tile needs a foot.
-    depth_scale = ldexp(cache.global_scale,-cache.max_depth)
-    if _curved_gl_batch_distance2(root,cache.origin+w) > max(cache.cutoff2*depth_scale^2,cache.min_gap^2)
+    if !_curved_near_inside_placement_limit(cache,cache.origin+w)
         return _curved_gl_near_unplaced_target(w,n,hi,lo)
     end
     target = _curved_gl_near_physical_target(g,hi,lo,n;remember_position=false)
     return _curved_gl_near_reanchor_target(cache.panel,g,target,hi,lo)
 end
+
+@inline function _curved_near_inside_placement_limit(cache::_CurvedGCQNearCache,x)
+    root = cache.boxes[1]::_CurvedGLBatchBox
+    # If the panel lower bound clears the largest deep-box threshold,
+    # none of the local tiles needs a foot.
+    depth_scale = ldexp(cache.global_scale,-cache.max_depth)
+    return _curved_gl_batch_distance2(root,x) <= max(cache.cutoff2*depth_scale^2,cache.min_gap^2)
+end
+
+_curved_near_checked_deferred!(row,cache::_CurvedGCQNearCache,target,kernel) =
+    _curved_gcq_exact_target_row!(row,cache.panel,_CurvedGCQExactWork(cache.panel),target,kernel,Val(true))
 
 _curved_gcq_batch_points!(cache,rule::_CurvedBatchRule) = rule.points
 
@@ -944,7 +951,8 @@ function _curved_gcq_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
         length(tiers) == length(targets) || throw(DimensionMismatch("cached GCQ tiers"))
     end
     isempty(targets) && return rows
-    targets = _curved_gl_near_anchor_targets(cache,targets)
+    targets = _curved_gl_near_anchor_targets(_curved_gcq_near_leased_rows!,rows,cache,targets,kernel,tiers)
+    targets === nothing && return rows
     own_tree = cache.max_depth == 5 && length(cache.panel.rv.x) == 12
     if own_tree && all(t -> all(iszero,t.w),targets)
         return _curved_gcq_own_rows!(rows,g,cache,targets,kernel,tiers)

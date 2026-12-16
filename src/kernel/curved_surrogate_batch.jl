@@ -574,12 +574,18 @@ function _CurvedGLNearTarget(g::_CurvedSurrogate, cache::_CurvedGLNearCache, x,
     g === cache.geometry || throw(ArgumentError("near cache belongs to a different surrogate"))
     hi, lo = _curved_gl_near_local_position(g,x,owner)
     w = (_CurvedCoeff(hi)-cache.origin)+_CurvedCoeff(lo)
-    if _curved_gl_batch_distance2(cache.root,cache.origin+w) > cache.placement_limit2
+    if !_curved_near_inside_placement_limit(cache,cache.origin+w)
         return _curved_gl_near_unplaced_target(w,n,hi,lo)
     end
     target = _curved_gl_near_physical_target(g,hi,lo,n;remember_position=false)
     return _curved_gl_near_reanchor_target(cache.panel,g,target,hi,lo)
 end
+
+@inline _curved_near_inside_placement_limit(cache::_CurvedGLNearCache,x) =
+    _curved_gl_batch_distance2(cache.root,x) <= cache.placement_limit2
+
+_curved_near_checked_deferred!(row,cache::_CurvedGLNearCache,target,kernel) =
+    _curved_gl_exact_row!(row,cache.panel,target,kernel,_CurvedGLExactWork(cache.panel),Val(true))
 
 @inline function _curved_gl_batch_values!(dest, points, x, n, ::Val{K}, jac=nothing, low=nothing) where K
     @inbounds @simd for i in axes(points,1)
@@ -1160,7 +1166,8 @@ function _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
         Base.require_one_based_indexing(tiers)
         length(tiers) == length(targets) || throw(DimensionMismatch("cached near tiers"))
     end
-    targets = _curved_gl_near_anchor_targets(cache,targets)
+    targets = _curved_gl_near_anchor_targets(_curved_gl_near_leased_rows!,rows,cache,targets,kernel,tiers)
+    targets === nothing && return rows
     batch = size(cache.projection,3)
     ns = nf = 0
     grouped = cache.group_boxes && length(targets) >= _CURVED_GL_BOX_BLOCK

@@ -8,6 +8,20 @@ function _self_batch_cache_allocations(rows, cache, kernel)
     return @allocated DielectricBIE._curved_gl_self_rows!(rows, cache, kernel)
 end
 
+@testset "Per-node GL self rows report the source of nonfinite output" begin
+    DB = DielectricBIE
+    panel = DB.CurvedPanel((1.0,2.0,3.0),(u,v)->(u,v,0.01u^2),DB.gl_tensor_rule(4),DB.gl_tensor_rule(4))
+    g = DB._fit_curved_surrogate(panel)
+    stencils = DB._curved_gl_self_stencils(panel,g,DB._curved_gl_self_radial(4,20))
+    work = DB._CurvedGLSelfWorkspace(stencils)
+    stencils.normals[1] = (NaN,0.0,1.0)
+    message = r"nonfinite row for panel at \(1\.0, 2\.0, 3\.0\), first node"
+    @test_throws message DB._curved_gl_self_row!(zeros(16),stencils,work,1,Val(:dt))
+    @test_throws message DB._curved_gl_self_rows!(zeros(16,16),stencils,work,Val(:dt))
+    cache = DB._CurvedGLSelfBatchCache(stencils,work,nothing)
+    @test_throws message DB._curved_gl_self_rows!(zeros(16,16),cache,Val(:dt))
+end
+
 @testset "GL self stream reuses slices across polynomial degrees" begin
     DB = DielectricBIE
     p = 12
