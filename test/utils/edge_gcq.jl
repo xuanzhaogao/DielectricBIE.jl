@@ -95,13 +95,18 @@ end
     previous = BLAS.get_num_threads()
     try
         curved = edge_density_powers(4.0, 1.0; gmax = 20.0)
+        wedge = edge_density_powers(4.0, 1.0; angle = π / 3)
         planar = BI._junction_density_powers([π / 2, 3π / 2], [4.0, 1.0]; gmax = 20.0)
-        for (powers, tol, grid_tol) in ((curved, 1e-12, nothing), (planar, 1e-10, 1e-10))
+        for (powers, tol, grid_tol, counts) in ((curved, 1e-12, nothing, (4,)),
+                (planar, 1e-10, 1e-10, (4,)), (wedge, 1e-12, nothing, (3, 5)))
             BLAS.set_num_threads(1)
             serial = edge_gcq_rule(powers; tol, grid_tol)
-            BLAS.set_num_threads(4)
-            threaded = edge_gcq_rule(powers; tol, grid_tol)
-            @test reinterpret(UInt64, serial.P) == reinterpret(UInt64, threaded.P)
+            for count in counts
+                BLAS.set_num_threads(count)
+                threaded = edge_gcq_rule(powers; tol, grid_tol)
+                @test reinterpret(UInt64, serial.x) == reinterpret(UInt64, threaded.x)
+                @test reinterpret(UInt64, serial.P) == reinterpret(UInt64, threaded.P)
+            end
         end
     finally
         BLAS.set_num_threads(previous)

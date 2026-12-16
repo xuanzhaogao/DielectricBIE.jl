@@ -374,13 +374,9 @@ function edge_gcq_rule(dpows::AbstractVector; tol::Real = 1e-10, nsmooth::Int = 
     Fi = reduce(vcat, [fs(xj)' for xj in xi])
     scale = x .^ (-p1)
     P = if ninterp == 14 && density_tol === nothing
-        if size(A, 1) < size(A, 2)
-            basis = _gcq_wide_density_basis(A, r)
-            Fn = reduce(vcat, [fs(xj)' for xj in x])
-            _gcq_float_density_map(Fi, basis, _gcq_ordered_product(Fn, basis), scale)
-        else
-            _gcq_tall_density_map(A, Fi, nodeinds, ωq, r, scale)
-        end
+        basis = size(A, 1) < size(A, 2) ? _gcq_wide_density_basis(A, r) : _gcq_tall_density_basis(A, r)
+        Fn = reduce(vcat, [fs(xj)' for xj in x])
+        _gcq_float_density_map(Fi, basis, _gcq_ordered_product(Fn, basis), scale)
     else
         # Preliminary Float64 map for the optional density certificate.
         # The rule in these modes samples the retained space below.
@@ -427,43 +423,24 @@ function _gcq_ordered_product(A, B)
     return product
 end
 
-function _gcq_tall_density_map(A, Fi, nodeinds, weights, rank, nodal_scale)
-    # Separate the training QR and the reduced SVD so the final Q * U
-    # contraction at the selected nodes has a fixed accumulation order.
-    # The rule's nodes and weights still use the original training SVD.
-    reflectors, tau = LAPACK.geqrf!(copy(A))
-    reduced = length(tau)
-    reduced_svd = svd!(triu(reflectors[1:reduced, :]))
-    Q = LAPACK.orgqr!(view(reflectors, :, 1:reduced), tau)
-    basis = reduced_svd.V[:, 1:rank] ./ reduced_svd.S[1:rank]'
-    nodes = _gcq_ordered_product(view(Q, nodeinds, :), view(reduced_svd.U, :, 1:rank))
-    nodes ./= sqrt.(weights[nodeinds])
-    return _gcq_float_density_map(Fi, basis, nodes, nodal_scale)
+function _gcq_tall_density_basis(A, rank)
+    factors = copy(A)
+    diagonal, off_diagonal, _, right_coefficients = _gcq_bidiagonalize!(factors)
+    n = length(diagonal)
+    right_vectors = Matrix{Float64}(I, n, n)
+    LAPACK.bdsqr!('U', diagonal, off_diagonal, right_vectors, zeros(0, n), zeros(n, 0))
+    basis = Matrix(transpose(view(right_vectors, 1:rank, :)))
+    for j in n-1:-1:1
+        _gcq_apply_reflector!(view(basis, j+1:n, :), view(factors, j, j+1:n), right_coefficients[j])
+    end
+    return basis
 end
 
 function _gcq_wide_density_basis(A, rank)
-    # For a wide training matrix, the dense factorizations can change both
-    # singular vector sets with BLAS threads. Reduce A' to bidiagonal form
-    # with fixed-order Householder contractions. Its left vectors are the
-    # right basis of A, evaluated at both grids by the same contractions.
+    # The left vectors of A' are the right basis of a wide A.
     factors = Matrix(transpose(A))
+    diagonal, off_diagonal, left_coefficients, _ = _gcq_bidiagonalize!(factors)
     m, n = size(factors)
-    indices = collect(1:m)
-    diagonal, off_diagonal = zeros(n), zeros(n - 1)
-    left_coefficients = zeros(n)
-    for j in 1:n
-        # The indexed view dispatches reflector! to its generic vector norm.
-        left = view(factors, view(indices, j:m), j)
-        left_coefficients[j] = LinearAlgebra.reflector!(left)
-        diagonal[j] = first(left)
-        j == n && break
-        _gcq_apply_reflector!(view(factors, j:m, j+1:n), left, left_coefficients[j])
-        right = view(factors, j, view(indices, j+1:n))
-        coefficient = LinearAlgebra.reflector!(right)
-        off_diagonal[j] = first(right)
-        _gcq_apply_reflector!(transpose(view(factors, j+1:m, j+1:n)), right, coefficient)
-    end
-    # Implicit bidiagonal QR updates only the left vectors needed here.
     left_vectors = Matrix{Float64}(I, n, n)
     LAPACK.bdsqr!('U', diagonal, off_diagonal, zeros(n, 0), left_vectors, zeros(n, 0))
     basis = zeros(m, rank)
@@ -472,6 +449,28 @@ function _gcq_wide_density_basis(A, rank)
         _gcq_apply_reflector!(view(basis, j:m, :), view(factors, j:m, j), left_coefficients[j])
     end
     return basis
+end
+
+# Blocked LAPACK reductions can change the retained subspace with the
+# BLAS thread count. Reduce the tall factor in a fixed contraction order.
+function _gcq_bidiagonalize!(factors)
+    m, n = size(factors)
+    indices = collect(1:m)
+    diagonal, off_diagonal = zeros(n), zeros(n - 1)
+    left_coefficients, right_coefficients = zeros(n), zeros(n - 1)
+    for j in 1:n
+        # The indexed view dispatches reflector! to its generic vector norm.
+        left = view(factors, view(indices, j:m), j)
+        left_coefficients[j] = LinearAlgebra.reflector!(left)
+        diagonal[j] = first(left)
+        j == n && break
+        _gcq_apply_reflector!(view(factors, j:m, j+1:n), left, left_coefficients[j])
+        right = view(factors, j, view(indices, j+1:n))
+        right_coefficients[j] = LinearAlgebra.reflector!(right)
+        off_diagonal[j] = first(right)
+        _gcq_apply_reflector!(transpose(view(factors, j+1:m, j+1:n)), right, right_coefficients[j])
+    end
+    return diagonal, off_diagonal, left_coefficients, right_coefficients
 end
 
 function _gcq_apply_reflector!(A, v, coefficient)
