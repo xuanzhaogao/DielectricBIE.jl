@@ -15,12 +15,17 @@
 
 const _OFFSET_GL = gausslegendre(16)
 
+_segment_exact_zero(x) = iszero(x)
+_segment_exact_zero(x::IA.Interval) = IA.isthinzero(x)
+_segment_exact_zero(x::ForwardDiff.Dual) =
+    _segment_exact_zero(ForwardDiff.value(x)) && all(_segment_exact_zero, ForwardDiff.partials(x))
+
 # map(b) - map(a) along the straight parameter segment a -> b, as ∫ d/ds map(a + s (b - a)) ds
 function _segment_offset(f::F, a, b) where F
     t, w = _OFFSET_GL
     du = b[1] - a[1]; dv = b[2] - a[2]
     acc = zero(du + dv) .* (1, 1, 1)
-    (iszero(du) && iszero(dv)) && return acc
+    (_segment_exact_zero(du) && _segment_exact_zero(dv)) && return acc
     for (ti, wi) in zip(t, w)
         s = (1 + ti) / 2
         g = _map_derivative(τ -> f(a[1] + τ * du, a[2] + τ * dv), s)

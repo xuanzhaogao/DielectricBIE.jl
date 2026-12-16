@@ -7,8 +7,10 @@ function _curved_recovery_interval(f)
     try
         f()
     catch err
-        _surrogate_chart_error(err) || rethrow()
-        nothing
+        # The enclosure is optional. Chart evaluation can fail on a
+        # particular interval even when all pointwise evaluations work.
+        err isa Union{InterruptException, OutOfMemoryError, StackOverflowError} && rethrow()
+        return nothing
     end
 end
 
@@ -64,8 +66,7 @@ function _curved_recovery_verified(P, target, position)
         isempty(pending) && return true
         cell = pop!(pending)
         image = _curved_recovery_image(P, cell)
-        image === nothing && return false
-        IA.inf(sum(abs2, image .- position)) >= upper && continue
+        image !== nothing && IA.inf(sum(abs2, image .- position)) >= upper && continue
         u0, u1, v0, v1 = cell
         width_u, width_v = u1 - u0, v1 - v0
         max(width_u, width_v) > 32eps(Float64) || return false
@@ -89,34 +90,42 @@ function _curved_recovery_cell_test!(fine, work, P, target, c, segment, cell, ke
     return error
 end
 
-function _curved_exact_foot_free!(row, P, x, xlow, n, kernel)
-    position = map((high, low) -> IA.interval(high) + IA.interval(low), x, xlow)
-    work = _CurvedGCQExactWork(P)
-    fine = similar(row)
-    compensation = zero(row)
+function _curved_recovery_sample_distance(P, (a, b, c, d), center, x, xlow, uwidth, vwidth)
+    # The nine samples guide when to try an order and width comparison.
+    # A quarter of the cell diagonal leaves room between sample points.
+    distance = minimum(_norm3((x .- curved_lpoint(P, u, v)) .+ xlow)
+                       for u in (a, center[1], b), v in (c, center[2], d))
+    return max(0.0, distance - hypot(uwidth, vwidth) / 4)^2
+end
+
+function _curved_exact_foot_free_pass!(row, fine, compensation, work, P, position, x, xlow, n, kernel, order)
     fill!(row, 0.0)
+    fill!(compensation, 0.0)
     pending = [(i, (a, b, 0.0, 1.0)) for (i, (a, b)) in enumerate(P.ru.segs)]
-    order = max(16, length(P.rv.x) + 4)
     error = 0.0
+    tested = 0
     for _ in 1:1024
-        if isempty(pending)
-            return isfinite(error) && error <= 5e-13 * sum(abs, row)
-        end
+        isempty(pending) && break
         segment, cell = pop!(pending)
         a, b, c, d = cell
         center = ((a + b) / 2, (c + d) / 2)
         yu, yv = _surrogate_fit_tangents(P, center...)
         uwidth, vwidth = (b - a) * _norm3(yu), (d - c) * _norm3(yv)
         image = _curved_recovery_image(P, cell)
-        image === nothing && return false
-        distance2 = IA.inf(sum(abs2, image .- position))
+        distance2 = if image === nothing
+            _curved_recovery_sample_distance(P, cell, center, x, xlow, uwidth, vwidth)
+        else
+            IA.inf(sum(abs2, image .- position))
+        end
         if distance2 >= max(uwidth, vwidth)^2 / 4
             # The cell center is a numerical origin for this integral.
             # Refinement depends on distance to the cell and agreement
             # in both orders and widths across its whole density row.
             target = _curved_exact_target(P, center, x, n, Val(false); xlow)
+            tested += 1
             estimate = _curved_recovery_cell_test!(fine, work, P, target, center, segment, cell, kernel, order)
-            if estimate <= 1.25e-13 * sum(abs, fine)
+            scale = sum(abs, fine)
+            if isfinite(scale) && estimate <= 1.25e-13 * scale
                 error += estimate
                 @inbounds for i in eachindex(row, fine, compensation)
                     value = fine[i] - compensation[i]
@@ -127,11 +136,33 @@ function _curved_exact_foot_free!(row, P, x, xlow, n, kernel)
                 continue
             end
         end
-        max(b - a, d - c) > 32eps(Float64) || return false
+        max(b - a, d - c) > 32eps(Float64) || return (false, false, tested)
         for half in _curved_recovery_split(cell, uwidth >= vwidth)
-            half != cell || return false
+            half != cell || return (false, false, tested)
             push!(pending, (segment, half))
         end
     end
-    return false
+    complete = isempty(pending)
+    scale = sum(abs, row)
+    certified = complete && isfinite(error) && isfinite(scale) && error <= 5e-13 * scale
+    return certified, complete, tested
+end
+
+function _curved_exact_foot_free!(row, P, x, xlow, n, kernel; cell_count = nothing)
+    position = map((high, low) -> IA.interval(high) + IA.interval(low), x, xlow)
+    work = _CurvedGCQExactWork(P)
+    fine = similar(row)
+    compensation = zero(row)
+    order = max(16, length(P.rv.x) + 4)
+    certified, complete, tested =
+        _curved_exact_foot_free_pass!(row, fine, compensation, work, P, position, x, xlow, n, kernel, order)
+    if !certified && complete
+        # Cancellation can make the assembled row stricter than any cell.
+        # Recheck with a higher base order before reporting an unresolved row.
+        certified, _, extra =
+            _curved_exact_foot_free_pass!(row, fine, compensation, work, P, position, x, xlow, n, kernel, order + 8)
+        tested += extra
+    end
+    cell_count === nothing || Threads.atomic_add!(cell_count, tested)
+    return certified
 end

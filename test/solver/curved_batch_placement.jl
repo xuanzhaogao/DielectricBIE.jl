@@ -311,10 +311,12 @@ struct _PlacementCappedStarts
     enclosure::Bool
 end
 
-(::_PlacementCappedStarts)(u, v) = _PlacementNoFitChart()(u, v)
-function (chart::_PlacementCappedStarts)(u::BI.IA.Interval, v::BI.IA.Interval)
-    chart.enclosure || throw(ArgumentError("interval chart deliberately unavailable"))
-    return _PlacementNoFitChart()(u, v)
+function (chart::_PlacementCappedStarts)(u, v)
+    chart.enclosure && return _PlacementNoFitChart()(u, v)
+    # On the parameter square these are identity operations. This map
+    # supplies its tangents and has no interval or dual extension.
+    uf, vf = Float64(u), Float64(v)
+    return _PlacementNoFitChart()(uf - floor(uf / 2), mod(vf, 2))
 end
 BI._fit_builder_surrogate(g::BI._CurvedGeom{<:CurvedPanel{_PlacementCappedStarts}}, ::BI._BatchCurvedNear) = g
 function BI._curved_placement_recover_lifted(P::CurvedPanel{_PlacementCappedStarts}, x, foot, ::Type{BigFloat})
@@ -379,10 +381,17 @@ end
             end
         end
         unavailable = _PlacementCappedStarts(true, Tuple{Int, Int}[], NTuple{2, Float64}[], false)
-        panel = CurvedPanel((0.0, 0.0, 0.0), unavailable, ru, r; kind)
+        dmap(u, v) = ((1.0, 0.0, u / 4), (0.0, 1.0, v / 4))
+        panel = CurvedPanel((0.0, 0.0, 0.0), unavailable, ru, r; kind, dmap)
         itf = DielectricInterface([panel], [4.0], [1.0])
-        @test_throws ArgumentError BI._near_panel_blocks(itf, :sl, X, nothing, [BI._Owner[]];
+        @test BI._curved_recovery_image(panel, (0.0, 1.0, 0.0, 1.0)) === nothing
+        _, blocks, stats = BI._near_panel_blocks(itf, :sl, X, nothing, [BI._Owner[]];
             q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
+        @test stats.curved_certificate_work.exact_foot_free_rows == 1
+        @test stats.curved_certificate_work.exact_foot_free_cells > 0
+        @test stats.t_curved_exact_foot_free > 0
+        @test all(iszero, values(stats.curved_certificate_exits))
+        @test sum(abs, vec(only(blocks)) .- reference) <= 1e-12 * sum(abs, reference)
     end
 end
 

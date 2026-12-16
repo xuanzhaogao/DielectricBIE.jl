@@ -217,7 +217,10 @@ function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K}
                     end
                     if target === nothing || _curved_exact_cap_exits(near_work) != exits
                         Threads.atomic_add!(_CURVED_EXACT_FOOT_FREE_ROWS, 1)
-                        if !_curved_exact_foot_free!(row, P, x, xlow, n, kernel)
+                        recovery_start = time_ns()
+                        certified = _curved_exact_foot_free!(row, P, x, xlow, n, kernel; cell_count = inputs.foot_free_cells)
+                        Threads.atomic_add!(inputs.foot_free_ns, time_ns() - recovery_start)
+                        if !certified
                             source = inputs.sources[k]
                             id = inputs.targets[source][inputs.row_positions[k][t]]
                             throw(ArgumentError("could not certify curved near row for source panel $source and target $id"))
