@@ -474,6 +474,46 @@ end
     end
 end
 
+struct _SlowExactPlacementChart end
+(::_SlowExactPlacementChart)(u::Float64, v::Float64) = (u, v, (v - 0.5)^2 / 2)
+BI._fit_builder_surrogate(g::BI._CurvedGeom{<:CurvedPanel{_SlowExactPlacementChart}}, ::BI._BatchCurvedNear) = g
+
+@testset "Builder recovers a nonstationary foot on a Float64-only chart" begin
+    rule = BI.gl_tensor_rule(4)
+    tangents(u, v) = ((1.0, 0.0, 0.0), (0.0, 1.0, v - 0.5))
+    P = CurvedPanel((0.0, 0.0, 0.0), _SlowExactPlacementChart(), rule, rule; dmap = tangents)
+    itf = DielectricInterface([P], [4.0], [1.0])
+    x, n = (1.2, 0.5, 0.95), (0.0, 0.0, 1.0)
+    X, N = reshape(collect(x), 3, 1), reshape(collect(n), 3, 1)
+    q = BI._BatchCurvedNear(GCQNearQuad(admission = :tensor, reuse = false, quad_tol = 1e-12))
+
+    # The foot is unconverged at the active u = 1 side. Direct product
+    # quadrature is well resolved at this target and needs no placement.
+    z, w = gausslegendre(32)
+    nodes = (1 .+ z) ./ 2
+    cardinal(t, i) = prod((t - rule.x[j]) / (rule.x[i] - rule.x[j]) for j in eachindex(rule.x) if j != i)
+    basis = [cardinal(t, i) for t in nodes, i in eachindex(rule.x)]
+    for kernel in (:sl, :dt)
+        ts, blocks, stats = BI._near_panel_blocks(itf, kernel, X, kernel === :dt ? N : nothing, [BI._Owner[]];
+            q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
+        integrand = map(CartesianIndices((length(nodes), length(nodes)))) do I
+            i, j = Tuple(I)
+            u, v = nodes[i], nodes[j]
+            d = x .- P.lmap(u, v)
+            r = norm(d)
+            value = kernel === :sl ? inv(r) : d[3] / r^3
+            return w[i] * w[j] * hypot(1.0, v - 0.5) * value / (16π)
+        end
+        reference = vec(transpose(basis' * integrand * basis))
+        work = stats.curved_certificate_work
+        @test ts == [[1]]
+        @test stats.curved_placement_fallbacks == 1 && stats.curved_exact_rows.gl_near == 1
+        @test work.exact_foot_repairs == work.exact_foot_repair_failures == work.exact_foot_free_rows == 1
+        @test all(iszero, values(stats.curved_certificate_exits))
+        @test sum(abs, vec(only(blocks)) .- reference) <= 1e-12 * sum(abs, reference)
+    end
+end
+
 @testset "Batch builder retains Duffy exclusions on affine self fallback" begin
     rule = BI.gl_tensor_rule(4)
     panel = BI.TensorPanel((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
