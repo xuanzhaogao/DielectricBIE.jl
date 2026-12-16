@@ -76,6 +76,26 @@ function _curved_closest(P, x)
     return c...,_norm3(w)
 end
 
+# The legacy walk and GCQPotential use the same clamped placement to
+# classify contact and to construct the foot-relative leaf displacement.
+function _curved_legacy_closest(P,x,i=argmin(k -> sum(abs2,x .- P.lpoints[k]),eachindex(P.lpoints)))
+    nv = length(P.rv.x)
+    u,v = P.ru.x[(i-1)÷nv+1],P.rv.x[(i-1)%nv+1]
+    for _ in 1:50
+        yu,yv = _tangents(P,u,v)
+        w = x .- curved_lpoint(P,u,v)
+        a,b,c = _dot3(yu,yu),_dot3(yu,yv),_dot3(yv,yv)
+        gu,gv = _dot3(yu,w),_dot3(yv,w)
+        det = a*c-b^2
+        un = clamp(u+(c*gu-b*gv)/det,0.0,1.0)
+        vn = clamp(v+(a*gv-b*gu)/det,0.0,1.0)
+        (isfinite(un) && isfinite(vn) && all(isfinite,_tangents(P,un,vn)[1])) || break
+        (un,vn) == (u,v) && break
+        u,v = un,vn
+    end
+    return u,v,sqrt(sum(abs2,x .- curved_lpoint(P,u,v)))
+end
+
 # A point x (P's anchor frame) as a target of the curved panel P: its closest point (u*, v*) of P (the foot), its
 # distance, and w = x - y(u*, v*) formed from P's node y_i nearest x, (x - y_i) + (y_i - y(u*, v*)), the second from
 # the tangents (_curved_diff): never a difference of x and a position near it, so that w keeps its relative precision
@@ -83,7 +103,7 @@ end
 function _curved_target(P, x::NTuple{3, Float64})
     nv = length(P.rv.x)
     i = argmin(k -> sum(abs2, x .- P.lpoints[k]), eachindex(P.lpoints))
-    us, vs, dist = _curved_closest(P, x)
+    us, vs, dist = _curved_legacy_closest(P,x,i)
     w = (x .- P.lpoints[i]) .+ _curved_diff(P, (us, vs), (P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]))
     return us, vs, dist, w
 end

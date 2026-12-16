@@ -1056,7 +1056,7 @@ _gcq_target_frame(ps, P, Xt, hit, t) =
 # GCQPotential's targets of the curved GCQ panels `gcq` (Xt: 3 × Nt, moved onto nodes as `hit` records): per panel P,
 # (ts, on), the targets within η_gcq × L of one of its nodes (_gcq_curved_radius) and those on P, with their parameters
 # on P, (NaN, NaN) for the others. A target lies on P on node j of P (its parameters), or within _gcq_on_tol(P's
-# diameter, hbox) of its closest point (u*, v*) on P (_curved_closest; at least the rows' own test, on the same x), so
+# diameter, hbox) of its foot (u*, v*) on P (_curved_legacy_closest, using the same placement as the rows), so
 # one on a boundary shared by panels lies on each. Threaded over the panels; then the ArgumentErrors of the on-panel
 # rows (_gcq_check_edge_segment: a target on P in its weighted edge segment), which would come from the threaded rows
 function _gcq_curved_sl_targets(ps, gcq, Xt::Matrix{Float64}, hit; η_gcq::Real, gcq_far::Symbol, hbox::Real)
@@ -1077,7 +1077,7 @@ function _gcq_curved_sl_targets(ps, gcq, Xt::Matrix{Float64}, hit; η_gcq::Real,
                 j = hit[t][2]
                 uv = (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[(j - 1) % nv + 1])
             elseif dmin[i] <= rad
-                us, vs, d = _curved_closest(P, _gcq_target_frame(ps, P, Xt, hit, t))
+                us, vs, d = _curved_legacy_closest(P, _gcq_target_frame(ps, P, Xt, hit, t))
                 d <= hon && (uv = (us, vs))
             end
             (dmin[i] <= R || !isnan(uv[1])) || continue
