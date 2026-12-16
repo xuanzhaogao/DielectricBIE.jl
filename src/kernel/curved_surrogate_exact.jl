@@ -63,9 +63,28 @@ end
 function _curved_exact_foot_stationary(panel,target)
     c = Tuple(Float64.(target.c))
     yu,yv = _surrogate_fit_tangents(panel,c...)
-    tol = 1e-6*_norm3(target.w)
+    # Either rounded parameter can move the residual along either tangent.
+    foot_resolution = max(eps(c[1])*_norm3(yu),eps(c[2])*_norm3(yv))
+    tol = max(1e-6*_norm3(target.w),16foot_resolution)
     return _curved_exact_foot_stationary(c[1],target.w,yu,tol) &&
            _curved_exact_foot_stationary(c[2],target.w,yv,tol)
+end
+
+function _curved_exact_polish_foot(panel,target::_CurvedExactTarget{BigFloat},xh,xl,n)
+    # The Float64 search can stop several parameter ulps early when the
+    # chart position has already rounded. Minimize the distance model
+    # with the original-chart residual, then check the rounded foot.
+    for _ in 1:3
+        yu,yv = _surrogate_fit_tangents(panel,target.c...)
+        all(isfinite,yu) && all(isfinite,yv) || return nothing
+        c = Float64.(_curved_gl_near_foot_step(target.c,target.w,yu,yv))
+        c == target.c && return nothing
+        next = _curved_exact_target(panel,c,xh,xl,n,Val(false),BigFloat)
+        _dot3(next.w,next.w) <= _dot3(target.w,target.w) || return nothing
+        _curved_exact_foot_stationary(panel,next) && return next
+        target = next
+    end
+    return nothing
 end
 
 function _curved_exact_near_target(panel,foot,x,n,xlow;closest=_curved_closest)
@@ -81,8 +100,17 @@ function _curved_exact_near_target(panel,foot,x,n,xlow;closest=_curved_closest)
     u,v,_ = closest(panel,xh .+ xl)
     target = _curved_exact_target(panel,(u,v),xh,normal,Val(false);xlow=xl)
     _curved_exact_foot_stationary(panel,target) && return target
+    if closest === _curved_closest && target isa _CurvedExactTarget{BigFloat}
+        polished = try
+            _curved_exact_polish_foot(panel,target,xh,xl,normal)
+        catch err
+            _surrogate_chart_error(err) || rethrow()
+            nothing
+        end
+        polished === nothing || return polished
+    end
     Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIR_FAILURES,1)
-    error("exact curved near row could not verify a stationary foot at $(target.c)")
+    error("exact curved near row could not verify a stationary foot at $(target.c) for $(_curved_near_source(panel)), target $(target.x)")
 end
 
 @inline function _curved_exact_displacement(panel, target::_CurvedExactTarget{BigFloat}, Δ, ::Val{K}) where K
@@ -296,13 +324,14 @@ function _curved_gl_exact_row!(row,panel,target,kernel::Val{K},work) where K
             sa *= 2
             continue
         end
-        return row
+        return _curved_near_check_rows(row,panel,target.x)
     end
     # Retain a finer composite Duffy row when consecutive estimates
     # cannot be distinguished at the requested numerical tolerance.
     Threads.atomic_add!(_CURVED_GL_EXACT_COMPOSITE_EXITS,1)
-    return _curved_gl_exact_integrate!(row,panel,target,triangles,work,kernel,
-                                      max(nr,56),max(na,48),max(sr,4),max(sa,4))
+    _curved_gl_exact_integrate!(row,panel,target,triangles,work,kernel,
+                               max(nr,56),max(na,48),max(sr,4),max(sa,4))
+    return _curved_near_check_rows(row,panel,target.x)
 end
 
 function _curved_gl_exact_self_target(panel,node)

@@ -828,6 +828,29 @@ end
 
     u,v,_ = DB._curved_closest(panel,x)
     @test iszero(u) && v ≈ 0.72
+
+    # Near the active edge there is no representable free coordinate
+    # within the old relative-only stationarity allowance.
+    c = (0.0,0.72)
+    rounded = big(c[2])+big(eps(c[2]))/4
+    for gap in (1e-10,1e-12)
+        exact_x = (rounded/2-big(gap),rounded+big(gap)/2,big(gap)/10)
+        hi = Float64.(exact_x)
+        lo = Float64.(exact_x.-big.(hi))
+        repaired = DB._curved_exact_near_target(panel,nothing,hi,n,lo)
+        @test repaired.c[1] == 0
+        @test abs(repaired.c[2]-rounded) <= 2eps(c[2])
+    end
+    biased(u::Float64,v::Float64) = (u+0.5v,v+2e-14,zero(u))
+    biased(u,v) = (u+0.5v,v,zero(u))
+    shifted = DB.CurvedPanel(panel.anchor,biased,rule,rule)
+    near = (c[2]/2-1e-12,c[2]+0.5e-12,1e-13)
+    u,v,_ = DB._curved_closest(shifted,near)
+    first_foot = DB._curved_exact_target(shifted,(u,v),near,n,Val(false))
+    @test !DB._curved_exact_foot_stationary(shifted,first_foot)
+    polished = DB._curved_exact_near_target(shifted,nothing,near,n,(0.0,0.0,0.0))
+    @test polished.c[1] == 0
+    @test abs(polished.c[2]-c[2]) <= eps(c[2])
     for supplied in (nothing,foot)
         DB._curved_gl_exact_near_row!(stream,panel,work,supplied,x,n,Val(:sl))
         @test sum(abs,stream.-scalar) <= 1e-12sum(abs,scalar)

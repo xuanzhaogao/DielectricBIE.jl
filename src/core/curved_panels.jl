@@ -17,6 +17,11 @@ Panel y(u,v) = anchor + lmap(u,v), (u,v) ∈ [0,1]², with rule `ru` in u and `r
 ForwardDiff. Stores per-node local and absolute points,
 unit normals (along y_u × y_v, negated with `flip`) and weights J ru.w rv.w, J = |y_u × y_v|.
 Nodes are ordered (i_u, j_v) -> (i-1) n_v + j, as for `TensorPanel`.
+
+Grazing Dᵀ near quadrature needs `lmap` to evaluate BigFloat arguments to
+BigFloat accuracy. The same accuracy is required of a `dmap` used for
+its normal derivatives. When lifted differentiation of `lmap` is
+unavailable, the original positions provide a check at the target foot.
 """
 struct CurvedPanel{F, D} <: AbstractPanel
     anchor::NTuple{3, Float64}

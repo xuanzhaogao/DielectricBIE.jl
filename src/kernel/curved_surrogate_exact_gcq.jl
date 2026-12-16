@@ -284,11 +284,11 @@ function _curved_gcq_exact_self_row!(row,panel::CurvedPanel,c::NTuple{2,Float64}
         fan_error = _curved_gcq_exact_fan_rows!(row,work,panel,target,c,cell,kernel,relative,regular)
         row .+= regular
         error = fan_error+product_error
-        error <= 2.5e-13sum(abs,row) && return row
+        error <= 2.5e-13sum(abs,row) && return _curved_near_check_rows(row,panel,target.x)
         isfinite(error) || break
     end
     Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS,1)
-    return row
+    return _curved_near_check_rows(row,panel,target.x)
 end
 
 """Fill an off-chart GCQ row for a target in the panel's anchor frame."""
@@ -313,5 +313,5 @@ function _curved_gcq_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGCQExac
     rectangles = _curved_gcq_exact_rectangles(panel,c,gap,nothing)
     error = _curved_gcq_exact_products!(row,work,panel,target,c,rectangles,kernel)
     isfinite(error) || Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS,1)
-    return row
+    return _curved_near_check_rows(row,panel,target.x)
 end

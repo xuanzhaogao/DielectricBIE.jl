@@ -212,8 +212,15 @@ end
     end
     regular(u,v) = (u,v,((1-u)^2+v^2-1)/8)
     float_position(u::Float64,v::Float64) = regular(u,v)
+    sampled_position(u::Float64,v::Float64) = regular(u,v)
+    sampled_position(u::BigFloat,v::BigFloat) = regular(u,v)
     regular_tangent(u,v) = ((one(u),zero(u),(u-1)/4),(zero(v),one(v),v/4))
     float_tangent(u::Float64,v::Float64) = regular_tangent(u,v)
+    function rounded_tangent(u,v)
+        a,b = regular_tangent(Float64(u),Float64(v))
+        # Return a BigFloat derivative with a Float64-sized error.
+        return typeof(u).(a .+ (0.0,0.0,eps(Float64))),typeof(u).(b)
+    end
     ru = DB.gcq_tensor_rule(DB.edge_gcq_rule([0.5];tol=1e-6))
     rv = DB.gl_tensor_rule(8)
     anchor = (0.0,0.0,0.0)
@@ -233,26 +240,31 @@ end
     DB._curved_gcq_exact_near_row!(reference,reference_panel,DB._CurvedGCQExactWork(reference_panel),
                                   c,hi,normal,kernel;xlow=lo)
     rows = zeros(length(panel.points),1)
-    for source in (panel,reference_panel,with_callbacks(float_position,regular_tangent))
-        g = DB._fit_curved_surrogate(source)
+    before = DB._curved_near_normal_stats()
+    g = DB._fit_curved_surrogate(reference_panel)
+    sources = (panel,reference_panel,with_callbacks(sampled_position,regular_tangent),
+               with_callbacks(sampled_position,rounded_tangent))
+    for source in sources
         cache = DB._curved_gcq_near_cache(source,g)
         tiers = [:unset]
         DB._curved_gcq_near_rows!(rows,g,cache,[t],kernel;tiers)
         @test only(tiers) === :mixed
         @test sum(abs,vec(rows).-reference) <= 1e-12sum(abs,reference)
     end
+    witnessed = DB._curved_near_normal_stats()
+    @test witnessed.dmap_witnesses > before.dmap_witnesses
+    @test witnessed.stencil_witnesses > before.stencil_witnesses
     before = DB._curved_near_normal_stats()
-    g = DB._fit_curved_surrogate(reference_panel)
-    for tangent in (float_tangent,nothing)
+    for tangent in (float_tangent,nothing,regular_tangent,rounded_tangent)
         source = with_callbacks(float_position,tangent)
         cache = DB._curved_gcq_near_cache(source,g)
         @test_throws ArgumentError DB._curved_gcq_near_rows!(rows,g,cache,[t],kernel)
     end
-    @test_throws ArgumentError DB._curved_near_check_rows([1.0 NaN; 0.0 2.0])
+    @test_throws "targets [2]" DB._curved_near_check_rows([1.0 NaN; 0.0 2.0],panel,[1,2])
     after = DB._curved_near_normal_stats()
-    @test after.float_normals == before.float_normals+1
+    @test after.float_normals == before.float_normals+3
     @test after.jet_normals == before.jet_normals+1
-    @test after.normal_rejections == before.normal_rejections+2
+    @test after.normal_rejections == before.normal_rejections+4
     @test after.nonfinite_rows == before.nonfinite_rows+1
 end
 

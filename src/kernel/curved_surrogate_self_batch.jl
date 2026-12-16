@@ -14,7 +14,9 @@ function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, stencils::_CurvedG
                                workspace::_CurvedGLSelfWorkspace, kernel::Val, jacobians)
     n = length(stencils.normals)
     _curved_gl_self_check_rows(rows, n, n)
-    return _curved_gl_self_fixed_rows!(rows, stencils, workspace, kernel, jacobians, Base.OneTo(n))
+    nodes = Base.OneTo(n)
+    _curved_gl_self_fixed_rows!(rows,stencils,workspace,kernel,jacobians,nodes)
+    return _curved_near_check_rows(rows,nothing,nodes)
 end
 
 function _curved_gl_self_fixed_rows!(rows, stencils, workspace, kernel, jacobians, nodes)
@@ -64,6 +66,11 @@ struct _CurvedGLSelfBatchCache
     embedded::Union{Nothing,_CurvedGLSelfEmbeddedCache}
     interpolated::Union{Nothing,_CurvedGLSelfEmbeddedCache}
     reduced::Union{Nothing,_CurvedGLSelfEmbeddedCache}
+end
+
+function _curved_near_source(cache::_CurvedGLSelfBatchCache)
+    state = cache.convergence
+    return _curved_near_source(state === nothing ? nothing : state.panel)
 end
 
 const _CURVED_GL_SELF_REDUCED_RETRIES = Threads.Atomic{Int}(0)
@@ -473,6 +480,8 @@ mutable struct _CurvedGLSelfStreamPlan
     refresh::Bool
 end
 
+_curved_near_source(plan::_CurvedGLSelfStreamPlan) = _curved_near_source(plan.panel)
+
 function _curved_gl_self_stream_plan(panel,g,radial,scratch)
     if !_curved_gl_self_uses_embedded(panel,g,radial)
         return _curved_gl_self_batch_cache(panel,g,radial,scratch;embedded=false)
@@ -485,10 +494,16 @@ function _curved_gl_self_stream_plan(panel,g,radial,scratch)
 end
 
 function _curved_gl_self_stream_rows!(rows,cache::_CurvedGLSelfBatchCache,nodes,kernel)
-    return _curved_gl_self_gauss_rows!(rows,cache,kernel,nothing,nodes)
+    _curved_gl_self_gauss_rows!(rows,cache,kernel,nothing,nodes)
+    return _curved_near_check_rows(rows,cache,nodes)
 end
 
 function _curved_gl_self_stream_rows!(rows,plan::_CurvedGLSelfStreamPlan,nodes,kernel)
+    _curved_gl_self_stream_leased_rows!(rows,plan,nodes,kernel)
+    return _curved_near_check_rows(rows,plan,nodes)
+end
+
+function _curved_gl_self_stream_leased_rows!(rows,plan,nodes,kernel)
     (;panel,geometry,radial,scratch,measure) = plan
     if plan.refresh
         # A previous call used the same leased slices for a retry.
@@ -523,8 +538,13 @@ end
 
 function _curved_gl_self_rows!(rows::AbstractMatrix{Float64}, cache::_CurvedGLSelfBatchCache,
                                kernel::Val)
-    rejected = nothing
     nodes = Base.OneTo(length(cache.stencils.normals))
+    _curved_gl_self_cached_rows!(rows,cache,kernel,nodes)
+    return _curved_near_check_rows(rows,cache,nodes)
+end
+
+function _curved_gl_self_cached_rows!(rows,cache,kernel,nodes)
+    rejected = nothing
     if cache.reduced !== nothing
         rejected = _curved_gl_self_embedded_rows!(rows,cache.reduced,kernel,nodes;preliminary=true)
         _curved_gl_self_rule_retry!(rejected,nodes,nothing,_CURVED_GL_SELF_REDUCED_RETRIES) || return rows

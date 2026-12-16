@@ -960,32 +960,47 @@ _curved_near_surrogate_normal(g,t) = (_dot3(t.n,_surrogate_jet(g,t.c,(1.0,0.0)).
 
 const _CURVED_NEAR_FLOAT_NORMALS = Threads.Atomic{Int}(0)
 const _CURVED_NEAR_JET_NORMALS = Threads.Atomic{Int}(0)
+const _CURVED_NEAR_DMAP_WITNESSES = Threads.Atomic{Int}(0)
+const _CURVED_NEAR_STENCIL_WITNESSES = Threads.Atomic{Int}(0)
 const _CURVED_NEAR_NORMAL_REJECTIONS = Threads.Atomic{Int}(0)
 const _CURVED_NEAR_NONFINITE_ROWS = Threads.Atomic{Int}(0)
 
 _curved_near_normal_stats() =
     (float_normals=_CURVED_NEAR_FLOAT_NORMALS[],jet_normals=_CURVED_NEAR_JET_NORMALS[],
+     dmap_witnesses=_CURVED_NEAR_DMAP_WITNESSES[],stencil_witnesses=_CURVED_NEAR_STENCIL_WITNESSES[],
      normal_rejections=_CURVED_NEAR_NORMAL_REJECTIONS[],nonfinite_rows=_CURVED_NEAR_NONFINITE_ROWS[])
 
-function _curved_near_check_rows(rows)
+_curved_near_source(panel::CurvedPanel) = "panel at $(panel.anchor), first node $(first(panel.points))"
+_curved_near_source(::Nothing) = "prepared source without a chart"
+_curved_near_source(g::_CurvedSurrogate) = "surrogate at $(first(g.source_lpoints)) in the source chart"
+
+@noinline function _curved_near_nonfinite(source,targets)
+    Threads.atomic_add!(_CURVED_NEAR_NONFINITE_ROWS,length(targets))
+    throw(ArgumentError("curved near quadrature produced a nonfinite row for $(_curved_near_source(source)), targets $targets"))
+end
+
+function _curved_near_check_rows(rows::AbstractMatrix,source,targets)
     if !all(isfinite,rows)
-        rejected = count(column -> !all(isfinite,column),eachcol(rows))
-        Threads.atomic_add!(_CURVED_NEAR_NONFINITE_ROWS,rejected)
-        throw(ArgumentError("curved near quadrature produced a nonfinite row"))
+        rejected = findall(column -> !all(isfinite,column),eachcol(rows))
+        _curved_near_nonfinite(source,targets[rejected])
     end
     return rows
 end
 
-function _curved_near_lifted_normal(tangents,n)
+function _curved_near_check_rows(row::AbstractVector,source,target)
+    all(isfinite,row) || _curved_near_nonfinite(source,(target,))
+    return row
+end
+
+function _curved_near_lifted_normal(tangents,n,::Type{T}=Float64) where T
     tangents === nothing && return nothing
     all(tangent -> all(isfinite,tangent) &&
                    any(x -> x isa BigFloat && !iszero(x),tangent),tangents) || return nothing
-    projected = map(tangent -> Float64(_dot3(n,tangent)),tangents)
+    projected = map(tangent -> T(_dot3(n,tangent)),tangents)
     return all(isfinite,projected) ? projected : nothing
 end
 
-function _curved_near_position_normal(chart,c,n,axis,h)
-    origin = chart(c...)
+function _curved_near_position_normal(chart,c,origin,n,axis,h)
     h = c[axis] <= 1//2 ? h : -h
     coeffs = (48,-36,16,-3)
     projected = zero(h)
@@ -1005,41 +1020,47 @@ end
         _surrogate_chart_error(err) || rethrow()
         nothing
     end
-    candidate = if tangents !== nothing && all(tangent -> all(isfinite,tangent),tangents)
+    if tangents !== nothing && all(tangent -> all(isfinite,tangent),tangents)
         Threads.atomic_add!(_CURVED_NEAR_FLOAT_NORMALS,1)
-        map(tangent -> _curved_near_normal_dot(t.n,tangent),tangents)
     else
         Threads.atomic_add!(_CURVED_NEAR_JET_NORMALS,1)
-        _curved_near_surrogate_normal(g,t)
     end
-    # A supplied derivative can lift even when the position callback
-    # refuses BigFloat or automatic differentiation.
-    witness = try
-        panel.dmap === nothing ? nothing : _curved_near_lifted_normal(panel.dmap(c...),n)
+    dmap = try
+        panel.dmap === nothing ? nothing : _curved_near_lifted_normal(panel.dmap(c...),n,BigFloat)
     catch err
         _surrogate_chart_error(err) || rethrow()
         nothing
     end
-    if witness === nothing
-        witness = try
-            # Compare two one-sided derivatives of the original positions.
-            # Both stencils stay in the chart, even at an undefined corner
-            # derivative of a position formula with a removable singularity.
+    # A callback can return BigFloat values after evaluating in Float64.
+    # Compare against two independent position stencils before rounding
+    # the small normal projections. At a corner use only inward points.
+    budget = ldexp(BigFloat(g.diameter)*_norm3(n),-72)
+    stencil = try
+        origin = chart(c...)
+        if any(x -> x isa BigFloat,origin) && all(isfinite,origin)
             h = ldexp(one(c[1]),-22)
-            coarse = ntuple(i -> _curved_near_position_normal(chart,c,n,i,h),Val(2))
-            fine = ntuple(i -> _curved_near_position_normal(chart,c,n,i,h/2),Val(2))
-            budget = ldexp(BigFloat(g.diameter)*_norm3(n),-72)
-            maximum(abs,coarse .- fine) <= budget ? Float64.(fine) : nothing
-        catch err
-            _surrogate_chart_error(err) || rethrow()
-            nothing
+            coarse = ntuple(i -> _curved_near_position_normal(chart,c,origin,n,i,h),Val(2))
+            fine = ntuple(i -> _curved_near_position_normal(chart,c,origin,n,i,h/2),Val(2))
+            maximum(abs,coarse .- fine) <= budget ? fine : nothing
         end
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
     end
-    if witness === nothing || !all(isfinite,witness)
-        Threads.atomic_add!(_CURVED_NEAR_NORMAL_REJECTIONS,1)
-        throw(ArgumentError("grazing curved Dᵀ strips require a chart or derivative with verifiable BigFloat tangents"))
+    if stencil === nothing || !all(x -> isfinite(Float64(x)),stencil)
+        _curved_near_reject_normal(panel,t)
     end
-    return candidate == witness ? candidate : witness
+    if dmap !== nothing && maximum(abs,dmap .- stencil) <= budget
+        Threads.atomic_add!(_CURVED_NEAR_DMAP_WITNESSES,1)
+        return Float64.(dmap)
+    end
+    Threads.atomic_add!(_CURVED_NEAR_STENCIL_WITNESSES,1)
+    return Float64.(stencil)
+end
+
+@noinline function _curved_near_reject_normal(panel,t)
+    Threads.atomic_add!(_CURVED_NEAR_NORMAL_REJECTIONS,1)
+    throw(ArgumentError("grazing curved Dᵀ strips require verifiable BigFloat tangents for $(_curved_near_source(panel)), target $t"))
 end
 
 function _curved_near_normal_linear(panel,g,t)
@@ -1341,5 +1362,5 @@ function _curved_gl_near_row!(row::AbstractVector{Float64}, g::_CurvedSurrogate,
     normal = t.normal_at_foot ? Val(true) : Val(false)
     on ? _curved_gl_near_fan!(row,g,work,t,kernel,normal) :
          _curved_gl_near_certified_strips!(row,g,work,t,kernel)
-    return _curved_near_check_rows(row)
+    return _curved_near_check_rows(row,work.panel === nothing ? g : work.panel,t)
 end

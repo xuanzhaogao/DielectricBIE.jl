@@ -916,7 +916,7 @@ weighted strips on the unresolved boxes. On-chart targets at order 12
 share certified rectangular rules. An unresolved own row uses checked
 original-chart quadrature and reports tier `:exact_self`.
 For a non-affine strip that uses original-chart Dᵀ normal tangents,
-the chart position or derivative must support their verification in BigFloat.
+the chart positions must support their verification in BigFloat.
 
 Use a cache and its optional scratch in one active call at a time.
 An overlapping row call on the same cache or scratch throws
@@ -928,7 +928,7 @@ function _curved_gcq_near_rows!(rows::AbstractMatrix{Float64}, g::_CurvedSurroga
     _curved_gcq_acquire_lease(cache.in_use)
     try
         _curved_gcq_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
-        return _curved_near_check_rows(rows)
+        return _curved_near_check_rows(rows,cache.panel,targets)
     finally
         cache.in_use[] = false
     end
