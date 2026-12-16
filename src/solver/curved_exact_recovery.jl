@@ -105,31 +105,54 @@ function _curved_recovery_cell_test!(fine, work, P, target, c, segment, cell, ke
     return error
 end
 
-function _curved_recovery_sample_distance(P, (a, b, c, d), center, x, xlow, uwidth, vwidth)
-    # The nine samples guide when to try an order and width comparison.
-    # A quarter of the cell diagonal leaves room between sample points.
-    distance = minimum(_norm3((x .- curved_lpoint(P, u, v)) .+ xlow)
-                       for u in (a, center[1], b), v in (c, center[2], d))
-    return max(0.0, distance - hypot(uwidth, vwidth) / 4)^2
+function _curved_recovery_sample_distance(P, (a, b, c, d), x, xlow)
+    return minimum(_norm3((x .- curved_lpoint(P, u, v)) .+ xlow)
+                   for u in (a, (a + b) / 2, b), v in (c, (c + d) / 2, d))
+end
+
+const _CurvedRecoveryEntry = Tuple{Float64, Int, _CurvedRecoveryCell}
+const _CURVED_RECOVERY_BASE_POPS = 512
+const _CURVED_RECOVERY_POPS_PER_LEVEL = 64
+const _CURVED_RECOVERY_MAX_POPS = 4096
+
+function _curved_recovery_budget(diameter, gap)
+    # A deep split near the foot can expose more support cells at each level.
+    # Cap the level before converting it to an integer, including at zero gap.
+    max_levels = (_CURVED_RECOVERY_MAX_POPS - _CURVED_RECOVERY_BASE_POPS) ÷ _CURVED_RECOVERY_POPS_PER_LEVEL
+    levels = clamp(log2(diameter) - log2(gap), 0.0, max_levels)
+    return _CURVED_RECOVERY_BASE_POPS + _CURVED_RECOVERY_POPS_PER_LEVEL * ceil(Int, levels)
 end
 
 function _curved_exact_foot_free_pass!(row, fine, compensation, work, P, position, x, xlow, n, kernel, order,
                                        exceptions = nothing)
     fill!(row, 0.0)
     fill!(compensation, 0.0)
-    pending = [(i, (a, b, 0.0, 1.0)) for (i, (a, b)) in enumerate(P.ru.segs)]
+    pending = _CurvedRecoveryEntry[]
+    for (segment, (a, b)) in enumerate(P.ru.segs)
+        cell = (a, b, 0.0, 1.0)
+        push!(pending, (_curved_recovery_sample_distance(P, cell, x, xlow), segment, cell))
+    end
+    diameter = _curved_diam(P, 0.0, 1.0, 0.0, 1.0)
+    gap = Inf
     error = 0.0
     tested = 0
-    for _ in 1:1024
+    for popped in 1:_CURVED_RECOVERY_MAX_POPS
         isempty(pending) && break
-        segment, cell = pop!(pending)
+        # Approach the foot using distances on the original chart. New
+        # samples tighten the gap estimate as nearby cells are subdivided.
+        i = argmin(j -> pending[j][1], eachindex(pending))
+        distance, segment, cell = popat!(pending, i)
+        gap = min(gap, distance)
+        popped <= _curved_recovery_budget(diameter, gap) || return (false, false, tested)
         a, b, c, d = cell
         center = ((a + b) / 2, (c + d) / 2)
         yu, yv = _surrogate_fit_tangents(P, center...)
         uwidth, vwidth = (b - a) * _norm3(yu), (d - c) * _norm3(yv)
         image = _curved_recovery_image(P, cell, exceptions)
         distance2 = if image === nothing
-            _curved_recovery_sample_distance(P, cell, center, x, xlow, uwidth, vwidth)
+            # Leave a quarter of the cell diagonal between samples before
+            # testing agreement in quadrature orders and widths.
+            max(0.0, distance - hypot(uwidth, vwidth) / 4)^2
         else
             IA.inf(sum(abs2, image .- position))
         end
@@ -155,7 +178,7 @@ function _curved_exact_foot_free_pass!(row, fine, compensation, work, P, positio
         max(b - a, d - c) > 32eps(Float64) || return (false, false, tested)
         for half in _curved_recovery_split(cell, uwidth >= vwidth)
             half != cell || return (false, false, tested)
-            push!(pending, (segment, half))
+            push!(pending, (_curved_recovery_sample_distance(P, half, x, xlow), segment, half))
         end
     end
     complete = isempty(pending)
