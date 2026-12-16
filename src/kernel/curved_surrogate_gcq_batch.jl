@@ -162,6 +162,7 @@ end
 struct _CurvedGCQNearCache{P<:CurvedPanel}
     geometry::_CurvedSurrogate
     origin::_CurvedCoeff
+    origin_shift::_CurvedCoeff
     panel::P
     work::_CurvedGCQLocalWork
     self_work::_CurvedGCQLocalWork
@@ -477,6 +478,7 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     root_admission = measure_resolved ? _curved_admission_ellipse(g.coeffs,root_theta) : _CURVED_ADMISSION_DISABLED
     root_legacy = _curved_admission_legacy_remainder(root_admission)
     origin = _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.0)))
+    origin_shift = _curved_near_origin_shift(panel,g)
     global_scale = max(sum(norm,g.cu),sum(norm,g.cv))/2
     work = _CurvedGCQLocalWork(panel.ru,panel.rv,g,local_order,radial_order,local_geometry,workspace;
                               exact_patches=rule_store.local_patches)
@@ -487,7 +489,7 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     in_use = scratch === nothing ? Threads.Atomic{Bool}(false) : scratch.in_use
     point_buffers = _curved_gcq_lease_points(scratch)
     own_scratch = scratch === nothing ? nothing : scratch.own
-    return _CurvedGCQNearCache(g,origin,panel,work,self_work,monotone,sizehint!(NTuple{4,Float64}[],64),
+    return _CurvedGCQNearCache(g,origin,origin_shift,panel,work,self_work,monotone,sizehint!(NTuple{4,Float64}[],64),
         legendre,jacobi,transverse,transverse_reference,boxes,rules,hessian,global_scale,
         cutoff2,root_cutoff2,root_legacy,root_admission,Dict{Int,_CurvedAdmissionEllipse}(),workspace,rule_store,
         Dict{Int,Bool}(),admission_theta,refs,max_depth,tree_depth,anisotropic,Float64(min_gap_ratio)*g.diameter,
@@ -530,7 +532,7 @@ function _CurvedGLNearTarget(g::_CurvedSurrogate,cache::_CurvedGCQNearCache,x,
     # the largest threshold at maximum depth, no local tile needs a foot.
     depth_scale = ldexp(cache.global_scale,-cache.max_depth)
     if _curved_gl_batch_distance2(root,cache.origin+w) > max(cache.cutoff2*depth_scale^2,cache.min_gap^2)
-        return _CurvedGLNearTarget((0.0,0.0),Tuple(w),n;check_foot=false)
+        return _curved_gl_near_unplaced_target(w,n,hi,lo)
     end
     target = _curved_gl_near_physical_target(g,hi,lo,n;remember_position=false)
     return _curved_gl_near_reanchor_target(cache.panel,g,target,hi,lo)
@@ -560,18 +562,6 @@ function _curved_gcq_batch_points!(cache,rule::_CurvedGCQBoxRule)
         buffers.rules[slot] = rule
     end
     return buffers.points[slot]
-end
-
-@inline _curved_gcq_box_target_low(g,base,x,t,::Val{:sl}) = zero(_CurvedCoeff)
-
-@inline function _curved_gcq_box_target_low(g,base,x,t,::Val{:dt})
-    # The far placement stores its displacement from the rounded
-    # anchor-frame origin. Preserve the low part of that sum directly.
-    if t.c == (0.0,0.0) && !t.chart_anchored && !t.normal_at_foot
-        return last(_two_sum(base,_CurvedCoeff(t.w)))
-    end
-    high,low = _curved_gcq_dd_target(g,t)
-    return (_CurvedCoeff(high)-x)+_CurvedCoeff(low)
 end
 
 @inline _curved_gcq_box_target(rule::_CurvedGCQBoxRule,x,low) = _curved_gl_batch_tile_target(rule,x,low)
@@ -863,7 +853,7 @@ function _curved_gcq_own_rows!(rows,g,cache,targets,kernel,tiers;max_depth=32)
             fill!(view(rows,:,offset+i),0.0)
             x = t.c == (0.0,0.0) ? cache.origin : _CurvedCoeff(_curved_surrogate_value(g,t.c))
             work.point[i] = x
-            work.point_low[i] = _curved_gcq_box_target_low(g,x,x,t,kernel)
+            work.point_low[i] = _curved_near_batch_target_low(cache,x,t,kernel)
             work.normal[i] = _CurvedCoeff(t.n)
             work.rootdist[i] = _curved_gl_batch_distance2(root,x)
             empty!(work.tails[i])
@@ -897,7 +887,7 @@ function _curved_gcq_batch_tree_rows!(rows,g,cache,work,targets,kernel,tiers)
             base = t.c == (0.0,0.0) ? cache.origin : _CurvedCoeff(_curved_surrogate_value(g,t.c))
             x = base+_CurvedCoeff(t.w)
             work.point[i] = x
-            work.point_low[i] = _curved_gcq_box_target_low(g,base,x,t,kernel)
+            work.point_low[i] = _curved_near_batch_target_low(cache,x,t,kernel)
             work.normal[i] = _CurvedCoeff(t.n)
             work.rootdist[i] = _curved_gl_batch_distance2(root,x)
             empty!(work.tails[i])
@@ -983,7 +973,7 @@ function _curved_gcq_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
         fill!(row,0.0)
         origin = t.c == (0.0,0.0) ? cache.origin : _CurvedCoeff(_curved_surrogate_value(g,t.c))
         x = origin+_CurvedCoeff(t.w)
-        low = _curved_gcq_box_target_low(g,origin,x,t,kernel)
+        low = _curved_near_batch_target_low(cache,x,t,kernel)
         n = _CurvedCoeff(t.n)
         root_distance2 = _curved_gl_batch_distance2(root,x)
         tier = if !on_chart && _curved_gcq_batch_root_admit(cache,x,root_distance2)

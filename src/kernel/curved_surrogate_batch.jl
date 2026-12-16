@@ -175,6 +175,7 @@ struct _CurvedGLNearCache
     geometry::_CurvedSurrogate
     panel::CurvedPanel
     origin::_CurvedCoeff
+    origin_shift::_CurvedCoeff
     work::_CurvedGLNearWorkspace
     close_work::_CurvedGLNearWorkspace
     root::_CurvedGLBatchBox
@@ -202,7 +203,7 @@ struct _CurvedGLNearCache
     min_box_depth::Int
     max_depth::Int
     placement_limit2::Float64
-    targets::Vector{Tuple{Int,_CurvedCoeff,_CurvedCoeff}}
+    targets::Vector{Tuple{Int,_CurvedCoeff,_CurvedCoeff,_CurvedCoeff}}
     smooth_scratch::_CurvedGLBatchScratch
     fine_scratch::_CurvedGLBatchScratch
     projection::Array{Float64,3}
@@ -506,7 +507,8 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
     rejected_boxes = falses(tree_size)
     boxes[1] = root
     origin = _CurvedCoeff(_curved_surrogate_value(g,(0.0,0.0)))
-    targets = Vector{Tuple{Int,_CurvedCoeff,_CurvedCoeff}}(undef,2block_size)
+    origin_shift = _curved_near_origin_shift(panel,g)
+    targets = Vector{Tuple{Int,_CurvedCoeff,_CurvedCoeff,_CurvedCoeff}}(undef,2block_size)
     # Preserve accurate physical placement for close offsets. A distant
     # anchor target only needs to recover its foot if it reaches strips.
     min_gap = 0.02g.diameter
@@ -524,7 +526,7 @@ function _curved_gl_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
         get!(() -> zeros(p,p,block_size),scratch.projections,(p,block_size))
     higher_whole = _curved_gl_higher_whole(g,p,fine_order,box_order,directional_logtol)
     smooth_scratch,fine_scratch = _curved_gl_whole_scratch(scratch,p,smooth_order,fine_order,block_size)
-    return _CurvedGLNearCache(g,panel,origin,work,close_work,root,small,fine,limits,whole_admission,
+    return _CurvedGLNearCache(g,panel,origin,origin_shift,work,close_work,root,small,fine,limits,whole_admission,
                               higher_whole,Ref(zeros(0,0)),box_limits,
                               box_logtol,box_theta,hessian,gradient,boxes,z,w,box_workspace,
                               Ref{Union{Nothing,_CurvedGLTileBuffers}}(tile_buffers),scratch,rule_store,
@@ -565,15 +567,20 @@ function _CurvedGLNearTarget(g::_CurvedSurrogate, cache::_CurvedGLNearCache, x,
     hi, lo = _curved_gl_near_local_position(g,x,owner)
     w = (_CurvedCoeff(hi)-cache.origin)+_CurvedCoeff(lo)
     if _curved_gl_batch_distance2(cache.root,cache.origin+w) > cache.placement_limit2
-        return _CurvedGLNearTarget((0.0,0.0),Tuple(w),n;check_foot=false)
+        return _curved_gl_near_unplaced_target(w,n,hi,lo)
     end
     target = _curved_gl_near_physical_target(g,hi,lo,n;remember_position=false)
     return _curved_gl_near_reanchor_target(cache.panel,g,target,hi,lo)
 end
 
-@inline function _curved_gl_batch_values!(dest, points, x, n, ::Val{K}, jac=nothing) where K
+@inline function _curved_gl_batch_values!(dest, points, x, n, ::Val{K}, jac=nothing, low=nothing) where K
     @inbounds @simd for i in axes(points,1)
         a, b, c = x[1]-points[i,1], x[2]-points[i,2], x[3]-points[i,3]
+        if low !== nothing
+            a += low[1]
+            b += low[2]
+            c += low[3]
+        end
         r2 = muladd(a,a,muladd(b,b,c*c))
         # Admission separates this rule from the target, so every r² is
         # positive. The unchecked square root lets LLVM vectorize the loop.
@@ -589,9 +596,9 @@ function _curved_gl_batch_flush!(rows, cache, rule, scratch, offset, count, kern
     qv,qu = size(rule.v,1),size(rule.u,1)
     packed = vec(scratch.values)
     @inbounds for j in 1:count
-        _, x, n = targets[offset+j]
+        _, x, n, low = targets[offset+j]
         values = view(packed,(j-1)*qv*qu+1:j*qv*qu)
-        _curved_gl_batch_values!(values,rule.points,x,n,kernel,rule.jac)
+        _curved_gl_batch_values!(values,rule.points,x,n,kernel,rule.jac,low)
     end
     moments = view(scratch.moment,:,1:qu*count)
     mul!(moments,transpose(rule.v),view(scratch.values,:,1:qu*count))
@@ -636,7 +643,7 @@ function _curved_gl_prepare_higher_whole!(cache, group)
     return rule
 end
 
-function _curved_gl_add_higher_whole!(rows, cache, x, n, j, distance2, kernel)
+function _curved_gl_add_higher_whole!(rows, cache, x, n, target, j, distance2, kernel)
     isempty(cache.higher_whole) && return false
     distance2 > (0.02cache.geometry.diameter)^2 || return false
     # A target already suitable for a single root tile does not need the
@@ -652,7 +659,8 @@ function _curved_gl_add_higher_whole!(rows, cache, x, n, j, distance2, kernel)
         rule === nothing && (rule = _curved_gl_prepare_higher_whole!(cache,group))
         rule === nothing && continue
         # Keep the contraction dimensions independent of callers' target chunks.
-        _curved_gl_batch_flush!(rows,cache,rule,group.scratch,0,1,kernel,((j,x,n),))
+        low = _curved_near_batch_target_low(cache,x,target,kernel)
+        _curved_gl_batch_flush!(rows,cache,rule,group.scratch,0,1,kernel,((j,x,n,low),))
         return true
     end
     return false
@@ -847,16 +855,24 @@ function _curved_gl_batch_children!(cache,box,index)
     return first:(cache.boxes[first+2] === nothing ? first+1 : first+3)
 end
 
-@inline function _curved_gl_batch_box_target_low(g,x,t,kernel)
-    kernel isa Val{:dt} && t.chart_anchored || return zero(_CurvedCoeff)
-    high,low = _curved_gl_near_dd_target(g,t)
+@inline function _curved_near_batch_target_low(cache,x,t,kernel)
+    if !t.chart_anchored && _curved_gl_near_unplaced(t) && !all(iszero,t.w)
+        residual = if _curved_gl_near_has_position(t)
+            (_CurvedCoeff(t.position.high)-x)+_CurvedCoeff(t.position.low)
+        else
+            last(_two_sum(cache.origin,_CurvedCoeff(t.w)))
+        end
+        return residual+cache.origin_shift
+    end
+    kernel isa Val{:dt} || return zero(_CurvedCoeff)
+    high,low = _curved_gl_near_dd_target(cache.geometry,t)
     return (_CurvedCoeff(high)-x)+_CurvedCoeff(low)
 end
 
 @inline _curved_gl_batch_tile_target(rule,x,low) = (x-rule.center)+(low-rule.center_low)
 
 function _curved_gl_batch_walk!(row, cache, box, index, depth, x, n, target, kernel, lower2,
-                                window=nothing, low=_curved_gl_batch_box_target_low(cache.geometry,x,target,kernel))
+                                window=nothing, low=_curved_near_batch_target_low(cache,x,target,kernel))
     relation = _curved_gl_window_relation(box.bounds,window)
     relation === :inside && return :boxes
     # The parent's enclosure also bounds this patch, including when the
@@ -1154,19 +1170,19 @@ function _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
         tier = _curved_gl_batch_root_tier(cache,distance2,x)
         if tier === :smooth
             ns += 1
-            cache.targets[ns] = (j,x,n)
+            cache.targets[ns] = (j,x,n,_curved_near_batch_target_low(cache,x,t,kernel))
             if ns == batch
                 _curved_gl_batch_flush!(rows,cache,cache.smooth,cache.smooth_scratch,0,ns,kernel)
                 ns = 0
             end
         elseif tier === :fine
             nf += 1
-            cache.targets[batch+nf] = (j,x,n)
+            cache.targets[batch+nf] = (j,x,n,_curved_near_batch_target_low(cache,x,t,kernel))
             if nf == batch
                 _curved_gl_batch_flush!(rows,cache,cache.fine,cache.fine_scratch,batch,nf,kernel)
                 nf = 0
             end
-        elseif _curved_gl_add_higher_whole!(rows,cache,x,n,j,distance2,kernel)
+        elseif _curved_gl_add_higher_whole!(rows,cache,x,n,t,j,distance2,kernel)
             tier = :higher_whole
         else
             row = view(rows,:,j)
@@ -1178,7 +1194,7 @@ function _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
             can_window = cache.max_depth > _CURVED_GL_CLOSE_DEPTH && sum(size(g.coeffs)) >= 8
             # At grazing incidence even a well-resolved box can lose the
             # small normal numerator when it subtracts cached positions.
-            close_edge_dt = can_window && !interior && kernel isa Val{:dt} &&
+            close_edge_dt = can_window && t.chart_anchored && !interior && kernel isa Val{:dt} &&
                             gap2 < (0.008g.diameter)^2
             close = iszero(gap2) || close_edge_dt || (interior && gap2 < (0.02g.diameter)^2)
             use_window = close && can_window && !iszero(gap2) &&
@@ -1190,7 +1206,7 @@ function _curved_gl_near_leased_rows!(rows,g,cache,targets,kernel,tiers)
                 end
                 window = use_window ? _curved_gl_close_bounds(t,kernel,
                     _CURVED_GL_CLOSE_DEPTH + _curved_gl_try_narrow_window(cache,t,kernel)) : nothing
-                push!(box_batch.targets,(j,x,n,_curved_gl_batch_box_target_low(g,x,t,kernel)))
+                push!(box_batch.targets,(j,x,n,_curved_near_batch_target_low(cache,x,t,kernel)))
                 push!(box_batch.windows,window)
                 if length(box_batch.targets) == _CURVED_GL_BOX_BLOCK
                     _curved_gl_box_group_flush!(rows,cache,box_batch,targets,kernel,tiers)

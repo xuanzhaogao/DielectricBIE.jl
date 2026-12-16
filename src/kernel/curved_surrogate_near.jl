@@ -208,17 +208,20 @@ _curved_near_dd_displacement(map,c,xh,xl) = nothing
     return _curved_gl_near_chart_target(t,w)
 end
 
-@noinline function _curved_near_big_displacement(map::F,c,xh,xl) where F
-    # The needed foot evaluation also tests whether the chart supports
-    # lifted coordinates. A separate probe would evaluate the chart twice.
+@noinline function _curved_near_lifted_point(map::F,c) where F
     lifted = try
         map(BigFloat(c[1]),BigFloat(c[2]))
     catch err
         _surrogate_chart_error(err) || rethrow()
         nothing
     end
-    if lifted !== nothing && any(x -> x isa BigFloat,lifted)
-        ntuple(Val(3)) do i
+    return lifted !== nothing && any(x -> x isa BigFloat,lifted) ? lifted : nothing
+end
+
+@noinline function _curved_near_big_displacement(map::F,c,xh,xl) where F
+    lifted = _curved_near_lifted_point(map,c)
+    if lifted !== nothing
+        return ntuple(Val(3)) do i
             Float64((BigFloat(xh[i])-BigFloat(lifted[i]))+BigFloat(xl[i]))
         end
     else
@@ -235,7 +238,13 @@ const _CURVED_GL_UNANCHORED_REJECTIONS = Threads.Atomic{Int}(0)
 _curved_gl_unanchored_rejections() = _CURVED_GL_UNANCHORED_REJECTIONS[]
 
 @inline _curved_gl_near_has_position(t) = !isnan(t.position.high[1])
-@inline _curved_gl_near_anchor_ready(t) = t.chart_anchored || (!_curved_gl_near_has_position(t) && !t.check_foot)
+@inline _curved_gl_near_unplaced(t) = !t.check_foot && t.c == (0.0,0.0)
+@inline _curved_gl_near_anchor_ready(t) =
+    t.chart_anchored || _curved_gl_near_unplaced(t) || (!_curved_gl_near_has_position(t) && !t.check_foot)
+
+@inline _curved_gl_near_unplaced_target(w,n,hi,lo) =
+    _CurvedGLNearTarget((0.0,0.0),Tuple(w),n;check_foot=false,
+                        position=_CurvedGLPhysicalPosition(Tuple(hi),Tuple(lo)))
 
 @noinline function _curved_gl_near_reject_unanchored()
     Threads.atomic_add!(_CURVED_GL_UNANCHORED_REJECTIONS,1)
@@ -243,9 +252,15 @@ _curved_gl_unanchored_rejections() = _CURVED_GL_UNANCHORED_REJECTIONS[]
 end
 
 function _curved_gl_near_anchor_target(panel,g,t)::_CurvedGLNearTarget
-    _curved_gl_near_anchor_ready(t) && return t
-    _curved_gl_near_has_position(t) || _curved_gl_near_reject_unanchored()
+    t.chart_anchored && return t
+    if !_curved_gl_near_has_position(t)
+        _curved_gl_near_anchor_ready(t) || _curved_gl_near_reject_unanchored()
+        return t
+    end
     position = t.position
+    if _curved_gl_near_unplaced(t)
+        t = _curved_gl_near_physical_target(g,position.high,position.low,t.n;remember_position=false)
+    end
     return _curved_gl_near_reanchor_target(panel,g,t,position.high,position.low)
 end
 
@@ -255,13 +270,16 @@ end
 end
 
 @noinline function _curved_gl_near_pending_targets(cache,targets)::Vector{_CurvedGLNearTarget}
-    return _CurvedGLNearTarget[_curved_gl_near_anchor_target(cache.panel,cache.geometry,t) for t in targets]
+    return _CurvedGLNearTarget[_curved_gl_near_anchor_ready(t) ? t :
+                               _curved_gl_near_anchor_target(cache.panel,cache.geometry,t) for t in targets]
 end
 
 function _curved_gl_near_recover_anchor(cache,t)::_CurvedGLNearTarget
     t.chart_anchored && return t
     g = cache.geometry
-    hi,lo = if t.c == (0.0,0.0)
+    hi,lo = if _curved_gl_near_has_position(t)
+        t.position.high,t.position.low
+    elseif t.c == (0.0,0.0)
         parts = map(_two_sum,Tuple(cache.origin),t.w)
         map(first,parts),map(last,parts)
     else
@@ -269,6 +287,17 @@ function _curved_gl_near_recover_anchor(cache,t)::_CurvedGLNearTarget
     end
     target = _curved_gl_near_physical_target(g,hi,lo,t.n;remember_position=false)
     return _curved_gl_near_reanchor_target(cache.panel,g,target,hi,lo)
+end
+
+function _curved_near_origin_shift(panel,g)
+    # The integrated fit is pinned at the rounded chart corner. A target
+    # supplied in physical coordinates needs the translation between that
+    # frame and the lifted chart. Foot-relative rows already cancel it.
+    c = (0.0,0.0)
+    lifted = _curved_near_lifted_point(panel.lmap,c)
+    (lifted === nothing || !all(isfinite,lifted)) && return zero(_CurvedCoeff)
+    hi,lo = _curved_gl_near_dd_position(g,c,zero(_CurvedCoeff))
+    return _CurvedCoeff(ntuple(i -> Float64((BigFloat(hi[i])-lifted[i])+BigFloat(lo[i])),Val(3)))
 end
 
 function _curved_gl_near_descend(g,c,w,direction,scale)
@@ -1301,7 +1330,7 @@ function _curved_gl_near_row!(row::AbstractVector{Float64}, g::_CurvedSurrogate,
     length(row) == length(work.lu)*length(work.lv) || throw(DimensionMismatch("curved near row length"))
     max(size(g.coeffs)...,size(g.cu,2),size(g.cv,2)) <= size(work.pos,1) ||
         throw(DimensionMismatch("curved near workspace geometry degree"))
-    if !_curved_gl_near_anchor_ready(t)
+    if !t.chart_anchored && (_curved_gl_near_has_position(t) || t.check_foot)
         panel = work.panel
         panel !== nothing && panel.lpoints === g.source_lpoints || _curved_gl_near_reject_unanchored()
         t = _curved_gl_near_anchor_target(panel,g,t)

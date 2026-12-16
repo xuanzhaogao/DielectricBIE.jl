@@ -107,6 +107,24 @@ end
     scalar = similar(rows,length(panel.points),1)
     DB._curved_gcq_near_rows!(scalar,g,cache,[t],Val(:dt))
     @test isequal(vec(scalar),view(rows,:,1))
+
+    far_foot = (0.37,0.5)
+    far = local_chart(big.(far_foot)...).+(2big(g.diameter)).*big.(normal)
+    for (physical,foot,expected) in ((local_chart(u,v),(0.37,1.0),:boxes),
+                                     (far,far_foot,:smooth))
+        high = Float64.(physical)
+        low = Float64.(physical.-big.(high))
+        w = (DB._CurvedCoeff(high)-cache.origin)+DB._CurvedCoeff(low)
+        unplaced = DB._curved_gl_near_unplaced_target(w,normal,high,low)
+        for kernel in (Val(:sl),Val(:dt))
+            DB._curved_gcq_near_rows!(rows,g,cache,fill(unplaced,32),kernel;tiers)
+            @test all(==(expected),tiers)
+            DB._curved_gcq_near_rows!(scalar,g,cache,[unplaced],kernel)
+            @test isequal(vec(scalar),view(rows,:,1))
+            DB._curved_gcq_exact_near_row!(reference,panel,work,foot,high,normal,kernel;xlow=low)
+            @test sum(abs,vec(scalar).-reference) <= 1e-12sum(abs,reference)
+        end
+    end
 end
 
 @testset "Certified exact-chart GCQ rows" begin
