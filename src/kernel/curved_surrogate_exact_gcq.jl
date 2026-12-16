@@ -297,9 +297,10 @@ function _curved_gcq_exact_near_row!(row,panel::CurvedPanel,x,n,kernel::Val; xlo
 end
 
 """
-Reuse one GCQ workspace and an original-chart foot. Pass `nothing` to find
-the foot. An invalid supplied foot is repaired once. If stationarity
-cannot be verified, throw before attempting foot-graded quadrature.
+Reuse one GCQ workspace and an original-chart foot. The caller supplies
+the nearest foot when known. Pass `nothing` to search the chart. A
+supplied foot that fails constrained stationarity is repaired once.
+Failure to verify stationarity throws before foot-graded quadrature.
 """
 function _curved_gcq_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGCQExactWork,foot,x,n,
                                     kernel::Val; xlow=(0.0,0.0,0.0), closest=_curved_closest)

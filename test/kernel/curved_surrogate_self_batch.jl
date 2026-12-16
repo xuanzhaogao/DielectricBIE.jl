@@ -825,4 +825,13 @@ end
     @test DB._curved_exact_foot_repairs() == repairs+1
     @test DB._curved_exact_foot_repair_failures() == failures+1
     @test DB._curved_gl_exact_composite_exits() == exits
+
+    u,v,_ = DB._curved_closest(panel,x)
+    @test iszero(u) && v ≈ 0.72
+    for supplied in (nothing,foot)
+        DB._curved_gl_exact_near_row!(stream,panel,work,supplied,x,n,Val(:sl))
+        @test sum(abs,stream.-scalar) <= 1e-12sum(abs,scalar)
+    end
+    @test DB._curved_exact_foot_repairs() == repairs+2
+    @test DB._curved_exact_foot_repair_failures() == failures+1
 end

@@ -55,6 +55,7 @@ _curved_exact_foot_repair_failures() = _CURVED_EXACT_FOOT_REPAIR_FAILURES[]
 @inline function _curved_exact_foot_stationary(u,w,tangent,tol)
     e = _dot3(w,tangent)
     allowed = tol*_norm3(tangent)
+    isfinite(e) && isfinite(allowed) || return false
     # At either endpoint only the inward parameter direction is feasible.
     return u == 0 ? e <= allowed : u == 1 ? e >= -allowed : abs(e) <= allowed
 end
@@ -341,9 +342,10 @@ function _curved_gl_exact_near_row!(row,panel::CurvedPanel,x,normal,kernel::Val;
 end
 
 """
-Reuse one GL workspace and an original-chart foot. Pass `nothing` to find
-the foot. An invalid supplied foot is repaired once. If stationarity
-cannot be verified, throw before attempting foot-graded quadrature.
+Reuse one GL workspace and an original-chart foot. The caller supplies
+the nearest foot when known. Pass `nothing` to search the chart. A
+supplied foot that fails constrained stationarity is repaired once.
+Failure to verify stationarity throws before foot-graded quadrature.
 """
 function _curved_gl_exact_near_row!(row,panel::CurvedPanel,work::_CurvedGLExactWork,foot,x,normal,
                                    kernel::Val; xlow=(0.0,0.0,0.0), closest=_curved_closest)

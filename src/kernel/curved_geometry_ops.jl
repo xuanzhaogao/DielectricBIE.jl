@@ -39,24 +39,41 @@ _norm3(a) = sqrt(_dot3(a, a))
 
 _tangents(P, u, v) = P.dmap === nothing ? curved_frame(P, u, v)[1:2] : P.dmap(u, v)
 
-# the parameters (u, v) of the point of panel P closest to x (panel frame), and the distance: Gauss-Newton from the
-# nearest node, clamped to the parameter square (stopped where a map is singular, e.g. a polar chart's pole at a corner)
+# Parameters and distance to a closest point, starting from the nearest node.
+# Minimize the Gauss–Newton model over the square, including along active edges.
 function _curved_closest(P, x)
     nv = length(P.rv.x)
     i = argmin(k -> sum(abs2, x .- P.lpoints[k]), eachindex(P.lpoints))
-    u, v = P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1]
+    c = (P.ru.x[(i - 1) ÷ nv + 1], P.rv.x[(i - 1) % nv + 1])
+    point = curved_lpoint(P,c...)
+    w = x .- point
     for _ in 1:50
-        yu, yv = _tangents(P, u, v)
-        d = x .- curved_lpoint(P, u, v)
-        a, b, c = _dot3(yu, yu), _dot3(yu, yv), _dot3(yv, yv)
-        gu, gv = _dot3(yu, d), _dot3(yv, d)
-        det = a * c - b^2
-        un = clamp(u + (c * gu - b * gv) / det, 0.0, 1.0); vn = clamp(v + (a * gv - b * gu) / det, 0.0, 1.0)
-        (isfinite(un) && isfinite(vn) && all(isfinite, _tangents(P, un, vn)[1])) || break
-        (un, vn) == (u, v) && break
-        u, v = un, vn
+        yu,yv = _tangents(P,c...)
+        all(isfinite,yu) && all(isfinite,yv) || break
+        trial = _curved_gl_near_foot_step(c,w,yu,yv)
+        accepted = false
+        for _ in 1:12
+            trial == c && break
+            y = curved_lpoint(P,trial...)
+            step = y .- point
+            # Compare the change in squared distance to preserve small
+            # decreases when the normal gap dominates the objective.
+            change = _dot3(step,step .- 2 .* w)
+            if change > 0
+                # Check a marginal rejection with an uncancelled chart step.
+                step = _curved_diff(P,c,trial)
+                change = _dot3(step,step .- 2 .* w)
+            end
+            if change <= 0
+                c,point,w = trial,y,x .- y
+                accepted = true
+                break
+            end
+            trial = (c .+ trial)./2
+        end
+        accepted || break
     end
-    return u, v, sqrt(sum(abs2, x .- curved_lpoint(P, u, v)))
+    return c...,_norm3(w)
 end
 
 # A point x (P's anchor frame) as a target of the curved panel P: its closest point (u*, v*) of P (the foot), its
