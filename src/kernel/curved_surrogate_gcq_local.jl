@@ -167,42 +167,6 @@ struct _CurvedGCQLocalTarget
     separation2::Float64
 end
 
-_curved_gcq_normal_dot(n,a) = Float64(_dot3(_DD.(n),_DD.(Float64.(a))))
-
-_curved_gcq_surrogate_normal(g,t) = (_dot3(t.n,_surrogate_jet(g,t.c,(1.0,0.0)).linear),
-                                    _dot3(t.n,_surrogate_jet(g,t.c,(0.0,1.0)).linear))
-
-function _curved_gcq_normal_linear(panel,g,t)
-    # An affine surrogate already has constant tangents. Keep prepared
-    # affine rows independent of the chart callbacks.
-    if panel === nothing || all(C -> all(iszero,C),(g.cuu,g.cuv,g.cvv))
-        return _curved_gcq_surrogate_normal(g,t)
-    end
-    # A graded panel can differentiate its patch directly. The anchor
-    # shift in its local position has zero derivative.
-    direct = _curved_gl_self_direct_lift(panel.lmap)
-    chart = direct === nothing ? panel.lmap : direct
-    u,v = BigFloat.(t.c)
-    lifted = try
-        _map_derivative(s -> chart(s,v),u),_map_derivative(s -> chart(u,s),v)
-    catch err
-        _surrogate_chart_error(err) || rethrow()
-        nothing
-    end
-    if lifted !== nothing && all(tangent -> all(isfinite,tangent) &&
-                                           any(x -> x isa BigFloat && !iszero(x),tangent),lifted)
-        n = BigFloat.(t.n)
-        return map(tangent -> Float64(_dot3(n,tangent)),lifted)
-    end
-    tangents = try
-        _surrogate_fit_tangents(panel,t.c...)
-    catch err
-        _surrogate_chart_error(err) || rethrow()
-        return _curved_gcq_surrogate_normal(g,t)
-    end
-    return map(tangent -> _curved_gcq_normal_dot(t.n,tangent),tangents)
-end
-
 _CurvedGCQLocalTarget(g::_CurvedSurrogate,t,kernel::Val,separation2=0.16) =
     _CurvedGCQLocalTarget(nothing,g,t,kernel,separation2)
 
@@ -219,11 +183,11 @@ function _CurvedGCQLocalTarget(panel::Union{Nothing,CurvedPanel},g::_CurvedSurro
     # numerator. Form the first-order normal terms on the original
     # chart and let the surrogate supply the quadratic remainder.
     linear = if kernel isa Val{:dt} && !(t.normal_at_foot && all(iszero,t.w))
-        _curved_gcq_normal_linear(panel,g,t)
+        _curved_near_normal_linear(panel,g,t)
     else
         (0.0,0.0)
     end
-    wn = kernel isa Val{:dt} ? _curved_gcq_normal_dot(t.n,t.w) : 0.0
+    wn = kernel isa Val{:dt} ? _curved_near_normal_dot(t.n,t.w) : 0.0
     return _CurvedGCQLocalTarget(t,metric,_surrogate_coordinate.(t.c),(wn,linear...),separation2)
 end
 
