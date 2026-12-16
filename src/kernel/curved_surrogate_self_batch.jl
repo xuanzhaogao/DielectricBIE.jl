@@ -336,9 +336,9 @@ end
 # for a weak nonzero, dimensionless Dᵀ action.
 _curved_gl_self_weak(scale) = 0.0 < scale <= 1e-3
 
-@noinline function _curved_gl_self_original_chart!(row, panel, node)
+@noinline function _curved_gl_self_original_chart!(row, panel, node, exits)
     exact = try
-        _curved_gl_exact_self_row!(similar(row),panel,node,Val(:dt))
+        _curved_gl_exact_self_row!(similar(row),panel,node,Val(:dt),exits)
     catch err
         _surrogate_chart_error(err) || rethrow()
         Threads.atomic_add!(_CURVED_GL_SELF_ORIGINAL_CHART_FAILURES,1)

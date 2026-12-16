@@ -1197,7 +1197,7 @@ function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::Ab
                 nodes[b] = _gl_self_node(ps[k], Ts[k], t)
             end
             _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, work, radials[k],
-                                    batch_state.self_rule_store)
+                                    batch_state.self_rule_store; exact_inputs)
             batch_counts[i] = _CurvedBatchCounts((length(ix), 0, 0, 0))
         elseif kind === :strip
             counts[i] = _curved_gl_source_rows!(sink!, gs[k], Ts[k], k, ix, key, _curved_batch_walk_workspace!(work), work.walk_rows; η_leaf, max_depth, batch)

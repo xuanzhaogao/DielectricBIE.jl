@@ -199,6 +199,7 @@ struct _CurvedGCQNearCache{P<:CurvedPanel}
     point_buffers::Dict{Int,_CurvedGCQPointBuffers}
     own_fallbacks::Base.RefValue{Int}
     in_use::Threads.Atomic{Bool}
+    composite_exits::Threads.Atomic{Int}
 end
 
 function _curved_gcq_batch_u(rule, legendre, jacobi, ua, ub,scratch=_CurvedGCQAxisScratch())
@@ -419,7 +420,8 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
                                 anisotropic::Bool=length(panel.rv.x)==12 || _curved_admission_aspect_margin(g)>2log(2),
                                 rule_store::_CurvedGCQRuleStore=_curved_gcq_rule_store(panel,g),
                                 scratch::Union{Nothing,_CurvedGCQNearScratch}=nothing,
-                                min_gap_ratio::Real=length(panel.rv.x)==12 ? 0.015 : 0.04)
+                                min_gap_ratio::Real=length(panel.rv.x)==12 ? 0.015 : 0.04,
+                                composite_exits::Threads.Atomic{Int}=_CURVED_GCQ_EXACT_COMPOSITE_EXITS)
     _curved_surrogate_has_collapsed_edge(g) &&
         throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
     is_gcq(panel.ru) && length(panel.rv.segs) == 1 && panel.rv.pw == 0 ||
@@ -494,7 +496,7 @@ function _curved_gcq_near_cache(panel::CurvedPanel, g::_CurvedSurrogate;
         (zeros(v_order,order),zeros(refined_order,order)),zeros(pv,order),zeros(pv,pu),
         Ref{Union{Nothing,_CurvedGCQBoxBatch}}(nothing),
         Ref{Union{Nothing,_CurvedGCQOwnTree}}(nothing),
-        Ref{Union{Nothing,_CurvedGCQOwnStrips}}(nothing),own_scratch,point_buffers,Ref(0),in_use)
+        Ref{Union{Nothing,_CurvedGCQOwnStrips}}(nothing),own_scratch,point_buffers,Ref(0),in_use,composite_exits)
 end
 
 _curved_gcq_lease_points(::Nothing) = Dict{Int,_CurvedGCQPointBuffers}()

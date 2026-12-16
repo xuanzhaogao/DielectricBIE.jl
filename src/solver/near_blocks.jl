@@ -1100,13 +1100,16 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     exact_inputs = if q isa Union{_BatchCurvedNear, _ExactCurvedNear} && kernel !== :dl
         (; anchors = map(p -> p.anchor, ps), sources = prod, targets = tsl, row_positions = rpos, coordinates = X, owners,
            counts = Ref(_EMPTY_CURVED_EXACT), elapsed_ns = Threads.Atomic{UInt64}(0),
+           gl_composite = Threads.Atomic{Int}(0), gcq_composite = Threads.Atomic{Int}(0),
+           foot_repairs = Threads.Atomic{Int}(0), foot_repair_failures = Threads.Atomic{Int}(0),
+           foot_free_rows = Threads.Atomic{Int}(0),
            foot_free_cells = Threads.Atomic{Int}(0), foot_free_ns = Threads.Atomic{UInt64}(0),
            interval_exceptions = _CurvedIntervalExceptions())
     else
         nothing
     end
-    certificate_start = exact_inputs === nothing ? nothing : _curved_certificate_exits()
-    work_start = exact_inputs === nothing ? nothing : _curved_certificate_work()
+    strip_start = exact_inputs === nothing ? nothing : _curved_gl_strip_stats()
+    work_start = exact_inputs === nothing ? nothing : _curved_kernel_certificate_work()
     gcq_fallback_start = exact_inputs === nothing ? UInt64(0) : _curved_gcq_own_fallback_ns()
     before_dispatch = time_ns()
     if plan !== nothing
@@ -1182,11 +1185,15 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
         stats = merge(stats, (; batch_placement, curved_placement_fallbacks))
     end
     if exact_inputs !== nothing
-        # B's counters are process-wide. The A exact-row timer sums job times.
-        curved_certificate_exits = map(-, _curved_certificate_exits(), certificate_start)
-        curved_certificate_work = map(-, _curved_certificate_work(), work_start)
+        # Strip and standalone kernel telemetry are process-global deltas.
+        # Exact composite exits, recovery counts and timers belong to this build.
+        curved_certificate_exits = (; gl_composite = exact_inputs.gl_composite[],
+            gcq_composite = exact_inputs.gcq_composite[], map(-, _curved_gl_strip_stats(), strip_start)...)
+        curved_certificate_work = map(-, _curved_kernel_certificate_work(), work_start)
         curved_certificate_work = merge(curved_certificate_work,
-            (; exact_foot_free_cells = exact_inputs.foot_free_cells[],
+            (; exact_foot_free_rows = exact_inputs.foot_free_rows[], exact_foot_repairs = exact_inputs.foot_repairs[],
+               exact_foot_repair_failures = exact_inputs.foot_repair_failures[],
+               exact_foot_free_cells = exact_inputs.foot_free_cells[],
                interval_exceptions = exact_inputs.interval_exceptions.counts))
         cf.verbose && @info "curved interval recovery" interval_exceptions=curved_certificate_work.interval_exceptions
         t_curved_exact_rows = exact_inputs.elapsed_ns[] * 1e-9

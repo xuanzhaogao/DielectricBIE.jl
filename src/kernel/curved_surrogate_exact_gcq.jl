@@ -255,14 +255,16 @@ function _curved_gcq_exact_check(row,panel,kernel::Val{K}) where K
 end
 
 """Fill one original-chart GCQ self row in the panel's v-fast density order."""
-function _curved_gcq_exact_self_row!(row,panel::CurvedPanel,node::Int,kernel::Val)
+function _curved_gcq_exact_self_row!(row,panel::CurvedPanel,node::Int,kernel::Val,
+                                    exits = _CURVED_GCQ_EXACT_COMPOSITE_EXITS)
     checkbounds(panel.points,node)
     nv = length(panel.rv.x)
     c = (panel.ru.x[cld(node,nv)],panel.rv.x[mod1(node,nv)])
-    return _curved_gcq_exact_self_row!(row,panel,c,panel.normals[node],kernel)
+    return _curved_gcq_exact_self_row!(row,panel,c,panel.normals[node],kernel,exits)
 end
 
-function _curved_gcq_exact_self_row!(row,panel::CurvedPanel,c::NTuple{2,Float64},n,kernel::Val)
+function _curved_gcq_exact_self_row!(row,panel::CurvedPanel,c::NTuple{2,Float64},n,kernel::Val,
+                                    exits = _CURVED_GCQ_EXACT_COMPOSITE_EXITS)
     _curved_gcq_exact_check(row,panel,kernel)
     target = _curved_exact_target(panel,c,nothing,n,Val(true))
     segment = findfirst(b -> b[1] <= c[1] <= b[2],panel.ru.segs)
@@ -287,7 +289,7 @@ function _curved_gcq_exact_self_row!(row,panel::CurvedPanel,c::NTuple{2,Float64}
         error <= 2.5e-13sum(abs,row) && return row
         isfinite(error) || break
     end
-    Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS,1)
+    Threads.atomic_add!(exits,1)
     return row
 end
 
@@ -316,12 +318,13 @@ function _curved_gcq_exact_target_row!(row,panel,work,target,kernel)
     return row
 end
 
-function _curved_gcq_exact_target_row!(row, panel, work, target, kernel, ::Val{Checked}) where Checked
+function _curved_gcq_exact_target_row!(row, panel, work, target, kernel, ::Val{Checked},
+                                      exits = _CURVED_GCQ_EXACT_COMPOSITE_EXITS) where Checked
     c = Tuple(Float64.(target.c))
     gap = _norm3(Float64.(target.w))
     rectangles = _curved_gcq_exact_rectangles(panel,c,gap,nothing)
     error = _curved_gcq_exact_products!(row,work,panel,target,c,rectangles,kernel)
     isfinite(error) && return true
-    Checked || Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS,1)
+    Checked || Threads.atomic_add!(exits,1)
     return false
 end

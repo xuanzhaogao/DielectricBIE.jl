@@ -339,7 +339,8 @@ function _curved_batch_self_radials(gs, items)
 end
 
 function _curved_batch_gl_self!(sink!::F, g, T, k, ix, nodes, kernel::Val{K},
-                                work::_CurvedBatchWorkspace, radial = nothing, rule_store = nothing) where {F, K}
+                                work::_CurvedBatchWorkspace, radial = nothing, rule_store = nothing;
+                                exact_inputs = nothing) where {F, K}
     P, s = g.P, g.surrogate
     p = length(P.ru.x)
     K === :dt && _curved_check_normals(g, T, ix; who = "curved GL self batch")
@@ -347,6 +348,7 @@ function _curved_batch_gl_self!(sink!::F, g, T, k, ix, nodes, kernel::Val{K},
     scratch = work.self
     if scratch === nothing
         scratch = _CurvedGLSelfScratch(; rule_store)
+        exact_inputs === nothing || (scratch.local_frame.composite_exits = exact_inputs.gl_composite)
         work.self = scratch
     end
     if radial === nothing
@@ -368,10 +370,12 @@ struct _CurvedBatchSourcePlan
     positions::_CurvedBatchPositions
 end
 
-_curved_batch_stream_cache(P, s, rule_store::_CurvedGLRuleStore; scratch = nothing) =
+_curved_batch_stream_cache(P, s, rule_store::_CurvedGLRuleStore; scratch = nothing, exact_inputs = nothing) =
     _curved_gl_near_cache(P, s; rule_store, scratch)
-_curved_batch_stream_cache(P, s, rule_store::_CurvedGCQRuleStore; scratch = nothing) =
-    _curved_gcq_near_cache(P, s; rule_store, scratch)
+function _curved_batch_stream_cache(P, s, rule_store::_CurvedGCQRuleStore; scratch = nothing, exact_inputs = nothing)
+    exits = exact_inputs === nothing ? _CURVED_GCQ_EXACT_COMPOSITE_EXITS : exact_inputs.gcq_composite
+    return _curved_gcq_near_cache(P, s; rule_store, scratch, composite_exits = exits)
+end
 
 function _curved_batch_lease!(work::_CurvedBatchWorkspace, ::_CurvedGLRuleStore, own_rule_store)
     scratch = work.gl
@@ -455,7 +459,7 @@ function _curved_batch_stream_rows!(sink!::F, g::_CurvedGeom, T, k, ix, kind, ke
                                     η_leaf, max_depth, batch, exact_inputs, own_rule_store = nothing) where F
     P, s = g.P, g.surrogate
     scratch = _curved_batch_lease!(work, plan.source, own_rule_store)
-    cache = _curved_batch_stream_cache(P, s, plan.source; scratch)
+    cache = _curved_batch_stream_cache(P, s, plan.source; scratch, exact_inputs)
     n, offset, foot = _curved_batch_nonself_rows!(sink!, g, cache, T, k, ix, kernel, work,
                                                   plan.positions; η_leaf, max_depth, batch, exact_inputs)
     return _CurvedBatchCounts(kind === :gcq ? (0, n, offset, foot) : (n, 0, offset, foot))

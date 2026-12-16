@@ -3,7 +3,6 @@
 const _CurvedExactCounts = NamedTuple{
     (:gl_self, :gl_near, :gcq_self, :gcq_near), NTuple{4, Int}}
 const _EMPTY_CURVED_EXACT = _CurvedExactCounts((0, 0, 0, 0))
-const _CURVED_EXACT_FOOT_FREE_ROWS = Threads.Atomic{Int}(0)
 
 _exact_gl_rule(r) = !is_gcq(r) && iszero(r.pw) && isone(r.P)
 _curved_exact_kind(P) = :walk
@@ -13,12 +12,9 @@ function _curved_exact_kind(P::CurvedPanel)
     return is_gcq(P.ru) ? :exact_gcq : :walk
 end
 
-function _curved_certificate_exits()
-    return (; gl_composite = _curved_gl_exact_composite_exits(),
-            gcq_composite = _curved_gcq_exact_composite_exits(), _curved_gl_strip_stats()...)
-end
-
-function _curved_certificate_work()
+# The standalone kernel counters are process-global. A build uses
+# these snapshots as telemetry and owns its exact recovery counts.
+function _curved_kernel_certificate_work()
     retries = _curved_gl_self_rule_retries()
     original = _curved_gl_self_original_chart_rows()
     local_frame = _curved_gl_self_local_frame_rows()
@@ -41,10 +37,7 @@ function _curved_certificate_work()
             gl_self_local_frame_rejections = local_frame.rejected,
             gl_self_planar_rows = local_frame.planar,
             gl_self_original_chart_rows = original.rows,
-            gl_self_original_chart_failures = original.failures,
-            exact_foot_free_rows = _CURVED_EXACT_FOOT_FREE_ROWS[],
-            exact_foot_repairs = _curved_exact_foot_repairs(),
-            exact_foot_repair_failures = _curved_exact_foot_repair_failures())
+            gl_self_original_chart_failures = original.failures)
 end
 
 function _curved_exact_offset(P, inputs, k, row)
@@ -78,16 +71,16 @@ end
 
 # The B self interface uses node indices. For an explicit GL contact off
 # the nodes use the same certified rule, centered at the already placed foot.
-function _curved_exact_gl_contact!(row, P, c, n, kernel::Val{K}) where K
+function _curved_exact_gl_contact!(row, P, c, n, kernel::Val{K}, exits) where K
     target = _curved_exact_target(P, c, nothing, n, Val(true))
-    _curved_gl_exact_row!(row, P, target, kernel, _CurvedGLExactWork(P))
+    _curved_gl_exact_row!(row, P, target, kernel, _CurvedGLExactWork(P), Val(false), exits)
     K === :dt && (row .*= _norm3(n))
     return nothing
 end
 
 # A contact away from the GCQ nodes uses the same exact-chart subdivision
 # as an own node, with the contact's parameters in the regular Duffy cell.
-function _curved_exact_gcq_contact!(row, P, c, n, cell, kernel::Val{K}) where K
+function _curved_exact_gcq_contact!(row, P, c, n, cell, kernel::Val{K}, exits) where K
     target = _curved_exact_target(P, c, nothing, n, Val(true))
     work = _CurvedGCQExactWork(P)
     regular = similar(row)
@@ -106,7 +99,7 @@ function _curved_exact_gcq_contact!(row, P, c, n, cell, kernel::Val{K}) where K
         end
         isfinite(error) || break
     end
-    Threads.atomic_add!(_CURVED_GCQ_EXACT_COMPOSITE_EXITS, 1)
+    Threads.atomic_add!(exits, 1)
     K === :dt && (row .*= _norm3(n))
     return nothing
 end
@@ -114,8 +107,9 @@ end
 # Recover from the capped iterate without repeating the original search.
 # Before grading a rule at a foot, exclude every cell outside its convex
 # neighborhood using the original chart's interval bounds.
-function _curved_exact_retry_target(P, x, xlow, n, foot, exceptions = nothing)
-    Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIRS, 1)
+function _curved_exact_retry_target(P, x, xlow, n, foot;
+        exceptions = nothing, repairs = _CURVED_EXACT_FOOT_REPAIRS, failures = _CURVED_EXACT_FOOT_REPAIR_FAILURES)
+    Threads.atomic_add!(repairs, 1)
     lifted_x = map((hi, lo) -> BigFloat(hi) + BigFloat(lo), x, xlow)
     position = map((hi, lo) -> IA.interval(hi) + IA.interval(lo), x, xlow)
     function verified(c)
@@ -142,21 +136,21 @@ function _curved_exact_retry_target(P, x, xlow, n, foot, exceptions = nothing)
         trial = verified(_curved_placement_recover_lifted(P, lifted_x, c, BigFloat))
         trial === nothing || return trial
     end
-    Threads.atomic_add!(_CURVED_EXACT_FOOT_REPAIR_FAILURES, 1)
+    Threads.atomic_add!(failures, 1)
     return nothing
 end
 
-function _curved_exact_placed_row!(row, P, work::_CurvedGLExactWork, target, kernel, checked)
+function _curved_exact_placed_row!(row, P, work::_CurvedGLExactWork, target, kernel, checked, inputs)
     if all(iszero, target.w)
         c = Tuple(Float64.(target.c))
         target = _curved_exact_target(P, c, nothing, target.n, Val(true))
     end
-    return _curved_gl_exact_row!(row, P, target, kernel, work, checked)
+    return _curved_gl_exact_row!(row, P, target, kernel, work, checked, inputs.gl_composite)
 end
 
-function _curved_exact_placed_row!(row, P, work::_CurvedGCQExactWork, target, kernel, checked)
+function _curved_exact_placed_row!(row, P, work::_CurvedGCQExactWork, target, kernel, checked, inputs)
     _curved_gcq_exact_check(row, P, kernel)
-    return _curved_gcq_exact_target_row!(row, P, work, target, kernel, checked)
+    return _curved_gcq_exact_target_row!(row, P, work, target, kernel, checked, inputs.gcq_composite)
 end
 
 # The builder owns placement and recovery. The exact quadrature receives
@@ -167,15 +161,16 @@ function _curved_exact_offsurface_row!(row, P, T, k, t, n, kernel, work, inputs)
     if _curved_target_route(T, t) != _CURVED_CAP_ROUTE && all(u -> 0.0 <= u <= 1.0, foot)
         target = _curved_exact_target(P, foot, x, n, Val(false); xlow)
         if _curved_exact_foot_stationary(P, target)
-            _curved_exact_placed_row!(row, P, work, target, kernel, Val(false))
+            _curved_exact_placed_row!(row, P, work, target, kernel, Val(false), inputs)
             return nothing
         end
     end
-    target = _curved_exact_retry_target(P, x, xlow, n, foot, inputs.interval_exceptions)
-    if target !== nothing && _curved_exact_placed_row!(row, P, work, target, kernel, Val(true))
+    target = _curved_exact_retry_target(P, x, xlow, n, foot; exceptions = inputs.interval_exceptions,
+        repairs = inputs.foot_repairs, failures = inputs.foot_repair_failures)
+    if target !== nothing && _curved_exact_placed_row!(row, P, work, target, kernel, Val(true), inputs)
         return nothing
     end
-    Threads.atomic_add!(_CURVED_EXACT_FOOT_FREE_ROWS, 1)
+    Threads.atomic_add!(inputs.foot_free_rows, 1)
     recovery_start = time_ns()
     certified = _curved_exact_foot_free!(row, P, x, xlow, n, kernel;
         cell_count = inputs.foot_free_cells, exceptions = inputs.interval_exceptions)
@@ -203,7 +198,7 @@ function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K}
                                      "curved exact GL self rows"; target = t)
             end
         end
-        _curved_gl_exact_self_rows!(rows, P, nodes, kernel)
+        _curved_gl_exact_self_rows!(rows, P, nodes, kernel, inputs.gl_composite)
         for (b, t) in enumerate(ix)
             _curved_exact_scale!(view(rows, :, b), _curved_exact_normal(T, t, kernel), P.normals[nodes[b]], kernel)
         end
@@ -217,15 +212,15 @@ function _curved_exact_batch!(sink!::F, P::CurvedPanel, T, k, ix, kernel::Val{K}
                 K === :dt && _curved_check_normal(P, c, n, "curved exact self row"; target = t)
                 if iszero(node)
                     if kind === :exact_gl
-                        _curved_exact_gl_contact!(row, P, c, n, kernel)
+                        _curved_exact_gl_contact!(row, P, c, n, kernel, inputs.gl_composite)
                     else
-                        _curved_exact_gcq_contact!(row, P, c, n, T.cell[t], kernel)
+                        _curved_exact_gcq_contact!(row, P, c, n, T.cell[t], kernel, inputs.gcq_composite)
                     end
                 else
                     if kind === :exact_gl
-                        _curved_gl_exact_self_rows!(view(rows, :, b:b), P, view(nodes, b:b), kernel)
+                        _curved_gl_exact_self_rows!(view(rows, :, b:b), P, view(nodes, b:b), kernel, inputs.gl_composite)
                     else
-                        _curved_gcq_exact_self_row!(row, P, node, kernel)
+                        _curved_gcq_exact_self_row!(row, P, node, kernel, inputs.gcq_composite)
                     end
                     _curved_exact_scale!(row, n, P.normals[node], kernel)
                 end

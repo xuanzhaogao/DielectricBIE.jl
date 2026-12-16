@@ -265,7 +265,8 @@ function _curved_gl_exact_row!(row, panel, target, kernel, work)
     return row
 end
 
-function _curved_gl_exact_row!(row, panel, target, kernel::Val{K}, work, ::Val{Checked}) where {K, Checked}
+function _curved_gl_exact_row!(row, panel, target, kernel::Val{K}, work, ::Val{Checked},
+                               exits = _CURVED_GL_EXACT_COMPOSITE_EXITS) where {K, Checked}
     Base.require_one_based_indexing(row)
     length(row) == length(panel.points) || throw(DimensionMismatch("a curved GL row must contain every cardinal"))
     K in (:sl,:dt) || throw(ArgumentError("kernel must be :sl or :dt"))
@@ -307,7 +308,7 @@ function _curved_gl_exact_row!(row, panel, target, kernel::Val{K}, work, ::Val{C
     # cannot be distinguished at the requested numerical tolerance.
     # A caller with its own checked fallback needs only the outcome.
     Checked && return false
-    Threads.atomic_add!(_CURVED_GL_EXACT_COMPOSITE_EXITS,1)
+    Threads.atomic_add!(exits,1)
     _curved_gl_exact_integrate!(row,panel,target,triangles,work,kernel,
                                 max(nr,56),max(na,48),max(sr,4),max(sa,4))
     return false
@@ -325,12 +326,16 @@ Fill one u-major cardinal row at the GL source node `node` on the original chart
 The adaptive rule has an absolute stopping floor. For very weak Dᵀ rows
 this floor can be larger than a relative action tolerance scaled by the row.
 """
-function _curved_gl_exact_self_row!(row,panel::CurvedPanel,node::Int,kernel::Val)
-    return _curved_gl_exact_row!(row,panel,_curved_gl_exact_self_target(panel,node),kernel,_CurvedGLExactWork(panel))
+function _curved_gl_exact_self_row!(row,panel::CurvedPanel,node::Int,kernel::Val,
+                                    exits = _CURVED_GL_EXACT_COMPOSITE_EXITS)
+    _curved_gl_exact_row!(row,panel,_curved_gl_exact_self_target(panel,node),kernel,
+                          _CurvedGLExactWork(panel),Val(false),exits)
+    return row
 end
 
 """Fill cardinal-major columns at the source nodes `nodes` on the original GL chart."""
-function _curved_gl_exact_self_rows!(rows,panel::CurvedPanel,nodes::AbstractVector{<:Integer},kernel::Val)
+function _curved_gl_exact_self_rows!(rows,panel::CurvedPanel,nodes::AbstractVector{<:Integer},kernel::Val,
+                                     exits = _CURVED_GL_EXACT_COMPOSITE_EXITS)
     n = length(panel.points)
     _curved_gl_self_check_rows(rows,n,length(nodes))
     for node in nodes
@@ -339,7 +344,7 @@ function _curved_gl_exact_self_rows!(rows,panel::CurvedPanel,nodes::AbstractVect
     work = _CurvedGLExactWork(panel)
     for (column,node) in enumerate(nodes)
         target = _curved_gl_exact_self_target(panel,Int(node))
-        _curved_gl_exact_row!(view(rows,:,column),panel,target,kernel,work)
+        _curved_gl_exact_row!(view(rows,:,column),panel,target,kernel,work,Val(false),exits)
     end
     return rows
 end

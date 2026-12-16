@@ -244,9 +244,10 @@ mutable struct _CurvedGLSelfLocalCache
     source::Union{Nothing,_CurvedSurrogate}
     rules::Union{Nothing,_CurvedGLSelfFrameRules}
     planar::Bool
+    composite_exits::Threads.Atomic{Int}
 end
 
-_CurvedGLSelfLocalCache() = _CurvedGLSelfLocalCache(nothing,nothing,false)
+_CurvedGLSelfLocalCache() = _CurvedGLSelfLocalCache(nothing,nothing,false,_CURVED_GL_EXACT_COMPOSITE_EXITS)
 
 # A stream takes temporary ownership of these mutable tables for one
 # source at a time. The rule tables can be shared as read-only data.

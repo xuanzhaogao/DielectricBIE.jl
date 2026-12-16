@@ -471,5 +471,5 @@ end
             end
         end
     end
-    return _curved_gl_self_original_chart!(row,panel,node)
+    return _curved_gl_self_original_chart!(row,panel,node,cache.composite_exits)
 end

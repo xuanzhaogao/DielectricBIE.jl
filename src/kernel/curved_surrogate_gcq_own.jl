@@ -598,7 +598,7 @@ function _curved_gcq_own_local!(row,cache,t,kernel;max_depth=32)
     cache.own_fallbacks[] += 1
     Threads.atomic_add!(_CURVED_GCQ_OWN_FALLBACKS,1)
     started = time_ns()
-    _curved_gcq_exact_self_row!(row,cache.panel,t.c,t.n,kernel)
+    _curved_gcq_exact_self_row!(row,cache.panel,t.c,t.n,kernel,cache.composite_exits)
     Threads.atomic_add!(_CURVED_GCQ_OWN_FALLBACK_NS, time_ns() - started)
     return false
 end

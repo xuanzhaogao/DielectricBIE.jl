@@ -460,12 +460,14 @@ end
                 chart = _PlacementCappedStarts(:alternate, Tuple{Int, Int}[], NTuple{2, Float64}[], true, exit_mode)
                 panel = CurvedPanel((0.0, 0.0, 0.0), chart, ru, r; kind)
                 itf = DielectricInterface([panel], [4.0], [1.0])
+                other_exits = BI._curved_gl_exact_composite_exits()
                 _, blocks, stats = BI._near_panel_blocks(itf, :sl, X, nothing, [BI._Owner[]];
                     q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
                 @test stats.curved_certificate_work.exact_foot_repairs == 1
                 @test stats.curved_certificate_work.exact_foot_repair_failures == 0
                 @test stats.curved_certificate_work.exact_foot_free_rows == (exit_mode === :row)
-                @test stats.curved_certificate_exits.gl_composite == (exit_mode === :other)
+                @test stats.curved_certificate_exits.gl_composite == 0
+                @test BI._curved_gl_exact_composite_exits() - other_exits == (exit_mode === :other)
                 @test sum(abs, vec(only(blocks)) .- reference) <= 1e-12 * sum(abs, reference)
             end
         end
