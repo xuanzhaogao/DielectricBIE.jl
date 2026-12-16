@@ -174,6 +174,44 @@ end
     end
 end
 
+@testset "Graded exact GCQ chords" begin
+    evaluations = Ref(0)
+    function sphere(u,v)
+        evaluations[] += 1
+        radius = sqrt(1+u*u+v*v)
+        return (1/radius,u/radius,v/radius)
+    end
+    parameter(u,v) = (u/2,v/2)
+    anchor = (1.0,0.0,0.0)
+    map = DB._CurvedGradedLocalMap(sphere,parameter,(0.0,0.0),anchor,true)
+    rule = DB.gl_tensor_rule(4)
+    panel = DB.CurvedPanel(anchor,map,rule,rule;kind=:edge)
+    c,n = (0.35,0.27),sphere(parameter(0.35,0.27)...)
+    own = DB._curved_exact_target(panel,c,nothing,n,Val(true))
+    evaluation = DB._curved_gcq_exact_evaluation(panel,own)
+    evaluations[] = 0
+    offset = (0x1p-45,-0x1p-44)
+    displacement,numerator = DB._curved_exact_displacement(panel,evaluation,offset,Val(:dt))
+    @test evaluations[] == 1
+    @test sum(abs2,displacement) > 0
+    @test numerator ≈ sum(abs2,displacement)/2 rtol=5e-15
+
+    hi = Float64.(own.x) .+ 1e-7 .* n
+    lo = (0x1p-68,-0x1p-62,0x1p-61)
+    near = DB._curved_exact_target(panel,c,hi,n,Val(false);xlow=lo)
+    evaluation = DB._curved_gcq_exact_evaluation(panel,near)
+    evaluations[] = 0
+    displacement,numerator = DB._curved_exact_displacement(panel,evaluation,(0.0,0.0),Val(:dt))
+    @test evaluations[] == 1
+    @test displacement === Float64.(near.w)
+    @test numerator === Float64(DB._dot3(near.n,near.w))
+
+    common = DB._curved_gcq_exact_rectangles(panel,c,1e-7,nothing)
+    banded = DB._curved_gcq_exact_rectangles(panel,c,1e-7,nothing;banded=true)
+    @test length(banded) < length(common)
+    @test sum((r-l)*(t-b) for (_,(l,r,b,t)) in banded) ≈ 1.0 rtol=2e-14
+end
+
 @testset "Grazing GCQ row uses the physical chart foot" begin
     function chart(u,v)
         rate = oftype(v,log(20.0))

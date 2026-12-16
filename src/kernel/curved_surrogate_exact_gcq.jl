@@ -17,6 +17,43 @@ const _CURVED_GCQ_EXACT_COMPOSITE_EXITS = Threads.Atomic{Int}(0)
 
 _curved_gcq_exact_composite_exits() = _CURVED_GCQ_EXACT_COMPOSITE_EXITS[]
 
+# The graded local map integrates a path to preserve tiny Float64
+# offsets across the seam. The lifted patch can form their differences
+# directly. Keep the placed displacement at the foot and use the same
+# patch for the self normal and for every quadrature chord.
+struct _CurvedGCQGradedEvaluation{F}
+    chart::F
+    c::NTuple{2,BigFloat}
+    origin::NTuple{3,BigFloat}
+    w::NTuple{3,BigFloat}
+    n::NTuple{3,BigFloat}
+end
+
+_curved_gcq_exact_evaluation(panel,target) = target
+
+function _curved_gcq_exact_evaluation(panel,target::_CurvedExactTarget{BigFloat})
+    panel.lmap isa _CurvedGradedLocalMap || return target
+    chart = _curved_gl_self_direct_lift(panel.lmap)
+    u,v = target.c
+    origin = chart(u,v)
+    n = target.n
+    if target.on
+        yu = _map_derivative(s -> chart(s,v),u)
+        yv = _map_derivative(s -> chart(u,s),v)
+        cross = _cross3(yu,yv)
+        n = cross ./ _norm3(cross)
+        _dot3(n,target.n) < 0 && (n = .-n)
+    end
+    return _CurvedGCQGradedEvaluation(chart,target.c,BigFloat.(origin),target.w,n)
+end
+
+@inline function _curved_exact_displacement(panel,target::_CurvedGCQGradedEvaluation,Δ,::Val{K}) where K
+    y = target.chart(target.c[1]+Δ[1],target.c[2]+Δ[2])
+    d = target.w .- (y .- target.origin)
+    nd = K === :dt ? Float64(_dot3(target.n,d)) : 0.0
+    return Tuple(Float64.(d)),nd
+end
+
 function _CurvedGCQExactWork(panel)
     ru, rv = panel.ru, panel.rv
     fine_size = (length(rv.x),size(ru.P,1))
@@ -70,7 +107,7 @@ end
 
 # Use the actual tangent metric to seed graded cells. The cell-order and
 # cell-width comparisons are independent of this choice.
-function _curved_gcq_exact_rectangles(panel,c,gap,own_cell)
+function _curved_gcq_exact_rectangles(panel,c,gap,own_cell;banded=false)
     yu,yv = _surrogate_fit_tangents(panel,c...)
     a,b = _norm3(yu),_norm3(yv)
     angle = _norm3(_cross3(yu,yv))/max(a*b,floatmin(Float64))
@@ -88,15 +125,21 @@ function _curved_gcq_exact_rectangles(panel,c,gap,own_cell)
         vc = _curved_gcq_exact_axis_cuts(c[2],scale/dv,0.0,1.0)
         for i in 1:length(uc)-1
             l,r = uc[i],uc[i+1]
-            # Away from zero, bound the relative width for u^pw.
-            while panel.ru.pw != 0 && 0 < l < r/2
-                for j in 1:length(vc)-1
-                    push!(rectangles,(k,(l,2l,vc[j],vc[j+1])))
+            while l < r
+                # Away from zero, bound the relative width for u^pw.
+                upper = panel.ru.pw != 0 && 0 < l < r/2 ? 2l : r
+                # Farther longitudinal intervals need fewer transverse cuts.
+                # Each layout still goes through the order and width checks.
+                cuts = if banded
+                    distance = max(l-c[1],c[1]-upper,0.0)*du
+                    _curved_gcq_exact_axis_cuts(c[2],hypot(gap,distance)/dv,0.0,1.0)
+                else
+                    vc
                 end
-                l *= 2
-            end
-            for j in 1:length(vc)-1
-                push!(rectangles,(k,(l,r,vc[j],vc[j+1])))
+                for j in 1:length(cuts)-1
+                    push!(rectangles,(k,(l,upper,cuts[j],cuts[j+1])))
+                end
+                l = upper
             end
         end
     end
@@ -137,6 +180,7 @@ function _curved_gcq_exact_product!(row,work,panel,target,c,rectangles,kernel,or
 end
 
 function _curved_gcq_exact_fan!(row,work,panel,target,c,cell,kernel,radial,angular,radial_parts,angular_parts)
+    target = _curved_gcq_exact_evaluation(panel,target)
     segment,left = cell
     _,right = panel.ru.segs[segment]
     corners = ((left,0.0),(right,0.0),(right,1.0),(left,1.0))
@@ -184,8 +228,9 @@ _curved_gcq_exact_norm(row,companion) = sum(i -> abs(row[i]+companion[i]),eachin
 # widths and against finer widths at the same order.
 function _curved_gcq_exact_products!(row,work,panel,target,c,rectangles,kernel,
                                     relative=1.25e-13,companion=nothing)
+    target = _curved_gcq_exact_evaluation(panel,target)
     comparison = work.comparison
-    order = max(20,length(panel.rv.x)+4)
+    order = max(target isa _CurvedGCQGradedEvaluation ? 16 : 20,length(panel.rv.x)+4)
     parts = 1
     _curved_gcq_exact_product!(row,work,panel,target,c,rectangles,kernel,order,parts)
     for _ in 1:3
@@ -274,14 +319,15 @@ function _curved_gcq_exact_self_row!(row,panel::CurvedPanel,c::NTuple{2,Float64}
     cell = (segment,left)
     work = _CurvedGCQExactWork(panel)
     regular = similar(row)
-    rectangles = _curved_gcq_exact_rectangles(panel,c,0.0,cell)
+    evaluation = _curved_gcq_exact_evaluation(panel,target)
+    rectangles = _curved_gcq_exact_rectangles(panel,c,0.0,cell;banded=evaluation isa _CurvedGCQGradedEvaluation)
     p = length(panel.rv.x)
     for relative in (1.25e-13,3e-14)
         # Check each contribution on the scale of the sum and recheck
         # the accumulated error against the completed row below.
-        _curved_gcq_exact_fan!(row,work,panel,target,c,cell,kernel,p+12,p+12,1,1)
-        product_error = _curved_gcq_exact_products!(regular,work,panel,target,c,rectangles,kernel,relative,row)
-        fan_error = _curved_gcq_exact_fan_rows!(row,work,panel,target,c,cell,kernel,relative,regular)
+        _curved_gcq_exact_fan!(row,work,panel,evaluation,c,cell,kernel,p+12,p+12,1,1)
+        product_error = _curved_gcq_exact_products!(regular,work,panel,evaluation,c,rectangles,kernel,relative,row)
+        fan_error = _curved_gcq_exact_fan_rows!(row,work,panel,evaluation,c,cell,kernel,relative,regular)
         row .+= regular
         error = fan_error+product_error
         error <= 2.5e-13sum(abs,row) && return _curved_near_check_rows(row,panel,target.x)
@@ -315,8 +361,9 @@ end
 function _curved_gcq_exact_target_row!(row,panel,work,target,kernel,::Val{Checked}) where Checked
     c = Tuple(Float64.(target.c))
     gap = _norm3(Float64.(target.w))
-    rectangles = _curved_gcq_exact_rectangles(panel,c,gap,nothing)
-    error = _curved_gcq_exact_products!(row,work,panel,target,c,rectangles,kernel)
+    evaluation = _curved_gcq_exact_evaluation(panel,target)
+    rectangles = _curved_gcq_exact_rectangles(panel,c,gap,nothing;banded=evaluation isa _CurvedGCQGradedEvaluation)
+    error = _curved_gcq_exact_products!(row,work,panel,evaluation,c,rectangles,kernel)
     if isfinite(error)
         _curved_near_check_rows(row,panel,target.x)
         return true
