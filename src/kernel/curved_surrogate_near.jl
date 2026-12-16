@@ -962,12 +962,14 @@ const _CURVED_NEAR_FLOAT_NORMALS = Threads.Atomic{Int}(0)
 const _CURVED_NEAR_JET_NORMALS = Threads.Atomic{Int}(0)
 const _CURVED_NEAR_DMAP_WITNESSES = Threads.Atomic{Int}(0)
 const _CURVED_NEAR_STENCIL_WITNESSES = Threads.Atomic{Int}(0)
+const _CURVED_NEAR_FLOAT_CHART_NORMALS = Threads.Atomic{Int}(0)
 const _CURVED_NEAR_NORMAL_REJECTIONS = Threads.Atomic{Int}(0)
 const _CURVED_NEAR_NONFINITE_ROWS = Threads.Atomic{Int}(0)
 
 _curved_near_normal_stats() =
     (float_normals=_CURVED_NEAR_FLOAT_NORMALS[],jet_normals=_CURVED_NEAR_JET_NORMALS[],
      dmap_witnesses=_CURVED_NEAR_DMAP_WITNESSES[],stencil_witnesses=_CURVED_NEAR_STENCIL_WITNESSES[],
+     float_chart_normals=_CURVED_NEAR_FLOAT_CHART_NORMALS[],
      normal_rejections=_CURVED_NEAR_NORMAL_REJECTIONS[],nonfinite_rows=_CURVED_NEAR_NONFINITE_ROWS[])
 
 _curved_near_source(panel::CurvedPanel) = "panel at $(panel.anchor), first node $(first(panel.points))"
@@ -1048,6 +1050,9 @@ end
         nothing
     end
     if stencil === nothing || !all(x -> isfinite(Float64(x)),stencil)
+        if _surrogate_sample_type(panel) === Float64
+            return _curved_near_float_chart_normal(panel,chart,g,t,tangents)
+        end
         _curved_near_reject_normal(panel,t)
     end
     if dmap !== nothing && maximum(abs,dmap .- stencil) <= budget
@@ -1056,6 +1061,61 @@ end
     end
     Threads.atomic_add!(_CURVED_NEAR_STENCIL_WITNESSES,1)
     return Float64.(stencil)
+end
+
+_curved_near_finite_tangents(tangents) =
+    tangents !== nothing && all(tangent -> all(isfinite,tangent),tangents)
+
+function _curved_near_float_stencil(chart,c,origin,axis,h)
+    h = c[axis] <= 0.5 ? h : -h
+    uv = axis == 1 ? (h,0.0) : (0.0,h)
+    derivative = (0.0,0.0,0.0)
+    for (i,coefficient) in enumerate((48,-36,16,-3))
+        point = chart(muladd.(i,uv,c)...)
+        derivative = muladd.(coefficient,point .- origin,derivative)
+    end
+    return derivative ./ (12h)
+end
+
+@noinline function _curved_near_float_chart_normal(panel,chart,g,t,tangents)
+    u,v = t.c
+    jet = try
+        (_map_derivative(x -> chart(x,v),u),_map_derivative(y -> chart(u,y),v))
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    best = _curved_near_finite_tangents(jet) ? jet : tangents
+    origin = chart(u,v)
+    coarse = ntuple(i -> _curved_near_float_stencil(chart,t.c,origin,i,0x1p-10),Val(2))
+    fine = ntuple(i -> _curved_near_float_stencil(chart,t.c,origin,i,0x1p-11),Val(2))
+    if _curved_near_finite_tangents(best) && _curved_near_finite_tangents(fine) && _curved_near_finite_tangents(coarse)
+        # This comparison detects broken derivative rules. Float64
+        # positions do not certify the small grazing normal projection.
+        for i in 1:2
+            allowance = 8*_norm3(coarse[i].-fine[i]) + 1e-7*max(g.diameter,_norm3(fine[i]))
+            if !(_norm3(best[i].-fine[i]) <= allowance)
+                Threads.atomic_add!(_CURVED_NEAR_NORMAL_REJECTIONS,1)
+                throw(ArgumentError("grazing curved Dᵀ chart derivatives disagree with Float64 positions for $(_curved_near_source(panel)), target $t"))
+            end
+        end
+    elseif !_curved_near_finite_tangents(best)
+        _curved_near_finite_tangents(fine) || _curved_near_reject_normal(panel,t)
+        best = fine
+    end
+    Threads.atomic_add!(_CURVED_NEAR_FLOAT_CHART_NORMALS,1)
+    _warn_curved_float_chart()
+    return map(tangent -> _curved_near_normal_dot(t.n,tangent),best)
+end
+
+@noinline function _warn_curved_float_chart()
+    warning = _curved_normal_warning()
+    if warning === nothing
+        @warn "Grazing Dᵀ accuracy is limited by Float64 chart evaluation" maxlog=1
+    elseif !Threads.atomic_cas!(warning,false,true)
+        @warn "Grazing Dᵀ accuracy is limited by Float64 chart evaluation"
+    end
+    return nothing
 end
 
 @noinline function _curved_near_reject_normal(panel,t)

@@ -686,12 +686,15 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     # BLAS at one thread while the rows run on Julia's tasks: several tasks calling a threaded BLAS at once oversubscribe
     # the cores, and the leaf maps' products (mul!) are then the same whatever BLAS thread count the caller set
     if plan !== nothing
-        _blas_single() do
-            _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch) do i, ix, R
-                k = prod[i]
-                contract === nothing ? _put_rows!(blocks[k], rpos[i], ix, R) :
-                    _contract_rows!(vals[k], ps[k], view(rpos[i], ix), tsl[k], R, X, policy, node_rule,
-                                    view(σ, cols[k]))
+        warning = kernel === :dt && any(k -> ps[k] isa CurvedPanel,prod) ? Threads.Atomic{Bool}(false) : nothing
+        _with_curved_normal_warning(warning) do
+            _blas_single() do
+                _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch) do i, ix, R
+                    k = prod[i]
+                    contract === nothing ? _put_rows!(blocks[k], rpos[i], ix, R) :
+                        _contract_rows!(vals[k], ps[k], view(rpos[i], ix), tsl[k], R, X, policy, node_rule,
+                                        view(σ, cols[k]))
+                end
             end
         end
         # the shared rows from their representatives' blocks, once every computed row is in place (contract: no reuse)
