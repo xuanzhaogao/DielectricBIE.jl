@@ -88,6 +88,9 @@ using Test
     include("solver/curved_exact_builder.jl")
     include("solver/curved_batch_placement.jl")
     include("solver/curved_strict_rotated_row.jl")
+    if !quick
+        include("solver/curved_recovery_hash.jl")
+    end
     include("solver/curved_batch_rule_sharing.jl")
     include("solver/curved_batch_schedule.jl")
     include("solver/curved_omission_list.jl")
