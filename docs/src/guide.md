@@ -323,6 +323,19 @@ The shared builder covers the Gauss–Legendre and GCQ rows of `TensorPanel` mes
 polyhedra. `dielectric_operator` keeps the near rows in per-panel blocks, and
 `near_corrections(q, interface)` returns a sparse matrix matched to `default_far_field()`.
 
+Curved near rows that use a Chebyshev surrogate assume its fitting and validation
+samples resolve every feature of the chart relevant to the row. The default fit
+increases the Chebyshev grid up to order 64 per axis, with 64 roots for the
+curvature fit or 65 Lobatto points for a position fit at that order. It checks
+positions and tangents on a separate 7 × 7 grid, positions, tangents and normals
+at every density node, and normal curvature at 19 off-grid samples for the
+curvature fit. A fit close to the grid limit also has a finer-grid check.
+The numerical weak self zero certificate uses two lifted Lobatto fits of
+orders 12 and 18 or 20 and 28, a separate 3 × 3 height check, and two checked
+rows at each target. The analytic bound and typed zero certificates also
+assume a resolved chart. Chart features narrower than the sample spacing
+are outside the supported input for surrogate quadrature.
+
 The result, a [`DielectricOperator`](@ref), supports `A * x` and `A * X` for an `N × K` block, so it serves
 both `Krylov.gmres` and `Krylov.block_gmres`.
 
@@ -555,6 +568,8 @@ at its centre gives about 5e-11.
 - **Training tolerance (`tol`):** the rank of the weighted SVD and the depth of the dyadic grid. It sets the far-field
   node rule's accuracy on the trained family in a weighted norm. It is not a pointwise bound: the octahedron's
   40-power family (tol 1e-12) represents its own members to only ~1e-11 pointwise.
+  The rule selects its nodes with the legacy pivoted QR. Its weights and retained interpolation basis share a
+  fixed-order factorization of the training matrix.
 - **Interpolation accuracy:** how well the near-field density (a polynomial on each fine cell through `P`) follows the
   rule's continuous interpolant. With the default 14 points per dyadic cell, measured against a 128-bit evaluation
   (regularized density, relative to its maximum):

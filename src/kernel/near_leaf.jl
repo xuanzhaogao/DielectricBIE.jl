@@ -298,7 +298,7 @@ _near_kscale(kern, J::Float64) = J
 # For the affine source-normal layer, n·(x - y) is the same at every point of the panel.
 @inline _near_kval(::Val{:dl}, s, h, n2, n3, d1, d2, d3, r2) = s * h / (r2 * sqrt(r2))
 @inline _near_kval(kern::F, s, n1, n2, n3, d1, d2, d3, r2) where F = s * kern((d1, d2, d3))
-_near_nrm(nrm::Matrix{Float64}, t::Int) = @inbounds (nrm[1, t], nrm[2, t], nrm[3, t])
+_near_nrm(nrm::AbstractMatrix{Float64}, t::Int) = @inbounds (nrm[1, t], nrm[2, t], nrm[3, t])
 _near_nrm(::Nothing, t::Int) = (0.0, 0.0, 0.0)
 
 # The kernel times the Jacobian at the point du (u offset from the target's foot) of column dv, and r²: x - y =
@@ -379,32 +379,42 @@ end
 # (_curved_nd_hess) at the points within GCQ_CURVED_HESS × the diameter of it (curved_geometry_ops.jl): in a box whose
 # every point is (its p̂'s distance plus its sides below that radius) x - y and n·(x - y) from one path integral
 # (_curved_step_nd), elsewhere point by point. An error at r² = 0 (_near_r2's)
+const _CURVED_DT_OFF_PLAIN = 0.02
+
 function _near_leaf_kernel!(K, kern::F, g::_CurvedGeom, b::_NearBox, T::_NearTargets, far::Vector{Int}, pu, pv,
                             ws::_NearWS, panel::Int) where F
-    P = g.P
     plain = GCQ_CURVED_PLAIN * g.diam; hc = GCQ_CURVED_HESS * g.diam; hc2 = hc^2
     @inbounds for (f, t) in enumerate(far)
         ur = T.ur[t]; vr = T.vr[t]
         w = (T.w[1, t], T.w[2, t], T.w[3, t]); n = _near_nrm(T.nrm, t)
         on = w == (0.0, 0.0, 0.0)
         sh = _curved_shape(g, b, T, t)
-        pl = sh.d >= plain
+        # A close target off a curved chart can also have a nearly tangential
+        # displacement. Use the same relative separation in both geometries
+        # before taking its small normal component.
+        pl = sh.d >= (kern isa Val{:dt} && !on ? _CURVED_DT_OFF_PLAIN * g.diam : plain)
         band = kern isa Val{:dt} && on && sh.d + sh.lu + sh.lv < hc       # (every point of the box within hc)
-        x = pl ? curved_lpoint(P, ur, vr) .+ w : w
+        x = pl ? _point(g, ur, vr) .+ w : w
         du0 = _foot_diff(b.ou, b.ua, ur); dv0 = _foot_diff(b.ov, b.va, vr)
+        if pl && !band && g.surrogate !== nothing
+            root = b.ku == b.kv == 1 && b.ua == b.va == 0 && b.ub == b.vb == 1 &&
+                   b.ou == b.ov == _ORIGIN0
+            _surrogate_plain_leaf!(K, kern, g, f, t, pu, pv, (ur, vr), (du0, dv0), x, n, on, hc2,
+                                   ws, root, panel)
+            continue
+        end
         bad = 0.0
         for j in eachindex(pv), i in eachindex(pu)
             du = du0 + pu[i]; dv = dv0 + pv[j]
-            yu, yv = _tangents(P, ur + du, vr + dv)
-            J = _norm3(_cross3(yu, yv))
+            J = _jac(g, ur + du, vr + dv)
             if band
-                s, nd = _curved_step_nd(P, (ur, vr), (du, dv), n)
+                s, nd = _geom_step_nd(g, (ur, vr), (du, dv), n)
                 r2 = _dot3(s, s)
                 K[i, f, j] = J * -nd / (4π * r2 * sqrt(r2))
             else
-                d = pl ? x .- curved_lpoint(P, ur + du, vr + dv) : w .- _curved_step(P, (ur, vr), (du, dv))
+                d = pl ? x .- _point(g, ur + du, vr + dv) : w .- _step(g, ur, vr, du, dv)
                 r2 = _dot3(d, d)
-                K[i, f, j] = _curved_kval(kern, P, (ur, vr), (du, dv), n, d, r2, J, on && r2 < hc2)
+                K[i, f, j] = _curved_kval(kern, g, (ur, vr), (du, dv), n, d, r2, J, on && r2 < hc2)
             end
             bad += ifelse(r2 > 0, 0.0, 1.0)
         end
@@ -412,12 +422,87 @@ function _near_leaf_kernel!(K, kern::F, g::_CurvedGeom, b::_NearBox, T::_NearTar
     end
     return K
 end
+
+# The tensor abscissae share the first Clenshaw sweep across all points in
+# the second direction. The three cached columns are the chart and two
+# tangent series evaluated at one u abscissa.
+@inline function _surrogate_leaf_column_value(columns, start, count, y)
+    a = b = zero(eltype(columns))
+    @inbounds for j in count:-1:2
+        a, b = muladd(2y, a, columns[start + j] - b), a
+    end
+    @inbounds return muladd(y, a, columns[start + 1] - b)
+end
+
+function _surrogate_plain_leaf!(K, kern, g, f, t, pu, pv, c, δ, x, n, on, hc2, ws, root, panel)
+    s = g.surrogate
+    cache = ws.curved_root
+    m = length(pu)
+    # The root's tensor points are shared by targets admitted at the entire
+    # GL square. Evaluate at its absolute parameters so cache use is
+    # independent of the target order or task that first visits the root.
+    if root && cache.coefficients === s.coeffs
+        bad = false
+        @inbounds for j in eachindex(pv), i in eachindex(pu)
+            a = i + (j - 1) * m
+            d = x .- Tuple(cache.positions[a])
+            r2 = _dot3(d, d)
+            K[i, f, j] = _curved_kval(kern, g, c, (δ[1] + pu[i], δ[2] + pv[j]), n, d, r2,
+                                     cache.jacobians[a], on && r2 < hc2)
+            bad |= !(r2 > 0)
+        end
+        bad && _near_on_point(t, panel)
+        return nothing
+    end
+    if root
+        cache.coefficients = nothing
+        resize!(cache.positions, m * length(pv))
+        resize!(cache.jacobians, m * length(pv))
+    end
+    columns = ws.geom_columns
+    ny, nu, nv = size(s.coeffs, 2), size(s.cu, 2), size(s.cv, 2)
+    resize!(columns, ny + nu + nv)
+    bad = false
+    @inbounds for i in eachindex(pu)
+        du = δ[1] + pu[i]
+        u = _surrogate_coordinate(root ? pu[i] : c[1] + du)
+        for j in 1:ny
+            columns[j] = _surrogate_cheb_column(s.coeffs, u, j)
+        end
+        for j in 1:nu
+            columns[ny + j] = _surrogate_cheb_column(s.cu, u, j)
+        end
+        for j in 1:nv
+            columns[ny + nu + j] = _surrogate_cheb_column(s.cv, u, j)
+        end
+        for j in eachindex(pv)
+            dv = δ[2] + pv[j]
+            v = _surrogate_coordinate(root ? pv[j] : c[2] + dv)
+            y = _surrogate_leaf_column_value(columns, 0, ny, v)
+            d = x .- Tuple(y)
+            yu = _surrogate_leaf_column_value(columns, ny, nu, v)
+            yv = _surrogate_leaf_column_value(columns, ny + nu, nv, v)
+            J = _norm3(_cross3(yu, yv))
+            if root
+                a = i + (j - 1) * m
+                cache.positions[a] = y
+                cache.jacobians[a] = J
+            end
+            r2 = _dot3(d, d)
+            K[i, f, j] = _curved_kval(kern, g, c, (du, dv), n, d, r2, J, on && r2 < hc2)
+            bad |= !(r2 > 0)
+        end
+    end
+    bad && _near_on_point(t, panel)
+    root && (cache.coefficients = s.coeffs)
+    return nothing
+end
 # J K(x - y) at x - y = d (r² = |d|²): Dᵀ with n·(x - y) from the second derivatives at the step Δ from c (hess) or
 # from d, the single layer, or a callable kern(d)
-_curved_kval(::Val{:sl}, P, c, Δ, n, d, r2, J, hess) = J / (4π * sqrt(r2))
-_curved_kval(::Val{:dt}, P, c, Δ, n, d, r2, J, hess) =
-    J * (hess ? -_curved_nd_hess(P, c, Δ, n) : _dot3(n, d)) / (4π * r2 * sqrt(r2))
-_curved_kval(kern, P, c, Δ, n, d, r2, J, hess) = J * kern(d)
+_curved_kval(::Val{:sl}, g, c, Δ, n, d, r2, J, hess) = J / (4π * sqrt(r2))
+_curved_kval(::Val{:dt}, g, c, Δ, n, d, r2, J, hess) =
+    J * (hess ? -_geom_nd_hess(g, c, Δ, n) : _dot3(n, d)) / (4π * r2 * sqrt(r2))
+_curved_kval(kern, g, c, Δ, n, d, r2, J, hess) = J * kern(d)
 
 # ---- Products whose entries do not depend on the operands' sizes ----
 # C = A B with every entry C[i, j] one fma chain over k = 1 … kk in order from 0, held in a register across k: its bits
@@ -564,10 +649,10 @@ function _near_leaf!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _Curved
 end
 
 # the normals of a curved panel's Dᵀ targets on it (w = 0) checked (_curved_check_normal)
-function _curved_check_normals(g::_CurvedGeom, T::_NearTargets, tix::Vector{Int})
+function _curved_check_normals(g::_CurvedGeom, T::_NearTargets, tix::AbstractVector{Int}; who = "near rows")
     for t in tix
         T.w[1, t] == 0 && T.w[2, t] == 0 && T.w[3, t] == 0 || continue
-        _curved_check_normal(g.P, (T.ur[t], T.vr[t]), _near_nrm(T.nrm, t), "near rows (target $t on the panel)")
+        _curved_check_normal(g.P, (T.ur[t], T.vr[t]), _near_nrm(T.nrm, t), who; target = t)
     end
     return nothing
 end
@@ -638,11 +723,11 @@ gated reuse's rounding and range bounds, solver/product_near.jl). On a curved pa
 on the panel (w = 0) must have the panel's normal there (_curved_check_normal: an ArgumentError otherwise); its
 admission factor is the geometry's η, not 1 + 2 η_leaf (near_walk.jl).
 """
-function _near_rows!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _CurvedGeom}, ru::TensorRule1D,
-                     rv::TensorRule1D, T::_NearTargets, ws::_NearWS, kern::F; tix::Vector{Int} = collect(eachindex(T.ur)),
+function _near_rows!(R::AbstractArray{Float64, 3}, g::G, ru::TensorRule1D,
+                     rv::TensorRule1D, T::Targets, ws::_NearWS, kern::F; tix::Vector{Int} = collect(eachindex(T.ur)),
                      roots::Vector{_NearBox} = _near_roots(g, ru, rv, tix), η_leaf::Real = 1.0, max_depth::Int = 120,
                      panel::Int = 0, rec::Union{Nothing, _LeafRecord} = nothing,
-                     admission::Union{Nothing, _RectAdmission} = nothing) where F
+                     admission::Union{Nothing, _RectAdmission} = nothing) where {F, G<:Union{_AffineGeom, _CurvedGeom}, Targets<:_NearTargets}
     size(R) == (size(ru.P, 2), length(T.ur), size(rv.P, 2)) ||
         throw(DimensionMismatch("_near_rows!: R must be $((size(ru.P, 2), length(T.ur), size(rv.P, 2))), got $(size(R))"))
     kern isa Val{:dt} && T.nrm === nothing && throw(ArgumentError("_near_rows!: Dᵀ rows need the targets' normals"))

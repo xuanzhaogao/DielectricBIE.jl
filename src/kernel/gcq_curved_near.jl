@@ -79,14 +79,7 @@ function gcq_curved_row(kind::Symbol, P::CurvedPanel, x::NTuple{3, Float64}; n =
     return vec(permutedims(R[:, 1, :]))
 end
 
-# The conditions of a target on the panel, checked by the on-panel rows and, before their threaded rows, by GCQNearQuad
-# and GCQPotential (`who`, the caller named in the ArgumentError). The panel's rule in v must have one segment and no
-# weight (the Duffy region's v-basis; its GCQ rule is in u)
-_gcq_check_vrule(P::CurvedPanel, who::AbstractString) =
-    length(P.rv.segs) == 1 && P.rv.pw == 0 ||
-    throw(ArgumentError("$who: a CurvedPanel's GCQ rule must be in u, its rule in v of one unweighted segment (GCQ " *
-                        "rules in v are not supported)"))
-# and the target's parameter u0 must lie past the weighted edge segment [0, 2^-K] (ru.pw ≠ 0), where the density's u^pw
+# A target's parameter u0 must lie past the weighted edge segment, where u^pw
 # is singular in the Duffy region: the target's fine u-segment k, taken from u0, never from x (a target at u0 = 0 is in
 # the edge segment); `what` names the target
 function _gcq_check_edge_segment(ru::TensorRule1D, u0, who::AbstractString, what::AbstractString)

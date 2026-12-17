@@ -414,8 +414,9 @@ function edge_gcq_rule(dpows::AbstractVector; tol::Real = 1e-10, nsmooth::Int = 
         throw(ArgumentError("grid must be :graded or :adaptive"))
     end
     A = reduce(vcat, [sqrt(ωj) .* fs(xj)' for (xj, ωj) in zip(xq, ωq)])
-    S = svd(A)
-    r = sum(S.S .> tol * S.S[1])
+    # Keep the legacy rank and pivot selection so existing meshes retain their nodes.
+    selection = svd(A)
+    r = sum(selection.S .> tol * selection.S[1])
     # node candidates: the graded grid's Gauss-Jacobi points integrate the weight on
     # [0, 2^-K] but are not offered as nodes (they would put a node ~1e-17 from the
     # edge, which the near-field and FMM machinery resolves poorly); the smooth factor
@@ -425,45 +426,133 @@ function edge_gcq_rule(dpows::AbstractVector; tol::Real = 1e-10, nsmooth::Int = 
     cert = Dict{String, Any}()
     zf, wf = ninterp == 14 ? (z0, w0) : gausslegendre(ninterp)
     if density_tol !== nothing
-        r, cert = _gcq_density_rank(S, q, xq, ωq, cand, segs, zf, wf, r, Float64(density_tol), rank_max,
+        r, cert = _gcq_density_rank(selection, q, xq, ωq, cand, segs, zf, wf, r, Float64(density_tol), rank_max,
                                     Float64(lebesgue_max), Float64(negative_weight_max))
     end
     gstats === nothing || merge!(cert, gstats)
-    U = S.U[:, 1:r]
-    nodeinds = sort(cand[qr(U[cand, :]', ColumnNorm()).p[1:r]])
+    nodeinds = sort(cand[qr(selection.U[cand, 1:r]', ColumnNorm()).p[1:r]])
     x = xq[nodeinds]
-    Is = vec(sum(sqrt.(ωq) .* U, dims = 1))
-    W = sqrt.(ωq[nodeinds]) .* (U[nodeinds, :]' \ Is)
-    # unweighted basis F V Σ^-1 at the interpolation nodes and at the rule nodes
-    B = S.V[:, 1:r] ./ S.S[1:r]'
-    Ui = reduce(vcat, [fs(xj)' for xj in xi]) * B
-    Un = (U ./ sqrt.(ωq))[nodeinds, :]
-    P = (Ui / Un) * Diagonal(x .^ (-p1))
+    U, V, singular_values = _gcq_training_svd(A, r)
+    sw = sqrt.(ωq)
+    Is = vec(sum(sw .* U, dims = 1))
+    Un = U[nodeinds, :]
+    W = sw[nodeinds] .* ldiv!(lu!(transpose(copy(Un))), Is)
+    scale = x .^ (-p1)
+    gdata = GCQGlobalInterp(q, p1, x, V, singular_values; cert)
+    P = if ninterp == 14 && density_tol === nothing
+        Fi = reduce(vcat, [fs(xj)' for xj in xi])
+        Fn = reduce(vcat, [fs(xj)' for xj in x])
+        _gcq_float_density_map(Fi, V, _gcq_ordered_product(Fn, V), scale)
+    else
+        # Sampling in 128-bit arithmetic preserves the cardinal directions
+        # that the Float64 FV/S map misses at density_tol's higher ranks.
+        _gcq_sample_global(gdata, reduce(vcat, [(a + b) / 2 .+ (b - a) / 2 .* zf for (a, b) in segs]))
+    end
     if density_tol !== nothing
+        Fi = reduce(vcat, [fs(xj)' for xj in xi])
+        B = V ./ transpose(singular_values)
+        fvs_map = _gcq_float_density_map(Fi, B, Un ./ sw[nodeinds], scale)
         wts = W ./ x .^ p1
-        cert["min_weight"] = minimum(wts); cert["cond_U_selected"] = cond(U[nodeinds, :])
+        cert["min_weight"] = minimum(wts); cert["cond_U_selected"] = cond(Un)
         cert["moment_error"] = maximum(abs(sum(wts .* x .^ (p1 + u)) * (p1 + u + 1) - 1) for u in q)
-        cert["fvs_nodal_identity"] = _gcq_nodal_identity(P, segs, z0, w0, x, p1)
-    end
-    gdata = GCQGlobalInterp(q, p1, x, S.V[:, 1:r], S.S[1:r]; cert)
-    # the interpolation grid (zf, wf): the training's 14 points unless ninterp; P sampled from the retained model in
-    # 128-bit arithmetic for ninterp != 14 and for density_tol (at its rank, the Float64 FV/S map misses cardinal
-    # directions: nodal identity error up to 4e-2 on an 840-component family, study 67)
-    if ninterp != 14 || density_tol !== nothing
-        P = _gcq_sample_global(gdata, reduce(vcat, [(a + b) / 2 .+ (b - a) / 2 .* zf for (a, b) in segs]))
-    end
-    if density_tol !== nothing
+        cert["fvs_nodal_identity"] = _gcq_nodal_identity(fvs_map, segs, z0, w0, x, p1)
+        # The rank-search trace describes the legacy selector. Report and
+        # check the retained model and weights of the rule we actually return.
+        en, ep, et, Λ = _gcq_model_errors(gdata, segs)
+        cert["model_error_node_range"] = en; cert["model_error_positive"] = ep; cert["model_error_terminal"] = et
+        cert["lebesgue_node_range"] = Λ
+        cert["negative_weight_fraction"] = sum(abs, W[W .< 0]; init = 0.0) / sum(abs, W)
+        cert["within_limits"] = Λ <= lebesgue_max && cert["negative_weight_fraction"] <= negative_weight_max
         # the certificate is of the rule's own evaluator (Lagrange per fine cell through this P), measured after the
         # build at the certificate's holdouts; the search above used the Float64 model at the fine nodes
         cert["map"] = "128-bit sampling of the retained model"
-        en, ep, et = _gcq_evaluator_errors(P, segs, zf, wf, q, x, p1)
-        cert["evaluator_error_node_range"] = en; cert["evaluator_error_positive"] = ep; cert["evaluator_error_terminal"] = et
+        ev, ep, et = _gcq_evaluator_errors(P, segs, zf, wf, q, x, p1)
+        cert["evaluator_error_node_range"] = ev; cert["evaluator_error_positive"] = ep; cert["evaluator_error_terminal"] = et
         cert["evaluator"] = "$(length(zf))-point Lagrange per fine cell through P"
-        cert["certified"] = cert["certified"] && en <= cert["gate_1d"]
+        cert["certified"] = cert["certified"] && cert["within_limits"] && max(en, ev) <= cert["gate_1d"]
     end
     rule = EdgeGCQRule(x, W ./ x .^ p1, p1, segs, zf, wf, P, q .+ p1, Float64(tol))
     _gcq_global_register!(P, gdata)
     return rule
+end
+
+function _gcq_ordered_product(A, B)
+    # The basis can amplify rounding from different BLAS reduction orders.
+    product = zeros(size(A, 1), size(B, 2))
+    @inbounds for j in axes(B, 2), k in axes(B, 1)
+        scale = B[k, j]
+        for i in axes(A, 1)
+            product[i, j] = muladd(A[i, k], scale, product[i, j])
+        end
+    end
+    return product
+end
+
+function _gcq_training_svd(A, rank)
+    wide = size(A, 1) < size(A, 2)
+    factors = wide ? Matrix(transpose(A)) : copy(A)
+    diagonal, off_diagonal, left_coefficients, right_coefficients = _gcq_bidiagonalize!(factors)
+    m, n = size(factors)
+    left_vectors = Matrix{Float64}(I, n, n)
+    right_vectors = Matrix{Float64}(I, n, n)
+    LAPACK.bdsqr!('U', diagonal, off_diagonal, right_vectors, left_vectors, zeros(n, 0))
+    left = zeros(m, rank)
+    left[1:n, :] .= view(left_vectors, :, 1:rank)
+    for j in n:-1:1
+        _gcq_apply_reflector!(view(left, j:m, :), view(factors, j:m, j), left_coefficients[j])
+    end
+    right = Matrix(transpose(view(right_vectors, 1:rank, :)))
+    for j in n-1:-1:1
+        _gcq_apply_reflector!(view(right, j+1:n, :), view(factors, j, j+1:n), right_coefficients[j])
+    end
+    U, V = wide ? (right, left) : (left, right)
+    return U, V, diagonal[1:rank]
+end
+
+# Blocked LAPACK reductions can change the retained subspace with the
+# BLAS thread count. Reduce the tall factor in a fixed contraction order.
+function _gcq_bidiagonalize!(factors)
+    m, n = size(factors)
+    indices = collect(1:m)
+    diagonal, off_diagonal = zeros(n), zeros(n - 1)
+    left_coefficients, right_coefficients = zeros(n), zeros(n - 1)
+    for j in 1:n
+        # The indexed view dispatches reflector! to its generic vector norm.
+        left = view(factors, view(indices, j:m), j)
+        left_coefficients[j] = LinearAlgebra.reflector!(left)
+        diagonal[j] = first(left)
+        j == n && break
+        _gcq_apply_reflector!(view(factors, j:m, j+1:n), left, left_coefficients[j])
+        right = view(factors, j, view(indices, j+1:n))
+        right_coefficients[j] = LinearAlgebra.reflector!(right)
+        off_diagonal[j] = first(right)
+        _gcq_apply_reflector!(transpose(view(factors, j+1:m, j+1:n)), right, right_coefficients[j])
+    end
+    return diagonal, off_diagonal, left_coefficients, right_coefficients
+end
+
+function _gcq_apply_reflector!(A, v, coefficient)
+    @inbounds for j in axes(A, 2)
+        projection = A[1, j]
+        for i in 2:length(v)
+            projection = muladd(v[i], A[i, j], projection)
+        end
+        projection *= coefficient
+        A[1, j] -= projection
+        for i in 2:length(v)
+            A[i, j] = muladd(-projection, v[i], A[i, j])
+        end
+    end
+    return A
+end
+
+function _gcq_float_density_map(Fi, basis, nodes, nodal_scale)
+    P = _gcq_ordered_product(Fi, basis)
+    # Solve P * nodes = Fi * basis as a left solve on transposed views.
+    # These views select generic pivoted LU and triangular solves in Float64.
+    ldiv!(lu!(transpose(nodes)), transpose(P))
+    P .*= transpose(nodal_scale)
+    return P
 end
 
 # max |R(x_i) - e_i| of the regularized local interpolant (cells of the GL points z, weights w) through P at the nodes x
@@ -532,6 +621,22 @@ end
 # the certificate's holdouts: 43 first-kind Chebyshev points (with the ends) per positive cell, 33 Gauss-Legendre points
 # on the terminal element
 _gcq_cert_tau() = vcat(-1.0, [-cos((2j - 1) * π / 82) for j in 1:41], 1.0)
+
+function _gcq_model_errors(g, segs)
+    τ = _gcq_cert_tau(); zt, _ = gausslegendre(33)
+    th = reduce(vcat, [a .+ (b - a) .* (1 .+ τ) ./ 2 for (a, b) in segs[2:end]])
+    tt = segs[1][2] .* (1 .+ zt) ./ 2
+    Fh = [t^u for t in th, u in g.q]
+    Ft = [t^u for t in tt, u in g.q]
+    Hh = _gcq_ordered_product(Fh, g.V)
+    Ht = _gcq_ordered_product(Ft, g.V)
+    nodal = g.lu \ [x^u for x in g.x, u in g.q]
+    Eh = abs.(Hh * nodal - Fh)
+    Et = abs.(Ht * nodal - Ft)
+    inr = minimum(g.x) .<= th .<= maximum(g.x)
+    Λ = maximum(sum(abs.(Hh[inr, :] / g.Hn), dims = 2))
+    return maximum(Eh[inr, :]), maximum(Eh), maximum(Et), Λ
+end
 
 # max over all original components of |evaluator - s^q| for the rule's evaluator (Lagrange at the GL points zf of each
 # fine cell through P, from the exact full nodal values x^(pw + q)): (selected-node range, positive cells, terminal)
@@ -660,7 +765,7 @@ function GCQGlobalInterp(q::Vector{Float64}, pw::Float64, x::Vector{Float64}, V:
         abs(d) <= 1e-10 && (pred[k] = j; δ[k] = d)
     end
     order = sortperm(q)
-    Hn = [t^qk for t in x, qk in q] * V
+    Hn = _gcq_ordered_product([t^qk for t in x, qk in q], V)
     return GCQGlobalInterp(q, pw, x, V, S, Hn, lu(Hn), x .^ (-pw), pred, δ, order, cert)
 end
 

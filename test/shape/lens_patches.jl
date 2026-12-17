@@ -20,7 +20,9 @@ end
 function cap_top_point(a, θ, U, V, sgn)
     xp = 2U - 1; yp = 2V - 1
     ρ = hypot(xp, yp); φ = (2θ / π) * atan(ρ)
-    R = a / sin(θ); f = iszero(ρ) ? R * (2θ / π) : R * sin(φ) / ρ
+    R = a / sin(θ)
+    # Keep the pole limit in the chart's scalar type when differentiating it.
+    f = iszero(ρ) ? oftype(ρ, R * (2θ / π)) : R * sin(φ) / ρ
     return (f * xp, f * yp, sgn * R * (cos(φ) - cos(θ)))
 end
 

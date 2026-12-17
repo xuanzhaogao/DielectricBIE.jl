@@ -2,7 +2,7 @@ module DielectricBIE
 
 using LinearAlgebra
 using SparseArrays, StaticArrays
-using QuadGK: quadgk_segbuf_count
+using QuadGK: kronrod, quadgk_segbuf_count
 using Serialization
 using FastGaussQuadrature, SpecialFunctions
 using Krylov, LinearMaps
@@ -11,6 +11,7 @@ using ForwardDiff
 using TOML
 
 import FFTW, FINUFFT
+import IntervalArithmetic as IA
 # SCTL supplies the particle far field and the curved engine's GL×GL element rows.
 import SCTL
 using SCTL: ParticleFMM, set_sources!, set_targets!, set_density!, fmm_evaluate!, fmm_eval, Laplace3D_FxU,
@@ -134,6 +135,7 @@ include("kernel/near_geometry.jl")  # panel geometry and targets of the near tra
 include("kernel/near_walk.jl")      # the near traversal: origin, box, target and workspace types and the walk
 include("kernel/near_leaf.jl")      # the weighted moment builder and the leaf contraction of a walk
 include("kernel/curved_geometry_ops.jl")
+include("kernel/curved_surrogate.jl")
 include("kernel/duffy.jl")
 include("kernel/near_self.jl")      # self rows: the owned-cell Duffy rectangle and the near traversal of its complement
 include("kernel/gcq_curved_near.jl")
@@ -162,7 +164,11 @@ include("utils/xsf_reader.jl")
 
 # # solvers
 include("solver/backends.jl") # operator backends: far field x near quadrature
+include("solver/curved_exact_recovery.jl")
+include("solver/curved_exact_near.jl")
+include("solver/curved_batch_near.jl")
 include("solver/product_near.jl") # the near builder's pairs: guarded reuse of rows (above kernel/product_near.jl)
+include("solver/curved_gl_admission.jl")
 include("solver/near_blocks.jl") # the one near builder: per-panel blocks of every near build, its entry points
 include("solver/curved_gl_near.jl") # GL×GL rows for the curved engine
 include("solver/dielectric_box3d.jl")
@@ -191,6 +197,11 @@ include("visualization/viz_3d.jl")
 
 include("precompile.jl")
 
-__init__() = _install_fftw_spawnloop()
+function __init__()
+    # Interval recovery can run from several Julia workers. Its private
+    # BLAS pool must stay small independently of the process BLAS pool.
+    IA.configure(; nthreads = 1)
+    _install_fftw_spawnloop()
+end
 
 end

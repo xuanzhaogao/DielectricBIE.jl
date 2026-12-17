@@ -34,6 +34,19 @@ env -u BI_TEST_LEVEL -u BI_RUN_FULL_TESTS OMP_NUM_THREADS=8 julia --project=@sct
 BI_RUN_FULL_TESTS=1 OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.jl
 ```
 
+The near builder returns `gl_composite` and `gcq_composite` in `curved_certificate_exits`
+for the current build. Its exact foot repair, foot-free and interval exception counts
+also belong to that build. When interval recovery catches an exception other than
+`InconclusiveBooleanOperation`, the builder warns once with the counts by type.
+Standalone exact-chart calls use the process counters
+`_curved_gl_exact_composite_exits()` and `_curved_gcq_exact_composite_exits()`.
+A composite exit exhausts the checked refinement budget and returns a row without
+a quadrature certificate. The accuracy gate requires zero composite exits.
+
+Strip counters, other kernel counters in `curved_certificate_work`, and the
+GCQ own-fallback timer are process-global deltas. Concurrent builds and standalone
+kernel calls can contribute to those deltas.
+
 ## Documentation
 
 ```sh

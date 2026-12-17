@@ -259,14 +259,27 @@ skip an ifelse (B - 0.0 is B, bit for bit): no branch in the inner loop, the sam
 function _sub_node_rule!(B::AbstractMatrix{Float64}, points::AbstractVector{NTuple{3, Float64}},
                          weights::AbstractVector{Float64}, ts::AbstractVector{Int}, X::AbstractMatrix{Float64},
                          Nrm::Union{Nothing, AbstractMatrix{Float64}}, kind::Symbol, policy::_NodeRulePolicy;
-                         normals::Union{Nothing, AbstractVector{NTuple{3, Float64}}} = nothing)
+                         normals::Union{Nothing, AbstractVector{NTuple{3, Float64}}} = nothing,
+                         scratch::Vector{Float64} = Float64[])
     m = length(ts)
     size(B) == (m, length(points)) || throw(DimensionMismatch("_sub_node_rule!: B is $(size(B)), expected $((m, length(points)))"))
     rc2 = policy.rcut2
-    x1 = X[1, ts]; x2 = X[2, ts]; x3 = X[3, ts]
-    if kind === :dt
-        Nrm === nothing && throw(ArgumentError("_sub_node_rule!: Dᵀ needs the target normals"))
-        n1 = Nrm[1, ts]; n2 = Nrm[2, ts]; n3 = Nrm[3, ts]
+    is_dt = kind === :dt
+    is_dt && Nrm === nothing && throw(ArgumentError("_sub_node_rule!: Dᵀ needs the target normals"))
+    targets = _near_buf(scratch, m, is_dt ? 6 : 3)
+    for (r, t) in enumerate(ts)
+        targets[r, 1] = X[1, t]
+        targets[r, 2] = X[2, t]
+        targets[r, 3] = X[3, t]
+    end
+    x1, x2, x3 = view(targets, :, 1), view(targets, :, 2), view(targets, :, 3)
+    if is_dt
+        for (r, t) in enumerate(ts)
+            targets[r, 4] = Nrm[1, t]
+            targets[r, 5] = Nrm[2, t]
+            targets[r, 6] = Nrm[3, t]
+        end
+        n1, n2, n3 = view(targets, :, 4), view(targets, :, 5), view(targets, :, 6)
         @inbounds for j in eachindex(points)
             y = points[j]; wj = weights[j]
             @simd for r in 1:m
@@ -1056,7 +1069,7 @@ _gcq_target_frame(ps, P, Xt, hit, t) =
 # GCQPotential's targets of the curved GCQ panels `gcq` (Xt: 3 × Nt, moved onto nodes as `hit` records): per panel P,
 # (ts, on), the targets within η_gcq × L of one of its nodes (_gcq_curved_radius) and those on P, with their parameters
 # on P, (NaN, NaN) for the others. A target lies on P on node j of P (its parameters), or within _gcq_on_tol(P's
-# diameter, hbox) of its closest point (u*, v*) on P (_curved_closest; at least the rows' own test, on the same x), so
+# diameter, hbox) of its foot (u*, v*) on P (_curved_legacy_closest, using the same placement as the rows), so
 # one on a boundary shared by panels lies on each. Threaded over the panels; then the ArgumentErrors of the on-panel
 # rows (_gcq_check_edge_segment: a target on P in its weighted edge segment), which would come from the threaded rows
 function _gcq_curved_sl_targets(ps, gcq, Xt::Matrix{Float64}, hit; η_gcq::Real, gcq_far::Symbol, hbox::Real)
@@ -1077,7 +1090,7 @@ function _gcq_curved_sl_targets(ps, gcq, Xt::Matrix{Float64}, hit; η_gcq::Real,
                 j = hit[t][2]
                 uv = (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[(j - 1) % nv + 1])
             elseif dmin[i] <= rad
-                us, vs, d = _curved_closest(P, _gcq_target_frame(ps, P, Xt, hit, t))
+                us, vs, d = _curved_legacy_closest(P, _gcq_target_frame(ps, P, Xt, hit, t))
                 d <= hon && (uv = (us, vs))
             end
             (dmin[i] <= R || !isnan(uv[1])) || continue

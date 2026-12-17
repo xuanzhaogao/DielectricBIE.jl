@@ -61,6 +61,9 @@ using Test
     # kernel functions
     include("kernel/laplace3d.jl")
     include("kernel/curved_geometry_ops.jl")
+    include("kernel/curved_target_placement.jl")
+    include("kernel/curved_surrogate.jl")
+    include("kernel/curved_gl_omission.jl")
     include("kernel/duffy.jl")
     # Curved near-row tests sweep parameters against numerical references.
     if !quick
@@ -80,6 +83,22 @@ using Test
         include("solver/product_near_build.jl")       # includes the same cutoff regression
     end
     include("solver/product_near_snap.jl")
+    include("solver/near_builder_curved.jl")
+    include("solver/curved_gl_source_rows.jl")
+    include("solver/curved_batch_source_rows.jl")
+    include("solver/curved_exact_builder.jl")
+    include("solver/curved_batch_placement.jl")
+    include("solver/curved_strict_rotated_row.jl")
+    if !quick
+        include("solver/curved_recovery_hash.jl")
+    end
+    include("solver/curved_batch_rule_sharing.jl")
+    include("solver/curved_batch_schedule.jl")
+    include("solver/curved_omission_list.jl")
+    include("solver/curved_sl_contact.jl")
+    include("solver/curved_gl_admission.jl")
+    include("solver/curved_surrogate_builder.jl")
+    include("solver/curved_surrogate_gcq.jl")
     # Independent planar reference rows include difficult contact cases.
     if !quick
         include("solver/planar_near_rows.jl")

@@ -857,7 +857,7 @@ certificate). A pair with a caller's exclusion (T.excl) is computed. The plan is
 Without `reuse`, no key: every pair is computed.
 """
 function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets}, kernel::Symbol;
-                     reuse::Bool = true, η_leaf::Real = 1.0, max_depth::Int = 120)
+                     reuse::Bool = true, η_leaf::Real = 1.0, max_depth::Int = 120, compact_unshared::Bool = false)
     kernel in (:dt, :sl, :dl) || throw(ArgumentError("_reuse_plan: kernel must be :dt, :sl or :dl, got :$kernel"))
     # The existing reuse bounds cover the target-normal and single-layer kernels.
     kernel === :dl && (reuse = false)
@@ -875,6 +875,16 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
                                 "panel's plane, where the row is zero: no self row)"))
     end
     geom = Vector{Union{Nothing, _AffineGeom}}(nothing, np); perm = Vector{Vector{UInt8}}(undef, np)
+    none() = [Float64[] for _ in 1:np]
+    n = sum(T -> length(T.ur), Ts; init = 0)
+    # An all-curved build consumes every target and never looks up a
+    # representative. It only needs the plan's counts and walk buffers.
+    if compact_unshared && all(g -> g isa _CurvedGeom, gs)
+        fill!(perm, UInt8[])
+        return _ReusePlan(geom, perm, Vector{NTuple{2, Int}}[], Vector{UInt8}[],
+                          none(), none(), none(), none(), [Int[] for _ in 1:np], none(),
+                          0, n, n, 0, 0, 0)
+    end
     gps = Vector{Union{Nothing, _GatedPanel}}(nothing, np); cells = Vector{Vector{UInt8}}(undef, np)
     fac = 1 + 2 * Float64(η_leaf)
     src = [fill((0, 0), length(T.ur)) for T in Ts]; tier = [zeros(UInt8, length(T.ur)) for T in Ts]
@@ -892,8 +902,6 @@ function _reuse_plan(ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{
             perm[k] = UInt8[]
         end
     end
-    n = sum(T -> length(T.ur), Ts; init = 0)
-    none() = [Float64[] for _ in 1:np]
     reuse || return _ReusePlan(geom, perm, src, tier, none(), none(), none(), none(), [Int[] for _ in 1:np], none(), 0,
                                n, n, 0, 0, 0)
     pairs() = [gps[k] === nothing ? Float64[] : fill(NaN, length(Ts[k].ur)) for k in 1:np]
@@ -1000,7 +1008,7 @@ function _plan_panel!(tb::_RepTables, src::Vector{NTuple{2, Int}}, tier::Vector{
     he = hash((gc.a, gc.b, gc.c))                                         # the panel's canonical shape
     hg = gp === nothing ? UInt(0) : _row_key(UInt(0), gp.shape, ug)       # and in its own frame, rounded
     for t in tix
-        isnan(T.excl[t][1]) || continue              # (a caller's exclusion is no input of the key: computed)
+        isnan(_target_exclusion(T, t)[1]) || continue              # (a caller's exclusion is no input of the key: computed)
         ri = _row_inputs(ru, rv, gc, T, t, perm[t])
         key = _row_key(_row_key(_row_key(hash(ri.owned, he), (ri.ur, ri.vr), 2.0^-50), ri.w, ue), ri.nrm, 2.0^-50)
         nkeys += 1
@@ -1034,8 +1042,9 @@ end
 
 The rows of the computed pairs of `plan` (_reuse_plan of the same ps, gs, Ts and kernel), batch by batch, each handed
 to `sink!(k, ix, R)` as it is produced: panel k, the batch's targets ix (indices into Ts[k], in their order) and R
-(nb_u × length(ix) × nb_v, as _near_rows! writes them), a buffer of the calling task that sink! must read before it
-returns (no row is kept here). Snapped coordinates and ownership are decided before the reuse plan and are
+(nb_u × length(ix) × nb_v for the walk, or nb_u * nb_v × length(ix) for the cached quadrature),
+a buffer of the calling task that sink! must read before it returns (no row is kept here).
+Snapped coordinates and ownership are decided before the reuse plan and are
 independent of the target batch. When reuse is enabled, changing the target set or order may change a row's representative
 within the certified reuse bound. The batches of a panel: its owned targets (its own nodes: the single layer's, and on a
 curved panel Dᵀ's) in their order, SELF_BATCH at a time by _self_rows!, then the others `batch` (≤ NEAR_BATCH) at a
@@ -1055,8 +1064,17 @@ returns, from plan.src as it then stands. A plan's rows computed once more find 
 """
 function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
                           plan::_ReusePlan, kernel::Symbol; η_leaf::Real = 1.0, max_depth::Int = 120,
-                          batch::Int = NEAR_BATCH) where F
+                          batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing,
+                          exact_inputs = nothing) where F
     kernel in (:dt, :sl, :dl) || throw(ArgumentError("_near_pair_rows!: kernel must be :dt, :sl or :dl, got :$kernel"))
+    planning_ns = batch_state === nothing ? nothing : get(batch_state, :planning_ns, nothing)
+    planning_start = planning_ns === nothing ? zero(UInt64) : time_ns()
+    if plan.exact == 0 && plan.gated == 0
+        selected = [eachindex(T.cell) for T in Ts]
+        planning_ns === nothing || (planning_ns[] += time_ns() - planning_start)
+        return _pair_batches!(sink!, ps, gs, Ts, plan, selected, kernel, false;
+                              η_leaf, max_depth, batch, gl_near, batch_state, exact_inputs)
+    end
     for k in eachindex(ps), t in eachindex(plan.tier[k])          # the panels of gated representatives record
         plan.tier[k][t] == 0x02 || continue
         k2 = plan.src[k][t][1]
@@ -1064,8 +1082,11 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
         isempty(plan.gap[k2]) && (plan.gap[k2] = fill(NaN, nt2); plan.nleaf[k2] = zeros(Int, nt2);
                                   plan.scale[k2] = fill(NaN, nt2))
     end
-    _pair_batches!(sink!, ps, gs, Ts, plan, [findall(==((0, 0)), s) for s in plan.src], kernel, true; η_leaf, max_depth,
-                   batch)
+    selected = [findall(==((0, 0)), s) for s in plan.src]
+    planning_ns === nothing || (planning_ns[] += time_ns() - planning_start)
+    gl_rows = _pair_batches!(sink!, ps, gs, Ts, plan, selected, kernel, true;
+                             η_leaf, max_depth, batch, gl_near, batch_state, exact_inputs)
+    plan.gated == 0 && return gl_rows
     redo = [Int[] for _ in ps]
     for k in eachindex(ps), t in eachindex(plan.tier[k])
         plan.tier[k][t] == 0x02 || continue
@@ -1076,43 +1097,227 @@ function _near_pair_rows!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::
     end
     nr = sum(length, redo)
     if nr > 0
-        _pair_batches!(sink!, ps, gs, Ts, plan, redo, kernel, false; η_leaf, max_depth, batch)
+        gl_rows += _pair_batches!(sink!, ps, gs, Ts, plan, redo, kernel, false;
+                                  η_leaf, max_depth, batch, gl_near, batch_state, exact_inputs)
         plan.computed += nr; plan.gated -= nr; plan.uncertified += nr
     end
-    return nothing
+    return gl_rows
 end
 
 # The batches of the pairs sel[k] of every panel k (sorted), on the threads (see _near_pair_rows!); with `record`, the
 # rows of a panel with a record (plan.gap[k] not empty) record their gaps, leaf counts and scales into plan.gap[k],
 # plan.nleaf[k], plan.scale[k]
 function _pair_batches!(sink!::F, ps::AbstractVector, gs::AbstractVector, Ts::AbstractVector{<:_NearTargets},
-                        plan::_ReusePlan, sel::Vector{Vector{Int}}, kernel::Symbol, record::Bool; η_leaf,
-                        max_depth, batch::Int = NEAR_BATCH) where F
-    items = Tuple{Int, Vector{Int}, Bool}[]                     # (panel, targets, owned)
+                        plan::_ReusePlan, sel::AbstractVector{<:AbstractVector{Int}}, kernel::Symbol, record::Bool; η_leaf,
+                        max_depth, batch::Int = NEAR_BATCH, gl_near::Bool = false, batch_state = nothing,
+                        exact_inputs = nothing) where F
+    planning_ns = batch_state === nothing ? nothing : get(batch_state, :planning_ns, nothing)
+    planning_start = planning_ns === nothing ? zero(UInt64) : time_ns()
+    items = _CurvedBatchItem[]                                 # panel, target indices, own, route, predicted work
+    key = kernel === :dt ? Val(:dt) : Val(:sl)
+    plans = Vector{Union{Nothing, _CurvedBatchSourcePlan}}(nothing, length(ps))
+    if batch_state !== nothing
+        planning_order = sortperm(eachindex(ps); by = k -> (batch_state.kinds[k] === :gcq, length(sel[k])), rev = true)
+        _tforeach_checked(planning_order, _CurvedBatchWorkspace) do k, work
+            kind = batch_state.kinds[k]
+            if (kind === :gl || kind === :gcq) && !isempty(sel[k])
+                plans[k] = _curved_batch_source_plan(gs[k], Ts[k], sel[k], k, kind, key, batch_state, exact_inputs; work)
+            end
+        end
+    end
     for k in eachindex(ps)
+        source = plans[k]
+        if source !== nothing
+            append!(items, source.items)
+            continue
+        end
+        # Reuse representatives are affine. Preserve their recorded walk
+        # even if a future reuse plan admits a curved representative.
+        if gl_near && kernel !== :dl && _supports_curved_stencils(gs[k]) && isempty(plan.gap[k])
+            own, rest = _curved_gl_stream_targets(ps[k], Ts[k], sel[k])
+            isempty(own) || push!(items, (k, own, true, :strip, 4096length(own)))
+            for ids in Iterators.partition(rest, _CURVED_BATCH_STREAM_ROWS)
+                push!(items, (k, collect(ids), false, :strip, 4096length(ids)))
+            end
+            continue
+        end
         cell = Ts[k].cell
         own = [t for t in sel[k] if cell[t] != (0, 0)]
         rest = [t for t in sel[k] if cell[t] == (0, 0)]
-        foreach(c -> push!(items, (k, collect(c), true)), Iterators.partition(own, SELF_BATCH))
-        foreach(c -> push!(items, (k, collect(c), false)), Iterators.partition(rest, batch))
+        exact_kind = exact_inputs === nothing ? :walk : _curved_exact_kind(ps[k])
+        if exact_kind !== :walk
+            # Exact row entries adapt one target at a time. Keep chunks
+            # small enough that a source with many close rows can use the pool.
+            width = min(batch, 8)
+            foreach(c -> push!(items, (k, collect(c), true, exact_kind, 4096length(c))), Iterators.partition(own, width))
+            foreach(c -> push!(items, (k, collect(c), false, exact_kind, 4096length(c))), Iterators.partition(rest, width))
+            continue
+        end
+        if !isempty(own) && _supports_curved_stencils(gs[k])
+            node_rows = [t for t in own if _gl_self_node(ps[k], Ts[k], t) != 0]
+            isempty(node_rows) || push!(items, (k, node_rows, true, :walk, 4096length(node_rows)))
+            filter!(t -> _gl_self_node(ps[k], Ts[k], t) == 0, own)
+        end
+        foreach(c -> push!(items, (k, collect(c), true, :walk, 4096length(c))), Iterators.partition(own, SELF_BATCH))
+        foreach(c -> push!(items, (k, collect(c), false, :walk, 4096length(c))), Iterators.partition(rest, batch))
     end
-    isempty(items) && return nothing
-    order = sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)])
-    nt = Threads.nthreads()
-    pool = Channel{Tuple{_NearWS, Vector{Float64}}}(nt)
-    foreach(_ -> put!(pool, (_NearWS(), Float64[])), 1:nt)
-    _tforeach(order) do i
-        k, ix, own = items[i]
-        ws, buf = take!(pool)
-        try
+    if isempty(items)
+        planning_ns === nothing || (planning_ns[] += time_ns() - planning_start)
+        return 0
+    end
+    order = batch_state === nothing ? sortperm([(!it[3], -length(it[2]), i) for (i, it) in enumerate(items)]) :
+            sortperm([(-it[5], i) for (i, it) in enumerate(items)])
+    counts = gl_near ? zeros(Int, length(items)) : Int[]
+    batch_counts = batch_state === nothing ? _CurvedBatchCounts[] : fill(_EMPTY_CURVED_BATCH, length(items))
+    exact_counts = exact_inputs === nothing ? _CurvedExactCounts[] : fill(_EMPTY_CURVED_EXACT, length(items))
+    radials = batch_state === nothing ? nothing : _curved_batch_self_radials(gs, items)
+    planning_ns === nothing || (planning_ns[] += time_ns() - planning_start)
+    _tforeach(order, _CurvedBatchWorkspace) do i, work
+        k, ix, own, kind, _ = items[i]
+        if kind === :gl || kind === :gcq
+            batch_counts[i] = _curved_batch_stream_rows!(sink!, gs[k], Ts[k], k, ix, kind, key,
+                                                         work, plans[k]::_CurvedBatchSourcePlan;
+                                                         η_leaf, max_depth, batch, exact_inputs,
+                                                         own_rule_store = batch_state.own_rule_store)
+            if exact_inputs !== nothing
+                c = batch_counts[i]
+                near = c.unresolved_offset + c.unplaced_foot
+                shape = iszero(near) ? :walk : _curved_exact_kind(ps[k])
+                if shape === :exact_gl
+                    exact_counts[i] = _CurvedExactCounts((0, near, 0, 0))
+                elseif shape === :exact_gcq
+                    exact_counts[i] = _CurvedExactCounts((0, 0, 0, near))
+                end
+            end
+        elseif kind === :exact_gl || kind === :exact_gcq
+            exact_counts[i] = _curved_exact_batch!(sink!, ps[k], Ts[k], k, ix, key, work.rows, exact_inputs, kind, own)
+        elseif kind === :gl_self
+            nodes = resize!(work.prepared, length(ix))
+            for (b, t) in enumerate(ix)
+                nodes[b] = _gl_self_node(ps[k], Ts[k], t)
+            end
+            _curved_batch_gl_self!(sink!, gs[k], Ts[k], k, ix, nodes, key, work, radials[k],
+                                    batch_state.self_rule_store; exact_inputs)
+            batch_counts[i] = _CurvedBatchCounts((length(ix), 0, 0, 0))
+        elseif kind === :strip
+            counts[i] = _curved_gl_source_rows!(sink!, gs[k], Ts[k], k, ix, key, _curved_batch_walk_workspace!(work), work.walk_rows; η_leaf, max_depth, batch)
+        else
             rec = record && !own && !isempty(plan.gap[k])
-            _pair_batch!(sink!, ps[k], gs[k], plan.geom[k], plan.perm[k], Ts[k], k, ix, own, kernel, ws, buf,
+            ws = _curved_batch_walk_workspace!(work)
+            _pair_batch!(sink!, ps[k], gs[k], plan.geom[k], plan.perm[k], Ts[k], k, ix, own, kernel, ws, work.walk_rows,
                          rec ? (plan.gap[k], plan.nleaf[k], plan.scale[k]) : nothing; η_leaf, max_depth)
-        finally
-            put!(pool, (ws, buf))
         end
     end
-    return nothing
+    if batch_state !== nothing
+        for (i, c) in enumerate(batch_counts)
+            k = items[i][1]
+            batch_state.counts[k] = _CurvedBatchCounts(map(+, values(batch_state.counts[k]), values(c)))
+        end
+    end
+    if exact_inputs !== nothing
+        for counts in exact_counts
+            exact_inputs.counts[] = _CurvedExactCounts(map(+, values(exact_inputs.counts[]), values(counts)))
+        end
+    end
+    return sum(counts)
+end
+
+# A panel's own-node rows share transient stencils. Arbitrary surface feet
+# and unequal or weighted tensor rules use the normal Duffy traversal.
+_supports_curved_stencils(g) = false
+function _supports_curved_stencils(g::_CurvedGeom)
+    P = g.P
+    return g.surrogate !== nothing && !_curved_surrogate_has_collapsed_edge(g.surrogate) &&
+           is_gl_panel(P) && P.ru.pw == P.rv.pw == 0 &&
+           P.ru.x == P.rv.x && isone(P.ru.P) && isone(P.rv.P)
+end
+
+function _gl_self_node(P, T, t)
+    u, v = T.ur[t], T.vr[t]
+    i = searchsortedfirst(P.ru.x, u); j = searchsortedfirst(P.rv.x, v)
+    i <= length(P.ru.x) && j <= length(P.rv.x) && P.ru.x[i] == u && P.rv.x[j] == v || return 0
+    return (i - 1) * length(P.rv.x) + j
+end
+
+function _surrogate_gl_self!(R, g, T, kernel)
+    _supports_curved_stencils(g) || return false
+    P = g.P
+    nodes = [_gl_self_node(P, T, t) for t in eachindex(T.ur)]
+    any(iszero, nodes) && return false
+    stencils = _curved_gl_self_stencils(P, g.surrogate)
+    ws = _CurvedGLSelfWorkspace(stencils)
+    p = length(P.ru.x)
+    row = Vector{Float64}(undef, p^2)
+    if kernel === :dt
+        _curved_check_normals(g, T, collect(eachindex(T.ur)))
+    end
+    for (t, node) in enumerate(nodes)
+        _curved_gl_self_row!(row, stencils, ws, node, kernel === :dt ? Val(:dt) : Val(:sl))
+        scale = 1.0
+        if kernel === :dt
+            n = _near_nrm(T.nrm, t)
+            n₀ = P.normals[node]
+            n == n₀ || (scale = _dot3(n, n₀) / _dot3(n₀, n₀))
+        end
+        for i in 1:p, j in 1:p
+            R[i, t, j] = scale * row[(i - 1) * p + j]
+        end
+    end
+    return true
+end
+
+function _curved_gl_prepared_target(c, w, n, on_chart::Bool)
+    on_chart == all(iszero, w) || throw(ArgumentError("GL near target contact certificate disagrees with its offset"))
+    return _CurvedGLNearTarget(c, w, n; normal_at_foot = on_chart)
+end
+
+@inline _curved_gl_offset(T, t) = (T.w[1, t], T.w[2, t], T.w[3, t])
+
+# The scalar GL study route uses the same certified placement as the
+# batch builder. Preserve the placed point while correcting a clamped foot.
+function _curved_gl_source_rows!(sink!::F, g::_CurvedGeom, T::_NearTargets, k, ix, kernel::Val{K}, ws, buf;
+                                 η_leaf, max_depth, batch) where {F, K}
+    P, s = g.P, g.surrogate
+    own, strips, fallback = Int[], Int[], Int[]
+    targets = sizehint!(_CurvedGLNearTarget[], length(ix))
+    for t in ix
+        if T.cell[t] != (0, 0) && _gl_self_node(P, T, t) != 0
+            all(iszero, _curved_gl_offset(T, t)) || throw(ArgumentError("GL self node has a nonzero target offset"))
+            push!(own, t)
+        else
+            target, status = _curved_batch_target(g, T, t, kernel)
+            if status === _BATCH_PLACED
+                push!(strips, t)
+                push!(targets, target)
+            else
+                push!(fallback, t)
+            end
+        end
+    end
+
+    perm = UInt8[]
+    isempty(own) || _pair_batch!(sink!, P, g, nothing, perm, T, k, own, true, K, ws, buf, nothing;
+                                 η_leaf, max_depth)
+    for ids in Iterators.partition(fallback, batch)
+        _pair_batch!(sink!, P, g, nothing, perm, T, k, collect(ids), false, K, ws, buf, nothing; η_leaf, max_depth)
+    end
+    isempty(strips) && return length(own)
+    degree = max(size(s.coeffs)..., size(s.cu, 2), size(s.cv, 2)) - 1
+    work = _CurvedGLNearWorkspace(P; max_degree = degree)
+    p = length(P.ru.x)
+    row = Vector{Float64}(undef, p^2)
+    for first_id in 1:batch:length(strips)
+        ids = view(strips, first_id:min(first_id + batch - 1, length(strips)))
+        R = _near_buf(buf, p, length(ids), p)
+        for b in eachindex(ids)
+            _curved_gl_near_row!(row, s, work, targets[first_id + b - 1], kernel)
+            @inbounds for i in 1:p, j in 1:p
+                R[i, b, j] = row[(i - 1) * p + j]
+            end
+        end
+        sink!(k, ids, R)
+    end
+    return length(own) + length(strips)
 end
 
 # One batch of _near_pair_rows! (behind this function barrier the panel's, geometry's and targets' types are concrete):
@@ -1128,7 +1333,8 @@ function _pair_batch!(sink!::F, P, g0, gc, perm::Vector{UInt8}, T0::_NearTargets
     fill!(R, 0.0)
     g = gc === nothing ? g0 : gc
     if own
-        _self_rows!(R, g, P.ru, P.rv, T, ws; kern = kernel == :dt ? Val(:dt) : Val(:sl), η_leaf, max_depth, panel = k)
+        _surrogate_gl_self!(R, g, T, kernel) ||
+            _self_rows!(R, g, P.ru, P.rv, T, ws; kern = kernel == :dt ? Val(:dt) : Val(:sl), η_leaf, max_depth, panel = k)
     else
         rec = record === nothing ? nothing : _LeafRecord(length(ix))
         _near_rows!(R, g, P.ru, P.rv, T, ws, kernel === :dl ? Val(:dl) : kernel == :dt ? Val(:dt) : Val(:sl); η_leaf, max_depth, panel = k, rec)
@@ -1160,8 +1366,11 @@ function _rep_scale(rec::_LeafRecord, f::Int, rmin::Float64)
 end
 
 # the targets ix of T, in that order (copies)
-_sub_targets(T::_NearTargets, ix::Vector{Int}) =
-    _NearTargets(T.ur[ix], T.vr[ix], T.w[:, ix], T.nrm === nothing ? nothing : T.nrm[:, ix], T.cell[ix], T.excl[ix])
+function _sub_targets(T::_NearTargets, ix::Vector{Int})
+    # The fallback's self walk writes its Duffy exclusions into this copy.
+    excl = isempty(T.excl) ? fill(_NO_EXCL, length(ix)) : T.excl[ix]
+    return _NearTargets(T.ur[ix], T.vr[ix], T.w[:, ix], T.nrm === nothing ? nothing : T.nrm[:, ix], T.cell[ix], excl)
+end
 
 """
     _near_pair_rows(ps, gs, Ts, kernel; reuse = true, η_leaf = 1, max_depth = 120) -> (Rs, plan)
