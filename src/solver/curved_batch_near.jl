@@ -234,6 +234,10 @@ end
     target, status = _curved_batch_target(g, T, t, kernel)
     if status === _BATCH_PLACED && position !== nothing && T.cell[t] == (0, 0)
         target = _curved_gl_near_reanchor_target(g.P, g.surrogate, target, position...)
+        # Re-anchoring changes the displacement used by the foot certificate.
+        if !_curved_gl_near_validate_target(g.surrogate, target, kernel; allow_unplaced_foot = true)
+            return target, _BATCH_UNPLACED_FOOT
+        end
     end
     return target, status
 end

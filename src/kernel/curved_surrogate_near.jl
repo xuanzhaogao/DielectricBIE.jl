@@ -456,7 +456,7 @@ function _curved_gl_near_projected_step(g,c,w)
     return next,_norm3(Δ[1] .* yu .+ Δ[2] .* yv)
 end
 
-function _curved_gl_near_validate_target(g, t, kernel)
+function _curved_gl_near_validate_target(g, t, kernel; allow_unplaced_foot = false)
     _curved_gl_near_anchor_ready(t) || _curved_gl_near_reject_unanchored()
     _curved_surrogate_has_collapsed_edge(g) &&
         throw(ArgumentError("curved near quadrature does not support collapsed chart edges"))
@@ -469,10 +469,12 @@ function _curved_gl_near_validate_target(g, t, kernel)
     end
     if t.check_foot && !iszero(gap)
         _, shift = _curved_gl_near_projected_step(g,t.c,t.w)
-        shift <= _curved_gl_near_foot_tolerance(g,gap) ||
+        if !(shift <= _curved_gl_near_foot_tolerance(g,gap))
+            allow_unplaced_foot && return false
             throw(ArgumentError("near target parameter $(t.c) is not a constrained foot at gap $gap"))
+        end
     end
-    return nothing
+    return true
 end
 
 const _CURVED_GL_WHOLE_STRIP_CAPS = Threads.Atomic{Int}(0)

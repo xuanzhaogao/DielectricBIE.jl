@@ -4,11 +4,11 @@ import DielectricBIE as BI
 
 isdefined(@__MODULE__, :lens_patches) || include("../shape/lens_patches.jl")
 
-_strict_rotated_parameter(x) = x
-_strict_rotated_parameter(x::Union{BigFloat, BI._DD}) =
-    throw(MethodError(_strict_rotated_parameter, (x,)))
-function _strict_rotated_parameter(x::Dual)
-    _strict_rotated_parameter(value(x))
+_strict_lens_parameter(x) = x
+_strict_lens_parameter(x::Union{BigFloat, BI._DD}) =
+    throw(MethodError(_strict_lens_parameter, (x,)))
+function _strict_lens_parameter(x::Dual)
+    _strict_lens_parameter(value(x))
     return x
 end
 
@@ -22,7 +22,7 @@ end
     end
     patches = map(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0)) do p
         function chart(u, v)
-            y = p.map(_strict_rotated_parameter(u), _strict_rotated_parameter(v))
+            y = p.map(_strict_lens_parameter(u), _strict_lens_parameter(v))
             return ntuple(i -> rotation[i][1] * y[1] + rotation[i][2] * y[2] + rotation[i][3] * y[3], 3)
         end
         SurfacePatch(chart; p.eps_in, p.eps_out, p.flip)
@@ -51,4 +51,28 @@ end
     @test size(blocks[source]) == (1, length(P.points))
     @test all(isfinite, blocks[source]) && any(!iszero, blocks[source])
     @test all(iszero, values(stats.curved_certificate_exits))
+end
+
+@testset "Translated Float64-only lens recovers after re-anchoring" begin
+    shift = 1000 .* (1.0, 2.0, 2.0) ./ 3
+    patches = map(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0)) do p
+        chart(u, v) = p.map(_strict_lens_parameter(u), _strict_lens_parameter(v)) .+ shift
+        SurfacePatch(chart; p.eps_in, p.eps_out, p.flip)
+    end
+    itf = curved_gcq_mesh(CurvedGeometry(patches); nlev = 1, n_quad = 8, tol = 1e-6, m = 2).interface
+    # Source 1, 1e-6 panel diameters outward from the (0, 0.5) side
+    # midpoint in the tangent plane. The world target was rounded once.
+    X = reshape([334.2277608666157, 666.2194529000254, 666.6666660038395], 3, 1)
+    N = reshape([-0.7745966692414834, 0.3872983346207417, -0.5], 3, 1)
+    q = BI._BatchCurvedNear(GCQNearQuad(admission = :tensor, reuse = false, quad_tol = 1e-12, η_gcq = 2.0);
+                            bernstein = false)
+    for kernel in (:sl, :dt)
+        targets, blocks, stats = BI._near_panel_blocks(itf, kernel, X, kernel === :dt ? N : nothing,
+            [BI._Owner[]]; sources = [1], q, policy = BI._NodeRulePolicy(0.0), hbox = 0.0, node_rule = false)
+        @test targets[1] == [1]
+        @test stats.curved_placement_fallbacks == 0
+        @test stats.batch_walk.unplaced_foot == stats.curved_exact_rows.gcq_near == 1
+        @test all(iszero, values(stats.curved_certificate_exits))
+        @test all(isfinite, blocks[1]) && any(!iszero, blocks[1])
+    end
 end
