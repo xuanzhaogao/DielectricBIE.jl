@@ -400,6 +400,7 @@ end
             q, sources = [1], policy = BI._NodeRulePolicy(0.0), node_rule = false, listed_targets = [[1], Int[]])
         @test targets[1] == [1]
         @test stats.curved_placement_fallbacks == 1
+        @test stats.curved_reanchored_caps == 1
         @test stats.gcq_near_rows == 1 && stats.batch_walk.unplaced_foot == 0
         @test all(iszero, values(stats.curved_exact_rows))
         @test all(iszero, values(stats.curved_certificate_exits))

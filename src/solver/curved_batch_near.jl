@@ -48,9 +48,10 @@ mutable struct _CurvedPlacementCounts
     stagnations::Int
     audited::Int
     non_global::Int
+    reanchored_caps::Int
 end
 
-_CurvedPlacementCounts() = _CurvedPlacementCounts(0, 0, 0, 0, 0)
+_CurvedPlacementCounts() = _CurvedPlacementCounts(0, 0, 0, 0, 0, 0)
 
 @inline function _recorded_curved_point(P, x, placement, audit, iterations)
     u, v, distance, w, capped, stagnated = _curved_target_status(P, NTuple{3, Float64}(x), iterations)
@@ -229,7 +230,11 @@ end
         end
     end
     if _curved_target_route(T, t) == _CURVED_CAP_ROUTE
-        return _curved_batch_capped_target(g, cache, T, t, kernel, position)
+        target, status = _curved_batch_capped_target(g, cache, T, t, kernel, position)
+        if placement !== nothing && status === _BATCH_PLACED
+            placement.reanchored_caps += 1
+        end
+        return target, status
     end
     target, status = _curved_batch_target(g, T, t, kernel)
     if status === _BATCH_PLACED && position !== nothing && T.cell[t] == (0, 0)

@@ -1189,7 +1189,8 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
             nondeferred = _curved_placement_summary(placement_counts, :nondeferred),
             contact = _curved_placement_summary(placement_counts, :contact))
         curved_placement_fallbacks = sum(T -> count(==(_CURVED_CAP_ROUTE), T.curved_routes), Ts; init = 0)
-        stats = merge(stats, (; batch_placement, curved_placement_fallbacks))
+        curved_reanchored_caps = sum(c -> c.exact_band.reanchored_caps, placement_counts; init = 0)
+        stats = merge(stats, (; batch_placement, curved_placement_fallbacks, curved_reanchored_caps))
     end
     if exact_inputs !== nothing
         # Strip and standalone kernel telemetry are process-global deltas.
