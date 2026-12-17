@@ -31,15 +31,24 @@ end
     source, target = 4, 3753
     X, N = BI._node_coords(itf)
     owners = BI._node_owners(itf)
+    P = itf.panels[source]
+    owner = only(owners[target])
+    Q = itf.panels[owner.panel]
+    xloc = Q.anchor .- P.anchor .+ Q.lpoints[owner.node]
+    u, v, _, _, _ = BI._curved_closest_status(P, xloc, BI._curved_nearest_node(P, xloc))
+
+    # Checked re-anchoring can recover the row even when the descent stalls.
+    @test u == 0.0
+    @test v ≈ 0.7936589771433084 atol = 1e-14 rtol = 0
+
     q = BI._BatchCurvedNear(GCQNearQuad(admission = :tensor, reuse = false, quad_tol = 1e-12, η_gcq = 2.0);
                             bernstein = false)
     targets, blocks, stats = BI._near_panel_blocks(itf, :dt, X[:, target:target], N[:, target:target],
         owners[target:target]; sources = [source], q, policy = BI._NodeRulePolicy(0.0), node_rule = false)
 
-    # Comparing squared distances stalled the foot search at this gap.
-    @test !BI.is_gl_panel(itf.panels[source])
+    @test !BI.is_gl_panel(P)
     @test targets[source] == [1]
-    @test size(blocks[source]) == (1, length(itf.panels[source].points))
+    @test size(blocks[source]) == (1, length(P.points))
     @test all(isfinite, blocks[source]) && any(!iszero, blocks[source])
     @test all(iszero, values(stats.curved_certificate_exits))
 end
