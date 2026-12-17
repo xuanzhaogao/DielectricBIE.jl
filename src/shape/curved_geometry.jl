@@ -17,6 +17,13 @@
 Smooth surface patch x = map(u, v), (u, v) ∈ [0,1]² (a 3-tuple; differentiable by ForwardDiff, and generic
 in the number type for high-precision checks). Its unit normal is (x_u × x_v)/|x_u × x_v|, negated with
 `flip`; `eps_out` is the permittivity on the normal side, `eps_in` on the other (`Inf`: perfect conductor).
+
+BigFloat-accurate maps support the 1e-12 grazing Dᵀ near-row tolerance.
+Float64-only maps can also be meshed and used for Dᵀ. The near build warns
+when grazing accuracy is limited by the precision of their evaluation.
+The relative row error scales roughly as the chart's position error divided by
+the target distance to the panel. It was about 4e-6 at 1e-7 panel diameters on
+a unit lens and can grow for closer targets or charts far from the origin.
 """
 struct SurfacePatch{F}
     map::F

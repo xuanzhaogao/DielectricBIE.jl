@@ -1,5 +1,5 @@
-# The lifted graded map uses the same segment rule as the Float64 chart.
-# These elementary operations keep its two-word arithmetic stack allocated.
+# These elementary operations keep the original patch's two-word arithmetic
+# stack allocated.
 # A chart that needs additional operations can still use its BigFloat path.
 Base.:(==)(x::_DD,y::_DD) = x.hi == y.hi && x.lo == y.lo
 Base.iszero(x::_DD) = iszero(x.hi) && iszero(x.lo)

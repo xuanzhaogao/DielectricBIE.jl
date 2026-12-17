@@ -2,37 +2,16 @@
 #
 # Each patch's parameter square is split into a tensor grid: dyadically toward every side on a graded curve
 # (an edge, by default every curve that is not a smooth seam), uniformly otherwise. A panel touching a graded
-# curve is re-parametrized so that the curve is at its u = 0 and gets the weighted GCQ rule of that curve's
-# junction across it (Gauss-Legendre along it). Panel points are stored as offsets from an anchor on the
-# curve: along the curve by a plain difference (the same for every node on a line across it), across it as
-# a path integral of the map's derivative (16-point Gauss-Legendre), so a map written in plain absolute
-# coordinates still gives the offsets of nodes 1e-12 from the curve to full relative precision. Tangents come
-# from the map's derivatives by the chain rule.
+# curve has that curve at u = 0 and gets the weighted GCQ rule of its junction. Positions are offsets from an
+# anchor on the curve. Lifted charts subtract that anchor before returning a Float64 offset, preserving the
+# tiny across-seam differences and the geometry used by exact and surrogate quadrature. For Float64-only
+# patches, check the segment rule against the patch before using it to preserve small local offsets.
 #
 # Gauss-Legendre × Gauss-Legendre panels (those touching no graded curve, and with `edge = :gl` also those touching
 # one) are cut along their longer physical direction until their aspect ratio is ≤ GL_MAX_ASPECT (`_gl_aspect_rects`);
 # a piece touching the curve is again re-parametrized with the curve at its u = 0. GCQ panels are never cut.
 
 const _OFFSET_GL = gausslegendre(16)
-
-_segment_exact_zero(x) = iszero(x)
-_segment_exact_zero(x::IA.Interval) = IA.isthinzero(x)
-_segment_exact_zero(x::ForwardDiff.Dual) =
-    _segment_exact_zero(ForwardDiff.value(x)) && all(_segment_exact_zero, ForwardDiff.partials(x))
-
-# map(b) - map(a) along the straight parameter segment a -> b, as ∫ d/ds map(a + s (b - a)) ds
-function _segment_offset(f::F, a, b) where F
-    t, w = _OFFSET_GL
-    du = b[1] - a[1]; dv = b[2] - a[2]
-    acc = zero(du + dv) .* (1, 1, 1)
-    (_segment_exact_zero(du) && _segment_exact_zero(dv)) && return acc
-    for (ti, wi) in zip(t, w)
-        s = (1 + ti) / 2
-        g = _map_derivative(τ -> f(a[1] + τ * du, a[2] + τ * dv), s)
-        acc = acc .+ (wi / 2) .* g
-    end
-    return acc
-end
 
 struct _CurvedPatchLocalMap{F,P}
     patch::F
@@ -42,38 +21,94 @@ end
 
 @inline (map::_CurvedPatchLocalMap)(u, v) = map.patch(map.parameter(u, v)...) .- map.anchor
 
-# Keep the definition of the graded offset available to the lifted
-# near-target placement. The Float64 chart still integrates the patch
-# derivative to retain the tiny offsets across a graded edge.
-struct _CurvedGradedLocalMap{F,P}
+# Keep the original patch available to tangent and position consumers.
+struct _CurvedGradedLocalMap{F,P,L}
     patch::F
     parameter::P
     edge_origin::NTuple{2,Float64}
     anchor::NTuple{3,Float64}
     along_v::Bool
+    lift::Val{L}
+end
+
+function _CurvedGradedLocalMap(patch,parameter,origin,anchor,along_v)
+    uv = (0.375,0.625)
+    lift = if _graded_lifted_point(patch,parameter,_DD,uv) !== nothing
+        Val(:dd)
+    elseif _graded_lifted_point(patch,parameter,BigFloat,uv) !== nothing
+        Val(:big)
+    else
+        Val(:float)
+    end
+    return _CurvedGradedLocalMap(patch,parameter,origin,anchor,along_v,lift)
+end
+
+@inline function _graded_lifted_point(patch,parameter,::Type{T},uv) where T
+    y = try
+        patch(parameter(T(uv[1]),T(uv[2]))...)
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    return y !== nothing && any(x -> x isa T,y) && all(isfinite,y) ? y : nothing
 end
 
 @inline function (map::_CurvedGradedLocalMap)(u,v)
-    U,V = map.parameter(u,v)
-    A = map.edge_origin
-    if map.along_v
-        return _graded_local_offset(map,(A[1],V),(U,V))
-    end
-    return _graded_local_offset(map,(U,A[2]),(U,V))
+    return map.patch(map.parameter(u,v)...) .- map.anchor
 end
 
-@inline function _graded_local_offset(map,C,uv)
-    return (map.patch(C[1],C[2]) .- map.anchor) .+ _segment_offset(map.patch,C,uv)
+@inline function (map::_CurvedGradedLocalMap)(u::Union{Float64,Int},v::Union{Float64,Int})
+    return _graded_float_offset(map,(Float64(u),Float64(v)),map.lift)
+end
+
+@inline function _graded_float_offset(map,uv,::Val{:dd})
+    y = _graded_lifted_point(map.patch,map.parameter,_DD,uv)
+    if y !== nothing
+        local_point = Float64.(y .- map.anchor)
+        scale = max(maximum(abs,map.anchor),maximum(x -> abs(Float64(x)),y))
+        # Reserve the low word when the offset is small relative to the
+        # absolute patch coordinates.
+        maximum(abs,local_point) > 16eps(Float64)*scale && return local_point
+    end
+    return _graded_float_offset(map,uv,Val(:big))
+end
+
+@inline function _graded_float_offset(map,uv,::Val{:big})
+    y = _graded_lifted_point(map.patch,map.parameter,BigFloat,uv)
+    if y !== nothing
+        return Float64.(y .- map.anchor)
+    end
+    return _graded_float_offset(map,uv,Val(:float))
+end
+
+function _graded_float_offset(map,uv,::Val{:float})
+    U,V = map.parameter(uv...)
+    A = map.edge_origin
+    a,b = map.along_v ? (A[1],V) : (U,A[2])
+    du,dv = U-a,V-b
+    origin = map.patch(a,b) .- map.anchor
+    offset = (0.0,0.0,0.0)
+    if !iszero(du) || !iszero(dv)
+        for (t,w) in zip(_OFFSET_GL...)
+            s = (1+t)/2
+            derivative = _map_derivative(τ -> map.patch(a+τ*du,b+τ*dv),s)
+            offset = offset .+ (w/2).*derivative
+        end
+    end
+    local_point = origin .+ offset
+    y = map.patch(U,V)
+    direct = y .- map.anchor
+    # Keep small across-seam offsets when the segment agrees with the
+    # chart at the resolution of its absolute coordinates.
+    scale = max(maximum(abs,map.anchor),maximum(abs,y))
+    return maximum(abs,local_point .- direct) <= 8eps(Float64)*scale ? local_point : direct
 end
 
 # A patch's chord and all its tangents lie in the same plane. The
-# segment rule therefore preserves that plane after the anchor shift.
+# Float64-only segment rule preserves that plane after the anchor shift.
 _curved_gl_chart_is_planar(map::_CurvedGradedLocalMap,fit=nothing) = _curved_gl_chart_is_planar(map.patch,fit)
 
-# At lifted precision the patch itself supplies its position without
-# integrating the segment used to represent tiny Float64 offsets.
 _curved_gl_self_direct_lift(map::_CurvedGradedLocalMap) = (u,v) -> map.patch(map.parameter(u,v)...)
-
 
 include("curved_chart_precision.jl")
 

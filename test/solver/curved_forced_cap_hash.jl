@@ -48,9 +48,12 @@ function forced_cap_hashes()
             q, policy = DB._NodeRulePolicy(0.0), node_rule, hbox = 0.0)
         @assert all(i -> i in tsl[1], 1:4) && all(i -> i in tsl[2], 5:8)
         work = stats.curved_certificate_work
-        @assert stats.curved_placement_fallbacks > 0
-        @assert work.exact_foot_repairs > work.exact_foot_repair_failures > 0
-        @assert work.exact_foot_free_rows > 0 && work.exact_foot_free_cells > 0
+        # The checked re-anchor can resolve these caps before A's exact
+        # repair. Require the cap itself and consistent recovery counts.
+        @assert stats.curved_placement_fallbacks == 8
+        @assert 0 <= work.exact_foot_repair_failures <= work.exact_foot_repairs <= stats.curved_placement_fallbacks
+        @assert work.exact_foot_free_rows >= work.exact_foot_repair_failures
+        @assert iszero(work.exact_foot_free_rows) == iszero(work.exact_foot_free_cells)
         @assert all(iszero, values(stats.curved_certificate_exits))
         ctx = SHA.SHA256_CTX()
         for (targets, block) in zip(tsl, blocks)

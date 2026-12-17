@@ -210,17 +210,20 @@ _curved_near_dd_displacement(map,c,xh,xl) = nothing
     return _curved_gl_near_chart_target(t,w)
 end
 
-@noinline function _curved_near_big_displacement(map::F,c,xh,xl) where F
-    # The needed foot evaluation also tests whether the chart supports
-    # lifted coordinates. A separate probe would evaluate the chart twice.
+@noinline function _curved_near_lifted_point(map::F,c) where F
     lifted = try
         map(BigFloat(c[1]),BigFloat(c[2]))
     catch err
         _surrogate_chart_error(err) || rethrow()
         nothing
     end
-    if lifted !== nothing && any(x -> x isa BigFloat,lifted)
-        ntuple(Val(3)) do i
+    return lifted !== nothing && any(x -> x isa BigFloat,lifted) ? lifted : nothing
+end
+
+@noinline function _curved_near_big_displacement(map::F,c,xh,xl) where F
+    lifted = _curved_near_lifted_point(map,c)
+    if lifted !== nothing
+        return ntuple(Val(3)) do i
             Float64((BigFloat(xh[i])-BigFloat(lifted[i]))+BigFloat(xl[i]))
         end
     else
@@ -235,10 +238,19 @@ _curved_gl_near_chart_target(t,w) =
 
 const _CURVED_GL_UNANCHORED_REJECTIONS = Threads.Atomic{Int}(0)
 _curved_gl_unanchored_rejections() = _CURVED_GL_UNANCHORED_REJECTIONS[]
+const _CURVED_DEFERRED_REANCHORS = Threads.Atomic{Int}(0)
+const _CURVED_DEFERRED_EXACT_ROWS = Threads.Atomic{Int}(0)
+_curved_near_deferred_stats() =
+    (reanchors=_CURVED_DEFERRED_REANCHORS[],exact_rows=_CURVED_DEFERRED_EXACT_ROWS[])
 
 @inline _curved_gl_near_has_position(t) = !isnan(t.position.high[1])
+@inline _curved_gl_near_unplaced(t) = t.deferred_placement || (!t.check_foot && t.c == (0.0,0.0))
 @inline _curved_gl_near_anchor_ready(t) =
-    t.chart_anchored || t.deferred_placement || (!_curved_gl_near_has_position(t) && !t.check_foot)
+    t.chart_anchored || _curved_gl_near_unplaced(t) || (!_curved_gl_near_has_position(t) && !t.check_foot)
+
+@inline _curved_gl_near_unplaced_target(w,n,hi,lo) =
+    _CurvedGLNearTarget((0.0,0.0),Tuple(w),n;check_foot=false,
+                        deferred_placement=true,position=_CurvedGLPhysicalPosition(Tuple(hi),Tuple(lo)))
 
 @noinline function _curved_gl_near_reject_unanchored()
     Threads.atomic_add!(_CURVED_GL_UNANCHORED_REJECTIONS,1)
@@ -246,19 +258,96 @@ _curved_gl_unanchored_rejections() = _CURVED_GL_UNANCHORED_REJECTIONS[]
 end
 
 function _curved_gl_near_anchor_target(panel,g,t)::_CurvedGLNearTarget
-    _curved_gl_near_anchor_ready(t) && return t
-    _curved_gl_near_has_position(t) || _curved_gl_near_reject_unanchored()
+    t.chart_anchored && return t
+    if !_curved_gl_near_has_position(t)
+        _curved_gl_near_anchor_ready(t) || _curved_gl_near_reject_unanchored()
+        return t
+    end
     position = t.position
+    if _curved_gl_near_unplaced(t)
+        t = _curved_gl_near_physical_target(g,position.high,position.low,t.n;remember_position=false)
+    end
     return _curved_gl_near_reanchor_target(panel,g,t,position.high,position.low)
 end
 
-@inline function _curved_gl_near_anchor_targets(cache,targets)
-    all(_curved_gl_near_anchor_ready,targets) && return targets
-    return _curved_gl_near_pending_targets(cache,targets)
+@inline _curved_near_deferred_close(cache,t) =
+    !t.chart_anchored && !t.normal_at_foot && _curved_gl_near_unplaced(t) &&
+    (_curved_gl_near_has_position(t) || !all(iszero,t.w)) &&
+    _curved_near_inside_placement_limit(cache,cache.origin+_CurvedCoeff(t.w))
+
+@inline function _curved_gl_near_anchor_targets(lease!,rows,cache,targets,kernel,tiers)
+    all(t -> _curved_gl_near_anchor_ready(t) && !_curved_near_deferred_close(cache,t),targets) && return targets
+    return _curved_gl_near_pending_targets!(lease!,rows,cache,targets,kernel,tiers)
 end
 
-@noinline function _curved_gl_near_pending_targets(cache,targets)::Vector{_CurvedGLNearTarget}
-    return _CurvedGLNearTarget[_curved_gl_near_anchor_target(cache.panel,cache.geometry,t) for t in targets]
+function _curved_near_deferred_position(cache,t)
+    _curved_gl_near_has_position(t) && return t.position
+    # Position-free deferred callers supply a rounded offset from the
+    # surrogate origin. Retain the exact sum of those two Float64 inputs.
+    parts = map(_two_sum,Tuple(cache.origin),t.w)
+    return _CurvedGLPhysicalPosition(map(first,parts),map(last,parts))
+end
+
+@noinline function _curved_gl_near_pending_targets!(lease!,rows,cache,targets,kernel,
+                                                    tiers)::Union{Nothing,Vector{_CurvedGLNearTarget}}
+    g = cache.geometry
+    placed = collect(targets)
+    exact = Int[]
+    for j in eachindex(placed)
+        t = placed[j]
+        if _curved_near_deferred_close(cache,t)
+            kernel isa Val{:dt} && all(iszero,t.n) &&
+                throw(ArgumentError("curved near Dᵀ requires a target normal"))
+            x = _curved_near_deferred_position(cache,t)
+            pending = _curved_gl_near_unplaced_target(t.w,t.n,x.high,x.low)
+            trial = try
+                anchored = _curved_gl_near_anchor_target(cache.panel,g,pending)
+                if anchored.check_foot
+                    _curved_gl_near_validate_target(g,anchored,kernel)
+                    anchored
+                else
+                    nothing
+                end
+            catch err
+                _surrogate_chart_error(err) || rethrow()
+                nothing
+            end
+            if trial === nothing
+                push!(exact,j)
+            else
+                placed[j] = trial
+                Threads.atomic_add!(_CURVED_DEFERRED_REANCHORS,1)
+            end
+        elseif !_curved_gl_near_anchor_ready(t)
+            placed[j] = _curved_gl_near_anchor_target(cache.panel,g,t)
+        end
+    end
+    isempty(exact) && return placed
+    # Keep exact rows out of both the scalar and grouped surrogate walks.
+    start = firstindex(placed)
+    for j in exact
+        range = start:j-1
+        if !isempty(range)
+            tags = tiers === nothing ? nothing : view(tiers,range)
+            lease!(view(rows,:,range),g,cache,view(placed,range),kernel,tags)
+        end
+        Threads.atomic_add!(_CURVED_DEFERRED_EXACT_ROWS,1)
+        t = placed[j]
+        x = _curved_near_deferred_position(cache,t)
+        target = _curved_exact_near_target(cache.panel,nothing,x.high,t.n,x.low)
+        all(iszero,target.w) &&
+            throw(ArgumentError("could not certify a coincident deferred row for $(_curved_near_source(cache.panel)), target $t"))
+        _curved_near_checked_deferred!(view(rows,:,j),cache,target,kernel) ||
+            throw(ArgumentError("could not certify a deferred curved row for $(_curved_near_source(cache.panel)), target $t"))
+        tiers === nothing || (tiers[j] = :exact_near)
+        start = j+1
+    end
+    range = start:lastindex(placed)
+    if !isempty(range)
+        tags = tiers === nothing ? nothing : view(tiers,range)
+        lease!(view(rows,:,range),g,cache,view(placed,range),kernel,tags)
+    end
+    return nothing
 end
 
 function _curved_gl_near_recover_anchor(cache,t)::_CurvedGLNearTarget
@@ -274,6 +363,17 @@ function _curved_gl_near_recover_anchor(cache,t)::_CurvedGLNearTarget
     end
     target = _curved_gl_near_physical_target(g,hi,lo,t.n;remember_position=false)
     return _curved_gl_near_reanchor_target(cache.panel,g,target,hi,lo)
+end
+
+function _curved_near_origin_shift(panel,g)
+    # The integrated fit is pinned at the rounded chart corner. A target
+    # supplied in physical coordinates needs the translation between that
+    # frame and the lifted chart. Foot-relative rows already cancel it.
+    c = (0.0,0.0)
+    lifted = _curved_near_lifted_point(panel.lmap,c)
+    (lifted === nothing || !all(isfinite,lifted)) && return zero(_CurvedCoeff)
+    hi,lo = _curved_gl_near_dd_position(g,c,zero(_CurvedCoeff))
+    return _CurvedCoeff(ntuple(i -> Float64((BigFloat(hi[i])-lifted[i])+BigFloat(lo[i])),Val(3)))
 end
 
 function _curved_gl_near_descend(g,c,w,direction,scale)
@@ -936,32 +1036,49 @@ _curved_near_surrogate_normal(g,t) = (_dot3(t.n,_surrogate_jet(g,t.c,(1.0,0.0)).
 
 const _CURVED_NEAR_FLOAT_NORMALS = Threads.Atomic{Int}(0)
 const _CURVED_NEAR_JET_NORMALS = Threads.Atomic{Int}(0)
+const _CURVED_NEAR_DMAP_WITNESSES = Threads.Atomic{Int}(0)
+const _CURVED_NEAR_STENCIL_WITNESSES = Threads.Atomic{Int}(0)
+const _CURVED_NEAR_FLOAT_CHART_NORMALS = Threads.Atomic{Int}(0)
 const _CURVED_NEAR_NORMAL_REJECTIONS = Threads.Atomic{Int}(0)
 const _CURVED_NEAR_NONFINITE_ROWS = Threads.Atomic{Int}(0)
 
 _curved_near_normal_stats() =
     (float_normals=_CURVED_NEAR_FLOAT_NORMALS[],jet_normals=_CURVED_NEAR_JET_NORMALS[],
+     dmap_witnesses=_CURVED_NEAR_DMAP_WITNESSES[],stencil_witnesses=_CURVED_NEAR_STENCIL_WITNESSES[],
+     float_chart_normals=_CURVED_NEAR_FLOAT_CHART_NORMALS[],
      normal_rejections=_CURVED_NEAR_NORMAL_REJECTIONS[],nonfinite_rows=_CURVED_NEAR_NONFINITE_ROWS[])
 
-function _curved_near_check_rows(rows)
+_curved_near_source(panel::CurvedPanel) = "panel at $(panel.anchor), first node $(first(panel.points))"
+_curved_near_source(::Nothing) = "prepared source without a chart"
+_curved_near_source(g::_CurvedSurrogate) = "surrogate at $(first(g.source_lpoints)) in the source chart"
+
+@noinline function _curved_near_nonfinite(source,targets)
+    Threads.atomic_add!(_CURVED_NEAR_NONFINITE_ROWS,length(targets))
+    throw(ArgumentError("curved near quadrature produced a nonfinite row for $(_curved_near_source(source)), targets $targets"))
+end
+
+function _curved_near_check_rows(rows::AbstractMatrix,source,targets)
     if !all(isfinite,rows)
-        rejected = count(column -> !all(isfinite,column),eachcol(rows))
-        Threads.atomic_add!(_CURVED_NEAR_NONFINITE_ROWS,rejected)
-        throw(ArgumentError("curved near quadrature produced a nonfinite row"))
+        rejected = findall(column -> !all(isfinite,column),eachcol(rows))
+        _curved_near_nonfinite(source,targets[rejected])
     end
     return rows
 end
 
-function _curved_near_lifted_normal(tangents,n)
+function _curved_near_check_rows(row::AbstractVector,source,target)
+    all(isfinite,row) || _curved_near_nonfinite(source,(target,))
+    return row
+end
+
+function _curved_near_lifted_normal(tangents,n,::Type{T}=Float64) where T
     tangents === nothing && return nothing
     all(tangent -> all(isfinite,tangent) &&
                    any(x -> x isa BigFloat && !iszero(x),tangent),tangents) || return nothing
-    projected = map(tangent -> Float64(_dot3(n,tangent)),tangents)
+    projected = map(tangent -> T(_dot3(n,tangent)),tangents)
     return all(isfinite,projected) ? projected : nothing
 end
 
-function _curved_near_position_normal(chart,c,n,axis,h)
-    origin = chart(c...)
+function _curved_near_position_normal(chart,c,origin,n,axis,h)
     h = c[axis] <= 1//2 ? h : -h
     coeffs = (48,-36,16,-3)
     projected = zero(h)
@@ -981,41 +1098,126 @@ end
         _surrogate_chart_error(err) || rethrow()
         nothing
     end
-    candidate = if tangents !== nothing && all(tangent -> all(isfinite,tangent),tangents)
+    if tangents !== nothing && all(tangent -> all(isfinite,tangent),tangents)
         Threads.atomic_add!(_CURVED_NEAR_FLOAT_NORMALS,1)
-        map(tangent -> _curved_near_normal_dot(t.n,tangent),tangents)
     else
         Threads.atomic_add!(_CURVED_NEAR_JET_NORMALS,1)
-        _curved_near_surrogate_normal(g,t)
     end
-    # A supplied derivative can lift even when the position callback
-    # refuses BigFloat or automatic differentiation.
-    witness = try
-        panel.dmap === nothing ? nothing : _curved_near_lifted_normal(panel.dmap(c...),n)
+    dmap = try
+        panel.dmap === nothing ? nothing : _curved_near_lifted_normal(panel.dmap(c...),n,BigFloat)
     catch err
         _surrogate_chart_error(err) || rethrow()
         nothing
     end
-    if witness === nothing
-        witness = try
-            # Compare two one-sided derivatives of the original positions.
-            # Both stencils stay in the chart, even at an undefined corner
-            # derivative of a position formula with a removable singularity.
+    # A callback can return BigFloat values after evaluating in Float64.
+    # Compare against two independent position stencils before rounding
+    # the small normal projections. At a corner use only inward points.
+    budget = ldexp(BigFloat(g.diameter)*_norm3(n),-72)
+    stencil = try
+        origin = chart(c...)
+        if any(x -> x isa BigFloat,origin) && all(isfinite,origin)
             h = ldexp(one(c[1]),-22)
-            coarse = ntuple(i -> _curved_near_position_normal(chart,c,n,i,h),Val(2))
-            fine = ntuple(i -> _curved_near_position_normal(chart,c,n,i,h/2),Val(2))
-            budget = ldexp(BigFloat(g.diameter)*_norm3(n),-72)
-            maximum(abs,coarse .- fine) <= budget ? Float64.(fine) : nothing
-        catch err
-            _surrogate_chart_error(err) || rethrow()
-            nothing
+            coarse = ntuple(i -> _curved_near_position_normal(chart,c,origin,n,i,h),Val(2))
+            fine = ntuple(i -> _curved_near_position_normal(chart,c,origin,n,i,h/2),Val(2))
+            maximum(abs,coarse .- fine) <= budget ? fine : nothing
         end
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
     end
-    if witness === nothing || !all(isfinite,witness)
-        Threads.atomic_add!(_CURVED_NEAR_NORMAL_REJECTIONS,1)
-        throw(ArgumentError("grazing curved Dᵀ strips require a chart or derivative with verifiable BigFloat tangents"))
+    if stencil === nothing || !all(x -> isfinite(Float64(x)),stencil)
+        if _surrogate_sample_type(panel) === Float64
+            return _curved_near_float_chart_normal(panel,chart,g,t,tangents)
+        end
+        _curved_near_reject_normal(panel,t)
     end
-    return candidate == witness ? candidate : witness
+    if dmap !== nothing && maximum(abs,dmap .- stencil) <= budget
+        Threads.atomic_add!(_CURVED_NEAR_DMAP_WITNESSES,1)
+        return Float64.(dmap)
+    end
+    Threads.atomic_add!(_CURVED_NEAR_STENCIL_WITNESSES,1)
+    return Float64.(stencil)
+end
+
+_curved_near_finite_tangents(tangents) =
+    tangents !== nothing && all(tangent -> all(isfinite,tangent),tangents)
+
+_curved_near_float_stencil(chart,c,origin,axis,h) =
+    first(_curved_near_float_stencil_error(chart,c,origin,axis,h,(0.0,0.0,0.0)))
+
+function _curved_near_float_stencil_error(chart,c,origin,axis,h,anchor)
+    h = c[axis] <= 0.5 ? h : -h
+    uv = axis == 1 ? (h,0.0) : (0.0,h)
+    derivative = (0.0,0.0,0.0)
+    input_scale = 0.0
+    # A local map can round the absolute position before subtracting the
+    # anchor. Allow 2eps(Float64)*norm(anchor) with the 8eps factor below.
+    anchor_scale = _norm3(anchor)/4
+    for (i,coefficient) in enumerate((48,-36,16,-3))
+        point = chart(muladd.(i,uv,c)...)
+        offset = point .- origin
+        derivative = muladd.(coefficient,offset,derivative)
+        input_scale += abs(coefficient)*(_norm3(point)+_norm3(origin)+_norm3(offset)+anchor_scale)
+    end
+    tangent = derivative ./ (12h)
+    # Scale roundoff by the translated positions and the parameter step.
+    # Include the rounding of the displaced parameters in addition to
+    # the position differences and the weighted sum.
+    rounding = 8eps(Float64)*(input_scale/12+_norm3(tangent))/abs(h)
+    return tangent,rounding
+end
+
+@noinline function _curved_near_float_chart_normal(panel,chart,g,t,tangents)
+    u,v = t.c
+    jet = try
+        (_map_derivative(x -> chart(x,v),u),_map_derivative(y -> chart(u,y),v))
+    catch err
+        _surrogate_chart_error(err) || rethrow()
+        nothing
+    end
+    best = _curved_near_finite_tangents(jet) ? jet : tangents
+    positions = panel.lmap
+    origin = positions(u,v)
+    coarse_samples = ntuple(i -> _curved_near_float_stencil_error(positions,t.c,origin,i,0x1p-10,panel.anchor),Val(2))
+    fine_samples = ntuple(i -> _curved_near_float_stencil_error(positions,t.c,origin,i,0x1p-11,panel.anchor),Val(2))
+    coarse,fine = map(first,coarse_samples),map(first,fine_samples)
+    if _curved_near_finite_tangents(best) && _curved_near_finite_tangents(fine) && _curved_near_finite_tangents(coarse)
+        # This comparison detects broken derivative rules. Float64
+        # positions do not certify the small grazing normal projection.
+        for i in 1:2
+            allowance = 8*_norm3(coarse[i].-fine[i]) + last(coarse_samples[i]) + last(fine_samples[i])
+            if !(_norm3(best[i].-fine[i]) <= allowance)
+                Threads.atomic_add!(_CURVED_NEAR_NORMAL_REJECTIONS,1)
+                throw(ArgumentError("grazing curved Dᵀ chart derivatives disagree with Float64 positions for $(_curved_near_source(panel)), target $t"))
+            end
+        end
+    elseif !_curved_near_finite_tangents(best)
+        _curved_near_finite_tangents(fine) || _curved_near_reject_normal(panel,t)
+        best = fine
+    end
+    Threads.atomic_add!(_CURVED_NEAR_FLOAT_CHART_NORMALS,1)
+    _warn_curved_float_chart()
+    return map(tangent -> _curved_near_normal_dot(t.n,tangent),best)
+end
+
+const _CURVED_FLOAT_CHART_WARNING =
+    "Grazing Dᵀ accuracy is limited by Float64 chart evaluation. With Float64-only positions, " *
+    "the relative row error scales roughly as the chart's position error divided by the target distance to the panel. " *
+    "It was about 4e-6 at 1e-7 panel diameters on a unit lens and can grow for closer targets or charts far from the origin."
+
+@noinline function _warn_curved_float_chart()
+    warning = _curved_normal_warning()
+    if warning === nothing
+        @warn _CURVED_FLOAT_CHART_WARNING maxlog=1
+    elseif !Threads.atomic_cas!(warning,false,true)
+        @warn _CURVED_FLOAT_CHART_WARNING
+    end
+    return nothing
+end
+
+@noinline function _curved_near_reject_normal(panel,t)
+    Threads.atomic_add!(_CURVED_NEAR_NORMAL_REJECTIONS,1)
+    throw(ArgumentError("grazing curved Dᵀ strips require verifiable BigFloat tangents for $(_curved_near_source(panel)), target $t"))
 end
 
 function _curved_near_normal_linear(panel,g,t)
@@ -1306,7 +1508,7 @@ function _curved_gl_near_row!(row::AbstractVector{Float64}, g::_CurvedSurrogate,
     length(row) == length(work.lu)*length(work.lv) || throw(DimensionMismatch("curved near row length"))
     max(size(g.coeffs)...,size(g.cu,2),size(g.cv,2)) <= size(work.pos,1) ||
         throw(DimensionMismatch("curved near workspace geometry degree"))
-    if !_curved_gl_near_anchor_ready(t)
+    if !t.chart_anchored && (_curved_gl_near_has_position(t) || t.check_foot)
         panel = work.panel
         panel !== nothing && panel.lpoints === g.source_lpoints || _curved_gl_near_reject_unanchored()
         t = _curved_gl_near_anchor_target(panel,g,t)
@@ -1317,5 +1519,5 @@ function _curved_gl_near_row!(row::AbstractVector{Float64}, g::_CurvedSurrogate,
     normal = t.normal_at_foot ? Val(true) : Val(false)
     on ? _curved_gl_near_fan!(row,g,work,t,kernel,normal) :
          _curved_gl_near_certified_strips!(row,g,work,t,kernel)
-    return _curved_near_check_rows(row)
+    return _curved_near_check_rows(row,work.panel === nothing ? g : work.panel,t)
 end

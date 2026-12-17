@@ -1114,13 +1114,16 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     before_dispatch = time_ns()
     if plan !== nothing
         try
-            gl_near_rows = _blas_single() do
-                _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch,
-                                 gl_near = q isa _GLCurvedNear, batch_state, exact_inputs) do i, ix, R
-                    k = prod[i]
-                    contract === nothing ? _put_rows!(blocks[k], rpos[i], ix, R) :
-                        _contract_rows!(vals[k], ps[k], view(rpos[i], ix), tsl[k], R, X, policy, node_rule,
-                                        view(σ, cols[k]))
+            warning = kernel === :dt && any(k -> ps[k] isa CurvedPanel,prod) ? Threads.Atomic{Bool}(false) : nothing
+            gl_near_rows = _with_curved_normal_warning(warning) do
+                _blas_single() do
+                    _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch,
+                                     gl_near = q isa _GLCurvedNear, batch_state, exact_inputs) do i, ix, R
+                        k = prod[i]
+                        contract === nothing ? _put_rows!(blocks[k], rpos[i], ix, R) :
+                            _contract_rows!(vals[k], ps[k], view(rpos[i], ix), tsl[k], R, X, policy, node_rule,
+                                            view(σ, cols[k]))
+                    end
                 end
             end
         finally

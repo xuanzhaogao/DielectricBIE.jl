@@ -208,7 +208,7 @@ function _curved_gl_self_local_prepare_coarse!(rules)
         if high !== nothing && coarse !== nothing
             radial = high.stencils.radial
             slices = _curved_gl_self_panel_slices(coarse,radial,nothing)
-            stencils = _CurvedGLSelfStencils(radial,high.stencils.angular,slices,high.stencils.normals,0)
+            stencils = _CurvedGLSelfStencils(radial,high.stencils.angular,slices,high.stencils.normals,0,high.stencils.source)
             measure = maximum(size(coarse.coeffs)) <= 20 ? _curved_gl_self_measure_coefficients(coarse) : nothing
             jacobians = _curved_gl_self_jacobians(measure,radial)
             rules.witness = _CurvedGLSelfLocalWitness(stencils,_CurvedGLSelfWorkspace(stencils),jacobians)
@@ -236,9 +236,9 @@ function _curved_gl_self_checked_gauss(panel,fine,coarse,high_radial,low_radial,
         Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}(),nothing,0)
     angular = _curved_gl_self_with_angular(high,(lower_angles,maximum(a -> length(a.weights),lower_angles)))
     radial_check = _CurvedGLSelfStencils(lower_radial,high.angular,
-        _curved_gl_self_panel_slices(fine,lower_radial,nothing),high.normals,high.max_angular)
+        _curved_gl_self_panel_slices(fine,lower_radial,nothing),high.normals,high.max_angular,high.source)
     geometry = _CurvedGLSelfStencils(radial,high.angular,
-        _curved_gl_self_panel_slices(coarse,radial,nothing),high.normals,high.max_angular)
+        _curved_gl_self_panel_slices(coarse,radial,nothing),high.normals,high.max_angular,high.source)
     largest = maximum(s -> s.rows,geometry.slices) > maximum(s -> s.rows,high.slices) ? geometry : high
     return _CurvedGLSelfLocalGauss(high,(radial_check,angular,geometry),_CurvedGLSelfWorkspace(largest))
 end
@@ -323,7 +323,7 @@ function _curved_gl_self_local_zero!(row,witnesses,node)
     # The two lifts have independent sample grids and different radial
     # and angular rules. Both must give a small dimensionless action.
     for witness in witnesses
-        _curved_gl_self_row!(row,witness.stencils,witness.work,node,Val(:dt),witness.jacobians)
+        _curved_gl_self_integrate_row!(row,witness.stencils,witness.work,node,Val(:dt),witness.jacobians)
         sum(abs,row) <= _CURVED_GL_SELF_ZERO_ACTION/2 || return false
     end
     return true
@@ -347,7 +347,7 @@ function _curved_gl_self_local_row!(row,rules::_CurvedGLSelfLocalRules,node,worl
                 # its angular column and radial nodes for the fit check.
                 length(witness.work.kernel) < length(high.work.kernel) &&
                     resize!(witness.work.kernel,length(high.work.kernel))
-                _curved_gl_self_row!(rules.comparison,witness.stencils,witness.work,node,Val(:dt),
+                _curved_gl_self_integrate_row!(rules.comparison,witness.stencils,witness.work,node,Val(:dt),
                                      witness.jacobians;angular_column=1)
                 if _curved_gl_self_excess(rules.comparison,rules.row) <= 0
                     copyto!(row,rules.row)
@@ -361,11 +361,11 @@ end
 
 function _curved_gl_self_checked_row!(row,rules,extended,node)
     extended === nothing && return false
-    _curved_gl_self_row!(rules.row,extended.high,extended.work,node,Val(:dt))
+    _curved_gl_self_integrate_row!(rules.row,extended.high,extended.work,node,Val(:dt))
     scale = sum(abs,rules.row)
     isfinite(scale) && scale > 0 || return false
     for witness in extended.witnesses
-        _curved_gl_self_row!(rules.comparison,witness,extended.work,node,Val(:dt))
+        _curved_gl_self_integrate_row!(rules.comparison,witness,extended.work,node,Val(:dt))
         _curved_gl_self_excess(rules.comparison,rules.row) <= 0 || return false
     end
     copyto!(row,rules.row)

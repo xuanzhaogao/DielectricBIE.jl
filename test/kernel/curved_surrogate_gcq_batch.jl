@@ -48,6 +48,45 @@ end
     @test DB._curved_gl_float64_anchors() == count+1
 end
 
+@testset "Graded mesh and exact placement use the original patch" begin
+    mesh = DB._precompile_sphere_mesh()
+    panel = first(P for P in mesh.interface.panels if P.lmap isa DB._CurvedGradedLocalMap)
+    chart = DB._curved_gl_self_direct_lift(panel.lmap)
+    for c in ((1.0,0.5),(0.9,0.9),(0.002,0.5))
+        physical = chart(big.(c)...)
+        local_point = physical .- big.(panel.anchor)
+        @test panel.lmap(big.(c)...) == local_point
+        @test DB._norm3(panel.lmap(c...) .- Float64.(local_point)) <= 4eps(Float64)
+
+        normal = Float64.(physical)
+        x = local_point .+ big(1e-9).*physical
+        hi = Float64.(x)
+        lo = Float64.(x .- big.(hi))
+        expected = (big.(hi) .- local_point) .+ big.(lo)
+        target = DB._curved_exact_target(panel,c,hi,normal,Val(false);xlow=lo)
+        @test target.w == expected
+        @test DB._curved_exact_foot_stationary(panel,target)
+        @test DB._curved_near_big_displacement(panel.lmap,c,hi,lo) === Float64.(expected)
+        dd = DB._curved_near_dd_displacement(panel.lmap,c,hi,lo)
+        @test DB._norm3(dd .- Float64.(expected)) <= 8eps(Float64)*DB._norm3(expected)
+    end
+end
+
+@testset "Float64-only graded offsets stay within chart resolution" begin
+    float64(u::Float64) = u
+    float64(u::DB.ForwardDiff.Dual) = (float64(DB.ForwardDiff.value(u)); u)
+    origin = (0.0,0.0)
+    parameters = (u,v) -> (u,v)
+    smooth(u,v) = (100+float64(u),float64(v),0.0)
+    resolved = DB._CurvedGradedLocalMap(smooth,parameters,origin,smooth(origin...),true)
+    @test resolved.lift === Val(:float)
+    @test resolved(1e-15,0.3)[1] ≈ 1e-15 rtol=4eps(Float64)
+
+    rippled(u,v) = (float64(u),float64(v),sin(100*float64(u)))
+    underresolved = DB._CurvedGradedLocalMap(rippled,parameters,origin,rippled(origin...),true)
+    @test underresolved(0.75,0.6) === rippled(0.75,0.6)
+end
+
 function weighted_flat_reference(c, h, pw, kernel)
     f(s) = begin
         # With u = s^3, u^pw du is 3s ds when pw = -1/3.
@@ -107,6 +146,40 @@ end
     scalar = similar(rows,length(panel.points),1)
     DB._curved_gcq_near_rows!(scalar,g,cache,[t],Val(:dt))
     @test isequal(vec(scalar),view(rows,:,1))
+
+    far_foot = (0.37,0.5)
+    far = local_chart(big.(far_foot)...).+(2big(g.diameter)).*big.(normal)
+    for (physical,foot,expected) in ((local_chart(u,v),(0.37,1.0),:boxes),
+                                     (far,far_foot,:smooth))
+        high = Float64.(physical)
+        low = Float64.(physical.-big.(high))
+        w = (DB._CurvedCoeff(high)-cache.origin)+DB._CurvedCoeff(low)
+        unplaced = DB._curved_gl_near_unplaced_target(w,normal,high,low)
+        for kernel in (Val(:sl),Val(:dt))
+            DB._curved_gcq_near_rows!(rows,g,cache,fill(unplaced,32),kernel;tiers)
+            @test all(==(expected),tiers)
+            DB._curved_gcq_near_rows!(scalar,g,cache,[unplaced],kernel)
+            @test isequal(vec(scalar),view(rows,:,1))
+            DB._curved_gcq_exact_near_row!(reference,panel,work,foot,high,normal,kernel;xlow=low)
+            @test sum(abs,vec(scalar).-reference) <= 1e-12sum(abs,reference)
+        end
+    end
+
+    physical = local_chart(big(0.37),1+big(0.0004))
+    hi = Float64.(physical)
+    lo = Float64.(physical.-big.(hi))
+    w = (DB._CurvedCoeff(hi)-cache.origin)+DB._CurvedCoeff(lo)
+    placed = DB._curved_gl_near_unplaced_target(w,normal,hi,lo)
+    position_free = DB._CurvedGLNearTarget((0.0,0.0),w,normal;check_foot=false)
+    for t in (placed,position_free)
+        @test DB._curved_near_deferred_close(cache,t)
+        target = DB._curved_gl_near_recover_anchor(cache,t)
+        before = DB._curved_near_deferred_stats()
+        DB._curved_gcq_near_rows!(scalar,g,cache,[t],Val(:dt))
+        @test DB._curved_near_deferred_stats().reanchors == before.reanchors+1
+        DB._curved_gcq_near_rows!(view(rows,:,1:1),g,cache,[target],Val(:dt))
+        @test isequal(vec(scalar),view(rows,:,1))
+    end
 end
 
 @testset "Certified exact-chart GCQ rows" begin
@@ -138,6 +211,62 @@ end
         DB._curved_gcq_exact_near_row!(row,near,(c...,h),normal,Val(kernel))
         @test dot(row,density) ≈ weighted_flat_reference(c,h,power,kernel) rtol=1e-12
     end
+end
+
+@testset "Graded exact GCQ chords" begin
+    evaluations = Ref(0)
+    function sphere(u,v)
+        evaluations[] += 1
+        radius = sqrt(1+u*u+v*v)
+        return (1/radius,u/radius,v/radius)
+    end
+    parameter(u,v) = (u/2,v/2)
+    anchor = (1.0,0.0,0.0)
+    map = DB._CurvedGradedLocalMap(sphere,parameter,(0.0,0.0),anchor,true)
+    rule = DB.gl_tensor_rule(4)
+    panel = DB.CurvedPanel(anchor,map,rule,rule;kind=:edge)
+    c,n = (0.35,0.27),sphere(parameter(0.35,0.27)...)
+    own = DB._curved_exact_target(panel,c,nothing,n,Val(true))
+    evaluation = DB._curved_gcq_exact_evaluation(panel,own)
+    evaluations[] = 0
+    offset = (0x1p-45,-0x1p-44)
+    displacement,numerator = DB._curved_exact_displacement(panel,evaluation,offset,Val(:dt))
+    @test evaluations[] == 1
+    @test sum(abs2,displacement) > 0
+    @test numerator ≈ sum(abs2,displacement)/2 rtol=5e-15
+
+    hi = Float64.(own.x) .+ 1e-7 .* n
+    lo = (0x1p-68,-0x1p-62,0x1p-61)
+    near = DB._curved_exact_target(panel,c,hi,n,Val(false);xlow=lo)
+    evaluation = DB._curved_gcq_exact_evaluation(panel,near)
+    evaluations[] = 0
+    displacement,numerator = DB._curved_exact_displacement(panel,evaluation,(0.0,0.0),Val(:dt))
+    @test evaluations[] == 1
+    @test displacement === Float64.(near.w)
+    @test numerator === Float64(DB._dot3(near.n,near.w))
+
+    # A row reuses its working limbs. Match the allocating operations
+    # even when an internal caller changes the active MPFR precision.
+    for prec in (128,precision(BigFloat)), rounding in (RoundNearest,RoundUp)
+        setprecision(BigFloat,prec) do
+            setrounding(BigFloat,rounding) do
+                for delta in (offset,(0.003,-0.018),offset)
+                    y = evaluation.chart((evaluation.c .+ delta)...)
+                    chord = evaluation.w .- (y .- evaluation.origin)
+                    for kernel in (Val(:sl),Val(:dt))
+                        nd = kernel === Val(:dt) ? Float64(DB._dot3(evaluation.n,chord)) : 0.0
+                        @test DB._curved_exact_displacement(panel,evaluation,delta,kernel) ===
+                              (Float64.(chord),nd)
+                    end
+                end
+            end
+        end
+    end
+
+    common = DB._curved_gcq_exact_rectangles(panel,c,1e-7,nothing)
+    banded = DB._curved_gcq_exact_rectangles(panel,c,1e-7,nothing;banded=true)
+    @test length(banded) < length(common)
+    @test sum((r-l)*(t-b) for (_,(l,r,b,t)) in banded) ≈ 1.0 rtol=2e-14
 end
 
 @testset "Grazing GCQ row uses the physical chart foot" begin
@@ -194,8 +323,15 @@ end
     end
     regular(u,v) = (u,v,((1-u)^2+v^2-1)/8)
     float_position(u::Float64,v::Float64) = regular(u,v)
+    sampled_position(u::Float64,v::Float64) = regular(u,v)
+    sampled_position(u::BigFloat,v::BigFloat) = regular(u,v)
     regular_tangent(u,v) = ((one(u),zero(u),(u-1)/4),(zero(v),one(v),v/4))
     float_tangent(u::Float64,v::Float64) = regular_tangent(u,v)
+    function rounded_tangent(u,v)
+        a,b = regular_tangent(Float64(u),Float64(v))
+        # Return a BigFloat derivative with a Float64-sized error.
+        return typeof(u).(a .+ (0.0,0.0,eps(Float64))),typeof(u).(b)
+    end
     ru = DB.gcq_tensor_rule(DB.edge_gcq_rule([0.5];tol=1e-6))
     rv = DB.gl_tensor_rule(8)
     anchor = (0.0,0.0,0.0)
@@ -215,27 +351,100 @@ end
     DB._curved_gcq_exact_near_row!(reference,reference_panel,DB._CurvedGCQExactWork(reference_panel),
                                   c,hi,normal,kernel;xlow=lo)
     rows = zeros(length(panel.points),1)
-    for source in (panel,reference_panel,with_callbacks(float_position,regular_tangent))
-        g = DB._fit_curved_surrogate(source)
+    before = DB._curved_near_normal_stats()
+    g = DB._fit_curved_surrogate(reference_panel)
+    sources = (panel,reference_panel,with_callbacks(sampled_position,regular_tangent),
+               with_callbacks(sampled_position,rounded_tangent))
+    for source in sources
         cache = DB._curved_gcq_near_cache(source,g)
         tiers = [:unset]
         DB._curved_gcq_near_rows!(rows,g,cache,[t],kernel;tiers)
         @test only(tiers) === :mixed
         @test sum(abs,vec(rows).-reference) <= 1e-12sum(abs,reference)
     end
+    witnessed = DB._curved_near_normal_stats()
+    @test witnessed.dmap_witnesses > before.dmap_witnesses
+    @test witnessed.stencil_witnesses > before.stencil_witnesses
     before = DB._curved_near_normal_stats()
-    g = DB._fit_curved_surrogate(reference_panel)
-    for tangent in (float_tangent,nothing)
-        source = with_callbacks(float_position,tangent)
-        cache = DB._curved_gcq_near_cache(source,g)
-        @test_throws ArgumentError DB._curved_gcq_near_rows!(rows,g,cache,[t],kernel)
+    warning = Threads.Atomic{Bool}(false)
+    @test_logs (:warn,r"position error divided by the target distance.*4e-6 at 1e-7 panel diameters.*closer targets or charts far from the origin") DB._with_curved_normal_warning(warning) do
+        for tangent in (float_tangent,nothing,regular_tangent,rounded_tangent)
+            source = with_callbacks(float_position,tangent)
+            cache = DB._curved_gcq_near_cache(source,g)
+            DB._curved_gcq_near_rows!(rows,g,cache,[t],kernel)
+            @test sum(abs,vec(rows).-reference) <= 1e-11sum(abs,reference)
+        end
     end
-    @test_throws ArgumentError DB._curved_near_check_rows([1.0 NaN; 0.0 2.0])
+    function bad_tangent(u,v)
+        a,b = regular_tangent(u,v)
+        return a .+ (0.0,0.0,1e-9),b
+    end
+    bad = DB._curved_gcq_near_cache(with_callbacks(float_position,bad_tangent),g)
+    @test_throws "derivatives disagree" DB._curved_gcq_near_rows!(rows,g,bad,[t],kernel)
+    @test_throws "targets [2]" DB._curved_near_check_rows([1.0 NaN; 0.0 2.0],panel,[1,2])
     after = DB._curved_near_normal_stats()
-    @test after.float_normals == before.float_normals+1
+    @test after.float_normals == before.float_normals+4
     @test after.jet_normals == before.jet_normals+1
-    @test after.normal_rejections == before.normal_rejections+2
+    @test after.float_chart_normals == before.float_chart_normals+4
+    @test after.normal_rejections == before.normal_rejections+1
     @test after.nonfinite_rows == before.nonfinite_rows+1
+
+    shift = (1000.0,-100.0,300.0)
+    translated = DB.CurvedPanel(shift,float_position,ru,rv;kind=:edge,dmap=float_tangent)
+    absolute(u::Float64,v::Float64) = shift .+ float_position(u,v)
+    warning[] = true
+    DB._with_curved_normal_warning(warning) do
+        derivatives = DB._curved_near_float_chart_normal(translated,absolute,g,t,float_tangent(c...))
+        @test derivatives === map(a -> DB._curved_near_normal_dot(normal,a),float_tangent(c...))
+    end
+end
+
+@testset "Float64 grazing stencils allow rounding before the anchor subtraction" begin
+    float64(u::Float64) = u
+    float64(u::DB.ForwardDiff.Dual) = (float64(DB.ForwardDiff.value(u)); u)
+    normal = Tuple(normalize([0.1,-0.2,0.97]))
+    warning = Threads.Atomic{Bool}(true)
+    function check_derivatives(panel,chart,c,tangents)
+        g = DB._fit_curved_surrogate(panel)
+        @test g !== nothing
+        target = DB._CurvedGLNearTarget(c,1e-6 .* normal,normal)
+        expected = map(a -> DB._curved_near_normal_dot(normal,a),tangents)
+        @test begin
+            derivatives = DB._with_curved_normal_warning(warning) do
+                DB._curved_near_float_chart_normal(panel,chart,g,target,tangents)
+            end
+            collect(derivatives) ≈ collect(expected)
+        end
+    end
+
+    shift = 100.0 .* (1.0,2.0,2.0) ./ 3
+    patches = map(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0)) do patch
+        chart(u,v) = patch.map(float64(u),float64(v)) .+ shift
+        SurfacePatch(chart;patch.eps_in,patch.eps_out,patch.flip)
+    end
+    mesh = curved_gcq_mesh(CurvedGeometry(patches);nlev=1,n_quad=8,tol=1e-6)
+    panel = first(mesh.interface.panels)
+    @test panel.lmap.lift === Val(:float)
+    c = (0.0625,0.01937831677418352)
+    chart = DB._curved_gl_self_direct_lift(panel.lmap)
+    check_derivatives(panel,chart,c,panel.dmap(c...))
+
+    # Form the sphere offset from Float64 world positions at about
+    # 8,500 panel diameters from the origin.
+    sphere_shift = 100.0 .* (1.0,1.0,1.0) ./ sqrt(3.0)
+    function sphere(u,v)
+        θ,φ = 0.7+0.01*float64(u),0.4+0.01*float64(v)
+        return sphere_shift .+ (sin(θ)*cos(φ),sin(θ)*sin(φ),cos(θ))
+    end
+    anchor = sphere(0.0,0.0)
+    local_sphere(u,v) = sphere(u,v) .- anchor
+    rule = DB.gl_tensor_rule(8)
+    sphere_panel = CurvedPanel(anchor,local_sphere,rule,rule)
+    c = (0.12624048429131196,0.4986983289905619)
+    θ,φ = 0.7+0.01*c[1],0.4+0.01*c[2]
+    tangents = (0.01 .* (cos(θ)*cos(φ),cos(θ)*sin(φ),-sin(θ)),
+                0.01 .* (-sin(θ)*sin(φ),sin(θ)*cos(φ),0.0))
+    check_derivatives(sphere_panel,sphere,c,tangents)
 end
 
 @testset "Grazing GCQ strips retain original-chart normal derivatives" begin

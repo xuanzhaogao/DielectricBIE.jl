@@ -159,9 +159,33 @@ end
 
 @inline function _curved_batch_anchor(cache, T, t, ::Val{K}, position = nothing) where K
     n = K === :dt ? _near_nrm(T.nrm, t) : (0.0, 0.0, 0.0)
+    if position !== nothing && _curved_target_route(T, t) == _CURVED_CAP_ROUTE
+        # After a cap, T.w is the residual at the last iterate. B's
+        # deferred input needs the position relative to the cache origin.
+        high, low = position
+        w = (_CurvedCoeff(high) - cache.origin) + _CurvedCoeff(low)
+        return _curved_gl_near_unplaced_target(w, n, high, low)
+    end
     w = _curved_gl_offset(T, t) .- Tuple(cache.origin)
     parts = position === nothing ? _CURVED_GL_NO_PHYSICAL_POSITION : _CurvedGLPhysicalPosition(position...)
     return _CurvedGLNearTarget((0.0, 0.0), w, n; check_foot = false, deferred_placement = true, position = parts)
+end
+
+@noinline function _curved_batch_capped_target(g, cache, T, t, kernel, position)
+    pending = _curved_batch_anchor(cache, T, t, kernel, position)
+    position === nothing && return pending, _BATCH_UNPLACED_FOOT
+    try
+        anchored = _curved_gl_near_anchor_target(g.P, cache.geometry, pending)
+        anchored.check_foot || return pending, _BATCH_UNPLACED_FOOT
+        _curved_gl_near_validate_target(cache.geometry, anchored, kernel)
+        high, low = position
+        exact = _curved_exact_target(g.P, anchored.c, high, anchored.n, Val(false); xlow = low)
+        _curved_exact_foot_stationary(g.P, exact) || return pending, _BATCH_UNPLACED_FOOT
+        return anchored, _BATCH_PLACED
+    catch err
+        err isa Union{ArgumentError, DomainError} || rethrow()
+        return pending, _BATCH_UNPLACED_FOOT
+    end
 end
 
 @inline function _curved_batch_far(g::_CurvedGeom, cache, x::NTuple{3, Float64}, minimum_gap = 0.0)
@@ -205,7 +229,7 @@ end
         end
     end
     if _curved_target_route(T, t) == _CURVED_CAP_ROUTE
-        return _curved_batch_anchor(cache, T, t, kernel, position), _BATCH_UNPLACED_FOOT
+        return _curved_batch_capped_target(g, cache, T, t, kernel, position)
     end
     target, status = _curved_batch_target(g, T, t, kernel)
     if status === _BATCH_PLACED && position !== nothing && T.cell[t] == (0, 0)

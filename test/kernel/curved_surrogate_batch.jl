@@ -5,6 +5,125 @@ end
 
 using SpecialFunctions: besselj
 
+@testset "Unplaced GL rows on a rotated fine sphere" begin
+    DB = DielectricBIE
+    axis = (big(1),big(2),big(3))./sqrt(big(14))
+    sine,cosine = sincos(big(1))
+    a,b,d = axis
+    skew = ((big(0),-d,b),(d,big(0),-a),(-b,a,big(0)))
+    rotation = ntuple(i -> ntuple(j -> (i == j ? cosine : zero(cosine))+
+                                           (1-cosine)*axis[i]*axis[j]+sine*skew[i][j],3),3)
+    rounded = map(row -> Float64.(row),rotation)
+    function chart(i,j,u,v)
+        U,V = (i+u)/64,(j+v)/64
+        y = 2V-1
+        s = sqrt(1+y*y)
+        sn,cs = sincos(atan(s,U))
+        cap_point = (sn/s,sn*y/s,cs-cos(π/2))
+        R = u isa BigFloat ? rotation : rounded
+        return ntuple(k -> sum(R[k].*cap_point),3)
+    end
+    rule = DB.gl_tensor_rule(12)
+    function make_panel(i,j)
+        anchor = chart(i,j,0.0,0.0)
+        return DB.CurvedPanel(anchor,(u,v) -> chart(i,j,u,v).-anchor,rule,rule)
+    end
+    panel,owner = make_panel(19,30),make_panel(20,30)
+    g = DB._fit_curved_surrogate(panel)
+    cache = DB._curved_gl_near_cache(panel,g)
+    targets = DB._CurvedGLNearTarget[]
+    inputs = []
+    for (node,foot,tier) in ((41,(1.0,0.31762847763946817),:boxes),
+                            (72,(1.0,0.9927400976205736),:higher_whole))
+        physical = big.(owner.anchor).+big.(owner.lpoints[node]).-big.(panel.anchor)
+        hi = Float64.(physical)
+        lo = Float64.(physical.-big.(hi))
+        w = (DB._CurvedCoeff(hi)-cache.origin)+DB._CurvedCoeff(lo)
+        n = owner.normals[node]
+        push!(targets,DB._CurvedGLNearTarget((0.0,0.0),w,n;check_foot=false,
+                                            position=DB._CurvedGLPhysicalPosition(hi,lo)))
+        push!(inputs,(;foot,hi,lo,n,tier))
+    end
+
+    # Exercise both whole-rule orders at unplaced physical inputs.
+    foot = (0.5,0.5)
+    point = panel.lmap(foot...)
+    _,_,normal,_ = DB.curved_frame(panel,foot...)
+    for tier in (:smooth,:fine)
+        gaps = range(0.1g.diameter,6g.diameter;length=180)
+        i = findfirst(gaps) do gap
+            x = DB._CurvedCoeff(point.+gap.*normal)
+            d2 = DB._curved_gl_batch_distance2(cache.root,x)
+            DB._curved_gl_batch_root_tier(cache,d2,x) === tier
+        end
+        @test i !== nothing
+        i === nothing && continue
+        physical = big.(panel.lmap(big.(foot)...)).+big(gaps[i]).*big.(normal)
+        hi = Float64.(physical)
+        lo = Float64.(physical.-big.(hi))
+        w = (DB._CurvedCoeff(hi)-cache.origin)+DB._CurvedCoeff(lo)
+        push!(targets,DB._CurvedGLNearTarget((0.0,0.0),w,normal;check_foot=false,
+                                            position=DB._CurvedGLPhysicalPosition(hi,lo)))
+        push!(inputs,(;foot,hi,lo,n=normal,tier))
+    end
+    block = repeat(targets,DB._CURVED_GL_BOX_BLOCK÷length(targets)+1)
+    rows = zeros(length(panel.points),length(block))
+    tiers = fill(:unset,length(block))
+    scalar = similar(rows,size(rows,1),1)
+    ref = similar(vec(scalar))
+    work = DB._CurvedGLExactWork(panel)
+    for kernel in (Val(:dt),Val(:sl))
+        DB._curved_gl_near_rows!(rows,g,cache,block,kernel;tiers)
+        for (j,input) in enumerate(inputs)
+            scalar_tier = [:unset]
+            DB._curved_gl_near_rows!(scalar,g,cache,targets[j:j],kernel;tiers=scalar_tier)
+            @test only(scalar_tier) === tiers[j]
+            kernel isa Val{:dt} && @test tiers[j] === input.tier
+            @test isequal(vec(scalar),view(rows,:,j))
+            DB._curved_gl_exact_near_row!(ref,panel,work,input.foot,input.hi,input.n,kernel;xlow=input.lo)
+            @test sum(abs,vec(scalar).-ref) <= 1e-12sum(abs,ref)
+        end
+    end
+
+    # The rotation and a close grazing edge foot made the residual of
+    # the corner translation visible in the unplaced Dᵀ row.
+    for step in (0.004,0.006)
+        foot = (1.0,0.15)
+        physical = panel.lmap(1+big(step),big(foot[2]))
+        _,_,n,_ = DB.curved_frame(panel,1+step,foot[2])
+        hi = Float64.(physical)
+        lo = Float64.(physical.-big.(hi))
+        w = (DB._CurvedCoeff(hi)-cache.origin)+DB._CurvedCoeff(lo)
+        deferred = DB._curved_gl_near_unplaced_target(w,n,hi,lo)
+        anchored = DB._curved_gl_near_anchor_target(panel,g,deferred)
+        @test DB._curved_near_deferred_close(cache,deferred)
+        kernel = Val(:dt)
+        before = DB._curved_near_deferred_stats()
+        DB._curved_gl_near_rows!(scalar,g,cache,[deferred],kernel)
+        @test DB._curved_near_deferred_stats().reanchors == before.reanchors+1
+        DB._curved_gl_near_rows!(view(rows,:,1:1),g,cache,[anchored],kernel)
+        @test isequal(vec(scalar),view(rows,:,1))
+        DB._curved_gl_exact_near_row!(ref,panel,work,foot,hi,n,kernel;xlow=lo)
+        @test sum(abs,vec(scalar).-ref) <= 1e-12sum(abs,ref)
+        if step == 0.004
+            # Keep the prepared enclosure, but make surrogate placement
+            # fail so the deferred row has to use the checked chart rule.
+            coefficient = g.coeffs[1,1]
+            g.coeffs[1,1] = DB._CurvedCoeff(NaN,NaN,NaN)
+            exact_tier = [:unset]
+            before = DB._curved_near_deferred_stats()
+            try
+                DB._curved_gl_near_rows!(scalar,g,cache,[deferred],kernel;tiers=exact_tier)
+            finally
+                g.coeffs[1,1] = coefficient
+            end
+            @test only(exact_tier) === :exact_near
+            @test DB._curved_near_deferred_stats().exact_rows == before.exact_rows+1
+            @test sum(abs,vec(scalar).-ref) <= 1e-12sum(abs,ref)
+        end
+    end
+end
+
 @testset "Grazing double layer on a rotated saddle" begin
     DB = DielectricBIE
     function rotate(y, angle)
@@ -820,6 +939,43 @@ end
     @test tiers == expected
     @test isequal(grouped,scalar)
     @test DB._curved_gl_close_window_retries(cache) == 1 + DB._curved_gl_close_window_retries(scalar_cache)
+end
+
+@testset "Lifted p8 cubic sphere uses a checked interior window" begin
+    DB = DielectricBIE
+    warp(t) = t+0.95t*(1-t)*(2t-1)
+    function chart(u,v)
+        x,y = warp(u)/8-1,warp(v)/8-1
+        return (x,y,one(u))./sqrt(x*x+y*y+1)
+    end
+    anchor = chart(0.0,0.0)
+    rule = DB.gl_tensor_rule(8)
+    panel = CurvedPanel(anchor,(u,v)->chart(u,v).-anchor,rule,rule)
+    g = DB._fit_curved_surrogate(panel)
+    @test g.lifted_curvature
+    cache = DB._curved_gl_near_cache(panel,g)
+    c = (0.21,0.83)
+    lifted_normal = chart(big.(c)...)
+    n = Float64.(lifted_normal)
+    w = Float64.((big(1e-5)*g.diameter).*lifted_normal)
+    t = DB._CurvedGLNearTarget(c,w,n)
+    physical = panel.lmap(big.(c)...).+big.(w)
+    hi = Float64.(physical)
+    lo = Float64.(physical.-big.(hi))
+    rows = zeros(length(panel.points),1)
+    tiers = [:unset]
+    ref = similar(vec(rows))
+    exact = DB._CurvedGLExactWork(panel)
+    retries = DB._curved_gl_close_window_retries(cache)
+    caps = DB._curved_gl_strip_stats(cache)
+    for kernel in (Val(:sl),Val(:dt))
+        DB._curved_gl_near_rows!(rows,g,cache,[t],kernel;tiers)
+        @test only(tiers) === :close
+        DB._curved_gl_exact_near_row!(ref,panel,exact,c,hi,n,kernel;xlow=lo)
+        @test sum(abs,vec(rows).-ref) <= 1e-12sum(abs,ref)
+    end
+    @test DB._curved_gl_close_window_retries(cache) == retries
+    @test DB._curved_gl_strip_stats(cache) == caps
 end
 
 @testset "A recovered GL strip trial counts only a retry" begin

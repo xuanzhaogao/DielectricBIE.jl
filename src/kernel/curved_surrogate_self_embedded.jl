@@ -285,7 +285,8 @@ function _curved_gl_self_embedded_cache(panel, g, scratch::_CurvedGLSelfScratch,
     jacobians = measure === nothing ? nothing : _curved_gl_self_jacobians(measure,radial,scratch;slot)
     slices = _curved_gl_self_panel_slices(g,radial,scratch,jacobians;contract=true,slot)
     stencils = _CurvedGLSelfStencils(radial, angular, slices, panel.normals,
-                                     angular_state === nothing ? maximum(t -> length(t.weights),angular) : 0)
+                                     angular_state === nothing ? maximum(t -> length(t.weights),angular) : 0,
+                                     (panel.anchor,first(panel.points)))
     work = _CurvedGLSelfWorkspace(stencils,scratch.tensor.angular_weights,scratch.tensor.angular_moments)
     interp = transfer === nothing ? nothing : _CurvedGLSelfRadialInterpWork(transfer,p)
     return _CurvedGLSelfEmbeddedCache(stencils, work, jacobians, radial_weights, angular_weights,

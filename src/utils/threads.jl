@@ -8,6 +8,12 @@ const _SERIAL_TFOREACH = gensym(:serial_tforeach)
 _with_serial_tforeach(f) = task_local_storage(f, _SERIAL_TFOREACH, true)
 _tforeach_nthreads() = get(task_local_storage(), _SERIAL_TFOREACH, false) === true ? 1 : Threads.nthreads()
 
+# Share the warning with the worker tasks of one curved build.
+const _CURVED_NORMAL_WARNING = gensym(:curved_normal_warning)
+_curved_normal_warning() = get(task_local_storage(),_CURVED_NORMAL_WARNING,nothing)
+_with_curved_normal_warning(f, ::Nothing) = f()
+_with_curved_normal_warning(f, flag::Threads.Atomic{Bool}) = task_local_storage(f,_CURVED_NORMAL_WARNING,flag)
+
 """
     _tforeach(f, order)
     _tforeach(f, n)
@@ -28,8 +34,9 @@ function _tforeach(f::F, order::AbstractVector{<:Integer}, make_workspace::G) wh
         return nothing
     end
     next = Threads.Atomic{Int}(1)
+    warning = _curved_normal_warning()
     @sync for _ in 1:nt
-        Threads.@spawn begin
+        Threads.@spawn _with_curved_normal_warning(warning) do
             local workspace = make_workspace()
             while true
                 j = Threads.atomic_add!(next, 1)

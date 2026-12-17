@@ -64,11 +64,12 @@ nonsmooth(g) = [c for c in g.curves if !c.smooth]
     p = first(p for p in lm.interface.panels if p.kind == :edge)
     k = lm.panel_patch[findfirst(==(p), lm.interface.panels)]
     pa = lm.panel_param[findfirst(==(p), lm.interface.panels)]            # (u, v) -> (U, V) of the patch
-    U, V = pa(1e-12, 0.3); Ua, Va = pa(0.0, 0.0)
     o = BI.curved_lpoint(p, 1e-12, 0.3)
     ob = setprecision(BigFloat, 256) do
         f = l.patches[k].map
-        Float64.(f(big(U), big(V)) .- f(big(Ua), big(Va)))
+        # Lift the panel coordinates before the affine patch map and compare
+        # with the same stored anchor used by the panel.
+        Float64.(f(pa(BigFloat(1e-12), BigFloat(0.3))...) .- p.anchor)
     end
     @test all(isapprox.(o, ob; rtol = 1e-13, atol = 1e-30))
     # the panels' tangents come from the patch map by the chain rule; they agree with differentiating the offsets

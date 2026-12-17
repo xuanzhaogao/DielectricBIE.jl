@@ -99,11 +99,11 @@ end
         @test m.panel_param[rim[1]](0.0, 0.0)[2] == 0 && m.panel_param[rim[end]](0.0, 1.0)[2] ≈ 1
         @test all(m.panel_param[rim[i]](0.0, 1.0)[2] ≈ m.panel_param[rim[i+1]](0.0, 0.0)[2] for i in 1:length(rim)-1)
         j = rim[2]; p = m.interface.panels[j]; pa = m.panel_param[j]
-        U, V = pa(1e-12, 0.3); Ua, Va = pa(0.0, 0.0)
         o = BI.curved_lpoint(p, 1e-12, 0.3)
         ob = setprecision(BigFloat, 256) do
             f = l.patches[k].map
-            Float64.(f(big(U), big(V)) .- f(big(Ua), big(Va)))
+            # Use the stored anchor and lift the inputs before the affine map.
+            Float64.(f(pa(BigFloat(1e-12), BigFloat(0.3))...) .- p.anchor)
         end
         @test all(isapprox.(o, ob; rtol = 1e-13, atol = 1e-30))
     end
