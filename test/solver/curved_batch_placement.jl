@@ -1,5 +1,6 @@
 using DielectricBIE, LinearAlgebra, Test
 using FastGaussQuadrature: gausslegendre
+using Logging: Warn, with_logger
 import DielectricBIE as BI
 
 @testset "Interval recovery enclosures on curved mesh panels" begin
@@ -24,6 +25,9 @@ end
     exceptions = BI._CurvedIntervalExceptions()
     expected = (BI.IA.InconclusiveBooleanOperation("test", "none"), MethodError(sin, ("test",)),
                 DomainError(-1), ArgumentError("test"))
+    @test BI._curved_recovery_interval(() -> throw(first(expected)), exceptions) === nothing
+    @test_logs min_level = Warn BI._warn_curved_interval_exceptions(exceptions)
+    empty!(exceptions.counts)
     for err in expected
         @test BI._curved_recovery_interval(() -> throw(err), exceptions) === nothing
     end
@@ -350,6 +354,7 @@ _PlacementCappedStarts(mode, starts, lifted, enclosure, exit_mode = :none) =
 
 function (chart::_PlacementCappedStarts)(u, v)
     chart.enclosure && return _PlacementNoFitChart()(u, v)
+    u isa BI.IA.Interval && throw(ArgumentError("test chart rejects the interval enclosure"))
     # On the parameter square these are identity operations. This map
     # supplies its tangents and has no interval or dual extension.
     uf, vf = Float64(u), Float64(v)
@@ -446,8 +451,17 @@ end
         panel = CurvedPanel((0.0, 0.0, 0.0), unavailable, ru, r; kind, dmap)
         itf = DielectricInterface([panel], [4.0], [1.0])
         @test BI._curved_recovery_image(panel, (0.0, 1.0, 0.0, 1.0)) === nothing
-        _, blocks, stats = BI._near_panel_blocks(itf, kernel, X, normals, [BI._Owner[]];
-            q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
+        logger = TestLogger(min_level = Warn)
+        _, blocks, stats = with_logger(logger) do
+            BI._near_panel_blocks(itf, kernel, X, normals, [BI._Owner[]];
+                q, policy = BI._NodeRulePolicy(0.0), node_rule = false, hbox = 0.0)
+        end
+        warnings = filter(log -> startswith(log.message, "Curved near recovery skipped interval bounds"), logger.logs)
+        @test length(warnings) == 1
+        counts = only(warnings).kwargs[:interval_exceptions]
+        @test counts[ArgumentError] > 1
+        @test counts == filter(entry -> first(entry) !== BI.IA.InconclusiveBooleanOperation,
+                               stats.curved_certificate_work.interval_exceptions)
         @test stats.curved_certificate_work.exact_foot_free_rows == 1
         @test stats.curved_certificate_work.exact_foot_free_cells > 0
         @test sum(values(stats.curved_certificate_work.interval_exceptions)) > 0

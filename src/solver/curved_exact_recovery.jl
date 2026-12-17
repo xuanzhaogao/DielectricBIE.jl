@@ -10,6 +10,14 @@ end
 
 _CurvedIntervalExceptions() = _CurvedIntervalExceptions(ReentrantLock(), Dict{DataType, Int}())
 
+function _warn_curved_interval_exceptions(exceptions)
+    counts = exceptions.counts
+    isempty(counts) && return nothing
+    unexpected = filter(entry -> first(entry) !== IA.InconclusiveBooleanOperation, counts)
+    isempty(unexpected) || @warn "Curved near recovery skipped interval bounds after chart evaluation errors" interval_exceptions=unexpected
+    return nothing
+end
+
 function _curved_recovery_interval(f, exceptions = nothing)
     try
         f()

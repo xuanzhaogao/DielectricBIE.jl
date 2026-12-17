@@ -36,7 +36,9 @@ BI_RUN_FULL_TESTS=1 OMP_NUM_THREADS=8 julia --project=@sctl -t 8 test/runtests.j
 
 The near builder returns `gl_composite` and `gcq_composite` in `curved_certificate_exits`
 for the current build. Its exact foot repair, foot-free and interval exception counts
-also belong to that build. Standalone exact-chart calls use the process counters
+also belong to that build. When interval recovery catches an exception other than
+`InconclusiveBooleanOperation`, the builder warns once with the counts by type.
+Standalone exact-chart calls use the process counters
 `_curved_gl_exact_composite_exits()` and `_curved_gcq_exact_composite_exits()`.
 A composite exit exhausts the checked refinement budget and returns a row without
 a quadrature certificate. The accuracy gate requires zero composite exits.

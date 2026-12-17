@@ -1113,14 +1113,18 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     gcq_fallback_start = exact_inputs === nothing ? UInt64(0) : _curved_gcq_own_fallback_ns()
     before_dispatch = time_ns()
     if plan !== nothing
-        gl_near_rows = _blas_single() do
-            _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch,
-                             gl_near = q isa _GLCurvedNear, batch_state, exact_inputs) do i, ix, R
-                k = prod[i]
-                contract === nothing ? _put_rows!(blocks[k], rpos[i], ix, R) :
-                    _contract_rows!(vals[k], ps[k], view(rpos[i], ix), tsl[k], R, X, policy, node_rule,
-                                    view(σ, cols[k]))
+        try
+            gl_near_rows = _blas_single() do
+                _near_pair_rows!(psub, gsub, Ts, plan, kernel; η_leaf = cf.η_leaf, max_depth = cf.max_depth, batch,
+                                 gl_near = q isa _GLCurvedNear, batch_state, exact_inputs) do i, ix, R
+                    k = prod[i]
+                    contract === nothing ? _put_rows!(blocks[k], rpos[i], ix, R) :
+                        _contract_rows!(vals[k], ps[k], view(rpos[i], ix), tsl[k], R, X, policy, node_rule,
+                                        view(σ, cols[k]))
+                end
             end
+        finally
+            exact_inputs === nothing || _warn_curved_interval_exceptions(exact_inputs.interval_exceptions)
         end
     end
     after_dispatch = time_ns()
