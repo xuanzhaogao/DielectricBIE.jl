@@ -529,6 +529,8 @@ at its centre gives about 5e-11.
 - **Training tolerance (`tol`):** the rank of the weighted SVD and the depth of the dyadic grid. It sets the far-field
   node rule's accuracy on the trained family in a weighted norm. It is not a pointwise bound: the octahedron's
   40-power family (tol 1e-12) represents its own members to only ~1e-11 pointwise.
+  The rule selects its nodes with the legacy pivoted QR. Its weights and retained interpolation basis share a
+  fixed-order factorization of the training matrix.
 - **Interpolation accuracy:** how well the near-field density (a polynomial on each fine cell through `P`) follows the
   rule's continuous interpolant. With the default 14 points per dyadic cell, measured against a 128-bit evaluation
   (regularized density, relative to its maximum):

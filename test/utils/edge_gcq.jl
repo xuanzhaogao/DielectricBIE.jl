@@ -91,7 +91,7 @@ using Test
     @test length(ra2.x) == length(ra.x) && edge_gcq_family_error(ra2) < 1e-11
 end
 
-@testset "Float64 GCQ density map is independent of BLAS threads" begin
+@testset "GCQ nodes, weights and density map are independent of BLAS threads" begin
     previous = BLAS.get_num_threads()
     try
         curved = edge_density_powers(4.0, 1.0; gmax = 20.0)
@@ -105,6 +105,7 @@ end
                 BLAS.set_num_threads(count)
                 threaded = edge_gcq_rule(powers; tol, grid_tol)
                 @test reinterpret(UInt64, serial.x) == reinterpret(UInt64, threaded.x)
+                @test reinterpret(UInt64, serial.w) == reinterpret(UInt64, threaded.w)
                 @test reinterpret(UInt64, serial.P) == reinterpret(UInt64, threaded.P)
             end
         end
