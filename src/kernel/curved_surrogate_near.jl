@@ -1141,18 +1141,21 @@ _curved_near_finite_tangents(tangents) =
     tangents !== nothing && all(tangent -> all(isfinite,tangent),tangents)
 
 _curved_near_float_stencil(chart,c,origin,axis,h) =
-    first(_curved_near_float_stencil_error(chart,c,origin,axis,h))
+    first(_curved_near_float_stencil_error(chart,c,origin,axis,h,(0.0,0.0,0.0)))
 
-function _curved_near_float_stencil_error(chart,c,origin,axis,h)
+function _curved_near_float_stencil_error(chart,c,origin,axis,h,anchor)
     h = c[axis] <= 0.5 ? h : -h
     uv = axis == 1 ? (h,0.0) : (0.0,h)
     derivative = (0.0,0.0,0.0)
     input_scale = 0.0
+    # A local map can round the absolute position before subtracting the
+    # anchor. Allow 2eps(Float64)*norm(anchor) with the 8eps factor below.
+    anchor_scale = _norm3(anchor)/4
     for (i,coefficient) in enumerate((48,-36,16,-3))
         point = chart(muladd.(i,uv,c)...)
         offset = point .- origin
         derivative = muladd.(coefficient,offset,derivative)
-        input_scale += abs(coefficient)*(_norm3(point)+_norm3(origin)+_norm3(offset))
+        input_scale += abs(coefficient)*(_norm3(point)+_norm3(origin)+_norm3(offset)+anchor_scale)
     end
     tangent = derivative ./ (12h)
     # Scale roundoff by the translated positions and the parameter step.
@@ -1173,8 +1176,8 @@ end
     best = _curved_near_finite_tangents(jet) ? jet : tangents
     positions = panel.lmap
     origin = positions(u,v)
-    coarse_samples = ntuple(i -> _curved_near_float_stencil_error(positions,t.c,origin,i,0x1p-10),Val(2))
-    fine_samples = ntuple(i -> _curved_near_float_stencil_error(positions,t.c,origin,i,0x1p-11),Val(2))
+    coarse_samples = ntuple(i -> _curved_near_float_stencil_error(positions,t.c,origin,i,0x1p-10,panel.anchor),Val(2))
+    fine_samples = ntuple(i -> _curved_near_float_stencil_error(positions,t.c,origin,i,0x1p-11,panel.anchor),Val(2))
     coarse,fine = map(first,coarse_samples),map(first,fine_samples)
     if _curved_near_finite_tangents(best) && _curved_near_finite_tangents(fine) && _curved_near_finite_tangents(coarse)
         # This comparison detects broken derivative rules. Float64

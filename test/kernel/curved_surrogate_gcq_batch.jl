@@ -399,6 +399,54 @@ end
     end
 end
 
+@testset "Float64 grazing stencils allow rounding before the anchor subtraction" begin
+    float64(u::Float64) = u
+    float64(u::DB.ForwardDiff.Dual) = (float64(DB.ForwardDiff.value(u)); u)
+    normal = Tuple(normalize([0.1,-0.2,0.97]))
+    warning = Threads.Atomic{Bool}(true)
+    function check_derivatives(panel,chart,c,tangents)
+        g = DB._fit_curved_surrogate(panel)
+        @test g !== nothing
+        target = DB._CurvedGLNearTarget(c,1e-6 .* normal,normal)
+        expected = map(a -> DB._curved_near_normal_dot(normal,a),tangents)
+        @test begin
+            derivatives = DB._with_curved_normal_warning(warning) do
+                DB._curved_near_float_chart_normal(panel,chart,g,target,tangents)
+            end
+            collect(derivatives) ≈ collect(expected)
+        end
+    end
+
+    shift = 100.0 .* (1.0,2.0,2.0) ./ 3
+    patches = map(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0)) do patch
+        chart(u,v) = patch.map(float64(u),float64(v)) .+ shift
+        SurfacePatch(chart;patch.eps_in,patch.eps_out,patch.flip)
+    end
+    mesh = curved_gcq_mesh(CurvedGeometry(patches);nlev=1,n_quad=8,tol=1e-6)
+    panel = first(mesh.interface.panels)
+    @test panel.lmap.lift === Val(:float)
+    c = (0.0625,0.01937831677418352)
+    chart = DB._curved_gl_self_direct_lift(panel.lmap)
+    check_derivatives(panel,chart,c,panel.dmap(c...))
+
+    # Form the sphere offset from Float64 world positions at about
+    # 8,500 panel diameters from the origin.
+    sphere_shift = 100.0 .* (1.0,1.0,1.0) ./ sqrt(3.0)
+    function sphere(u,v)
+        θ,φ = 0.7+0.01*float64(u),0.4+0.01*float64(v)
+        return sphere_shift .+ (sin(θ)*cos(φ),sin(θ)*sin(φ),cos(θ))
+    end
+    anchor = sphere(0.0,0.0)
+    local_sphere(u,v) = sphere(u,v) .- anchor
+    rule = DB.gl_tensor_rule(8)
+    sphere_panel = CurvedPanel(anchor,local_sphere,rule,rule)
+    c = (0.12624048429131196,0.4986983289905619)
+    θ,φ = 0.7+0.01*c[1],0.4+0.01*c[2]
+    tangents = (0.01 .* (cos(θ)*cos(φ),cos(θ)*sin(φ),-sin(θ)),
+                0.01 .* (-sin(θ)*sin(φ),sin(θ)*cos(φ),0.0))
+    check_derivatives(sphere_panel,sphere,c,tangents)
+end
+
 @testset "Grazing GCQ strips retain original-chart normal derivatives" begin
     geometry = CurvedGeometry(lens_patches(1.0,π/3,π/3,4.0,4.0,1.0))
     for (nlev,p,tol,endpoint) in ((4,12,1e-12,1.0),(1,8,1e-6,0.0))
