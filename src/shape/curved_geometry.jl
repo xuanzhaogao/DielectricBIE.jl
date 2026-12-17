@@ -21,8 +21,9 @@ in the number type for high-precision checks). Its unit normal is (x_u × x_v)/|
 BigFloat-accurate maps support the 1e-12 grazing Dᵀ near-row tolerance.
 Float64-only maps can also be meshed and used for Dᵀ. The near build warns
 when grazing accuracy is limited by the precision of their evaluation.
-A grazing lens test with Float64 positions and tangents reached relative
-row errors of about 4e-6.
+The relative row error scales roughly as the chart's position error divided by
+the target distance to the panel. It was about 4e-6 at 1e-7 panel diameters on
+a unit lens and can grow for closer targets or charts far from the origin.
 """
 struct SurfacePatch{F}
     map::F

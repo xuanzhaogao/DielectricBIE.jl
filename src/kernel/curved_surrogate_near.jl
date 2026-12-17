@@ -1199,7 +1199,9 @@ end
 end
 
 const _CURVED_FLOAT_CHART_WARNING =
-    "Grazing Dᵀ accuracy is limited by Float64 chart evaluation. Relative row errors reached about 4e-6 on a Float64-only lens."
+    "Grazing Dᵀ accuracy is limited by Float64 chart evaluation. With Float64-only positions, " *
+    "the relative row error scales roughly as the chart's position error divided by the target distance to the panel. " *
+    "It was about 4e-6 at 1e-7 panel diameters on a unit lens and can grow for closer targets or charts far from the origin."
 
 @noinline function _warn_curved_float_chart()
     warning = _curved_normal_warning()

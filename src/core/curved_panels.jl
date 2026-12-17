@@ -21,9 +21,10 @@ Nodes are ordered (i_u, j_v) -> (i-1) n_v + j, as for `TensorPanel`.
 Grazing Dᵀ near quadrature uses BigFloat-accurate chart positions and
 normal derivatives to support the 1e-12 relative row tolerance. With a
 Float64-only chart it uses checked Float64 tangents and warns once per
-near build that chart precision limits accuracy. Relative row errors
-reached about 4e-6 in grazing tests on a lens with Float64 positions and
-tangents.
+near build that chart precision limits accuracy. The relative row error scales
+roughly as the chart's position error divided by the target distance to the panel.
+It was about 4e-6 at 1e-7 panel diameters on a unit lens and can grow for closer
+targets or charts far from the origin.
 """
 struct CurvedPanel{F, D} <: AbstractPanel
     anchor::NTuple{3, Float64}

@@ -367,7 +367,7 @@ end
     @test witnessed.stencil_witnesses > before.stencil_witnesses
     before = DB._curved_near_normal_stats()
     warning = Threads.Atomic{Bool}(false)
-    @test_logs (:warn,r"Grazing Dᵀ accuracy is limited by Float64 chart evaluation.*4e-6") DB._with_curved_normal_warning(warning) do
+    @test_logs (:warn,r"position error divided by the target distance.*4e-6 at 1e-7 panel diameters.*closer targets or charts far from the origin") DB._with_curved_normal_warning(warning) do
         for tangent in (float_tangent,nothing,regular_tangent,rounded_tangent)
             source = with_callbacks(float_position,tangent)
             cache = DB._curved_gcq_near_cache(source,g)
