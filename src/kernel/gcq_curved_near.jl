@@ -1,16 +1,4 @@
-# Near rows of curved GCQ panels (`CurvedPanel`s with a GCQ rule in u, the edge at u = 0), one target at a time: the
-# near traversal (near_walk.jl, near_leaf.jl, near_self.jl) on the panel's exact map (_CurvedGeom), in pure Julia.
-#
-# The curved geometry's rules (near_walk.jl's header, _CurvedGeom): the target's foot is its closest point (u*, v*) of
-# the panel, w = x - y(u*, v*) formed from the panel's nearest node and the tangents (_curved_target); the target walks
-# alone from its own roots; a box is a leaf once the distance of its point p̂ nearest the foot exceeds η × its longer
-# physical side there (η = 1.5 by default), and the whole weighted edge segment [0, sb] (u^pw, pw ≠ 0) of a direction
-# always splits (its own rule's product weights for u^pw are interpolatory, exact to degree nz - 1 only, and left up to
-# 2.3e-7 of max|row| for targets within a few segment widths of the edge: lens, across the rim, 6.9e-8 from the panel).
-# The leaves are the traversal's (the moment builder's clusters and intervals, a part of one segment by its Lagrange
-# basis at the leaf order's Gauss points), the Jacobian at every leaf point, x - y from the tangents' path integral or,
-# at least GCQ_CURVED_PLAIN × the diameter away, the plain difference of positions (curved_geometry_ops.jl, with the
-# floors of the mesh's rounding there).
+# Curved panel rows. Off-panel targets use the shared box tree in curved_tree.jl.
 #
 # Targets on the panel (`on`, the target's parameters (u0, v0); for example a node of P in the operator's self block)
 # take the weakly singular integral in two parts (_self_rows!): around the target the Duffy region R, its fine
@@ -39,7 +27,7 @@ end
 _GCQCurvedWS(P::CurvedPanel; map_cache::Integer = NEAR_MAP_CACHE) = _GCQCurvedWS(_CurvedGeom(P), _NearWS(; map_cache))
 
 """
-    DielectricBIE.gcq_curved_row(kind, P, x; n = nothing, on = nothing, η = 1.5, maxdepth = 120, ws = nothing)
+    DielectricBIE.gcq_curved_row(kind, P, x; n = nothing, on = nothing, η = nothing, maxdepth = nothing, ws = nothing)
         -> Vector{Float64}
 
 Row r over the nodes of the `CurvedPanel` P (P's node order, (i_u, j_v) -> (i_u - 1) n_v + j_v) with
@@ -47,9 +35,11 @@ Row r over the nodes of the `CurvedPanel` P (P's node order, (i_u, j_v) -> (i_u 
 K = n·(x - y) / (4π |x - y|³), with `n` the target normal; `kind = :sl` is K = 1 / (4π |x - y|). `x` is the target in
 P's anchor frame (x - P.anchor, formed by the caller without cancellation).
 
-A target off the panel: product integration by the near traversal (`_near_rows!`) on the exact map (`_CurvedGeom`),
-boxes split while their distance from the target is at most η × their larger side, up to `maxdepth` halvings. A target
-within 1e-13 × P's diameter of P's interior throws an `ArgumentError`.
+For an off-panel target the shared box tree integrates with geometry from the panel's chart copy
+and cached density moments. The target's given coordinates are used directly.
+A box is accepted when the distance to its centre is at least `η` times its radius, or at the depth or
+parameter resolution limit. Reuse a `_CurvedNearWS(P)` to share the box cache across calls. The workspace
+supplies the defaults for `η` and `maxdepth`.
 
 A target on the panel: `on = (u0, v0)`, its parameters, with `x = curved_lpoint(P, u0, v0)` (for P's own node (a, b),
 `(P.ru.x[a], P.rv.x[b])` and `P.lpoints[(a - 1) n_v + b]`) and, for `:dt`, `n` P's normal there, exact to rounding
@@ -58,25 +48,29 @@ the Duffy region around the target (its fine u-segment × a v-interval as long p
 traversal on the rest of the panel (`_self_rows!`). A target in the weighted edge segment [0, 2^-K] (`ru.pw ≠ 0`)
 throws an `ArgumentError`, and so do `x` farther than 1e-13 × P's diameter from `curved_lpoint(P, u0, v0)` (which is
 then used in its place), an `n` with |n·y_u| or |n·y_v| above 1e-14 × |n| |y_u| or |n| |y_v| at `on`, and a v-rule
-other than one unweighted segment. `ws` (`_GCQCurvedWS(P)`) a workspace reused by rows of the panel it was built for
-(an `ArgumentError` for another); without it each call has its own.
+other than one unweighted segment. This branch uses `GCQ_CURVED_ETA` and 120 as the defaults for `η`
+and `maxdepth`, with a reusable `_GCQCurvedWS(P)`. A workspace built for another panel raises an error.
 """
 function gcq_curved_row(kind::Symbol, P::CurvedPanel, x::NTuple{3, Float64}; n = nothing, on = nothing,
-                        η::Real = GCQ_CURVED_ETA, maxdepth::Int = 120, ws::Union{Nothing, _GCQCurvedWS} = nothing)
+                        η::Union{Nothing, Real} = nothing, maxdepth::Union{Nothing, Int} = nothing, ws = nothing)
     kind === :dt || kind === :sl || throw(ArgumentError("gcq_curved_row: kind must be :dt or :sl, got :$kind"))
     kind === :dt && n === nothing && throw(ArgumentError("gcq_curved_row: kind = :dt needs the target normal `n`"))
-    ws === nothing || ws.g.P === P || throw(ArgumentError("gcq_curved_row: `ws` was built for another panel"))
-    pws = ws === nothing ? _GCQCurvedWS(P; map_cache = 0) : ws
-    g = Float64(η) == pws.g.η ? pws.g : _CurvedGeom(P, pws.g.diam, Float64(η))
-    nrm = kind === :dt ? reshape(collect(Float64, NTuple{3, Float64}(n)), 3, 1) : nothing
-    on === nothing || return _gcq_curved_row_on(Val(kind), nrm, P, g, x, NTuple{2, Float64}(on), maxdepth, pws.ws)
-    us, vs, dist, w = _curved_target(P, x)
-    dist <= _gcq_on_tol(g.diam) && 0 < us < 1 && 0 < vs < 1 &&
-        throw(ArgumentError("gcq_curved_row: the target lies on the panel; pass its parameters as `on`"))
-    T = _NearTargets([us], [vs], reshape(collect(w), 3, 1), nrm)
-    R = zeros(size(P.ru.P, 2), 1, size(P.rv.P, 2))
-    _near_rows!(R, g, P.ru, P.rv, T, pws.ws, Val(kind); max_depth = maxdepth)
-    return vec(permutedims(R[:, 1, :]))
+    if (ws isa _CurvedNearWS && ws.P !== P) || (ws isa _GCQCurvedWS && ws.g.P !== P)
+        throw(ArgumentError("gcq_curved_row: `ws` was built for another panel"))
+    end
+    normal = kind === :dt ? NTuple{3, Float64}(n) : nothing
+    if on === nothing
+        pws = ws isa _CurvedNearWS ? ws : _CurvedNearWS(P)
+        normals = normal === nothing ? nothing : [normal]
+        R = _curved_panel_rows(pws, kind, [x], normals, [(NaN, NaN)];
+                               η = something(η, pws.η), maxdepth = something(maxdepth, pws.maxdepth))
+        return vec(R)
+    end
+    pws = ws isa _GCQCurvedWS ? ws : _GCQCurvedWS(P)
+    η_on = Float64(something(η, GCQ_CURVED_ETA))
+    g = η_on == pws.g.η ? pws.g : _CurvedGeom(P, pws.g.diam, η_on)
+    nrm = normal === nothing ? nothing : reshape(collect(normal), 3, 1)
+    return _gcq_curved_row_on(Val(kind), nrm, P, g, x, NTuple{2, Float64}(on), something(maxdepth, 120), pws.ws)
 end
 
 # The conditions of a target on the panel, checked by the on-panel rows and, before their threaded rows, by GCQNearQuad

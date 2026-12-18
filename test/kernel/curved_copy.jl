@@ -20,7 +20,10 @@ function copy_big_point(c, u, v)
     θu, θv = acos(2big(u) - 1), acos(2big(v) - 1)
     tu = [cos(k * θu) for k in 0:n-1]
     tv = [cos(k * θv) for k in 0:n-1]
-    return ntuple(k -> sum(BigFloat(c.A[i, j, k]) * tu[i] * tv[j] for i in 1:n, j in 1:n), 3)
+    return ntuple(3) do k
+        affine = BigFloat(c.origin[k]) + big(u) * c.du[k] + big(v) * c.dv[k]
+        affine + sum(BigFloat(c.A[i, j, k]) * tu[i] * tv[j] for i in 1:n, j in 1:n)
+    end
 end
 
 @testset "curved chart copy" begin
@@ -76,6 +79,26 @@ end
         for (j, v) in enumerate(vs), (i, u) in enumerate(us)
             d = BI._copy_diff(c, u0, v0, u, v)
             @test norm(Tuple(D[:, i, j]) .- d) <= 2eps(Float64) * norm(d)
+        end
+    end
+
+    @testset "copy_grid" begin
+        for panel in (P, first(p for p in lens.interface.panels if p.kind == :gl))
+            c = BI._chart_copy(panel)
+            D = BI._curved_diam(panel, 0.0, 1.0, 0.0, 1.0)
+            us = collect(range(0.0, 1.0; length = 24))
+            vs = collect(range(0.01, 0.93; length = 19))
+            Y = Array{Float64, 3}(undef, 3, length(us), length(vs))
+            Yu, Yv = similar(Y), similar(Y)
+            grid = BI._CopyGridWS(c, length(us), length(vs))
+            BI._copy_grid!(Y, Yu, Yv, c, us, vs, grid)
+            for (j, v) in enumerate(vs), (i, u) in enumerate(us)
+                yu, yv = BI._copy_tangents(c, u, v)
+                @test norm(Tuple(Y[:, i, j]) .- BI._copy_point(c, u, v)) <= 8eps() * D
+                @test norm(Tuple(Yu[:, i, j]) .- yu) <= 8eps() * D
+                @test norm(Tuple(Yv[:, i, j]) .- yv) <= 8eps() * D
+            end
+            @test (@allocated BI._copy_grid!(Y, Yu, Yv, c, us, vs, grid)) == 0
         end
     end
 end

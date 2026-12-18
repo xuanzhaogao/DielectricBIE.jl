@@ -1,10 +1,15 @@
 const CURVED_COPY_DEGREE = 24
 
-# A[i, j, k] multiplies T_{i-1}(2u - 1) T_{j-1}(2v - 1) in coordinate k.
+# A[i, j, k] multiplies T_{i-1}(2u - 1) T_{j-1}(2v - 1) in the residual of coordinate k.
 struct _ChartCopy
     A::Array{Float64, 3}
+    origin::NTuple{3, Float64}
+    du::NTuple{3, Float64}
+    dv::NTuple{3, Float64}
     err::Float64
 end
+
+@inline _copy_affine(c::_ChartCopy, u, v) = c.origin .+ u .* c.du .+ v .* c.dv
 
 function _chart_copy(P::CurvedPanel; n::Int = CURVED_COPY_DEGREE)
     nodes = [(1 + cospi((2a - 1) / (2n))) / 2 for a in 1:n]
@@ -16,27 +21,33 @@ function _chart_copy(P::CurvedPanel; n::Int = CURVED_COPY_DEGREE)
         t = q <= n ? cospi(q / (2n)) : -cospi((2n - q) / (2n))
         transform[k + 1, a] = (k == 0 ? 1 / n : 2 / n) * t
     end
-    samples = Array{Float64, 3}(undef, n, n, 3)
+    # Keep the affine part in panel parameters so an edge coordinate such as
+    # L*u does not acquire a roundoff-size offset when u is close to zero.
+    origin = curved_lpoint(P, 0.0, 0.0)
+    du = curved_lpoint(P, 1.0, 0.0) .- origin
+    dv = curved_lpoint(P, 0.0, 1.0) .- origin
+    A = Array{Float64, 3}(undef, n, n, 3)
+    c = _ChartCopy(A, origin, du, dv, 0.0)
+    samples = similar(A)
     for j in 1:n, i in 1:n
-        y = curved_lpoint(P, nodes[i], nodes[j])
+        u, v = nodes[i], nodes[j]
+        y = curved_lpoint(P, u, v) .- _copy_affine(c, u, v)
         for k in 1:3
             samples[i, j, k] = y[k]
         end
     end
-    A = similar(samples)
     tmp = Matrix{Float64}(undef, n, n)
     for k in 1:3
         mul!(tmp, transform, view(samples, :, :, k))
         mul!(view(A, :, :, k), tmp, transpose(transform))
     end
 
-    c = _ChartCopy(A, 0.0)
     checks, _ = _gl01(n + 1)
     err = 0.0
     for v in checks, u in checks
         err = max(err, _norm3(_copy_point(c, u, v) .- curved_lpoint(P, u, v)))
     end
-    return _ChartCopy(A, err / _curved_diam(P, 0.0, 1.0, 0.0, 1.0))
+    return _ChartCopy(A, origin, du, dv, err / _curved_diam(P, 0.0, 1.0, 0.0, 1.0))
 end
 
 @inline _copy_clenshaw_step(x, b, prev, a) = muladd(2x, b, a - prev)
@@ -74,13 +85,72 @@ end
 
 function _copy_point(c::_ChartCopy, u::Float64, v::Float64)
     x, y = 2u - 1, 2v - 1
-    return ntuple(k -> _copy_series(c.A, x, y, k, Val(false)), Val(3))
+    return _copy_affine(c, u, v) .+ ntuple(k -> _copy_series(c.A, x, y, k, Val(false)), Val(3))
 end
 
 function _copy_tangents(c::_ChartCopy, u::Float64, v::Float64)
     x, y = 2u - 1, 2v - 1
     t = ntuple(k -> _copy_series(c.A, x, y, k, Val(true)), Val(3))
-    return ((t[1][1], t[2][1], t[3][1]), (t[1][2], t[2][2], t[3][2]))
+    return (c.du .+ (t[1][1], t[2][1], t[3][1]), c.dv .+ (t[1][2], t[2][2], t[3][2]))
+end
+
+struct _CopyGridWS
+    U::Matrix{Float64}
+    V::Matrix{Float64}
+    Du::Matrix{Float64}
+    Dv::Matrix{Float64}
+    tmp::Matrix{Float64}
+    tmp_u::Matrix{Float64}
+    plane::Matrix{Float64}
+end
+
+function _CopyGridWS(c::_ChartCopy, nu::Int, nv::Int)
+    n, m, _ = size(c.A)
+    return _CopyGridWS(zeros(nu, n), zeros(nv, m), zeros(nu, n), zeros(nv, m),
+                       zeros(nu, m), zeros(nu, m), zeros(nu, nv))
+end
+
+function _copy_grid_basis!(T, D, us)
+    @inbounds for i in eachindex(us)
+        T[i, 1], D[i, 1] = 1.0, 0.0
+    end
+    size(T, 2) == 1 && return nothing
+    @inbounds for i in eachindex(us)
+        T[i, 2], D[i, 2] = 2us[i] - 1, 2.0
+    end
+    @inbounds for k in 3:size(T, 2)
+        @simd for i in eachindex(us)
+            x = 2T[i, 2]
+            T[i, k] = muladd(x, T[i, k - 1], -T[i, k - 2])
+            D[i, k] = muladd(x, D[i, k - 1], 4T[i, k - 1] - D[i, k - 2])
+        end
+    end
+    return nothing
+end
+
+# 1D Chebyshev bases and their parameter derivatives give the tensor grid by
+# contracting one direction at a time. Reuse the u contraction for Y and Yv.
+function _copy_grid!(Y, Yu, Yv, c::_ChartCopy, us, vs, ws::_CopyGridWS)
+    _copy_grid_basis!(ws.U, ws.Du, us)
+    _copy_grid_basis!(ws.V, ws.Dv, vs)
+    for k in 1:3
+        A = view(c.A, :, :, k)
+        mul!(ws.tmp, ws.U, A)
+        mul!(ws.tmp_u, ws.Du, A)
+        mul!(ws.plane, ws.tmp, transpose(ws.V))
+        @inbounds for j in eachindex(vs), i in eachindex(us)
+            Y[k, i, j] = (c.origin[k] + us[i] * c.du[k] + vs[j] * c.dv[k]) + ws.plane[i, j]
+        end
+        mul!(ws.plane, ws.tmp_u, transpose(ws.V))
+        @inbounds for j in eachindex(vs), i in eachindex(us)
+            Yu[k, i, j] = c.du[k] + ws.plane[i, j]
+        end
+        mul!(ws.plane, ws.tmp, transpose(ws.Dv))
+        @inbounds for j in eachindex(vs), i in eachindex(us)
+            Yv[k, i, j] = c.dv[k] + ws.plane[i, j]
+        end
+    end
+    return nothing
 end
 
 # Successive triples (T_k(x), T_k(x0), D_k). Form the first difference before translating the parameters.
@@ -128,6 +198,7 @@ end
 
 function _copy_diff(c::_ChartCopy, u0::Float64, v0::Float64, u::Float64, v::Float64)
     us, vs = _copy_diff_basis(u0, u), _copy_diff_basis(v0, v)
+    affine = (u - u0) .* c.du .+ (v - v0) .* c.dv
     n = size(c.A, 1)
     if n <= 32
         # Reuse the u basis across columns for the usual orders. Higher orders can stream the recurrence too.
@@ -136,9 +207,9 @@ function _copy_diff(c::_ChartCopy, u0::Float64, v0::Float64, u::Float64, v::Floa
             basis[i] = term
         end
         terms = Tuple(basis)
-        return ntuple(k -> _copy_diff_component(c.A, k, terms, vs), Val(3))
+        return affine .+ ntuple(k -> _copy_diff_component(c.A, k, terms, vs), Val(3))
     end
-    return ntuple(k -> _copy_diff_component(c.A, k, us, vs), Val(3))
+    return affine .+ ntuple(k -> _copy_diff_component(c.A, k, us, vs), Val(3))
 end
 
 function _copy_grid_diff!(D::Array{Float64, 3}, c::_ChartCopy, u0::Float64, v0::Float64,
@@ -166,7 +237,7 @@ function _copy_grid_diff!(D::Array{Float64, 3}, c::_ChartCopy, u0::Float64, v0::
                     ad, a0 = columns[r]
                     s = _copy_diff_sum(s, ad, a0, t, d)
                 end
-                D[k, i, j] = s
+                D[k, i, j] = ((us[i] - u0) * c.du[k] + (vs[j] - v0) * c.dv[k]) + s
             end
         end
     end
