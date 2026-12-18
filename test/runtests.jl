@@ -63,6 +63,7 @@ using Test
     include("kernel/curved_geometry_ops.jl")
     include("kernel/duffy.jl")
     include("kernel/curved_copy.jl")
+    include("kernel/curved_moments.jl")
     # Curved near-row tests sweep parameters against numerical references.
     if !quick
         include("kernel/gcq_curved_near.jl")
