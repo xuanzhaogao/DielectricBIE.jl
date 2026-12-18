@@ -158,6 +158,8 @@ Everything is Float64. There is no closest-point (foot) solve.
     propose using the copy for cross-panel boxes too, but only with G1 and G2 evidence.
 - The copy also makes self rows cheap: polynomial evaluation instead of about 17 patch-map evaluations per
   point.
+- How it differs from PR #46's surrogate: it is used only for same-panel geometry, it has a fixed degree, and
+  it has no validation, refit, lift or fallback layers.
 
 **Jacobian:** J = |y_u × y_v| from `curved_frame`. Dᵀ needs only the target normal.
 
