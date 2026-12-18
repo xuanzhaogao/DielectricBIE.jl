@@ -262,19 +262,23 @@ basis. The builder defines and documents the floor.
 - **G1, solved results (the main gate).**
   - **Fixtures:** t53 mixed lens, lens p8 and p12, sphere p8, p12 and p16, split12, the precompile
     sphere p4, cubic sphere p8 and p12, and the rotated lens p12.
-  - **Reference:** `dev`'s exact-chart traversal on the same meshes, through the internal builder under
-    `admission = :tensor`, for GL and GCQ panels. Same package, same mesher, same P matrices, so the
-    comparison isolates the quadrature. It is slow (t53: ~570 s GL and ~1,121 s GCQ serial), so it runs on
-    a node and is stored as study 120's baseline **before** that engine is deleted.
+  - **References** (revised at planning, 2026-12-17). Dev's exact GL traversal needed the owner-local
+    placement, seam and pole fixes from `fef69d6`, and study 119 already holds the values below, so dev's
+    traversal is not rerun.
+    - the independent α values in `119_batch_builder_solves.jl`: sphere 2π; lens α_zz 2.445389040840206 and
+      α_xx 3.446721876687387; split 5.607182531725627 and 6.625368304005697;
+    - the exact-chart legacy α values (`A4_LEGACY_SOLVES`);
+    - PR #46's α and weighted densities (44c2757, env `curved119`), recorded per fixture before any change.
   - **Configuration:** the new module runs with the GL opt-in on, so all-GL fixtures such as the spheres
     actually exercise it.
   - **Per fixture:**
-    - α relative change ≤ 1e-12;
-    - area-weighted density relative change ≤ 1e-11 and within the solve residual;
+    - α relative change from PR #46 ≤ 1e-12, and the error against the independent α no larger than PR #46's
+      plus 1e-12 · |α|;
+    - area-weighted density relative change from PR #46 ≤ 1e-11 and within the solve residual. This applies
+      where the two packages' node coordinates agree to ≤ 1e-14 relative; elsewhere α only, because PR #46
+      changed the mesher's graded maps;
     - off-surface potentials at distances from 1e-3 D to a few D within 1e-12 relative.
-  - Where an analytic value exists (spheres), the error against it keeps its leading digits.
-  - **PR #46** (44c2757, env `curved119`) is a secondary check, reported only. It built its meshes with a
-    changed mesher and P matrices, so small differences are expected.
+  - The exact-chart legacy α change is reported.
 - **G1b, public default.** SCTL on GL panels plus the new module on GCQ panels, compared with `dev`'s public
   route (SCTL plus `gcq_curved_row`) on the fixtures with GCQ panels (lens p8 and p12, t53, split12): α
   relative change ≤ 1e-12. Both routes share SCTL, so this isolates the replaced GCQ engine.
@@ -335,8 +339,8 @@ basis. The builder defines and documents the floor.
 - Start from `dev`, not from PR #46. Nothing of PR #46's package code carries over.
 - The G1 thresholds (α 1e-12, weighted density 1e-11, potentials 1e-12) and the G2 grazing threshold
   (gap 1e-3 D).
-- The G1 reference is `dev`'s exact-chart traversal on the same meshes, run before it is deleted. PR #46 is
-  a secondary, report-only check.
+- The G1 references are study 119's independent and exact-chart α values plus PR #46's recorded solves (revised at
+  planning: dev's exact GL traversal needed fef69d6's fixes).
 - Cross-panel row references use the same Float64 inputs, so G2 measures quadrature error. Input rounding
   is reported, not gated. Self rows are gated against high precision.
 - Near-tangent Dᵀ rows of targets on neighbouring panels may stay at dev's input-limited level (~1e-10 of
