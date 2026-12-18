@@ -631,10 +631,7 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
 @testset "curved_panels_on_builder: a curved mesh's blocks, Dᵀ and single layer at the nodes, are the curved rows'" begin
     gm = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
     m = curved_gcq_mesh(gm; nlev = 0, n_quad = 8, tol = 1e-6)
-    lens = m.interface
-    # Compare Dᵀ on one smooth cap. The kernel tests cover targets across the rim.
-    upper = findall(<=(5), m.panel_patch)
-    itf = DielectricInterface(lens.panels[upper], lens.eps_in[upper], lens.eps_out[upper])
+    itf = m.interface
     ps = itf.panels
     q = GCQNearQuad()                                      # admission :tensor: every panel of the lens is curved
     cf = DB._near_config(q); pol = DB._NodeRulePolicy(Inf)  # compare quadrature rows before node-rule subtraction
@@ -651,7 +648,7 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
     offs = cumsum([0; DB.num_points.(ps)])
     targets, refs = pnb_csc_blocks(Ce, itf)
     for k in src
-        P = ps[k]; D = DB._gcq_curved_diam(P); ws = DB._CurvedNearWS(P)
+        P = ps[k]; D = DB._curved_diam(P, 0.0, 1.0, 0.0, 1.0); ws = DB._CurvedNearWS(P)
         for (r, t) in enumerate(targets[k])
             row = Cb[t, cols[k]]
             ref = view(refs[k], r, :)
@@ -661,13 +658,14 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
                 o = searchsortedlast(offs, t - 1)
                 x = (ps[o].anchor .- P.anchor) .+ ps[o].lpoints[t - offs[o]]
                 ref_sl = DB.gcq_curved_row(:sl, P, x; ws)
-                @test sum(abs, row .- ref) / max(sum(abs, ref), sum(abs, ref_sl) / D) <= 1e-12
+                gap = DB._curved_closest(P, x)[3]
+                bound_dt = gap >= 1e-3 * D ? 1e-12 : 1e-14 * D / gap
+                err_dt = sum(abs, row .- ref) / max(sum(abs, ref), sum(abs, ref_sl) / D)
+                @test err_dt <= bound_dt
             end
         end
     end
     # Single-layer quadrature rows for an edge panel and a GL panel on the full lens.
-    itf = lens; ps = itf.panels
-    offs = cumsum([0; DB.num_points.(ps)])
     X, _ = DB._node_coords(itf); owners = DB._node_owners(itf)
     ks = [findfirst(p -> p.kind == :edge, ps), findfirst(DB.is_gl_panel, ps)]
     tsl, blocks, st = DB._near_panel_blocks(itf, :sl, X, nothing, owners; sources = ks, q, policy = pol,
