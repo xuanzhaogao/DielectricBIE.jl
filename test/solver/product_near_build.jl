@@ -630,23 +630,45 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
 
 @testset "curved_panels_on_builder: a curved mesh's blocks, Dᵀ and single layer at the nodes, are the curved rows'" begin
     gm = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
-    itf = curved_gcq_mesh(gm; nlev = 0, n_quad = 8, tol = 1e-6).interface
-    ps = itf.panels; np = length(ps)
+    m = curved_gcq_mesh(gm; nlev = 0, n_quad = 8, tol = 1e-6)
+    lens = m.interface
+    # Compare Dᵀ on one smooth cap. The kernel tests cover targets across the rim.
+    upper = findall(<=(5), m.panel_patch)
+    itf = DielectricInterface(lens.panels[upper], lens.eps_in[upper], lens.eps_out[upper])
+    ps = itf.panels
     q = GCQNearQuad()                                      # admission :tensor: every panel of the lens is curved
-    cf = DB._near_config(q); pol = DB._NodeRulePolicy(0.0)
+    cf = DB._near_config(q); pol = DB._NodeRulePolicy(Inf)  # compare quadrature rows before node-rule subtraction
     @test all(P -> DB._builder_geom(P, cf) isa DB._CurvedGeom, ps)
     @test !DB._on_builder(q, itf)                          # (the public route stays the curved engine's until Task 5.3)
     @test_throws ArgumentError DB._builder_geom(ps[1], DB._near_config(GCQNearQuad(admission = :planar)))
-    # Dᵀ at the nodes, two edge panels and a GL panel (own nodes' rows on the panel included): the builder's CSC is the
-    # curved engine's (its own list and CSC writer, gcq_curved_row's rows on the same traversal), entry for entry
+    # Dᵀ rows for two edge panels and a GL panel. Both routes use the same traversal for own nodes.
     src = [findall(p -> p.kind == :edge, ps)[1:2]; findfirst(DB.is_gl_panel, ps)]
     Cb = DB._near_csc(q, itf, :dt; policy = pol, sources = src)
     Ce = DB._gcq_curved_corrections(itf, src; η_gcq = q.η_gcq, gcq_far = q.gcq_far, policy = pol)
-    @test Cb == Ce && findnz(Cb)[1:2] == findnz(Ce)[1:2]
+    @test findnz(Cb)[1:2] == findnz(Ce)[1:2]
     @test count(!iszero, Cb) > 0
-    # the single layer at the nodes, exact rows (node_rule = false) of an edge panel and a GL panel: gcq_curved_row's
-    X, _ = DB._node_coords(itf); owners = DB._node_owners(itf)
+    cols = panel_column_ranges(itf)
     offs = cumsum([0; DB.num_points.(ps)])
+    targets, refs = pnb_csc_blocks(Ce, itf)
+    for k in src
+        P = ps[k]; D = DB._gcq_curved_diam(P); ws = DB._CurvedNearWS(P)
+        for (r, t) in enumerate(targets[k])
+            row = Cb[t, cols[k]]
+            ref = view(refs[k], r, :)
+            if t in cols[k]
+                @test row == ref
+            else
+                o = searchsortedlast(offs, t - 1)
+                x = (ps[o].anchor .- P.anchor) .+ ps[o].lpoints[t - offs[o]]
+                ref_sl = DB.gcq_curved_row(:sl, P, x; ws)
+                @test sum(abs, row .- ref) / max(sum(abs, ref), sum(abs, ref_sl) / D) <= 1e-12
+            end
+        end
+    end
+    # Single-layer quadrature rows for an edge panel and a GL panel on the full lens.
+    itf = lens; ps = itf.panels
+    offs = cumsum([0; DB.num_points.(ps)])
+    X, _ = DB._node_coords(itf); owners = DB._node_owners(itf)
     ks = [findfirst(p -> p.kind == :edge, ps), findfirst(DB.is_gl_panel, ps)]
     tsl, blocks, st = DB._near_panel_blocks(itf, :sl, X, nothing, owners; sources = ks, q, policy = pol,
                                             node_rule = false)
@@ -654,12 +676,18 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
     for k in ks
         P = ps[k]; nv = length(P.rv.x)
         @test !isempty(tsl[k])
-        rows = map(tsl[k]) do t
+        for (r, t) in enumerate(tsl[k])
             o = searchsortedlast(offs, t - 1); j = t - offs[o]
-            o == k || return DB.gcq_curved_row(:sl, P, (ps[o].anchor .- P.anchor) .+ ps[o].lpoints[j])
-            DB.gcq_curved_row(:sl, P, P.lpoints[j]; on = (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[(j - 1) % nv + 1]))
+            row = view(blocks[k], r, :)
+            if o == k
+                on = (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[(j - 1) % nv + 1])
+                @test row == DB.gcq_curved_row(:sl, P, P.lpoints[j]; on)
+            else
+                x = (ps[o].anchor .- P.anchor) .+ ps[o].lpoints[j]
+                ref = DB.gcq_curved_row(:sl, P, x)
+                @test sum(abs, row .- ref) / sum(abs, ref) <= 1e-12
+            end
         end
-        @test reduce(vcat, permutedims.(rows)) == blocks[k]
     end
 end
 

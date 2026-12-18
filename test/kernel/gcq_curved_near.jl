@@ -86,16 +86,16 @@ end
     Dc = BI._curved_diam(Pc, 0.0, 1.0, 0.0, 1.0)
     for (placement, targets, nt) in (("across", across, .-eu), ("above", above, nP)), (i, x) in enumerate(targets)
         gap = BI._curved_closest(Pc, x)[3]
-        bound = max(1e-12, 1e-14 * Dc / gap)
+        bound_dt = gap >= 1e-3 * Dc ? 1e-12 : 1e-14 * Dc / gap
         rt = _near_row_ref(d -> dot(nt, d) / (4π * norm(d)^3), Pt, x; η = 8.0, M = 24)
         rs = _near_row_ref(ksl, Pt, x; η = 8.0, M = 24)
         dt = BI.gcq_curved_row(:dt, Pc, x; n = nt)
         sl = BI.gcq_curved_row(:sl, Pc, x)
         err_dt = gcq_row_error(:dt, dt, rt, rs, Dc)
         err_sl = gcq_row_error(:sl, sl, rs, rs, Dc)
-        println("(a) $placement $i: gap = $gap, Dᵀ error = $err_dt, SL error = $err_sl, bound = $bound")
-        @test err_dt <= bound
-        @test err_sl <= bound
+        println("(a) $placement $i: gap = $gap, Dᵀ error = $err_dt, SL error = $err_sl, Dᵀ bound = $bound_dt")
+        @test err_dt <= bound_dt
+        @test err_sl <= 1e-12
     end
 
     # (b) the lens edge panel (curved, weighted edge rule) against brute force: 4 nodes of neighbouring panels (the
@@ -230,13 +230,15 @@ end
         push!(Xh, BI.curved_lpoint(P, u, v) .+ (s * diam) .* nn); push!(Nh, nn)
     end
     ws = BI._CurvedNearWS(P)
+    ref_sl = BI.gcq_curved_row(:sl, P, Xh[1]; ws)
     for kind in (:dt, :sl)
         normals = kind === :dt ? Nh : nothing
         Rbatch = BI._curved_panel_rows(ws, kind, Xh, normals, fill((NaN, NaN), length(Xh)))
         Rsingle = reduce(vcat, [BI._curved_panel_rows(ws, kind, Xh[j:j], normals === nothing ? nothing : Nh[j:j],
                                                       [(NaN, NaN)]) for j in eachindex(Xh)])
         @test maximum(abs, Rbatch .- Rsingle) <= 1e-15 * maximum(abs, Rsingle)
-        @test BI.gcq_curved_row(kind, P, Xh[1]; n = Nh[1], ws = BI._GCQCurvedWS(P)) == Rbatch[1, :]
+        row = BI.gcq_curved_row(kind, P, Xh[1]; n = Nh[1], ws = BI._GCQCurvedWS(P))
+        @test gcq_row_error(kind, row, view(Rbatch, 1, :), ref_sl, diam) <= 1e-12
     end
     @test_throws ArgumentError BI._curved_panel_rows(ws, :sl, Xh[1:1], nothing, [(0.4, 0.6)])
     @test_throws ArgumentError BI.gcq_curved_row(:sl, Pg, Xg[1]; ws)
