@@ -1,4 +1,4 @@
-const CURVED_COPY_DEGREE = 24
+const CURVED_COPY_DEGREES = (24, 32, 40, 48)
 
 # A[i, j, k] multiplies T_{i-1}(2u - 1) T_{j-1}(2v - 1) in the residual of coordinate k.
 struct _ChartCopy
@@ -11,7 +11,20 @@ end
 
 @inline _copy_affine(c::_ChartCopy, u, v) = c.origin .+ u .* c.du .+ v .* c.dv
 
-function _chart_copy(P::CurvedPanel; n::Int = CURVED_COPY_DEGREE)
+function _chart_copy(P::CurvedPanel; n::Union{Nothing, Int} = nothing)
+    n === nothing || return _fit_chart_copy(P, n)
+    for degree in CURVED_COPY_DEGREES[1:end-1]
+        copy = _fit_chart_copy(P, degree)
+        copy.err <= 1e-14 && return copy
+    end
+    copy = _fit_chart_copy(P, last(CURVED_COPY_DEGREES))
+    if copy.err > 1e-13
+        @warn "Curved panel chart copy exceeds the relative error budget" err = copy.err maxlog = 1
+    end
+    return copy
+end
+
+function _fit_chart_copy(P::CurvedPanel, n::Int)
     nodes = [(1 + cospi((2a - 1) / (2n))) / 2 for a in 1:n]
     transform = Matrix{Float64}(undef, n, n)
     for a in 1:n, k in 0:n-1
@@ -199,17 +212,12 @@ end
 function _copy_diff(c::_ChartCopy, u0::Float64, v0::Float64, u::Float64, v::Float64)
     us, vs = _copy_diff_basis(u0, u), _copy_diff_basis(v0, v)
     affine = (u - u0) .* c.du .+ (v - v0) .* c.dv
-    n = size(c.A, 1)
-    if n <= 32
-        # Reuse the u basis across columns for the usual orders. Higher orders can stream the recurrence too.
-        basis = MVector{32, NTuple{3, Float64}}(undef)
-        @inbounds for (i, term) in zip(eachindex(basis), us)
-            basis[i] = term
-        end
-        terms = Tuple(basis)
-        return affine .+ ntuple(k -> _copy_diff_component(c.A, k, terms, vs), Val(3))
+    # Reuse the u basis across columns at every fitted degree.
+    basis = Vector{NTuple{3, Float64}}(undef, size(c.A, 1))
+    @inbounds for (i, term) in zip(eachindex(basis), us)
+        basis[i] = term
     end
-    return affine .+ ntuple(k -> _copy_diff_component(c.A, k, us, vs), Val(3))
+    return affine .+ ntuple(k -> _copy_diff_component(c.A, k, basis, vs), Val(3))
 end
 
 function _copy_grid_diff!(D::Array{Float64, 3}, c::_ChartCopy, u0::Float64, v0::Float64,

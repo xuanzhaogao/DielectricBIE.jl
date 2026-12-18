@@ -28,6 +28,18 @@ end
 
 @testset "curved chart copy" begin
     lens, sphere = copy_test_meshes()
+    @testset "copy_degree" begin
+        control = curved_gcq_mesh(CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 4.0, 4.0, 1.0));
+                                  nlev = 0, n_quad = 4, tol = 1e-10, m = 1)
+        for panel in control.interface.panels
+            @test BI._chart_copy(panel).err <= 1e-14
+        end
+        t53 = curved_gcq_mesh(CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0));
+                              nlev = 4, n_quad = 12, tol = 1e-12)
+        for panel in t53.interface.panels
+            @test size(BI._chart_copy(panel).A) == (24, 24, 3)
+        end
+    end
     @testset "copy_matches_chart" begin
         points = rand(MersenneTwister(1234), 2, 50)
         for mesh in (lens, sphere), P in mesh.interface.panels
@@ -72,6 +84,8 @@ end
     end
 
     @testset "copy_grid_diff" begin
+        c = BI._chart_copy(P; n = 48)
+        @test size(c.A) == (48, 48, 3)
         us = [u0; nextfloat(u0); range(0.0, 1.0; length = 16)]
         vs = [v0; nextfloat(v0); range(0.0, 1.0; length = 16)]
         D = Array{Float64, 3}(undef, 3, length(us), length(vs))

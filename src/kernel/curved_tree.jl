@@ -1,5 +1,5 @@
-const CURVED_NEAR_Q = 16
-const CURVED_NEAR_ETA = 3.0
+const CURVED_NEAR_Q = 24
+const CURVED_NEAR_ETA = 1.5
 const CURVED_NEAR_MAXDEPTH = 60
 const CURVED_BALL_MARGIN = 0.05
 
@@ -62,9 +62,6 @@ end
 
 function _CurvedNearWS(P::CurvedPanel; Q = CURVED_NEAR_Q, η = CURVED_NEAR_ETA, maxdepth = CURVED_NEAR_MAXDEPTH)
     copy = _chart_copy(P)
-    if copy.err > 1e-13
-        @warn "Curved panel chart copy exceeds the relative error budget" err = copy.err maxlog = 1
-    end
     nodes, weights = gausslegendre(Q)
     bw = gl_barycentric_weights(nodes, weights)
     nu, nv = length(P.ru.x), length(P.rv.x)

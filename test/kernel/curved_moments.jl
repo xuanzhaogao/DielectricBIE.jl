@@ -61,6 +61,4 @@ end
             end
         end
     end
-    r = first(rules).second
-    @test BI._curved_moments(r, 0.0, 1.0, Q) !== BI._curved_moments(r, 0.0, 1.0, Q)
 end

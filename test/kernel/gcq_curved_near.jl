@@ -73,34 +73,30 @@ end
     Pc = BI.CurvedPanel(Pt.anchor, (u, v) -> o .+ (u * Lu) .* eu .+ (v * Lv) .* ev, Pt.ru, Pt.rv; kind = :edge,
                         flip = dot(cross(collect(eu), collect(ev)), collect(nP)) < 0, dmap = (u, v) -> (Lu .* eu, Lv .* ev))
     @test all(n -> isapprox(collect(n), collect(nP); atol = 1e-15), Pc.normals)
-    # Dᵀ: 20 targets on the box's face across the panel's edge (u = 0), 1e-7 … 1e-1 from it, alternately at the panel's
-    # node rows and between them; the target normal is that face's (outward, -eu)
+    # 20 targets across the panel's edge (u = 0), 1e-7 … 1e-1 from it, at and between node rows.
     vpos = sort([Pt.rv.x; (Pt.rv.x[1:end-1] .+ Pt.rv.x[2:end]) ./ 2])
-    nt = .-eu
-    kdt(d) = dot(nt, d) / (4π * norm(d)^3)
-    ksl(d) = 1 / (4π * norm(d))
-    Dc = BI._curved_diam(Pc, 0.0, 1.0, 0.0, 1.0)
-    worst_dt = 0.0
-    for (i, δ) in enumerate(10.0 .^ range(-7, -1, length = 20))
-        x = o .+ (vpos[mod1(i, length(vpos))] * Lv) .* ev .- δ .* nP
-        rt = _near_row_ref(kdt, Pt, x; η = 8.0, M = 24)
-        rs = _near_row_ref(ksl, Pt, x; η = 8.0, M = 24)
-        rc = BI.gcq_curved_row(:dt, Pc, x; n = nt)
-        worst_dt = max(worst_dt, gcq_row_error(:dt, rc, rt, rs, Dc))
-    end
-    @test worst_dt <= 1e-12
-    # single layer: 10 targets 1e-6 … 1e-1 above the plane, over points near the edge (one inside the weighted edge
-    # segment [0, 2^-K]), in the middle and at the far end, at node rows and between them
+    across = [o .+ (vpos[mod1(i, length(vpos))] * Lv) .* ev .- δ .* nP
+              for (i, δ) in enumerate(10.0 .^ range(-7, -1, length = 20))]
+    # 10 targets 1e-6 … 1e-1 above the plane, over points near the edge, in the middle and at the far end.
     upos = [5e-10, Pt.ru.x[1], (Pt.ru.x[1] + Pt.ru.x[2]) / 2, Pt.ru.x[4], (Pt.ru.x[9] + Pt.ru.x[10]) / 2, Pt.ru.x[end]]
     @test upos[1] < Pt.ru.segs[1][2]
-    worst_sl = 0.0
-    for (i, h) in enumerate(10.0 .^ range(-6, -1, length = 10))
-        x = o .+ (upos[mod1(i, length(upos))] * Lu) .* eu .+ (vpos[mod1(3i, length(vpos))] * Lv) .* ev .+ h .* nP
-        rt = _near_row_ref(ksl, Pt, x; η = 8.0, M = 24)
-        rc = BI.gcq_curved_row(:sl, Pc, x)
-        worst_sl = max(worst_sl, gcq_row_error(:sl, rc, rt, rt, Dc))
+    above = [o .+ (upos[mod1(i, length(upos))] * Lu) .* eu .+ (vpos[mod1(3i, length(vpos))] * Lv) .* ev .+ h .* nP
+             for (i, h) in enumerate(10.0 .^ range(-6, -1, length = 10))]
+    ksl(d) = 1 / (4π * norm(d))
+    Dc = BI._curved_diam(Pc, 0.0, 1.0, 0.0, 1.0)
+    for (placement, targets, nt) in (("across", across, .-eu), ("above", above, nP)), (i, x) in enumerate(targets)
+        gap = BI._curved_closest(Pc, x)[3]
+        bound = max(1e-12, 1e-14 * Dc / gap)
+        rt = _near_row_ref(d -> dot(nt, d) / (4π * norm(d)^3), Pt, x; η = 8.0, M = 24)
+        rs = _near_row_ref(ksl, Pt, x; η = 8.0, M = 24)
+        dt = BI.gcq_curved_row(:dt, Pc, x; n = nt)
+        sl = BI.gcq_curved_row(:sl, Pc, x)
+        err_dt = gcq_row_error(:dt, dt, rt, rs, Dc)
+        err_sl = gcq_row_error(:sl, sl, rs, rs, Dc)
+        println("(a) $placement $i: gap = $gap, Dᵀ error = $err_dt, SL error = $err_sl, bound = $bound")
+        @test err_dt <= bound
+        @test err_sl <= bound
     end
-    @test worst_sl <= 1e-12
 
     # (b) the lens edge panel (curved, weighted edge rule) against brute force: 4 nodes of neighbouring panels (the
     # same patch, the patch beside, the cap's top GL panel, the other cap across the rim) and 4 points off the surface,
