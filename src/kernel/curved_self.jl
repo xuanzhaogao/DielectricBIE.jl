@@ -2,15 +2,22 @@ const CURVED_SELF_ASPECT = 4
 const CURVED_SELF_NRHO = 18
 const CURVED_SELF_NSIDE = 24
 const CURVED_SELF_WEIGHTED_NRHO = 24
+const CURVED_SELF_WEIGHTED_POWER = 8
 
-function _CurvedSelfWS(ws, nρ, nside)
+_curved_self_weighted(ua, pw) = iszero(ua) && !iszero(pw)
+
+function _CurvedSelfWS(ws, nρ)
     P = ws.P
     n, m, _ = size(ws.copy.A)
+    degree_size = max(n, m)
     nz, mz = length(P.ru.z0), length(P.rv.z0)
+    nside = CURVED_SELF_NSIDE
+    _curved_self_weighted(first(P.ru.segs)[1], P.ru.pw) && (nρ = max(nρ, CURVED_SELF_WEIGHTED_NRHO))
     N = 8 * nρ * nside
     du, dv, w = ntuple(_ -> sizehint!(Float64[], N), 3)
     return _CurvedSelfWS(sizehint!(NTuple{4, Float64}[], 2), du, dv, w, zeros(Int, 4),
-                         zeros(3nρ + 1, n), zeros(n), _CopyPointBasis(2nρ * nside, m), zeros(3nρ + 1, m),
+                         zeros(3nρ + 1, degree_size), zeros(degree_size),
+                         _CopyPointBasis(2nρ * nside, degree_size), zeros(3nρ + 1, degree_size),
                          zeros(N, 3), zeros(N, 3), zeros(N, 3), zeros(N, nz), zeros(N, mz), zeros(N), zeros(N),
                          zeros(nz, mz), zeros(nz, length(P.rv.x)),
                          _CopyGridDiffWS(ws.copy, ws.Q, ws.Q), zeros(3, ws.Q, ws.Q))
@@ -32,20 +39,14 @@ function _curved_self_vrange(v, width, Lv)
         j = min(floor(v / h), inv(h) - 1)
         a, b = max(0.0, (j - 1) * h), min(1.0, (j + 2) * h)
         (b - a) * Lv <= width && return a, b
+        @assert h > eps() "Self region v-level exceeds Float64 resolution"
         h /= 2
     end
 end
 
-function _curved_self_rects(ws::_CurvedNearWS, u0::Float64, v0::Float64)
-    u, cells = _curved_self_segments(ws.P.ru, u0)
-    yu, yv = _copy_tangents(ws.copy, u, v0)
-    return _curved_self_rects!(NTuple{4, Float64}[], ws.P.ru, v0, cells, _norm3(yu), _norm3(yv),
-                               CURVED_SELF_ASPECT)
-end
-
-function _curved_self_rects!(rects, ru, v, cells, Lu, Lv, aspect)
+function _curved_self_rects!(rects, ru, v, cells, Lu, Lv)
     ua, ub = ru.segs[first(cells)][1], ru.segs[last(cells)][2]
-    a, b = _curved_self_vrange(v, aspect * Lu * (ub - ua), Lv)
+    a, b = _curved_self_vrange(v, CURVED_SELF_ASPECT * Lu * (ub - ua), Lv)
     empty!(rects)
     for k in cells
         s, t = ru.segs[k]
@@ -94,16 +95,17 @@ function _curved_radial_basis!(L, work, r, k, u0, offsets, pw, nρ)
     return nothing
 end
 
-function _curved_polar_rule!(work, c, G, rect, nρ, nside, pw)
-    weighted = rect[1] == 0 && !iszero(pw)
+function _curved_polar_rule!(work, c, G, rect, nρ, pw, weighted)
+    nside = CURVED_SELF_NSIDE
     if weighted
         # At the first break, parameterize the weighted segment by u = b*s^8.
         # The polar rule then integrates a density with factor s^(8(1+pw)-1).
-        metric = (64G[1], 8G[2], G[3])
+        power = CURVED_SELF_WEIGHTED_POWER
+        metric = (power^2 * G[1], power * G[2], G[3])
         du, dv, w = _duffy_rule!(work.du, work.dv, work.w, c, rect, metric, nρ, nside, work.counts)
         b = rect[2]
-        weight = 8 * b^pw
-        exponent = 8 * (1 + pw) - 1
+        weight = power * b^pw
+        exponent = power * (1 + pw) - 1
         @inbounds for j in eachindex(du)
             s = 1 + du[j] / b
             s2 = s * s
@@ -116,8 +118,8 @@ function _curved_polar_rule!(work, c, G, rect, nρ, nside, pw)
     return du, dv, w, pw
 end
 
-function _curved_polar_row!(row, ws, work, kind, n, c, G, rect, ku, nρ, nside)
-    du, dv, w, pw = _curved_polar_rule!(work, c, G, rect, nρ, nside, ws.P.ru.pw)
+function _curved_polar_row!(row, ws, work, kind, n, c, G, rect, ku, nρ, weighted)
+    du, dv, w, pw = _curved_polar_rule!(work, c, G, rect, nρ, ws.P.ru.pw, weighted)
     copy, P = ws.copy, ws.P
     radial = view(work.radial, 1:3nρ+1, :)
     tmp = view(work.tmp, 1:3nρ+1, :)
@@ -161,8 +163,7 @@ function _curved_polar_row!(row, ws, work, kind, n, c, G, rect, ku, nρ, nside)
     return nothing
 end
 
-function _curved_self_row!(rows, ws, kind, x, on, η, maxdepth;
-                           aspect = CURVED_SELF_ASPECT, nrho = CURVED_SELF_NRHO, nside = CURVED_SELF_NSIDE)
+function _curved_self_row!(rows, ws, kind, x, on, η, maxdepth)
     P = ws.P
     u0, v = on
     (0 <= u0 <= 1 && 0 <= v <= 1) || throw(ArgumentError("gcq_curved_row: `on` must lie in [0, 1]², got $on"))
@@ -176,16 +177,16 @@ function _curved_self_row!(rows, ws, kind, x, on, η, maxdepth;
     G = (_dot3(yu, yu), _dot3(yu, yv), _dot3(yv, yv))
     normal = _cross3(yu, yv)
     normal = ((P.flip ? -1.0 : 1.0) / _norm3(normal)) .* normal
-    nρ = max(nrho, max(length(P.ru.z0), length(P.rv.z0)) + 4)
+    nρ = max(CURVED_SELF_NRHO, max(length(P.ru.z0), length(P.rv.z0)) + 4)
     work = ws.self
     if work === nothing
-        capacity = iszero(P.ru.pw) ? nρ : max(nρ, CURVED_SELF_WEIGHTED_NRHO)
-        work = ws.self = _CurvedSelfWS(ws, capacity, nside)
+        work = ws.self = _CurvedSelfWS(ws, nρ)
     end
-    rects = _curved_self_rects!(work.rects, P.ru, v, cells, sqrt(G[1]), sqrt(G[3]), aspect)
+    rects = _curved_self_rects!(work.rects, P.ru, v, cells, sqrt(G[1]), sqrt(G[3]))
     for (k, rect) in zip(cells, rects)
-        order = k == 1 && !iszero(P.ru.pw) ? max(nρ, CURVED_SELF_WEIGHTED_NRHO) : nρ
-        _curved_polar_row!(ws.row, ws, work, kind, normal, (u, v), G, rect, k, order, nside)
+        weighted = _curved_self_weighted(rect[1], P.ru.pw)
+        order = weighted ? max(nρ, CURVED_SELF_WEIGHTED_NRHO) : nρ
+        _curved_polar_row!(ws.row, ws, work, kind, normal, (u, v), G, rect, k, order, weighted)
         _curved_add_row!(rows, 1, ws.row)
     end
     exclusion = (first(rects)[1], last(rects)[2], first(rects)[3], first(rects)[4])

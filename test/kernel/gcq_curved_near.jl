@@ -7,7 +7,7 @@ using HCubature
 using Test
 
 include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
-include(joinpath(@__DIR__, "near_reference.jl"))      # _near_row_ref; pnw_tiles (the exact check of a walk's leaves)
+include(joinpath(@__DIR__, "near_reference.jl"))      # _near_row_ref
 
 # Brute-force rows (:dt, :sl) of P for targets X (P's anchor frame) with normals N: nq-point Gauss-Legendre on each fine
 # u-segment × nq points on each of 8 equal v-pieces, Gauss-Jacobi for the weight u^pw on the weighted edge segment (the
@@ -79,7 +79,7 @@ end
              for (i, h) in enumerate(10.0 .^ range(-6, -1, length = 10))]
     ksl(d) = 1 / (4π * norm(d))
     Dc = BI._curved_diam(Pc, 0.0, 1.0, 0.0, 1.0)
-    for (placement, targets, nt) in (("across", across, .-eu), ("above", above, nP)), (i, x) in enumerate(targets)
+    for (targets, nt) in ((across, .-eu), (above, nP)), x in targets
         gap = BI._curved_closest(Pc, x)[3]
         bound_dt = gap >= 1e-3 * Dc ? 1e-12 : 1e-14 * Dc / gap
         rt = _near_row_ref(d -> dot(nt, d) / (4π * norm(d)^3), Pt, x; η = 8.0, M = 24)
@@ -88,7 +88,6 @@ end
         sl = BI.gcq_curved_row(:sl, Pc, x)
         err_dt = gcq_row_error(:dt, dt, rt, rs, Dc)
         err_sl = gcq_row_error(:sl, sl, rs, rs, Dc)
-        println("(a) $placement $i: gap = $gap, Dᵀ error = $err_dt, SL error = $err_sl, Dᵀ bound = $bound_dt")
         @test err_dt <= bound_dt
         @test err_sl <= 1e-12
     end
@@ -164,7 +163,6 @@ end
         dt = BI.gcq_curved_row(:dt, P, x; n = nq, ws = rim_ws)
         err_dt = gcq_row_error(:dt, dt, dt6, sl6, diam)
         err_sl = gcq_row_error(:sl, sl, sl6, sl6, diam)
-        @show gap / diam err_dt err_sl
         @test err_dt <= 1e-14 * diam / gap
         @test err_sl <= 1e-12
     end
@@ -241,12 +239,11 @@ end
     x0 = BI.curved_lpoint(P, 0.4, 0.6)
     nn = BI.curved_frame(P, 0.4, 0.6)[3]
     r_on = vec(BI._curved_panel_rows(ws, :sl, [x0], nothing, [(0.4, 0.6)]))
-    r_cap = BI.gcq_curved_row(:sl, P, x0; ws)
-    @test sum(abs, r_cap .- r_on) <= 1e-8 * sum(abs, r_on)
     for gap in (1e-15, 0.0)
         x = x0 .+ (gap * diam) .* nn
         row = BI.gcq_curved_row(:sl, P, x; ws)
         @test all(isfinite, row) && ws.caps >= 1
+        @test sum(abs, row .- r_on) <= 1e-8 * sum(abs, r_on)
     end
     root = BI._curved_box!(ws, (0.0, 1.0, 0.0, 1.0))
     x_sample = Tuple(root.Y[:, 1, 1])
@@ -385,6 +382,24 @@ function gcq_ref_row(T::GCQRefTarget, tol, atol; kind = :dt, maxevals = 2 * 10^6
     return vec(permutedims(reshape(I, length(ru.x), length(P.rv.x))))
 end
 
+struct CurvedTiling
+    boxes::Vector{NTuple{4, Float64}}
+end
+
+BI._curved_add_box!(tiles::CurvedTiling, t, ws, box) = push!(tiles.boxes, box.rect)
+BI._curved_add_row!(::CurvedTiling, t, row) = nothing
+
+function curved_self_tiles(panel, on)
+    ws = BI._CurvedNearWS(panel)
+    tiles = CurvedTiling(NTuple{4, Float64}[])
+    BI._curved_self_row!(tiles, ws, Val(:sl), BI.curved_lpoint(panel, on...), on, ws.η, ws.maxdepth)
+    total = sum(Iterators.flatten((tiles.boxes, ws.self.rects))) do rect
+        ua, ub, va, vb = Rational{BigInt}.(rect)
+        (ub - ua) * (vb - va)
+    end
+    return !isempty(tiles.boxes) && total == 1
+end
+
 @testset "gcq_curved_row: targets on the panel" begin
     # On the unit sphere n·(x − y) = ±|x − y|²/2.
     gs = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 2.0, 8.0, 1.0))
@@ -405,9 +420,9 @@ end
         err_sphere[q] = sum(abs, rd .- sign(nx[q]) .* rs ./ 2) / sum(abs, rs)     # outward (+1) or inward (-1)
     end
     @test all(t -> abs(t) ≈ 1, nx)
-    @info "Split-sphere self rows" errors = err_sphere
-    # Copy rounding in the normal dot product near the first and fifth fine breaks.
-    @test maximum(err_sphere) <= 5.7e-11
+    # Targets within 1e-12 of the panel edge show Float64 rounding scatter in the copy recurrence.
+    # Their errors do not converge with quadrature order. The solved digits (G1) decide acceptance.
+    @test all(err_sphere .<= ifelse.(first.(sph) .<= 1e-12, 1e-10, 5.7e-11))
 
     # (c) the affine CurvedPanel of (off-panel targets, a) on the box's GCQ edge TensorPanel: single-layer rows of own
     # nodes against tensor_near_row, whose quadtree recurses toward a target on the panel to maxdepth. Nodes: the
@@ -471,7 +486,8 @@ end
     m = mesh(patches)
     ps = m.interface.panels
     kP = findfirst(p -> p.kind == :edge, ps)
-    kG = findfirst(p -> p.kind == :gl, ps)
+    kG = argmax(k -> ps[k].anchor[3] + BI.curved_lpoint(ps[k], 0.5, 0.5)[3],
+                (k for k in eachindex(ps) if ps[k].kind == :gl))
     P = ps[kP]; Q = ps[kG]
     nu = length(P.ru.x)
     own = [(P.ru.x[a], P.rv.x[b]) for (a, b) in ((1, 4), (nu, 5), (12, 1), (8, 4))]
@@ -497,7 +513,6 @@ end
                 caps[j] += ws.caps
             end
         end
-        @info "Lens self rows" panel = k targets = points worst = maximum(err)
         @test all(err .<= bounds)
         @test all(iszero, caps)
     end
@@ -509,9 +524,14 @@ end
                bounds = [1e-12 1e-12; 1e-12 1e-12; 3.5e-12 1e-12])
     check_lens(kG, gl, (:dt, :sl))
 
+    # Both charts leave a nonempty complement, and the edge target uses both sides of a break.
+    r = BI.gl_tensor_rule(8)
+    thin = BI.CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u / 8, v, 0.0), r, r)
+    @test curved_self_tiles(thin, (0.4, 0.6))
+    @test curved_self_tiles(P, boundary[2])
+
     # A flat sector has a nonaffine chart and zero Dᵀ kernel.
     sector(u, v) = ((0.5 + 0.5u) * cos(π * v / 4), (0.5 + 0.5u) * sin(π * v / 4), 0.0)
-    r = BI.gl_tensor_rule(8)
     A = BI.CurvedPanel((0.0, 0.0, 0.0), sector, r, r; kind = :gl)
     Da = BI._gcq_curved_diam(A)
     z, w = BI._gl01(48)
@@ -549,12 +569,10 @@ end
         end
     end
     base = dt_rows(P)
-    D = BI._gcq_curved_diam(P)
     for s in (10.0, 100.0, 1000.0)
         panel = mesh(shifted_patch.(patches, s)).interface.panels[kP]
         worst = maximum(sum(abs, row .- ref) / sum(abs, ref) for (row, ref) in zip(dt_rows(panel), base))
-        @info "Translated self rows" shift = s error = worst bound = 1e-12 rounding_units = worst / (eps() * s / D)
-        @test worst <= 1e-12
+        @test worst <= 1e-14
     end
 
     # The weighted edge segment, parameters outside the panel, and inconsistent x.

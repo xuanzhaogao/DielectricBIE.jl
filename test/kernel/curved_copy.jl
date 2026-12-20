@@ -16,13 +16,13 @@ end
 
 # Evaluate both points separately with the Float64 coefficients and parameters promoted before any arithmetic.
 function copy_big_point(c, u, v)
-    n = size(c.A, 1)
+    n, m, _ = size(c.A)
     θu, θv = acos(2big(u) - 1), acos(2big(v) - 1)
     tu = [cos(k * θu) for k in 0:n-1]
-    tv = [cos(k * θv) for k in 0:n-1]
+    tv = [cos(k * θv) for k in 0:m-1]
     return ntuple(3) do k
         affine = BigFloat(c.origin[k]) + big(u) * c.du[k] + big(v) * c.dv[k]
-        affine + sum(BigFloat(c.A[i, j, k]) * tu[i] * tv[j] for i in 1:n, j in 1:n)
+        affine + sum(BigFloat(c.A[i, j, k]) * tu[i] * tv[j] for i in 1:n, j in 1:m)
     end
 end
 

@@ -1,4 +1,4 @@
-const CURVED_COPY_DEGREES = (12, 16, 28, 32, 40, 48)
+const CURVED_COPY_MAX_DEGREE = 48
 
 # A[i, j, k] multiplies T_{i-1}(2u - 1) T_{j-1}(2v - 1) in the residual of coordinate k.
 struct _ChartCopy
@@ -13,13 +13,9 @@ end
 @inline _copy_affine(c::_ChartCopy, u, v) = c.origin .+ u .* c.du .+ v .* c.dv
 
 function _chart_copy(P::CurvedPanel; n::Union{Nothing, Int} = nothing)
-    n === nothing || return _fit_chart_copy(P, n)
-    for degree in CURVED_COPY_DEGREES[1:end-1]
-        copy = _fit_chart_copy(P, degree)
-        copy.err <= 1e-14 && return copy
-    end
-    copy = _fit_chart_copy(P, last(CURVED_COPY_DEGREES))
-    if copy.err > 1e-13
+    D = _curved_diam(P, 0.0, 1.0, 0.0, 1.0)
+    copy = _fit_chart_copy(P, something(n, CURVED_COPY_MAX_DEGREE), D; truncate = n === nothing)
+    if n === nothing && copy.err > max(1e-13, 1e3 * eps() * _norm3(P.anchor) / D)
         @warn "Curved panel chart copy exceeds the relative error budget" err = copy.err maxlog = 1
     end
     return copy
@@ -38,12 +34,10 @@ function _copy_chebyshev_transform(n)
     return nodes, transform
 end
 
-_chart_tangents(P, u, v) = P.dmap === nothing ? curved_frame(P, u, v)[1:2] : P.dmap(u, v)
-
 # Integrate T_k(2u-1) from u = 0, including the factor 1/2 from the change of variable.
 function _copy_antiderivative!(B, a)
     B[2] = a[1] / 2
-    B[3] = a[2] / 8
+    length(a) >= 2 && (B[3] = a[2] / 8)
     for k in 2:length(a)-1
         B[k + 2] += a[k + 1] / (4 * (k + 1))
         B[k] -= a[k + 1] / (4 * (k - 1))
@@ -52,50 +46,67 @@ function _copy_antiderivative!(B, a)
     return nothing
 end
 
-function _fit_chart_copy(P::CurvedPanel, degree::Int)
-    # The integration raises the degree by one, leaving n coefficients in each direction.
+function _fit_chart_copy(P::CurvedPanel, degree::Int, D; truncate)
     nodes, transform = _copy_chebyshev_transform(degree)
-    n = degree + 1
     origin = curved_lpoint(P, 0.0, 0.0)
-    # Preserve affine coordinates exactly by fitting only the remaining tangent variation.
-    yu, yv = _chart_tangents(P, 0.0, 0.5)
-    du, dv = NTuple{3, Float64}(yu), NTuple{3, Float64}(yv)
+    # Differentiate the position chart, including any quadrature used to form its local offsets.
+    tangent_u(u, v) = _map_derivative(t -> P.lmap(t, v), u)
+    tangent_v(v) = _map_derivative(t -> P.lmap(0.0, t), v)
+    # Preserve affine coordinates exactly by transforming only the remaining tangent variation.
+    du, dv = tangent_u(0.0, 0.5), tangent_v(0.5)
     samples_u = Array{Float64, 3}(undef, degree, degree, 3)
     samples_v = Matrix{Float64}(undef, degree, 3)
     for j in eachindex(nodes)
-        _, yv = _chart_tangents(P, 0.0, nodes[j])
+        yv = tangent_v(nodes[j])
         for k in 1:3
             samples_v[j, k] = yv[k] - dv[k]
         end
         for i in eachindex(nodes)
-            yu, _ = _chart_tangents(P, nodes[i], nodes[j])
+            yu = tangent_u(nodes[i], nodes[j])
             for k in 1:3
                 samples_u[i, j, k] = yu[k] - du[k]
             end
         end
     end
-    A = zeros(n, n, 3)
-    tmp, coeff_u = zeros(degree, degree), zeros(degree, degree)
+    tmp = zeros(degree, degree)
+    coeff_u = similar(samples_u)
     coeff_v = transform * samples_v
-    edge = zeros(n)
     for k in 1:3
         mul!(tmp, transform, view(samples_u, :, :, k))
-        mul!(coeff_u, tmp, transpose(transform))
-        for j in eachindex(nodes)
-            _copy_antiderivative!(view(A, :, j, k), view(coeff_u, :, j))
+        mul!(view(coeff_u, :, :, k), tmp, transpose(transform))
+    end
+    nu = nv = ne = degree
+    if truncate
+        # Measure the tails relative to the full tangent series, including its affine slope.
+        max_u = max(maximum(k -> abs(coeff_u[1, 1, k] + du[k]), 1:3),
+                    maximum(abs, view(coeff_u, 2:degree, :, :); init = 0.0),
+                    maximum(abs, view(coeff_u, 1, 2:degree, :); init = 0.0))
+        max_v = max(maximum(k -> abs(coeff_v[1, k] + dv[k]), 1:3),
+                    maximum(abs, view(coeff_v, 2:degree, :); init = 0.0))
+        nu = something(findlast(i -> maximum(abs, view(coeff_u, i, :, :)) > 1e-15 * max_u, 1:degree), 1)
+        nv = something(findlast(j -> maximum(abs, view(coeff_u, :, j, :)) > 1e-15 * max_u, 1:degree), 1)
+        ne = something(findlast(j -> maximum(abs, view(coeff_v, j, :)) > 1e-15 * max_v, 1:degree), 1)
+    end
+    # Integration raises the degree by one in u for the interior and in v for the edge.
+    n, m = nu + 1, max(nv, ne + 1)
+    A = zeros(n, m, 3)
+    edge = zeros(ne + 1)
+    for k in 1:3
+        for j in 1:nv
+            _copy_antiderivative!(view(A, :, j, k), view(coeff_u, 1:nu, j, k))
         end
         fill!(edge, 0.0)
-        _copy_antiderivative!(edge, view(coeff_v, :, k))
-        view(A, 1, :, k) .+= edge
+        _copy_antiderivative!(edge, view(coeff_v, 1:ne, k))
+        view(A, 1, 1:ne+1, k) .+= edge
     end
-    Aflat = reshape(A, n, 3n)
+    Aflat = reshape(A, n, 3m)
     c = _ChartCopy(A, Aflat, origin, du, dv, 0.0)
-    checks, _ = _gl01(n + 1)
+    checks, _ = _gl01(max(n, m) + 1)
     err = 0.0
     for v in checks, u in checks
         err = max(err, _norm3(_copy_point(c, u, v) .- curved_lpoint(P, u, v)))
     end
-    return _ChartCopy(A, Aflat, origin, du, dv, err / _curved_diam(P, 0.0, 1.0, 0.0, 1.0))
+    return _ChartCopy(A, Aflat, origin, du, dv, err / D)
 end
 
 @inline _copy_clenshaw_step(x, b, prev, a) = muladd(2x, b, a - prev)
@@ -350,24 +361,30 @@ end
 
 _CopyPointBasis(n, m) = _CopyPointBasis(zeros(n, m), zeros(n, m), zeros(n, m), zeros(m))
 
-function _copy_point_basis!(basis, u0, Δ)
+function _copy_point_basis!(basis, u0, Δ, n)
     I = 1:length(Δ)
-    T, D, dT = view(basis.T, I, :), view(basis.D, I, :), view(basis.dT, I, :)
-    _copy_target_basis!(basis.T0, u0)
-    _copy_diff_tables!(T, D, dT, basis.T0, u0, Δ)
+    T, D, dT = view(basis.T, I, 1:n), view(basis.D, I, 1:n), view(basis.dT, I, 1:n)
+    T0 = view(basis.T0, 1:n)
+    _copy_target_basis!(T0, u0)
+    _copy_diff_tables!(T, D, dT, T0, u0, Δ)
     return T, D, dT
 end
 
 # A Duffy triangle repeats the coordinate perpendicular to its side on
 # every ray. Pack its radial tables so each coordinate uses one product with A.
 function _copy_polar_triangle!(Y, Yn, Yt, c, u0, v0, du, dv, nρ, radial, U0, along, tmp, swap)
+    n, m, _ = size(c.A)
+    nr, ns = swap ? (m, n) : (n, m)
+    radial = view(radial, :, 1:nr)
+    U0 = view(U0, 1:nr)
+    tmp = view(tmp, :, 1:ns)
     U = view(radial, 1:nρ, :)
     Du = view(radial, (nρ + 1):2nρ, :)
     dU = view(radial, (2nρ + 1):3nρ, :)
     _copy_target_basis!(U0, u0)
     _copy_diff_tables!(U, Du, dU, U0, u0, view(du, 1:nρ))
     radial[end, :] .= U0
-    V, Dv, dV = _copy_point_basis!(along, v0, dv)
+    V, Dv, dV = _copy_point_basis!(along, v0, dv, ns)
     for k in 1:3
         A = view(c.A, :, :, k)
         mul!(tmp, radial, swap ? transpose(A) : A)
