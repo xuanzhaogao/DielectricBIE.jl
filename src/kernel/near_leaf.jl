@@ -17,10 +17,9 @@
 #   points erred by up to 1.5e-11 of Σ|row| at the admission boundary; ruling R-z: the exponent 2m - nz + 1 at least
 #   19 above), or the segment's own nodes for a whole segment of as many nodes as that order or more (of fewer, the
 #   order's points too: 12 own nodes erred as 12 points do, 16 own nodes by ρ^-17);
-#   the whole weighted segment at the edge never by its own (interpolatory) node weights, but split into a Gauss-Jacobi
-#   and a Gauss-Legendre half of the leaf order's points each, as the curved rows split it (gcq_curved_near.jl), its map
-#   cached (`wx`, `wseg`); a weighted part [a, b] with 0 < a and b > 2a (no graded grid has one) by the moment builder,
-#   as a weighted piece always is.
+#   the whole weighted segment at the edge uses a Gauss-Jacobi half and a Gauss-Legendre half with the
+#   leaf order's points on each, with a cached map (`wx`, `wseg`). Weighted parts [a, b] with 0 < a
+#   and b > 2a use the moment builder, as do all weighted pieces.
 # Points are offsets from the leaf's lower bound, and a basis coordinate is formed from the leaf's lower bound in the
 # segment's own coordinate (never as a small offset from an unrelated coordinate, such as the target's: on a segment
 # [0, 5.7e-14] the points of offsets from a target's 0.4 lie on a grid of 1e-3 of the segment).
@@ -122,8 +121,7 @@ end
 # The whole weighted segment k0 = [0, s] (pw ≠ 0) as a leaf: the leaf order's Gauss-Jacobi gj on [0, s/2] and
 # Gauss-Legendre (gl; s^pw in the weights) on [s/2, s], with the segment's Lagrange basis (a part of one segment): its
 # points (offsets from 0) and map (nb × 2M, pk times the basis and the weights). Its own nodes integrate s^pw exactly
-# only against degree nz - 1 (their weights are interpolatory), which left up to 2.3e-7 of max|row| on the curved rows
-# (gcq_curved_near.jl, whose split this is).
+# only against degree nz - 1 (their weights are interpolatory).
 function _weighted_segment_map(r::TensorRule1D, k0::Int, gj, gl, pk::Matrix{Float64})
     M = length(gl[1]); nz = length(r.z0)
     s = r.segs[k0][2]; hs = s / 2
@@ -371,54 +369,6 @@ function _near_leaf_kernel!(K, kern::F, g::_AffineGeom, b::_NearBox, T::_NearTar
     return K
 end
 
-# The same on a curved panel (the curved rows' kernel): at the point of offsets (du, dv) from target t's foot (ur, vr)
-# (_foot_diff, then the leaf's offset), the Jacobian from the tangents there, and x - y as w - (y(ur + du, vr + dv) -
-# y(ur, vr)) from the tangents' path integral (_curved_step), or, for a box whose point p̂ nearest the foot is at least
-# GCQ_CURVED_PLAIN × the diameter from the target, the plain difference x - y(u, v) with x = y(ur, vr) + w. A target on
-# the panel (w = 0, its normal checked by _near_rows!) takes Dᵀ's n·(x - y) from the map's second derivatives
-# (_curved_nd_hess) at the points within GCQ_CURVED_HESS × the diameter of it (curved_geometry_ops.jl): in a box whose
-# every point is (its p̂'s distance plus its sides below that radius) x - y and n·(x - y) from one path integral
-# (_curved_step_nd), elsewhere point by point. An error at r² = 0 (_near_r2's)
-function _near_leaf_kernel!(K, kern::F, g::_CurvedGeom, b::_NearBox, T::_NearTargets, far::Vector{Int}, pu, pv,
-                            ws::_NearWS, panel::Int) where F
-    P = g.P
-    plain = GCQ_CURVED_PLAIN * g.diam; hc = GCQ_CURVED_HESS * g.diam; hc2 = hc^2
-    @inbounds for (f, t) in enumerate(far)
-        ur = T.ur[t]; vr = T.vr[t]
-        w = (T.w[1, t], T.w[2, t], T.w[3, t]); n = _near_nrm(T.nrm, t)
-        on = w == (0.0, 0.0, 0.0)
-        sh = _curved_shape(g, b, T, t)
-        pl = sh.d >= plain
-        band = kern isa Val{:dt} && on && sh.d + sh.lu + sh.lv < hc       # (every point of the box within hc)
-        x = pl ? curved_lpoint(P, ur, vr) .+ w : w
-        du0 = _foot_diff(b.ou, b.ua, ur); dv0 = _foot_diff(b.ov, b.va, vr)
-        bad = 0.0
-        for j in eachindex(pv), i in eachindex(pu)
-            du = du0 + pu[i]; dv = dv0 + pv[j]
-            yu, yv = _tangents(P, ur + du, vr + dv)
-            J = _norm3(_cross3(yu, yv))
-            if band
-                s, nd = _curved_step_nd(P, (ur, vr), (du, dv), n)
-                r2 = _dot3(s, s)
-                K[i, f, j] = J * -nd / (4π * r2 * sqrt(r2))
-            else
-                d = pl ? x .- curved_lpoint(P, ur + du, vr + dv) : w .- _curved_step(P, (ur, vr), (du, dv))
-                r2 = _dot3(d, d)
-                K[i, f, j] = _curved_kval(kern, P, (ur, vr), (du, dv), n, d, r2, J, on && r2 < hc2)
-            end
-            bad += ifelse(r2 > 0, 0.0, 1.0)
-        end
-        bad == 0 || _near_on_point(t, panel)
-    end
-    return K
-end
-# J K(x - y) at x - y = d (r² = |d|²): Dᵀ with n·(x - y) from the second derivatives at the step Δ from c (hess) or
-# from d, the single layer, or a callable kern(d)
-_curved_kval(::Val{:sl}, P, c, Δ, n, d, r2, J, hess) = J / (4π * sqrt(r2))
-_curved_kval(::Val{:dt}, P, c, Δ, n, d, r2, J, hess) =
-    J * (hess ? -_curved_nd_hess(P, c, Δ, n) : _dot3(n, d)) / (4π * r2 * sqrt(r2))
-_curved_kval(kern, P, c, Δ, n, d, r2, J, hess) = J * kern(d)
-
 # ---- Products whose entries do not depend on the operands' sizes ----
 # C = A B with every entry C[i, j] one fma chain over k = 1 … kk in order from 0, held in a register across k: its bits
 # depend on row i of A and column j of B alone, not on the sizes of the operands, nor on which register block computes
@@ -528,7 +478,7 @@ targets t ∈ `far`, in P's node basis (nb_u × nb_v): kern = Val(:dt) (n·(x - 
 `panel` names the panel in the error of a leaf point at r² = 0. With a `_LeafRecord` `rec`, the leaf's maps are recorded
 for its targets (_leaf_record!).
 """
-function _near_leaf!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _CurvedGeom}, kern::F, b::_NearBox,
+function _near_leaf!(R::AbstractArray{Float64, 3}, g::_AffineGeom, kern::F, b::_NearBox,
                      far::Vector{Int}, T::_NearTargets, ws::_NearWS, ru::TensorRule1D, rv::TensorRule1D,
                      tu::_TensorNearTables, tv::_TensorNearTables, panel::Int, rec = nothing) where F
     pu, Gu = _near_dir_map_cached!(ws, ws.u, ru, tu, b.ku, b.ou, b.ua, b.ub)
@@ -559,15 +509,6 @@ function _near_leaf!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _Curved
         @inbounds for j in 1:nbv, (f, t) in enumerate(far), i in 1:nbu
             R[i, t, j] += A2[i + (f - 1 + (j - 1) * nf) * nbu]
         end
-    end
-    return nothing
-end
-
-# the normals of a curved panel's Dᵀ targets on it (w = 0) checked (_curved_check_normal)
-function _curved_check_normals(g::_CurvedGeom, T::_NearTargets, tix::Vector{Int})
-    for t in tix
-        T.w[1, t] == 0 && T.w[2, t] == 0 && T.w[3, t] == 0 || continue
-        _curved_check_normal(g.P, (T.ur[t], T.vr[t]), _near_nrm(T.nrm, t), "near rows (target $t on the panel)")
     end
     return nothing
 end
@@ -630,23 +571,19 @@ end
     _near_rows!(R, geom, ru, rv, T, ws, kern; tix, roots, η_leaf = 1, max_depth = 120, panel = 0, rec = nothing) -> R
 
 R[:, t, :] += the near rows of the panel (geometry `geom`, rules ru, rv) at the targets `tix` of T (default all), in
-the node basis: R is nb_u × (all targets of T) × nb_v, the entry of node (i_u, j_v) at R[i_u, t, j_v]. The walk
-_near_walk! from `roots` (default _near_roots(geom, ru, rv, tix): the batch's on an affine panel, each target's own on
-a curved one) with _near_leaf! at its leaves; `kern` Val(:dt), Val(:sl) or a callable (see _near_leaf!). `ws` one
-task's workspace. With a `_LeafRecord` `rec` (of T's targets), the targets' leaves and maps are recorded into it (the
-gated reuse's rounding and range bounds, solver/product_near.jl). On a curved panel (its rules P.ru, P.rv) a Dᵀ target
-on the panel (w = 0) must have the panel's normal there (_curved_check_normal: an ArgumentError otherwise); its
-admission factor is the geometry's η, not 1 + 2 η_leaf (near_walk.jl).
+the node basis: R is nb_u × (all targets of T) × nb_v, the entry of node (i_u, j_v) at R[i_u, t, j_v].
+_near_walk! starts from `roots` and calls _near_leaf! at each leaf. `kern` is Val(:dt), Val(:sl), Val(:dl) or a
+callable (see _near_leaf!). `ws` is one task's workspace. A `_LeafRecord` records the leaves and maps for the
+gated reuse's rounding and range bounds (solver/product_near.jl).
 """
-function _near_rows!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _CurvedGeom}, ru::TensorRule1D,
+function _near_rows!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRule1D,
                      rv::TensorRule1D, T::_NearTargets, ws::_NearWS, kern::F; tix::Vector{Int} = collect(eachindex(T.ur)),
-                     roots::Vector{_NearBox} = _near_roots(g, ru, rv, tix), η_leaf::Real = 1.0, max_depth::Int = 120,
+                     roots::Vector{_NearBox} = _near_roots(ru, rv), η_leaf::Real = 1.0, max_depth::Int = 120,
                      panel::Int = 0, rec::Union{Nothing, _LeafRecord} = nothing,
                      admission::Union{Nothing, _RectAdmission} = nothing) where F
     size(R) == (size(ru.P, 2), length(T.ur), size(rv.P, 2)) ||
         throw(DimensionMismatch("_near_rows!: R must be $((size(ru.P, 2), length(T.ur), size(rv.P, 2))), got $(size(R))"))
     kern isa Val{:dt} && T.nrm === nothing && throw(ArgumentError("_near_rows!: Dᵀ rows need the targets' normals"))
-    kern isa Val{:dt} && g isa _CurvedGeom && _curved_check_normals(g, T, tix)
     tu, tv = _tensor_near_tables(ru), _tensor_near_tables(rv)
     st = ws.mapstat; h0, m0, f0 = st[2], st[3], st[4]
     _near_walk!(g, ru, rv, T, ws, tix, roots; η_leaf, max_depth, admission) do b, far

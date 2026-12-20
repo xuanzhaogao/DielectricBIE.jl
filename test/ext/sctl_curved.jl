@@ -99,7 +99,7 @@ end
 @testset "GCQNearQuad (curved): Dᵀ on the unit sphere, one panel per patch" begin
     # θ1 = θ2 = π/2, one ε: the unit sphere; the equator graded, with GCQ edge panels. One panel per patch: the
     # caps' top charts have their pole at the centre of a panel, where the tangents vanish, and panels span ~90° of
-    # the sphere. The GCQ panels' rows are gcq_curved_row's on the exact maps (all finite). The GL×GL panels are SCTL
+    # the sphere. The Julia quadrature supplies the GCQ panels' rows. The GL×GL panels are SCTL
     # elements of their own order, their geometry SCTL's order-n_quad interpolant of the map, which on these ~90°
     # panels bounds every row near them (the GCQ nodes next to a GL panel included): Dᵀ1 - 1/2 is 6.3e-2 at
     # n_quad = 8, 9.8e-5 at 16, 4.8e-6 at 20, 7.0e-9 with m = 2 at 16. Hence n_quad = 16 here (8 before SCTL's GL
@@ -347,7 +347,7 @@ end
     T = [XN; S; B; I9; I99; Yp; Ym]
     t0 = time()
     u = potential_operator(GCQPotential(), itf, reduce(hcat, collect.(T))) * σ
-    @info "GCQPotential (curved): $(length(T)) targets in $(round(time() - t0, digits = 1)) s"
+    get(ENV, "BI_TEST_VERBOSE", "0") == "1" && @info "GCQPotential (curved): $(length(T)) targets in $(round(time() - t0, digits = 1)) s"
     @test all(isfinite, u)
     part(r) = (o = 0; for A in (XN, S, B, I9, I99, Yp, Ym)
                           r === A && return o .+ eachindex(A); o += length(A)

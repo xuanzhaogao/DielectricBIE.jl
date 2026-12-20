@@ -41,24 +41,11 @@ _NearDirWS() = _NearDirWS(Float64[], Float64[], zeros(0, 0), zeros(0, 0), zeros(
 # box beside it), each later sum cancels to the next box's scale or rounds at the difference's own (the terms decrease,
 # each below the width of the box it rebased); a leaf point's offset from the box's lower bound is added last.
 #
-# Admission and splitting are geometry methods (_box_shape, _admit, _split_dirs): on an affine panel the planar walk's
-# rules, d ≥ (1 + 2 η_leaf) × the box's circumradius from the image of its centre, both directions halved unless one is
-# more than twice the other physically; on a curved panel (_CurvedGeom) the curved rows' rules, per target (below);
-# clusters split at the segment end nearest below half their length. A target with an exclusion rectangle e (an own
-# node's Duffy rectangle) drops the boxes inside e, and a box overlapping e splits for that target alone: its clusters
-# peeled one segment at a time, then the part that extends past e halved while longer than twice e's extent and cut at
-# e's sides after (_near_held!). A box with an origin (rebased) descends from a box apart from e, so only boxes of
-# absolute bounds meet it: the batch's, and a curved target's own (ref = t from its root, origin 0).
-#
-# A curved panel's targets walk alone, from roots of their own (ref = t: _near_roots(::_CurvedGeom, …)), as the curved
-# rows always did: its admission and split are measured from the target's foot, the closest point (u*, v*), at the
-# box's point p̂ nearest it (the offsets of the box from the foot clamped to 0), not from a bound over the box (Codex
-# R3-1: a bound from bilinear corners would not bound an exact curved image). The sides are the box's parameter
-# lengths times |y_u|, |y_v| at p̂, d the distance of p̂ from the target (w - step(foot; p̂)), and the box is a leaf
-# once d > η × its longer side (η = GCQ_CURVED_ETA, the geometry's), unless a direction is the whole weighted edge
-# segment, which always splits, as the curved rows' did (into the Gauss-Jacobi and Gauss-Legendre halves the leaf maps
-# would give it, each then admitted on its own). A near box splits in a direction longer than half the other and within
-# η of d, else in its longer one.
+# The walk admits a box when the target distance is ≥ (1 + 2 η_leaf) × its circumradius from its centre.
+# Both directions are halved unless one is more than twice the other physically. Clusters split at the
+# segment end nearest below half their length. A target with a Duffy rectangle drops boxes inside it.
+# An overlapping box splits for that target alone (_near_held!). Rebased boxes descend from boxes
+# already outside the rectangle.
 #
 # The gated tier's record (T.gap, when not empty; src/solver/product_near.jl): per target, the least |gap| of the
 # decisions on its path, the admission's d - fac R (_admit_gap) at every box it is tested at, and at a box split for it
@@ -223,14 +210,6 @@ function _near_roots(ru::TensorRule1D, rv::TensorRule1D)
     return [_NearBox(ku, ua, ub, kv, va, vb, _ORIGIN0, _ORIGIN0, 0, 0) for (ku, ua, ub) in parts(ru) for (kv, va, vb) in parts(rv)]
 end
 
-# the roots of a walk of the targets tix on geometry g: the batch's on an affine panel, on a curved panel each target's
-# own (ref = t, absolute bounds: its walk alone, see the traversal's header)
-_near_roots(g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, tix::Vector{Int}) = _near_roots(ru, rv)
-function _near_roots(g::_CurvedGeom, ru::TensorRule1D, rv::TensorRule1D, tix::Vector{Int})
-    r0 = _near_roots(ru, rv)
-    return [_NearBox(b.ku, b.ua, b.ub, b.kv, b.va, b.vb, b.ou, b.ov, b.depth, t) for t in tix for b in r0]
-end
-
 # the part [a, b] (0 ≤ a < b, absolute) of rule r: a part of one fine segment (k, a, b), else an interval (0, a, b)
 function _near_piece(r::TensorRule1D, a::Float64, b::Float64)
     ka = clamp(searchsortedlast(r.segs, (a, Inf)), 1, length(r.segs))
@@ -311,56 +290,19 @@ function _box_shape(g::_AffineGeom, b::_NearBox)
     lv = _norm3(_step(g, uc, ov + b.va, 0.0, b.vb - b.va))
     return _BoxShape(mu, mv, uc, vc, rad, lu, lv)
 end
-# (the walk's form, with the targets: an affine shape is the same for all of them)
-_box_shape(g::_AffineGeom, b::_NearBox, T::_NearTargets) = _box_shape(g, b)
-
-# A box as a curved panel sees it for target t (see the section's header): the distance d of p̂ from the target, the
-# physical sides lu, lv at p̂, and whether the u or v direction is the whole weighted edge segment of its rule (eu, ev)
-struct _CurvedShape
-    d::Float64
-    lu::Float64
-    lv::Float64
-    eu::Bool
-    ev::Bool
-end
-
-function _curved_shape(g::_CurvedGeom, b::_NearBox, T::_NearTargets, t::Int)
-    P = g.P
-    ur = T.ur[t]; vr = T.vr[t]
-    pu = clamp(0.0, _foot_diff(b.ou, b.ua, ur), _foot_diff(b.ou, b.ub, ur))      # p̂, offsets from the foot
-    pv = clamp(0.0, _foot_diff(b.ov, b.va, vr), _foot_diff(b.ov, b.vb, vr))
-    yu, yv = _tangents(P, ur + pu, vr + pv)
-    s = _curved_step(P, (ur, vr), (pu, pv))
-    d = _norm3((T.w[1, t] - s[1], T.w[2, t] - s[2], T.w[3, t] - s[3]))
-    return _CurvedShape(d, (b.ub - b.ua) * _norm3(yu), (b.vb - b.va) * _norm3(yv),
-                        _whole_edge_seg(P.ru, b.ku, b.ou, b.ua, b.ub), _whole_edge_seg(P.rv, b.kv, b.ov, b.va, b.vb))
-end
-# the walk's form: a curved box belongs to its one target (ref = t)
-function _box_shape(g::_CurvedGeom, b::_NearBox, T::_NearTargets)
-    b.ref == 0 && throw(ArgumentError("near walk: a curved panel's box belongs to one target (ref = t, " *
-                                      "_near_roots(::_CurvedGeom, …)), got a batch's box"))
-    return _curved_shape(g, b, T, b.ref)
-end
-
-# whether the direction (k, o, a, b) is the whole weighted edge segment [0, s] (pw ≠ 0) of rule r
-@inline _whole_edge_seg(r::TensorRule1D, k::Int, o::_Origin, a::Float64, b::Float64) =
-    k >= 1 && r.pw != 0 && o.t1 == 0 && r.segs[k][1] == 0 && a == 0 && b == r.segs[k][2]
-
 """
     _admit(geom, box, T, t[, shape, fac]; η_leaf = 1) -> Bool
     _admit_gap(geom, box, T, t, shape, fac) -> Float64
 
 Whether the box is a leaf for target t: on an affine panel, the target is (1 + 2 η_leaf) = `fac` times the box's
 circumradius from the image of its centre (the planar walk's rule), the distance formed from parameter differences.
-_admit_gap is the rule's gap d - fac R in its arithmetic, admitted iff ≥ 0 (d ≥ p iff fl(d - p) ≥ 0); ±Inf from _admit
-for a geometry without one.
+_admit_gap is the rule's gap d - fac R in its arithmetic, with admission at a nonnegative gap.
 """
 @inline function _admit_gap(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int, sh::_BoxShape, fac::Float64)
     ur = T.ur[t]; vr = T.vr[t]
     s = _step(g, ur, vr, _foot_diff(b.ou, sh.mu, ur), _foot_diff(b.ov, sh.mv, vr))
     return _norm3((T.w[1, t] - s[1], T.w[2, t] - s[2], T.w[3, t] - s[3])) - fac * sh.rad
 end
-_admit_gap(g, b::_NearBox, T::_NearTargets, t::Int, sh, fac::Float64) = _admit(g, b, T, t, sh, fac) ? Inf : -Inf
 _admit(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int, sh::_BoxShape, fac::Float64) =
     _admit_gap(g, b, T, t, sh, fac) >= 0
 _admit(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int; η_leaf::Real = 1.0) =
@@ -390,11 +332,6 @@ function _split_dirs(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int, sh::_
     return su || sv ? (su, sv) : (sh.lu >= sh.lv, sh.lu < sh.lv)
 end
 
-# a curved panel: d > η × the longer side at p̂ (the geometry's η: the walk's fac is the affine rule's), never the whole
-# weighted edge segment (see the section's header)
-_admit(g::_CurvedGeom, b::_NearBox, T::_NearTargets, t::Int, sh::_CurvedShape, fac::Float64) =
-    !(sh.eu || sh.ev) && sh.d > g.η * max(sh.lu, sh.lv)
-
 """
     _split_dirs(geom, box, T, t[, shape]) -> (su, sv)
 
@@ -403,19 +340,8 @@ other physically (the planar walk's rule; the same for every target).
 """
 _split_dirs(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int, sh::_BoxShape) = (!(sh.lv > 2 * sh.lu), !(sh.lu > 2 * sh.lv))
 _split_dirs(g::_AffineGeom, b::_NearBox, T::_NearTargets, t::Int) = _split_dirs(g, b, T, t, _box_shape(g, b))
-# a curved panel (the curved rows' rule): a near box in each direction longer than half the other and within η of d,
-# else in its longer one; a far box (the whole weighted edge segment) in that segment's direction
-function _split_dirs(g::_CurvedGeom, b::_NearBox, T::_NearTargets, t::Int, sh::_CurvedShape)
-    η = g.η; d = sh.d; lu = sh.lu; lv = sh.lv
-    d <= η * max(lu, lv) || return sh.eu, sh.ev
-    su = lu > lv / 2 && η * lu >= d
-    sv = lv > lu / 2 && η * lv >= d
-    !su && !sv && (lu >= lv ? (su = true) : (sv = true))
-    return su, sv
-end
-# the split rule's gap: how far the sides are from its ties (the same for every target), -Inf for per-target splits
+# The split rule's margin is the distance from a tie between the physical side lengths.
 _split_gap(g::_AffineGeom, sh::_BoxShape) = min(abs(sh.lv - 2 * sh.lu), abs(sh.lu - 2 * sh.lv))
-_split_gap(g, sh) = -Inf
 
 """
     _near_walk!(leaf!, geom, ru, rv, T, ws, tix, roots; η_leaf = 1, max_depth = 120)
@@ -500,16 +426,12 @@ function _near_handoff!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{In
     return nothing
 end
 
-# whether a geometry's split directions depend on the target (the near targets then split in groups)
-_split_per_target(g, fac) = true
-_split_per_target(g::_AffineGeom, fac::Float64) = false
-
 _split_dirs(g, b, T, t, sh, fac::Float64) = _split_dirs(g, b, T, t, sh)
 
 # admission (leaf! for the far targets) and the split of the box for the near ones, grouped by their split directions
-# (one group on an affine panel)
+# (one group under the circumradius rule)
 function _near_admit!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{Int}, fac, max_depth::Int) where F
-    sh = _box_shape(g, b, T)
+    sh = _box_shape(g, b)
     far = _near_take!(ws); near = _near_take!(ws)
     cap = b.depth >= max_depth; rec = !isempty(T.gap); off = cap || b.ref != 0        # (the record: see the header)
     for t in rest
@@ -522,7 +444,7 @@ function _near_admit!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{Int}
         foreach(t -> T.gap[t] = min(T.gap[t], m), near)
     end
     isempty(far) || leaf!(b, far)
-    if !isempty(near) && !_split_per_target(g, fac)
+    if !isempty(near) && fac isa Float64
         su, sv = _split_dirs(g, b, T, near[1], sh, fac)
         su || sv || (su = sv = true)                                # (a geometry that chooses neither: both)
         _near_split!(leaf!, g, ru, rv, T, ws, b, near, su, sv, fac, max_depth)
@@ -568,16 +490,13 @@ function _near_split!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, grp::Vector{Int},
     return nothing
 end
 
-# Boxes overlapping the exclusion rectangles of the held targets (boxes of absolute bounds, the batch's or one curved
-# target's: their children keep `ref`): clusters peeled for all of them alike, a part (or interval) beside a peeled
-# cluster halved with it when physically longer than half the cluster (the curved rows' rule for a box around R:
-# peeling alone left every peeled segment a strip of the whole other direction, walked toward the target on its own,
-# 2.7× the old curved rows' leaves of whole segments; with the halves, the parts of a cluster away from e stay whole),
-# and the rest per target, in the physically longer direction that extends past its rectangle e: halved while
-# longer than twice e's extent there, then cut at e's sides (a quadtree ring around e, its pieces apart from e or inside)
+# Boxes overlapping a target's exclusion rectangle peel off one segment at a time from each cluster.
+# The other direction also halves when it is physically longer than half the cluster. Once each direction
+# is a single segment or interval, halve the physically longer direction that extends past the rectangle
+# while it is more than twice the rectangle's extent there, then cut at the rectangle's sides.
 function _near_held!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, held::Vector{Int}, fac, max_depth::Int) where F
     if b.ku < 0 || b.kv < 0
-        sh = _box_shape(g, b, T)
+        sh = _box_shape(g, b)
         hu = b.ku >= 0 && _can_split(b.ku, b.ua, b.ub) && sh.lu > sh.lv / 2
         hv = b.kv >= 0 && _can_split(b.kv, b.va, b.vb) && sh.lv > sh.lu / 2
         us = b.ku < 0 ? _near_peel(ru, b.ku) : hu ? _near_dir_split(ru, b.ku, b.ua, b.ub)[1:2] : ((b.ku, b.ua, b.ub),)
@@ -589,7 +508,7 @@ function _near_held!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, held::Vector{Int},
         end
         return nothing
     end
-    sh = _box_shape(g, b, T)
+    sh = _box_shape(g, b)
     one = _near_take!(ws)
     for t in held
         empty!(one); push!(one, t)

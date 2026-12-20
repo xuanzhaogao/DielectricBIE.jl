@@ -262,7 +262,7 @@ end
         Rsingle = reduce(vcat, [BI._curved_panel_rows(ws, kind, Xh[j:j], normals === nothing ? nothing : Nh[j:j],
                                                       [(NaN, NaN)]) for j in eachindex(Xh)])
         @test maximum(abs, Rbatch .- Rsingle) <= 1e-15 * maximum(abs, Rsingle)
-        row = BI.gcq_curved_row(kind, P, Xh[1]; n = Nh[1], ws = BI._GCQCurvedWS(P))
+        row = BI.gcq_curved_row(kind, P, Xh[1]; n = Nh[1], ws = BI._CurvedNearWS(P))
         @test gcq_row_error(kind, row, view(Rbatch, 1, :), ref_sl, diam) <= 1e-12
     end
     @test_throws ArgumentError BI.gcq_curved_row(:sl, Pg, Xg[1]; ws)
@@ -435,7 +435,8 @@ end
 @testset "gcq_curved_row: targets on the panel" begin
     # On the unit sphere n·(x − y) = ±|x − y|²/2.
     gs = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 2.0, 8.0, 1.0))
-    ms = curved_gcq_mesh(gs; nlev = 3, n_quad = 8, tol = 1e-12)
+    # Match the BLAS setting used to construct the reference rows' GCQ density basis.
+    ms = BI._blas_single(() -> curved_gcq_mesh(gs; nlev = 3, n_quad = 8, tol = 1e-12))
     pss = ms.interface.panels
     S = pss[findfirst(k -> ms.panel_patch[k] <= 5 && pss[k].kind == :edge, eachindex(pss))]       # upper cap
     nus, nvs, ss = length(S.ru.x), length(S.rv.x), S.ru.segs
@@ -637,10 +638,10 @@ end
     end
     on = own[1]
     x = BI.curved_lpoint(P, on...)
-    ws = BI._GCQCurvedWS(P)
+    ws = BI._CurvedNearWS(P)
     row = BI.gcq_curved_row(:sl, P, x; on, ws)
     @test BI.gcq_curved_row(:sl, P, x .+ (1e-15, -1e-15, 1e-15); on, ws) == row
     @test_throws ArgumentError BI.gcq_curved_row(:sl, P, x .+ (1e-9, 0.0, 0.0); on, ws)
     @test_throws ArgumentError BI.gcq_curved_row(:sl, P, x; on = (-0.1, 0.5), ws)
-    @test_throws ArgumentError BI.gcq_curved_row(:sl, P, x; on, ws = BI._GCQCurvedWS(Q))
+    @test_throws ArgumentError BI.gcq_curved_row(:sl, P, x; on, ws = BI._CurvedNearWS(Q))
 end

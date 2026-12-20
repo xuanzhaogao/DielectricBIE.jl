@@ -444,9 +444,8 @@ The defaults elsewhere are `2.0` and `120`. Each explicit setting overrides its 
   nodes, L the panel's larger mean chord (across u or across v; with `gcq_far = :direction` the one across u), and the
   panel's own nodes always are: they get its on-surface rows. A curved GCQ rule must have no node in its weighted
   edge segment [0, 2^-K] (else an `ArgumentError`, before any row is computed); graded grids, the default, guarantee
-  it. Dᵀ rows of near-tangent targets (nodes of neighbouring panels of the same smooth surface) and of targets across
-  the rim have a floor from the rounding of the mesh's Float64 node positions, not from the quadrature: on the lens,
-  1.7e-11 (n_quad 8) to 1.7e-10 (n_quad 12) of max|row|, and about 1.9e-9 at ~5e-7 × the diameter across the rim.
+  it. The Julia quadrature uses a polynomial copy of the chart for box geometry. Nearly grazing rows may lose
+  digits as the gap approaches the scale of the Float64 input rounding.
   `reuse` is ignored. With `curved_gl = :sctl`, the GL×GL panels are SCTL elements of their own order, whose geometry
   is SCTL's interpolant of the map.
 
@@ -1060,9 +1059,8 @@ function _snap_to_gl_nodes(panels, gl, targets::AbstractMatrix; hit = nothing, h
     return Xs
 end
 
-# The curved engine's snap radius's floor: 2^-48 × the largest coordinate extent of the panels' nodes and the targets
-# (3 × Nt), 2e740d4's (set for a far sum with a cutoff, none since Task 5.2; the engine keeps it until it is deleted,
-# Task 5.3, and its users then take the mesh's floor, _snap_floor)
+# The curved potential snap radius has a floor of 2^-48 times the largest coordinate extent
+# of the panels' nodes and targets.
 function _snap_hbox(panels, targets::AbstractMatrix)
     size(targets, 2) == 0 && return 0.0
     lo = vec(minimum(targets; dims = 2)); hi = vec(maximum(targets; dims = 2))

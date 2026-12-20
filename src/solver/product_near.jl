@@ -1130,10 +1130,6 @@ function _pair_batch!(sink!::F, P, g0, gc, perm::Vector{UInt8}, T0::_NearTargets
     if own
         _self_rows!(R, g, P.ru, P.rv, T, ws; kern = kernel == :dt ? Val(:dt) : Val(:sl), η_leaf, max_depth, panel = k)
     else
-        # The legacy curved Dᵀ walk needs smaller leaves to meet G2 on the opposite cap.
-        if kernel === :dt && g isa _CurvedGeom
-            g = _CurvedGeom(g.P, g.diam, max(g.η, 3.0))
-        end
         rec = record === nothing ? nothing : _LeafRecord(length(ix))
         _near_rows!(R, g, P.ru, P.rv, T, ws, kernel === :dl ? Val(:dl) : kernel == :dt ? Val(:dt) : Val(:sl); η_leaf, max_depth, panel = k, rec)
         if rec !== nothing

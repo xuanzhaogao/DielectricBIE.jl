@@ -1,11 +1,7 @@
-# P's diameter, the largest distance between its corners: the scale of the on-panel test and of the leaves' cutoffs
+# The largest distance between the panel's corners sets the scale of the on-panel test.
 _gcq_curved_diam(P::CurvedPanel) = _curved_diam(P, 0.0, 1.0, 0.0, 1.0)
-# the distance from P (of diameter `diam`) within which a target lies on P: GCQ_CURVED_ON × diam, or `hbox` when larger
-# (the curved GCQPotential classifies its targets with the floor of its snap radius, 2^-48 × the extent of nodes and
-# targets, _snap_hbox, at least the rows' own test; the one builder uses the mesh's floor alone, _snap_floor [R-mm])
+# On-panel classification also allows for the curved potential's snapping floor.
 _gcq_on_tol(diam::Real, hbox::Real = 0.0) = max(GCQ_CURVED_ON * diam, hbox)
-
-const _GCQCurvedWS = _CurvedNearWS
 
 """
     DielectricBIE.gcq_curved_row(kind, P, x; n = nothing, on = nothing, η = nothing, maxdepth = nothing, ws = nothing)
@@ -16,18 +12,23 @@ Row r over the nodes of the `CurvedPanel` P (P's node order, (i_u, j_v) -> (i_u 
 K = n·(x - y) / (4π |x - y|³), with `n` the target normal; `kind = :sl` is K = 1 / (4π |x - y|). `x` is the target in
 P's anchor frame (x - P.anchor, formed by the caller without cancellation).
 
-For an off-panel target the shared box tree integrates with geometry from the panel's chart copy
-and cached density moments. The target's given coordinates are used directly.
-A box is accepted when the distance to its centre is at least `η` times its radius, or at the depth or
-parameter resolution limit. Reuse a `_CurvedNearWS(P)` to share the box cache across calls. The workspace
-supplies the defaults for `η` and `maxdepth`.
+For an off-panel target, a shared box tree integrates the kernel using the supplied target
+position, a polynomial copy of the chart for box geometry, and cached density moments.
+A box is accepted when the distance to its centre is at least `η` times its radius, or at the
+depth or parameter resolution limit. Reuse a `_CurvedNearWS(P)` to share the box cache across
+calls. The workspace supplies the defaults for `η` and `maxdepth`.
 
 For a target on the panel, supply its parameters `on = (u0, v0)` and
 `x = curved_lpoint(P, u0, v0)`. The row uses a polar rule around the target and
-the box tree over the remaining rectangles. All separations and the Dᵀ normal
-come from the chart copy. A target in the weighted edge segment, a v-rule other
+the box tree over the remaining rectangles. The chart copy supplies the same-panel
+separations and the Dᵀ normal. A target in the weighted edge segment, a v-rule other
 than one unweighted segment, or a target farther than 1e-13 × P's diameter
 from the given on-panel point raises an `ArgumentError`.
+
+The quadrature works throughout in Float64. Relative row accuracy is about 1e-12,
+including for self rows. For nearly grazing targets, the relative error can grow roughly
+as the input rounding error divided by the gap. Accuracy is judged by the retained digits
+in the solved densities, polarizabilities, capacitances and potentials on the standard fixtures.
 """
 function gcq_curved_row(kind::Symbol, P::CurvedPanel, x::NTuple{3, Float64}; n = nothing, on = nothing,
                         η::Union{Nothing, Real} = nothing, maxdepth::Union{Nothing, Int} = nothing,

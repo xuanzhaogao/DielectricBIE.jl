@@ -10,10 +10,8 @@
 #
 # Stages, each on the threads panel by panel (deterministic: a panel's list is sorted, its rows come in batches fixed
 # by the targets alone, its block is written by one task):
-# - geometry and selection: a geometry per panel, affine (TensorPanels; polyhedron panels; other flat panels with
-#   `assume_flat`) or, for any other CurvedPanel under admission :tensor, curved (_CurvedGeom), the near rule of the
-#   admission (gcq_near's: the tensor rule of a TensorPanel, _CurvedNearSel of a CurvedPanel, formed once) and its
-#   enclosure, a KD search of the targets in it, each candidate decided by the rule;
+# - geometry and selection: build affine geometry for each panel and an enclosure for its near rule.
+#   The KD tree supplies candidates in the enclosure and the near rule decides which to keep.
 # - the analytic zero Dᵀ rows [R3-3]: for a TensorPanel or flat CurvedPanel, certify the plane by the panel-local
 #   height (within the mesh floor hb) and a parallel target normal [R-jj, R-nn, R-rr]. A TensorPanel can omit the
 #   row when all its node terms are zero. A retained zero row contributes -(node rule), which cancels the far
@@ -275,16 +273,14 @@ _near_config(c::_NearConfig, ::DielectricInterface) = c
 
 # ---- geometry and selection ----
 
-# the builder's geometry of a source panel: affine (a TensorPanel, a polyhedron panel, a flat CurvedPanel with
-# `assume_flat`, whose normals must agree), or for any other CurvedPanel under admission :tensor its exact map
-# (_CurvedGeom; the public entry points route such interfaces to the curved engine until Task 5.3); an ArgumentError
-# under :planar
+# The builder handles TensorPanels and flat CurvedPanels under planar admission.
 _builder_geom(P::TensorPanel, c::_NearConfig) = _near_geom(P)
 function _builder_geom(P::CurvedPanel, c::_NearConfig)
+    c.admission === :tensor &&
+        throw(ArgumentError("curved panels under admission = :tensor use the curved engine (gcq_curved_row)"))
     if !(P.lmap isa _BilinearMap || c.assume_flat)
-        c.admission === :tensor && return _CurvedGeom(P)
         throw(ArgumentError("near builder: a CurvedPanel with a callable map is affine only with assume_flat = true " *
-                            "(admission :planar; under :tensor it is curved)"))
+                            "(admission :planar)"))
     end
     g = _pn_geom(P)
     n1 = P.normals[1]
@@ -370,14 +366,6 @@ function _dt_node_terms_zero(P, ax::Int, X::Matrix{Float64}, Nrm::Matrix{Float64
     return true
 end
 
-# a curved panel: the candidates near it by the admission's rule, its own nodes among them (within its radius of a
-# node); no analytic zero row (a curved panel's own and coplanar Dᵀ rows are not zero)
-function _panel_list(ps, P::CurvedPanel, k::Int, sel::_CurvedNearSel, (c, R), tree, X::Matrix{Float64}, Nrm, owners,
-                     kernel::Symbol, cf::_NearConfig, g::_CurvedGeom, _)
-    cand = sort!(inrange(tree, collect(c), R))
-    ts = filter(t -> @inbounds(_isnear(sel, (X[1, t], X[2, t], X[3, t]))), cand)
-    return ts, falses(length(ts))
-end
 # A flat CurvedPanel's targets in its plane, certified (Codex P3 item 2, rulings R-jj, R-nn): the height above the plane
 # through y(0, 0) = anchor + o in the panel's own frame, from the target's owner ((anchor_t - anchor_P) + its local
 # coordinates, _target_local: never absolute positions, whose rounding grows with the distance from the origin; a Dᵀ
@@ -474,7 +462,7 @@ function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, c
     @inbounds for r in rr
         o = _placing_owner(owners[ts[r]], k)
         if own
-            sl || g isa _CurvedGeom ||
+            sl ||
                 throw(ArgumentError("near builder: target $(ts[r]), a node of panel $k, off its own plane in a Dᵀ " *
                                     "build (its row would be on the panel)"))
             ur[r], vr[r] = o.u, o.v
@@ -634,12 +622,9 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     prod = srcs                                                  # every source panel by the traversal
     # geometry: every panel (an owner's geometry places its node on the others), on the threads
     t1 = time()
-    gs = Vector{Union{_AffineGeom, _CurvedGeom}}(undef, np)
+    gs = Vector{_AffineGeom}(undef, np)
     _tforeach_checked(1:np) do k
         gs[k] = _builder_geom(ps[k], cf)
-    end
-    if kernel === :dl && any(k -> !(gs[k] isa _AffineGeom), prod)
-        throw(ArgumentError("near builder: :dl needs affine source panels"))
     end
     sels = Vector{Any}(undef, np); encl = Vector{Tuple{NTuple{3, Float64}, Float64}}(undef, np)
     _tforeach_checked(prod) do k
