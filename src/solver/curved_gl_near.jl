@@ -10,6 +10,8 @@ function _curved_gl_order(P::CurvedPanel, k::Integer)
     return nu
 end
 
+_empty_curved_near_blocks(ps) = ([Int[] for _ in ps], [zeros(0, num_points(P)) for P in ps])
+
 """
     _curved_gl_near_blocks(interface, gl, kernel, X, Nrm, owners; tol, policy) -> (tsl, blocks)
 
@@ -27,8 +29,7 @@ function _curved_gl_near_blocks(interface::DielectricInterface{<:CurvedPanel}, g
                                 tol::Real, policy::_NodeRulePolicy)
     kernel in (:dt, :sl) || throw(ArgumentError("curved GL×GL quadrature: kernel must be :dt or :sl"))
     ps = interface.panels
-    tsl = [Int[] for _ in ps]
-    blocks = [zeros(0, num_points(P)) for P in ps]
+    tsl, blocks = _empty_curved_near_blocks(ps)
     isempty(gl) && return tsl, blocks
     m = size(X, 2)
     length(owners) == m || throw(DimensionMismatch("curved GL×GL quadrature: one owner list per target is required"))

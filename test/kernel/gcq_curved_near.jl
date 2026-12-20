@@ -2,6 +2,7 @@
 using DielectricBIE
 import DielectricBIE as BI
 using LinearAlgebra
+using SparseArrays: nzrange
 using FastGaussQuadrature: gausslegendre, gaussjacobi
 using HCubature
 using Test
@@ -79,6 +80,13 @@ end
         @test BI._curved_rows_threaded(P, :dt, X, N, on; ntasks = 1) ==
               BI._curved_rows_threaded(P, :dt, X, N, on; ntasks = 8)
     end
+
+    q = GCQNearQuad(curved_gl = :julia)
+    sources = eachindex(ps)
+    policy = BI._NodeRulePolicy(0.0)
+    C = BI._gcq_curved_near_corrections(q, itf, sources; policy, ntasks = 1)
+    @test count(c -> length(nzrange(C, first(c))) > BI.CURVED_NEAR_CHUNK, panel_column_ranges(itf)) >= 4
+    @test C == BI._gcq_curved_near_corrections(q, itf, sources; policy, ntasks = 4)
 end
 
 @testset "gcq_curved_row: off-panel targets" begin

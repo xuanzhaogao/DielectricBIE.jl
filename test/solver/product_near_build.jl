@@ -633,7 +633,7 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
     m = curved_gcq_mesh(gm; nlev = 0, n_quad = 8, tol = 1e-6)
     itf = m.interface
     ps = itf.panels
-    q = GCQNearQuad()                                      # admission :tensor: every panel of the lens is curved
+    q = GCQNearQuad(curved_gl = :julia)                     # compare Julia rows for both edge and GL sources
     cf = DB._near_config(q); pol = DB._NodeRulePolicy(Inf)  # compare quadrature rows before node-rule subtraction
     @test all(P -> DB._builder_geom(P, cf) isa DB._CurvedGeom, ps)
     @test !DB._on_builder(q, itf)                          # (the public route stays the curved engine's until Task 5.3)
@@ -641,7 +641,7 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
     # Dᵀ rows for the curved sources, including their own nodes.
     src = [findall(p -> p.kind == :edge, ps)[1:2]; findfirst(DB.is_gl_panel, ps)]
     Cb = DB._near_csc(q, itf, :dt; policy = pol, sources = src)
-    Ce = DB._gcq_curved_corrections(itf, src; η_gcq = q.η_gcq, gcq_far = q.gcq_far, policy = pol)
+    Ce = near_corrections(q, itf, src; policy = pol)
     @test findnz(Cb)[1:2] == findnz(Ce)[1:2]
     @test count(!iszero, Cb) > 0
     cols = panel_column_ranges(itf)

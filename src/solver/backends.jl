@@ -518,31 +518,27 @@ function _gcq_curved_near_corrections(q::GCQNearQuad, interface::DielectricInter
     foreach(k -> _gcq_check_edge_segment(ps[k].ru, minimum(ps[k].ru.x), "GCQNearQuad",
                                          "the smallest u-node of panel $k"), gcq)
     n = num_points(interface)
-    Cgl = nothing
-    gl_rows = 0
-    if !isempty(gl)
+    tsl, blocks = if isempty(gl)
+        _empty_curved_near_blocks(ps)
+    else
         X, Nrm = _node_coords(interface)
-        tsl, blocks = _curved_gl_near_blocks(interface, gl, :dt, X, Nrm, _node_owners(interface); tol = q.quad_tol, policy)
-        gl_rows = sum(length, tsl)
-        Cgl = _blocks_to_csc(n, n, tsl, panel_column_ranges(interface), blocks; keep_zeros = true)
+        _curved_gl_near_blocks(interface, gl, :dt, X, Nrm, _node_owners(interface); tol = q.quad_tol, policy)
     end
-    if isempty(gcq)
-        q.verbose && _log_curved_build(:dt, gl_rows, 0, 0, start)
-        return Cgl === nothing ? spzeros(n, n) : Cgl
+    boxes = caps = 0
+    if !isempty(gcq)
+        targets, gcq_blocks, stats = _gcq_curved_dt_blocks(interface, gcq; η_gcq = q.η_gcq, gcq_far = q.gcq_far,
+                                                          policy, ntasks)
+        tsl[gcq] = getproperty.(targets, :ts)
+        blocks[gcq] = gcq_blocks
+        boxes, caps = stats.boxes, stats.caps
     end
-    targets, blocks, stats = _gcq_curved_dt_blocks(interface, gcq; η_gcq = q.η_gcq, gcq_far = q.gcq_far, policy, ntasks)
-    Cgcq = _gcq_curved_assemble(ps, gcq, n, targets, blocks)
-    C = Cgl === nothing ? Cgcq : _add_corrections(Cgcq, Cgl)
-    q.verbose && _log_curved_build(:dt, gl_rows + stats.rows, stats.boxes, stats.caps, start)
+    C = _blocks_to_csc(n, n, tsl, panel_column_ranges(interface), blocks; keep_zeros = true)
+    q.verbose && _log_curved_build(:dt, sum(length, tsl; init = 0), boxes, caps, start)
     return C
 end
 
-function _gcq_curved_corrections(interface::DielectricInterface{<:CurvedPanel}, gcq; η_gcq::Real, gcq_far::Symbol,
-                                 policy::_NodeRulePolicy)
-    sources = sort!(unique(gcq))
-    targets, blocks, _ = _gcq_curved_dt_blocks(interface, sources; η_gcq, gcq_far, policy, ntasks = Threads.nthreads())
-    return _gcq_curved_assemble(interface.panels, sources, num_points(interface), targets, blocks)
-end
+const _CurvedTargetList{Normals} = @NamedTuple{ts::Vector{Int}, X::Vector{NTuple{3, Float64}}, N::Normals,
+                                              on::Vector{NTuple{2, Float64}}}
 
 # Each source's block contains its near and own Dᵀ rows, with the node rule subtracted under `policy`.
 function _gcq_curved_dt_blocks(interface, gcq; η_gcq, gcq_far, policy, ntasks)
@@ -556,7 +552,9 @@ function _gcq_curved_dt_blocks(interface, gcq; η_gcq, gcq_far, policy, ntasks)
     X0, N0 = _interface_targets_normals(interface)
     X = Matrix{Float64}(X0); Nrm = Matrix{Float64}(N0)      # (new names: closures capture X and Nrm, unboxed)
     tree = KDTree(X)
-    targets = map(gcq) do k
+    targets = Vector{_CurvedTargetList{Vector{NTuple{3, Float64}}}}(undef, length(gcq))
+    _tforeach(eachindex(gcq)) do i
+        k = gcq[i]
         P = ps[k]; nv = length(P.rv.x)
         R = _gcq_curved_radius(P, η_gcq, gcq_far)
         cand, dmin = _gcq_curved_nearest(P, X, tree, R)
@@ -568,7 +566,7 @@ function _gcq_curved_dt_blocks(interface, gcq; η_gcq, gcq_far, policy, ntasks)
         end
         normals = [(Nrm[1, t], Nrm[2, t], Nrm[3, t]) for t in ts]
         on = [owner[t] == k ? (P.ru.x[(loc[t] - 1) ÷ nv + 1], P.rv.x[mod1(loc[t], nv)]) : (NaN, NaN) for t in ts]
-        (; ts, X = local_x, N = normals, on)
+        targets[i] = (; ts, X = local_x, N = normals, on)
     end
     blocks, stats = _curved_rows_threaded(ps[gcq], :dt, targets; ntasks)
     _tforeach(eachindex(gcq)) do i
@@ -647,19 +645,6 @@ function _curved_rows_threaded(ps, kind::Symbol, targets; ntasks::Int = Threads.
     end
     return blocks, (rows = sum(B -> size(B, 1), blocks; init = 0),
                     boxes = sum(first, counts; init = 0), caps = sum(last, counts; init = 0))
-end
-
-# Write the m × N sparse correction from the source panels' column blocks.
-function _gcq_curved_assemble(ps, gcq, m::Int, targets, blocks)
-    offs = cumsum([0; num_points.(ps)])
-    I = Int[]; J = Int[]; V = Float64[]
-    for (i, k) in enumerate(gcq)
-        ts, B = targets[i].ts, blocks[i]
-        for j in axes(B, 2), (r, t) in enumerate(ts)
-            push!(I, t); push!(J, offs[k] + j); push!(V, B[r, j])
-        end
-    end
-    return sparse(I, J, V, m, offs[end])
 end
 
 """
@@ -1111,20 +1096,19 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:C
     # the GCQ panels' near targets and the targets on them, before any rows (one in a weighted edge segment throws)
     near = _gcq_curved_sl_targets(ps, gcq, Xt, hit; η_gcq = ev.η_gcq, gcq_far = ev.gcq_far, hbox)
     # the GL×GL panels: SCTL's (before the GCQ rows)
-    Cgl = nothing
-    gl_rows = 0
-    if !isempty(gl)
+    tsl, blocks = if isempty(gl)
+        _empty_curved_near_blocks(ps)
+    else
         # Use mesh-only snapping for the GL element owners. The node rule uses Xt, the far sum's coordinates.
         _, owners = _snap_targets(ps, :all, Xt; eligible = gl)
-        tsl, blocks = _curved_gl_near_blocks(interface, gl, :sl, Xt, nothing, owners;
-                                            tol = ev.quad_tol, policy = _NodeRulePolicy(0.0))
-        gl_rows = sum(length, tsl)
-        Cgl = _blocks_to_csc(size(Xt, 2), num_points(interface), tsl, panel_column_ranges(interface), blocks;
-                             keep_zeros = true)
+        _curved_gl_near_blocks(interface, gl, :sl, Xt, nothing, owners;
+                               tol = ev.quad_tol, policy = _NodeRulePolicy(0.0))
     end
-    Cgcq, stats = _gcq_curved_sl_corrections(ps, gcq, Xt, hit, near)
-    C = Cgl === nothing ? Cgcq : _add_corrections(Cgcq, Cgl)     # (not reassigned: the closure below captures it)
-    ev.verbose && _log_curved_build(:sl, gl_rows + stats.rows, stats.boxes, stats.caps, start)
+    targets, gcq_blocks, stats = _gcq_curved_sl_blocks(ps, gcq, Xt, hit, near)
+    tsl[gcq] = getproperty.(targets, :ts)
+    blocks[gcq] = gcq_blocks
+    C = _blocks_to_csc(size(Xt, 2), num_points(interface), tsl, panel_column_ranges(interface), blocks; keep_zeros = true)
+    ev.verbose && _log_curved_build(:sl, sum(length, tsl; init = 0), stats.boxes, stats.caps, start)
     F = _pottrg_far(ev.far, interface, Xt)
     return _serial_map(σ -> F * σ .+ C * σ, size(Xt, 2), num_points(interface))
 end
@@ -1175,17 +1159,19 @@ function _gcq_curved_sl_targets(ps, gcq, Xt::Matrix{Float64}, hit; η_gcq::Real,
 end
 
 # Each source's block contains the single-layer rows of its near targets, with the node rule subtracted at Xt.
-function _gcq_curved_sl_corrections(ps, gcq, Xt::Matrix{Float64}, hit, near)
-    targets = map(gcq) do k
+function _gcq_curved_sl_blocks(ps, gcq, Xt::Matrix{Float64}, hit, near)
+    targets = Vector{_CurvedTargetList{Nothing}}(undef, length(gcq))
+    _tforeach(eachindex(gcq)) do i
+        k = gcq[i]
         P = ps[k]; ts, on = near[k]
         X = [isnan(uv[1]) ? _gcq_target_frame(ps, P, Xt, hit, t) : curved_lpoint(P, uv...) for (t, uv) in zip(ts, on)]
-        (; ts, X, N = nothing, on)
+        targets[i] = (; ts, X, N = nothing, on)
     end
     blocks, stats = _curved_rows_threaded(ps[gcq], :sl, targets)
     _tforeach(eachindex(gcq)) do i
         blocks[i] .-= _sl_node_rule_block(ps[gcq[i]], Xt, targets[i].ts)
     end
-    return _gcq_curved_assemble(ps, gcq, size(Xt, 2), targets, blocks), stats
+    return targets, blocks, stats
 end
 
 # the node rule of the single layer from panel P's nodes to the targets ts (columns of X): w_j / (4π |x - y_j|), zero
