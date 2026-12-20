@@ -460,7 +460,8 @@ end
     @testset "Split-sphere near-edge rows" begin
         s1, s5 = ss[1][2], ss[5][2]
         targets = ((1.5s1, 0.37), (s1, 0.37), (s5, 0.0))
-        measured_dt_errors = (9.793894e-12, 3.951163e-12, 8.115529e-11)  # Same-chart sweep at the 3e-16 tail threshold.
+        # Same-chart errors at aspect 1.5 with the 3e-16 copy tail threshold.
+        measured_dt_errors = (6.052762e-12, 1.043558e-11, 1.821159e-10)
         D = BI._gcq_curved_diam(S)
         ws = BI._CurvedNearWS(S)
         for (on, ref, measured) in zip(targets, SPLIT_SPHERE_NEAR_EDGE_ROWS, measured_dt_errors)

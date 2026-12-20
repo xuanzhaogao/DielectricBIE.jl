@@ -1,4 +1,7 @@
-const CURVED_SELF_ASPECT = 4
+# The polar rule needs a self rectangle R that is nearly isotropic in physical size.
+# A looser limit left 1e-12-level α errors on panels stretched 20:1 by their parametrization,
+# and aspects 1–2 agree to the self rows' ~1e-13 scatter.
+const CURVED_SELF_ASPECT = 1.5
 const CURVED_SELF_NRHO = 18
 const CURVED_SELF_NSIDE = 24
 const CURVED_SELF_WEIGHTED_NRHO = 24
