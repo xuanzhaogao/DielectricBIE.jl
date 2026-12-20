@@ -224,13 +224,9 @@ function _curved_self_row!(rows, ws, kind, x, on, η, maxdepth)
     normal = _cross3(yu, yv)
     normal = ((P.flip ? -1.0 : 1.0) / _norm3(normal)) .* normal
     nz_u, nz_v = length(P.ru.z0), length(P.rv.z0)
-    nρ = if is_gl_panel(P)
-        # Along a ray the tensor basis has degree nz_u + nz_v − 2, and GL with nρ points is exact to 2nρ − 1.
-        max(CURVED_SELF_NRHO, cld(nz_u + nz_v, 2) + 12)
-    else
-        # Keep the established order on GCQ panels, where each polar rectangle lies inside one fine segment.
-        max(CURVED_SELF_NRHO, max(nz_u, nz_v) + 4)
-    end
+    # Along a ray the tensor basis has degree at most nz_u + nz_v − 2, and nρ GL points are exact to degree 2nρ − 1.
+    # The +11 keeps p12 at 24 radial points for both 12×12 GL and 14×12 GCQ edge panels.
+    nρ = max(CURVED_SELF_NRHO, cld(nz_u + nz_v, 2) + 11)
     work = ws.self
     if work === nothing
         work = ws.self = _CurvedSelfWS(ws, nρ)

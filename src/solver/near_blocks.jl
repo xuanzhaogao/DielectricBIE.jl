@@ -276,7 +276,7 @@ _near_config(c::_NearConfig, ::DielectricInterface) = c
 _builder_geom(P::TensorPanel, c::_NearConfig) = _near_geom(P)
 function _builder_geom(P::CurvedPanel, c::_NearConfig)
     c.admission === :tensor &&
-        throw(ArgumentError("curved panels under admission = :tensor use the curved engine (gcq_curved_row)"))
+        throw(ArgumentError("curved panels under admission = :tensor use the Julia curved near/self rule (gcq_curved_row)"))
     if !(P.lmap isa _BilinearMap || c.assume_flat)
         throw(ArgumentError("near builder: a CurvedPanel with a callable map is affine only with assume_flat = true " *
                             "(admission :planar)"))
@@ -593,8 +593,7 @@ function _near_panel_blocks(itf::DielectricInterface, kernel::Symbol, X::Abstrac
     if kernel === :dt
         (Nrm === nothing || size(Nrm) != size(X)) && throw(DimensionMismatch("near builder: Dᵀ needs a normal per target"))
         any(isempty, owners) &&
-            throw(ArgumentError("near builder: Dᵀ rows at targets that lie on no panel node (Task 4.x); every Dᵀ " *
-                                "target must have an owner"))
+            throw(ArgumentError("near builder: every Dᵀ target must lie on a panel node and have an owner"))
         Nrm = Matrix{Float64}(Nrm)
     end
     srcs = sort!(unique(Int.(collect(sources))))

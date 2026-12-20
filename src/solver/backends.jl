@@ -1068,7 +1068,7 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:T
                                        far = ev.far, summation = ev.summation)
 end
 
-# The curved engine uses its existing snap radius and records the first owner for its GCQ rows.
+# Snap curved potential targets to panel nodes and record the first owner for the Julia near/self rows.
 function _snap_to_gl_nodes(panels, gl, targets::AbstractMatrix; hit = nothing, hbox = nothing)
     hb = hbox === nothing ? _snap_hbox(panels, targets) : hbox
     Xs, owners = _snap_targets(panels, :all, targets; eligible = gl, hbox = hb)
