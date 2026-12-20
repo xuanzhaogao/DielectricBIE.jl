@@ -127,11 +127,10 @@ pp_okey(ow) = [(o.panel, o.node) for o in ow]
     end
     # no targets: an empty operator
     @test isempty(potential_operator(GCQPotential(), itf, zeros(3, 0)) * randn(DB.num_points(itf)))
-    # CurvedPanels under admission = :tensor are the curved engine's (potential_operator routes them there):
-    # near_potential_blocks, the builder's near part, refuses them rather than give other rows than the operator uses
+    # Curved tensor admission routes through potential_operator, while flat panels can use the planar blocks.
     oct = pp_octahedron(nlev = 0, n_quad = 4, tol = 1e-8)
     To = reshape([0.2, 0.3, 1.1], 3, 1)
-    @test_throws "curved engine" DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :tensor))
+    @test_throws "use potential_operator for curved tensor admission" DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :tensor))
     planar = DB.near_potential_blocks(oct, To; q = GCQPotential(admission = :planar, η_gcq = 1.5, max_depth = 80))
     @test size(planar[1]) == (3, 1)
     @test DB.near_potential_blocks(oct, To; q = GCQPotential()) == planar
