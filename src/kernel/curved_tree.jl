@@ -37,6 +37,29 @@ function _CurvedBoxGrid(copy, Q)
                           zeros(3, n, n), _CopyGridWS(copy, n, n))
 end
 
+struct _CurvedSelfWS
+    rects::Vector{NTuple{4, Float64}}
+    du::Vector{Float64}
+    dv::Vector{Float64}
+    w::Vector{Float64}
+    counts::Vector{Int}
+    radial::Matrix{Float64}
+    center::Vector{Float64}
+    along::_CopyPointBasis
+    tmp::Matrix{Float64}
+    D::Matrix{Float64}
+    Yu::Matrix{Float64}
+    Yv::Matrix{Float64}
+    Lu::Matrix{Float64}
+    Lv::Matrix{Float64}
+    basis_points::Vector{Float64}
+    basis_denom::Vector{Float64}
+    fine_row::Matrix{Float64}
+    basis_tmp::Matrix{Float64}
+    grid_work::_CopyGridDiffWS
+    grid_diff::Array{Float64, 3}
+end
+
 # A workspace belongs to one source panel and one task. Each level uses a flat
 # target buffer: siblings read the same range of indices rejected by their parent.
 mutable struct _CurvedNearWS{P <: CurvedPanel}
@@ -58,6 +81,7 @@ mutable struct _CurvedNearWS{P <: CurvedPanel}
     G::Matrix{Float64}
     tmp::Matrix{Float64}
     row::Matrix{Float64}
+    self::Union{Nothing, _CurvedSelfWS}
 end
 
 function _CurvedNearWS(P::CurvedPanel; Q = CURVED_NEAR_Q, η = CURVED_NEAR_ETA, maxdepth = CURVED_NEAR_MAXDEPTH)
@@ -70,7 +94,7 @@ function _CurvedNearWS(P::CurvedPanel; Q = CURVED_NEAR_Q, η = CURVED_NEAR_ETA, 
                          Dict{Tuple{Int, Float64, Float64}, Matrix{Float64}}(), 0, 0, nodes,
                          _CurvedBoxGrid(copy, Q), (_CurvedMomentWS(P.ru, nodes, bw), _CurvedMomentWS(P.rv, nodes, bw)),
                          (_CurvedVisit[], _CurvedVisit[]), (Int[], Int[]),
-                         zeros(Q, Q), zeros(Q, nv), zeros(nu, nv))
+                         zeros(Q, Q), zeros(Q, nv), zeros(nu, nv), nothing)
 end
 
 @inline _curved_grid_point(Y, i, j) = @inbounds (Y[1, i, j], Y[2, i, j], Y[3, i, j])
@@ -153,30 +177,51 @@ function _curved_panel_rows(ws::_CurvedNearWS, kind::Symbol, X::AbstractVector{N
     kind === :dt && (N === nothing || length(N) != length(X)) &&
         throw(ArgumentError("Dᵀ needs one normal per target"))
     length(on) == length(X) || throw(DimensionMismatch("expected one `on` entry per target"))
-    all(uv -> all(isnan, uv), on) || throw(ArgumentError("on-panel rows: Task 5"))
     rows = zeros(length(X), num_points(ws.P))
     ws.caps = ws.nboxes = 0
-    isempty(X) || _curved_walk!(rows, ws, Val(kind), X, N, Float64(η), maxdepth)
+    _curved_walk!(rows, ws, Val(kind), X, N, Float64(η), maxdepth; on)
+    for (t, (x, uv)) in enumerate(zip(X, on))
+        all(isnan, uv) && continue
+        _curved_self_row!(view(rows, t:t, :), ws, Val(kind), x, uv, Float64(η), maxdepth)
+    end
     return rows
 end
 
-function _curved_walk!(rows, ws, kind, X, N, η, maxdepth)
+function _curved_walk!(rows, ws, kind, X, N, η, maxdepth;
+                       on = nothing, self_target = nothing, exclusion = nothing)
     current, next = ws.visits
     targets, rejected = ws.targets
     empty!(current)
-    resize!(targets, length(X))
-    for i in eachindex(targets)
-        targets[i] = i
+    empty!(targets)
+    for t in 1:length(X)
+        (on === nothing || all(isnan, on[firstindex(on) + t - 1])) && push!(targets, t)
     end
-    push!(current, _CurvedVisit((0.0, 1.0, 0.0, 1.0), 1:length(X)))
+    isempty(targets) && return nothing
+    push!(current, _CurvedVisit((0.0, 1.0, 0.0, 1.0), 1:length(targets)))
 
     depth = 0
     while !isempty(current)
         empty!(next)
         empty!(rejected)
         for visit in current
+            ua, ub, va, vb = visit.rect
+            overlap = false
+            if exclusion !== nothing
+                a, b, c, d = exclusion
+                a <= ua && ub <= b && c <= va && vb <= d && continue
+                overlap = ua < b && a < ub && va < d && c < vb
+            end
             box = _curved_box!(ws, visit.rect)
-            ua, ub, va, vb = box.rect
+            if overlap
+                # These cuts also define the exclusion. Overlapping boxes must split.
+                start = length(rejected) + 1
+                for j in visit.targets
+                    push!(rejected, targets[j])
+                end
+                ws.nboxes += length(visit.targets)
+                _curved_split!(next, ws.P, box, start:length(rejected))
+                continue
+            end
             cap = depth >= maxdepth || !_curved_can_halve(ua, ub) || !_curved_can_halve(va, vb)
             cap && (ws.caps += length(visit.targets))
             # Count a box visit for each target that reaches it.
@@ -189,7 +234,14 @@ function _curved_walk!(rows, ws, kind, X, N, η, maxdepth)
                 d = x .- box.center
                 if cap || _dot3(d, d) >= limit
                     n = kind isa Val{:dt} ? N[firstindex(N) + t - 1] : nothing
-                    _curved_add_row!(rows, t, ws, box, kind, x, n)
+                    if self_target === nothing
+                        _curved_kernel!(ws.G, box.Y, box.JW, kind, x, n)
+                    else
+                        work = ws.self::_CurvedSelfWS
+                        _copy_grid_diff!(work.grid_diff, ws.copy, self_target..., box.u, box.v, work.grid_work)
+                        _curved_kernel!(ws.G, work.grid_diff, box.JW, kind, (0.0, 0.0, 0.0), n)
+                    end
+                    _curved_add_box!(rows, t, ws, box)
                 else
                     push!(rejected, t)
                 end
@@ -205,33 +257,39 @@ function _curved_walk!(rows, ws, kind, X, N, η, maxdepth)
     return rows
 end
 
-function _curved_kernel!(G, box, ::Val{kind}, x, n) where {kind}
-    Y, JW = box.Y, box.JW
+function _curved_kernel!(G, Y, JW, kind, x, n)
     @inbounds @simd for j in eachindex(G)
         dx = x[1] - Y[3j - 2]
         dy = x[2] - Y[3j - 1]
         dz = x[3] - Y[3j]
-        r2 = dx * dx + dy * dy + dz * dz
-        # A capped box can sample the target itself. Omit that singular sample.
-        invr = ifelse(iszero(r2), 0.0, inv(sqrt(r2)))
-        g = inv(4π) * JW[j] * invr
-        if kind === :dt
-            g *= (n[1] * dx + n[2] * dy + n[3] * dz) * (invr * invr)
-        end
-        G[j] = g
+        G[j] = _curved_kernel(kind, dx, dy, dz, JW[j], n)
     end
     return G
 end
 
-function _curved_add_row!(rows, t, ws, box, kind, x, n)
-    _curved_kernel!(ws.G, box, kind, x, n)
+@inline function _curved_kernel(::Val{kind}, dx, dy, dz, J, n) where {kind}
+    r2 = dx * dx + dy * dy + dz * dz
+    # A capped box can sample the target itself. Omit that singular sample.
+    invr = ifelse(iszero(r2), 0.0, inv(sqrt(r2)))
+    g = inv(4π) * J * invr
+    if kind === :dt
+        g *= (n[1] * dx + n[2] * dy + n[3] * dz) * (invr * invr)
+    end
+    return g
+end
+
+function _curved_add_box!(rows, t, ws, box)
     mul!(ws.tmp, ws.G, box.Mv)
     mul!(ws.row, transpose(box.Mu), ws.tmp)
+    _curved_add_row!(rows, t, ws.row)
+end
+
+function _curved_add_row!(rows, t, row)
     # Panel nodes run fastest in v, whereas the contraction runs fastest in u.
     j = 0
-    @inbounds for u in axes(ws.row, 1), v in axes(ws.row, 2)
+    @inbounds for u in axes(row, 1), v in axes(row, 2)
         j += 1
-        rows[t, j] += ws.row[u, v]
+        rows[t, j] += row[u, v]
     end
     return nothing
 end

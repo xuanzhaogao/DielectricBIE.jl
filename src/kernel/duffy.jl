@@ -93,12 +93,18 @@ rule accurate to rounding as `c` approaches a side (measured down to 1e-15 from 
 """
 function duffy_rule(c::NTuple{2, Float64}, rect::NTuple{4, Float64}, G::NTuple{3, Float64};
                     nρ::Int = DUFFY_NRHO, nside::Int = DUFFY_NSIDE)
-    _duffy_check(G)
-    ρ, wρ = _duffy_gl(nρ)
     du = Float64[]; dv = Float64[]; w = Float64[]
     sizehint!(du, 4 * nρ * nside); sizehint!(dv, 4 * nρ * nside); sizehint!(w, 4 * nρ * nside)
+    return _duffy_rule!(du, dv, w, c, rect, G, nρ, nside)
+end
+
+function _duffy_rule!(du, dv, w, c, rect, G, nρ, nside, counts = nothing)
+    _duffy_check(G)
+    ρ, wρ = _duffy_gl(nρ)
+    empty!(du); empty!(dv); empty!(w)
     for i in 1:4
         p0, e, det, map, (τ, wτ) = _duffy_triangle(c, rect, G, i, nside)
+        counts === nothing || (counts[i] = det == 0 ? 0 : nρ * length(τ))
         det == 0 && continue
         for j in eachindex(τ)
             dzu, dzv, wj = _duffy_side_point(p0, e, map, τ[j], wτ[j])

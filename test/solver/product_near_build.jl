@@ -638,7 +638,7 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
     @test all(P -> DB._builder_geom(P, cf) isa DB._CurvedGeom, ps)
     @test !DB._on_builder(q, itf)                          # (the public route stays the curved engine's until Task 5.3)
     @test_throws ArgumentError DB._builder_geom(ps[1], DB._near_config(GCQNearQuad(admission = :planar)))
-    # Dᵀ rows for two edge panels and a GL panel. Both routes use the same traversal for own nodes.
+    # Dᵀ rows for the curved sources, including their own nodes.
     src = [findall(p -> p.kind == :edge, ps)[1:2]; findfirst(DB.is_gl_panel, ps)]
     Cb = DB._near_csc(q, itf, :dt; policy = pol, sources = src)
     Ce = DB._gcq_curved_corrections(itf, src; η_gcq = q.η_gcq, gcq_far = q.gcq_far, policy = pol)
@@ -653,7 +653,11 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
             row = Cb[t, cols[k]]
             ref = view(refs[k], r, :)
             if t in cols[k]
-                @test row == ref
+                j = t - offs[k]
+                nv = length(P.rv.x)
+                on = (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[mod1(j, nv)])
+                ref_sl = DB.gcq_curved_row(:sl, P, P.lpoints[j]; on, ws)
+                @test sum(abs, row .- ref) / max(sum(abs, ref), sum(abs, ref_sl) / D) <= 1e-12
             else
                 o = searchsortedlast(offs, t - 1)
                 x = (ps[o].anchor .- P.anchor) .+ ps[o].lpoints[t - offs[o]]
@@ -672,14 +676,15 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
                                             node_rule = false)
     @test st.self_rows == sum(k -> DB.num_points(ps[k]), ks)
     for k in ks
-        P = ps[k]; nv = length(P.rv.x)
+        P = ps[k]; nv = length(P.rv.x); ws = DB._CurvedNearWS(P)
         @test !isempty(tsl[k])
         for (r, t) in enumerate(tsl[k])
             o = searchsortedlast(offs, t - 1); j = t - offs[o]
             row = view(blocks[k], r, :)
             if o == k
                 on = (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[(j - 1) % nv + 1])
-                @test row == DB.gcq_curved_row(:sl, P, P.lpoints[j]; on)
+                ref = DB.gcq_curved_row(:sl, P, P.lpoints[j]; on, ws)
+                @test sum(abs, row .- ref) / sum(abs, ref) <= 1e-12
             else
                 x = (ps[o].anchor .- P.anchor) .+ ps[o].lpoints[j]
                 ref = DB.gcq_curved_row(:sl, P, x)

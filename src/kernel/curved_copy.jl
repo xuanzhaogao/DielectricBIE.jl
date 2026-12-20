@@ -1,8 +1,9 @@
-const CURVED_COPY_DEGREES = (24, 32, 40, 48)
+const CURVED_COPY_DEGREES = (12, 16, 28, 32, 40, 48)
 
 # A[i, j, k] multiplies T_{i-1}(2u - 1) T_{j-1}(2v - 1) in the residual of coordinate k.
 struct _ChartCopy
     A::Array{Float64, 3}
+    Aflat::Matrix{Float64}
     origin::NTuple{3, Float64}
     du::NTuple{3, Float64}
     dv::NTuple{3, Float64}
@@ -24,7 +25,7 @@ function _chart_copy(P::CurvedPanel; n::Union{Nothing, Int} = nothing)
     return copy
 end
 
-function _fit_chart_copy(P::CurvedPanel, n::Int)
+function _copy_chebyshev_transform(n)
     nodes = [(1 + cospi((2a - 1) / (2n))) / 2 for a in 1:n]
     transform = Matrix{Float64}(undef, n, n)
     for a in 1:n, k in 0:n-1
@@ -34,33 +35,67 @@ function _fit_chart_copy(P::CurvedPanel, n::Int)
         t = q <= n ? cospi(q / (2n)) : -cospi((2n - q) / (2n))
         transform[k + 1, a] = (k == 0 ? 1 / n : 2 / n) * t
     end
-    # Keep the affine part in panel parameters so an edge coordinate such as
-    # L*u does not acquire a roundoff-size offset when u is close to zero.
+    return nodes, transform
+end
+
+_chart_tangents(P, u, v) = P.dmap === nothing ? curved_frame(P, u, v)[1:2] : P.dmap(u, v)
+
+# Integrate T_k(2u-1) from u = 0, including the factor 1/2 from the change of variable.
+function _copy_antiderivative!(B, a)
+    B[2] = a[1] / 2
+    B[3] = a[2] / 8
+    for k in 2:length(a)-1
+        B[k + 2] += a[k + 1] / (4 * (k + 1))
+        B[k] -= a[k + 1] / (4 * (k - 1))
+    end
+    B[1] = sum(i -> iseven(i) ? B[i] : -B[i], 2:length(B))
+    return nothing
+end
+
+function _fit_chart_copy(P::CurvedPanel, degree::Int)
+    # The integration raises the degree by one, leaving n coefficients in each direction.
+    nodes, transform = _copy_chebyshev_transform(degree)
+    n = degree + 1
     origin = curved_lpoint(P, 0.0, 0.0)
-    du = curved_lpoint(P, 1.0, 0.0) .- origin
-    dv = curved_lpoint(P, 0.0, 1.0) .- origin
-    A = Array{Float64, 3}(undef, n, n, 3)
-    c = _ChartCopy(A, origin, du, dv, 0.0)
-    samples = similar(A)
-    for j in 1:n, i in 1:n
-        u, v = nodes[i], nodes[j]
-        y = curved_lpoint(P, u, v) .- _copy_affine(c, u, v)
+    # Preserve affine coordinates exactly by fitting only the remaining tangent variation.
+    yu, yv = _chart_tangents(P, 0.0, 0.5)
+    du, dv = NTuple{3, Float64}(yu), NTuple{3, Float64}(yv)
+    samples_u = Array{Float64, 3}(undef, degree, degree, 3)
+    samples_v = Matrix{Float64}(undef, degree, 3)
+    for j in eachindex(nodes)
+        _, yv = _chart_tangents(P, 0.0, nodes[j])
         for k in 1:3
-            samples[i, j, k] = y[k]
+            samples_v[j, k] = yv[k] - dv[k]
+        end
+        for i in eachindex(nodes)
+            yu, _ = _chart_tangents(P, nodes[i], nodes[j])
+            for k in 1:3
+                samples_u[i, j, k] = yu[k] - du[k]
+            end
         end
     end
-    tmp = Matrix{Float64}(undef, n, n)
+    A = zeros(n, n, 3)
+    tmp, coeff_u = zeros(degree, degree), zeros(degree, degree)
+    coeff_v = transform * samples_v
+    edge = zeros(n)
     for k in 1:3
-        mul!(tmp, transform, view(samples, :, :, k))
-        mul!(view(A, :, :, k), tmp, transpose(transform))
+        mul!(tmp, transform, view(samples_u, :, :, k))
+        mul!(coeff_u, tmp, transpose(transform))
+        for j in eachindex(nodes)
+            _copy_antiderivative!(view(A, :, j, k), view(coeff_u, :, j))
+        end
+        fill!(edge, 0.0)
+        _copy_antiderivative!(edge, view(coeff_v, :, k))
+        view(A, 1, :, k) .+= edge
     end
-
+    Aflat = reshape(A, n, 3n)
+    c = _ChartCopy(A, Aflat, origin, du, dv, 0.0)
     checks, _ = _gl01(n + 1)
     err = 0.0
     for v in checks, u in checks
         err = max(err, _norm3(_copy_point(c, u, v) .- curved_lpoint(P, u, v)))
     end
-    return _ChartCopy(A, origin, du, dv, err / _curved_diam(P, 0.0, 1.0, 0.0, 1.0))
+    return _ChartCopy(A, Aflat, origin, du, dv, err / _curved_diam(P, 0.0, 1.0, 0.0, 1.0))
 end
 
 @inline _copy_clenshaw_step(x, b, prev, a) = muladd(2x, b, a - prev)
@@ -184,7 +219,7 @@ end
 @inline function Base.iterate(b::_CopyDiffBasis, state)
     t, t0, d = state[1]
     pt, pt0, pd = state[2]
-    next = (muladd(2b.x, t, -pt), muladd(2b.x0, t0, -pt0), muladd(2b.x, d, muladd(2b.dx, t0, -pd)))
+    next = (muladd(2b.x, t, -pt), muladd(2b.x0, t0, -pt0), _copy_diff_step(2b.x, 2b.dx, d, t0, pd))
     return state[1], (next, state[1])
 end
 
@@ -220,34 +255,140 @@ function _copy_diff(c::_ChartCopy, u0::Float64, v0::Float64, u::Float64, v::Floa
     return affine .+ ntuple(k -> _copy_diff_component(c.A, k, basis, vs), Val(3))
 end
 
-function _copy_grid_diff!(D::Array{Float64, 3}, c::_ChartCopy, u0::Float64, v0::Float64,
-                          us::Vector{Float64}, vs::Vector{Float64})
-    n = size(c.A, 1)
-    ubasis = Vector{NTuple{3, Float64}}(undef, n)
-    vbases = Matrix{NTuple{3, Float64}}(undef, n, length(vs))
-    columns = Vector{Tuple{Float64, Float64}}(undef, n)
-    for j in eachindex(vs), (r, term) in zip(1:n, _copy_diff_basis(v0, vs[j]))
-        vbases[r, j] = term
+@inline _copy_diff_step(x, dx, d, t0, prev) = muladd(x, d, muladd(dx, t0, -prev))
+
+function _copy_target_basis!(T0, u0)
+    T0[1] = 1.0
+    length(T0) == 1 && return nothing
+    T0[2] = 2u0 - 1
+    @inbounds for j in 3:length(T0)
+        T0[j] = muladd(2T0[2], T0[j - 1], -T0[j - 2])
     end
-    for i in eachindex(us)
-        for (r, term) in zip(1:n, _copy_diff_basis(u0, us[i]))
-            ubasis[r] = term
-        end
-        for k in 1:3
-            # Contract u first, then reuse those results for every v on the grid.
-            for r in 1:n
-                columns[r] = _copy_diff_column(c.A, r, k, ubasis)
+    return nothing
+end
+
+# Columns are Chebyshev orders, rows are points. The first difference uses
+# the original offset, even when adding it back to the target rounds it away.
+function _copy_diff_tables!(T, D, dT, T0, u0, Δ, points = nothing)
+    @inbounds for i in eachindex(Δ)
+        T[i, 1] = 1.0
+        D[i, 1] = 0.0
+        dT === nothing || (dT[i, 1] = 0.0)
+    end
+    size(T, 2) == 1 && return nothing
+    @inbounds for i in eachindex(Δ)
+        u = points === nothing ? u0 + Δ[i] : points[i]
+        T[i, 2] = 2u - 1
+        D[i, 2] = 2Δ[i]
+        dT === nothing || (dT[i, 2] = 2.0)
+    end
+    @inbounds for j in 3:size(T, 2)
+        @simd ivdep for i in eachindex(Δ)
+            x = 2T[i, 2]
+            T[i, j] = muladd(x, T[i, j - 1], -T[i, j - 2])
+            D[i, j] = _copy_diff_step(x, 4Δ[i], D[i, j - 1], T0[j - 1], D[i, j - 2])
+            if dT !== nothing
+                dT[i, j] = muladd(x, dT[i, j - 1], 4T[i, j - 1] - dT[i, j - 2])
             end
-            for j in eachindex(vs)
-                s = 0.0
-                @inbounds for r in 1:n
-                    t, _, d = vbases[r, j]
-                    ad, a0 = columns[r]
-                    s = _copy_diff_sum(s, ad, a0, t, d)
-                end
-                D[k, i, j] = ((us[i] - u0) * c.du[k] + (vs[j] - v0) * c.dv[k]) + s
-            end
         end
+    end
+    return nothing
+end
+
+struct _CopyGridDiffWS
+    du::Vector{Float64}
+    dv::Vector{Float64}
+    U::Matrix{Float64}
+    V::Matrix{Float64}
+    Du::Matrix{Float64}
+    Dv::Matrix{Float64}
+    U0::Vector{Float64}
+    V0::Vector{Float64}
+    at_target::Vector{Float64}
+    at_target_cols::Matrix{Float64}
+    along_v::Matrix{Float64}
+    tmp::Matrix{Float64}
+    planes::Array{Float64, 3}
+end
+
+function _CopyGridDiffWS(c::_ChartCopy, nu, nv)
+    n, m, _ = size(c.A)
+    at_target = zeros(3m)
+    return _CopyGridDiffWS(zeros(nu), zeros(nv), zeros(nu, n), zeros(nv, m),
+                           zeros(nu, n), zeros(nv, m), zeros(n), zeros(m),
+                           at_target, reshape(at_target, m, 3), zeros(nv, 3), zeros(nu, 3m), zeros(nu, nv, 3))
+end
+
+function _copy_grid_diff!(D, c::_ChartCopy, u0, v0, us, vs, ws = _CopyGridDiffWS(c, length(us), length(vs)))
+    ws.du .= us .- u0
+    ws.dv .= vs .- v0
+    _copy_target_basis!(ws.U0, u0)
+    _copy_target_basis!(ws.V0, v0)
+    _copy_diff_tables!(ws.U, ws.Du, nothing, ws.U0, u0, ws.du, us)
+    _copy_diff_tables!(ws.V, ws.Dv, nothing, ws.V0, v0, ws.dv, vs)
+    m = size(c.A, 2)
+    mul!(ws.tmp, ws.Du, c.Aflat)
+    mul!(ws.at_target, transpose(c.Aflat), ws.U0)
+    mul!(ws.along_v, ws.Dv, ws.at_target_cols)
+    for k in 1:3
+        mul!(view(ws.planes, :, :, k), view(ws.tmp, :, ((k - 1) * m + 1):(k * m)), transpose(ws.V))
+    end
+    @inbounds for j in eachindex(vs), i in eachindex(us), k in 1:3
+        affine = ws.du[i] * c.du[k] + ws.dv[j] * c.dv[k]
+        D[k, i, j] = affine + (ws.planes[i, j, k] + ws.along_v[j, k])
     end
     return D
+end
+
+# Matrices for the two directions of a batch of paired polar nodes.
+struct _CopyPointBasis
+    T::Matrix{Float64}
+    D::Matrix{Float64}
+    dT::Matrix{Float64}
+    T0::Vector{Float64}
+end
+
+_CopyPointBasis(n, m) = _CopyPointBasis(zeros(n, m), zeros(n, m), zeros(n, m), zeros(m))
+
+function _copy_point_basis!(basis, u0, Δ)
+    I = 1:length(Δ)
+    T, D, dT = view(basis.T, I, :), view(basis.D, I, :), view(basis.dT, I, :)
+    _copy_target_basis!(basis.T0, u0)
+    _copy_diff_tables!(T, D, dT, basis.T0, u0, Δ)
+    return T, D, dT
+end
+
+# A Duffy triangle repeats the coordinate perpendicular to its side on
+# every ray. Pack its radial tables so each coordinate uses one product with A.
+function _copy_polar_triangle!(Y, Yn, Yt, c, u0, v0, du, dv, nρ, radial, U0, along, tmp, swap)
+    U = view(radial, 1:nρ, :)
+    Du = view(radial, (nρ + 1):2nρ, :)
+    dU = view(radial, (2nρ + 1):3nρ, :)
+    _copy_target_basis!(U0, u0)
+    _copy_diff_tables!(U, Du, dU, U0, u0, view(du, 1:nρ))
+    radial[end, :] .= U0
+    V, Dv, dV = _copy_point_basis!(along, v0, dv)
+    for k in 1:3
+        A = view(c.A, :, :, k)
+        mul!(tmp, radial, swap ? transpose(A) : A)
+        _copy_polar_contract!(view(Y, :, k), view(Yn, :, k), view(Yt, :, k), tmp, V, Dv, dV, nρ)
+    end
+    return nothing
+end
+
+function _copy_polar_contract!(y, yn, yt, A, V, Dv, dV, nρ)
+    fill!(y, 0.0)
+    fill!(yn, 0.0)
+    fill!(yt, 0.0)
+    @inbounds for j in axes(A, 2), offset in 0:nρ:length(y)-1
+        a0 = A[end, j]
+        @simd ivdep for i in 1:nρ
+            q = offset + i
+            v = V[q, j]
+            y[q] = muladd(A[nρ + i, j], v, muladd(a0, Dv[q, j], y[q]))
+            yn[q] = muladd(A[2nρ + i, j], v, yn[q])
+            yt[q] = muladd(A[i, j], dV[q, j], yt[q])
+        end
+    end
+    return nothing
 end

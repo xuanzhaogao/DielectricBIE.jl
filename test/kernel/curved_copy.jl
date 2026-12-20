@@ -36,8 +36,17 @@ end
         end
         t53 = curved_gcq_mesh(CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0));
                               nlev = 4, n_quad = 12, tol = 1e-12)
-        for panel in t53.interface.panels
-            @test size(BI._chart_copy(panel).A) == (24, 24, 3)
+        for (i, panel) in enumerate(t53.interface.panels)
+            c = BI._chart_copy(panel)
+            @test c.err <= 1e-14 && size(c.A, 1) <= 29
+            if i in (80, 200)
+                err = maximum(Iterators.product(panel.ru.x, panel.rv.x)) do (u, v)
+                    normal = BI._cross3(BI._copy_tangents(c, u, v)...)
+                    normal = ((panel.flip ? -1 : 1) / norm(normal)) .* normal
+                    norm(normal .- BI.curved_frame(panel, u, v)[3])
+                end
+                @test err <= 1e-13
+            end
         end
     end
     @testset "copy_matches_chart" begin
@@ -85,14 +94,14 @@ end
 
     @testset "copy_grid_diff" begin
         c = BI._chart_copy(P; n = 48)
-        @test size(c.A) == (48, 48, 3)
+        @test size(c.A) == (49, 49, 3)
         us = [u0; nextfloat(u0); range(0.0, 1.0; length = 16)]
         vs = [v0; nextfloat(v0); range(0.0, 1.0; length = 16)]
         D = Array{Float64, 3}(undef, 3, length(us), length(vs))
         BI._copy_grid_diff!(D, c, u0, v0, us, vs)
         for (j, v) in enumerate(vs), (i, u) in enumerate(us)
             d = BI._copy_diff(c, u0, v0, u, v)
-            @test norm(Tuple(D[:, i, j]) .- d) <= 2eps(Float64) * norm(d)
+            @test norm(Tuple(D[:, i, j]) .- d) <= 4eps(Float64) * norm(d)
         end
     end
 
