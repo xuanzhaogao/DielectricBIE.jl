@@ -58,6 +58,29 @@ function gcq_row_error(kind, row, ref, ref_sl, D)
     return sum(abs, row .- ref) / scale
 end
 
+@testset "tasks" begin
+    g = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
+    itf = curved_gcq_mesh(g; nlev = 0, n_quad = 8, tol = 1e-6).interface
+    ps = itf.panels
+    Xabs, _ = BI._node_coords(itf)
+    tree = BI.KDTree(Xabs)
+    nodes = [(k, j) for (k, P) in enumerate(ps) for j in eachindex(P.lpoints)]
+    q = GCQNearQuad()
+    for k in (findfirst(p -> p.kind == :edge, ps), findfirst(is_gl_panel, ps))
+        P = ps[k]
+        R = BI._gcq_curved_radius(P, q.η_gcq, q.gcq_far)
+        cand, dist = BI._gcq_curved_nearest(P, Xabs, tree, R)
+        ts = sort!([t for (i, t) in enumerate(cand) if nodes[t][1] == k || dist[i] <= R])
+        nv = length(P.rv.x)
+        X = [(ps[s].anchor .- P.anchor) .+ ps[s].lpoints[j] for (s, j) in nodes[ts]]
+        N = [ps[s].normals[j] for (s, j) in nodes[ts]]
+        on = [s == k ? (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[mod1(j, nv)]) : (NaN, NaN)
+              for (s, j) in nodes[ts]]
+        @test BI._curved_rows_threaded(P, :dt, X, N, on; ntasks = 1) ==
+              BI._curved_rows_threaded(P, :dt, X, N, on; ntasks = 8)
+    end
+end
+
 @testset "gcq_curved_row: off-panel targets" begin
     # (a) an affine CurvedPanel on a GCQ edge TensorPanel of a box: the TensorPanel's rows by the converged reference
     # _near_row_ref (η = 8, 24-point leaves; tensor_near_row's 12-point leaves are themselves 4.7e-14 off at h = 0.1)

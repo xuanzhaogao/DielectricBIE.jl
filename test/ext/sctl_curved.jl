@@ -387,6 +387,28 @@ end
     end
 end
 
+@testset "curved_gl opt-in" begin
+    @test_throws ArgumentError GCQNearQuad(curved_gl = :foo)
+    @test_throws ArgumentError GCQPotential(curved_gl = :foo)
+    g = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 4.0, 4.0, 1.0))
+    m = curved_gcq_mesh(g; n_quad = 8)
+    A = dielectric_operator(m.interface; far = SCTLFarField(tol = 1e-12),
+                            near = GCQNearQuad(quad_tol = 1e-10, curved_gl = :julia))
+    σ = solve_point(A, m, (0.0, 0.0, 2.5))
+    T = fib(1.8)
+    uref = [sphere_series(4.0, 1.0, 1.0, 2.5, collect(t)) for t in T]
+    @test maximum(abs, u_ind(m.interface, σ, T) .- uref) / maximum(abs, uref) < 1e-6
+
+    p = first(m.interface.panels)
+    y, n = first(p.points), first(p.normals)
+    X = hcat(collect(y), collect(y .+ 1e-14 .* n), collect(first(T)))
+    ev = GCQPotential(curved_gl = :julia, far = :direct, verbose = true)
+    S = @test_logs (:info, r"^curved near kernel=sl rows=\d+ boxes=\d+ caps=\d+ seconds=") potential_operator(ev, m.interface, X)
+    u = S * ones(BI.num_points(m.interface))
+    @test u[1] == u[2]
+    @test maximum(abs, u .- [1.0, 1.0, 1 / 1.8]) < 1e-6
+end
+
 @testset "curved solves: sphere, lens, split sphere" begin
     # dielectric sphere (smooth: no graded curve) against the analytic series
     g = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 4.0, 4.0, 1.0))

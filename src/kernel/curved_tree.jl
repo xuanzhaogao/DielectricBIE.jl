@@ -84,8 +84,8 @@ mutable struct _CurvedNearWS{P <: CurvedPanel}
     self::Union{Nothing, _CurvedSelfWS}
 end
 
-function _CurvedNearWS(P::CurvedPanel; Q = CURVED_NEAR_Q, η = CURVED_NEAR_ETA, maxdepth = CURVED_NEAR_MAXDEPTH)
-    copy = _chart_copy(P)
+function _CurvedNearWS(P::CurvedPanel, copy::_ChartCopy = _chart_copy(P);
+                       Q = CURVED_NEAR_Q, η = CURVED_NEAR_ETA, maxdepth = CURVED_NEAR_MAXDEPTH)
     nodes, weights = gausslegendre(Q)
     bw = gl_barycentric_weights(nodes, weights)
     nu, nv = length(P.ru.x), length(P.rv.x)
