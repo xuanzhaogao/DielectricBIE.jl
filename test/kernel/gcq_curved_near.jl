@@ -7,61 +7,11 @@ using FastGaussQuadrature: gausslegendre, gaussjacobi
 using HCubature
 using Test
 
-include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
-include(joinpath(@__DIR__, "near_reference.jl"))      # _near_row_ref
-include("../references/split_sphere_rows.jl")
-include("../references/cubic_sphere_reference.jl")
-include("../references/cubic_sphere_rows.jl")
-include("../references/sphere12_rows.jl")
-include("../references/lens12_rows.jl")
-
-# Brute-force rows (:dt, :sl) of P for targets X (P's anchor frame) with normals N: nq-point Gauss-Legendre on each fine
-# u-segment × nq points on each of 8 equal v-pieces, Gauss-Jacobi for the weight u^pw on the weighted edge segment (the
-# cardinal functions divided by u^pw there), the cardinal functions from tensor_rule_interp and plain differences of
-# positions (the targets are far enough away for both)
-function gcq_brute_rows(P, X, N; nq = 48)
-    ru, rv = P.ru, P.rv
-    t, w = gausslegendre(nq)
-    us = Float64[]; wu = Float64[]; Eus = Matrix{Float64}[]
-    for (sa, sb) in ru.segs
-        if sa == 0 && ru.pw != 0
-            tj, wj = gaussjacobi(nq, 0.0, ru.pw)
-            u = sb .* (1 .+ tj) ./ 2
-            append!(us, u); append!(wu, (sb / 2)^(ru.pw + 1) .* wj)
-            push!(Eus, BI.tensor_rule_interp(ru, u) ./ u .^ ru.pw)
-        else
-            u = sa .+ (sb - sa) .* (1 .+ t) ./ 2
-            append!(us, u); append!(wu, (sb - sa) / 2 .* w)
-            push!(Eus, BI.tensor_rule_interp(ru, u))
-        end
-    end
-    Eu = reduce(vcat, Eus)
-    vs = reduce(vcat, [(k - 1 .+ (1 .+ t) ./ 2) ./ 8 for k in 1:8]); wv = repeat(w ./ 16, 8)
-    Ev = BI.tensor_rule_interp(rv, vs)
-    Y = Matrix{NTuple{3, Float64}}(undef, length(us), length(vs)); JW = zeros(length(us), length(vs))
-    Threads.@threads for a in eachindex(us)
-        for b in eachindex(vs)
-            Y[a, b] = BI.curved_lpoint(P, us[a], vs[b])
-            JW[a, b] = BI.curved_frame(P, us[a], vs[b])[4] * wu[a] * wv[b]
-        end
-    end
-    return map(eachindex(X)) do i
-        Kd = similar(JW); Ks = similar(JW)
-        for j in eachindex(JW)
-            d = X[i] .- Y[j]; r = norm(d)
-            Kd[j] = JW[j] * dot(N[i], d) / (4π * r^3); Ks[j] = JW[j] / (4π * r)
-        end
-        (vec(permutedims(Eu' * Kd * Ev)), vec(permutedims(Eu' * Ks * Ev)))
-    end
-end
-
-function gcq_row_error(kind, row, ref, ref_sl, D)
-    scale = sum(abs, ref)
-    if kind === :dt
-        scale = max(scale, sum(abs, ref_sl) / D)
-    end
-    return sum(abs, row .- ref) / scale
-end
+isdefined(@__MODULE__, :test_curved_own_row) || include("gcq_curved_quick.jl")
+include("near_reference.jl")
+include("gcq_curved_literals.jl")
+include("../references/sphere16_rows.jl")
+include("../references/sphere20_rows.jl")
 
 @testset "tasks" begin
     g = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
@@ -265,7 +215,7 @@ end
         Rbatch = BI._curved_panel_rows(ws, kind, Xh, normals, fill((NaN, NaN), length(Xh)))
         Rsingle = reduce(vcat, [BI._curved_panel_rows(ws, kind, Xh[j:j], normals === nothing ? nothing : Nh[j:j],
                                                       [(NaN, NaN)]) for j in eachindex(Xh)])
-        @test maximum(abs, Rbatch .- Rsingle) <= 1e-15 * maximum(abs, Rsingle)
+        @test Rbatch == Rsingle
         row = BI.gcq_curved_row(kind, P, Xh[1]; n = Nh[1], ws = BI._CurvedNearWS(P))
         @test gcq_row_error(kind, row, view(Rbatch, 1, :), ref_sl, diam) <= 1e-12
     end
@@ -437,31 +387,17 @@ function curved_self_tiles(panel, on)
 end
 
 @testset "gcq_curved_row: targets on the panel" begin
-    for (label, make_panel, node, ref) in (
-        ("Stretched cubic sphere own row", cubic_sphere_row_panel, 64, CUBIC_SPHERE_OWN_ROW),
-        ("Sphere p12 corner own row", sphere12_row_panel, 12, SPHERE12_OWN_ROW),
-        ("Lens p12 corner own row", lens12_row_panel, 277, LENS12_OWN_ROW),
-    )
-        @testset "$label" begin
-            P = make_panel()
-            @test own_row_parameters(P, node) == ref.on
-            x, n = P.lpoints[node], P.normals[node]
-            ws = BI._CurvedNearWS(P)
-            for kind in (:dt, :sl)
-                row = BI.gcq_curved_row(kind, P, x; n, on = ref.on, ws)
-                @test gcq_row_error(kind, row, getproperty(ref, kind), ref.sl, ws.diam) <= 1e-12
-                @test iszero(ws.caps)
-            end
+    for (p, ref) in ((16, SPHERE16_OWN_ROW), (20, SPHERE20_OWN_ROW))
+        @testset "Sphere p$p corner own row" begin
+            P = high_order_sphere_row_panel(p)
+            @test is_gl_panel(P)
+            test_curved_own_row(P, (p - 1) * p + 1, ref)
         end
     end
 
-    # On the unit sphere n·(x − y) = ±|x − y|²/2.
-    gs = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 2.0, 8.0, 1.0))
-    # Match the BLAS setting used to construct the reference rows' GCQ density basis.
-    ms = BI._blas_single(() -> curved_gcq_mesh(gs; nlev = 3, n_quad = 8, tol = 1e-12))
-    pss = ms.interface.panels
-    S = pss[findfirst(k -> ms.panel_patch[k] <= 5 && pss[k].kind == :edge, eachindex(pss))]       # upper cap
-    nus, nvs, ss = length(S.ru.x), length(S.rv.x), S.ru.segs
+    # On a sphere, Dᵀ and SL are proportional pointwise, so the identity checks geometry.
+    S = split_sphere_row_panel()
+    nus, nvs = length(S.ru.x), length(S.rv.x)
     sph = [(S.ru.x[a], S.rv.x[b]) for a in (1, nus) for b in (1, nvs)]
     push!(sph, (0.77, 1e-5))
     err_sphere = zeros(length(sph)); nx = zeros(length(sph))
@@ -475,28 +411,7 @@ end
         err_sphere[q] = sum(abs, rd .- sign(nx[q]) .* rs ./ 2) / sum(abs, rs)     # outward (+1) or inward (-1)
     end
     @test all(t -> abs(t) ≈ 1, nx)
-    @test all(err_sphere .<= 5.7e-11)
-
-    # R25: Chebyshev endpoint curvature amplification of the copy's tail coefficients limits Dᵀ
-    # at u₀ ≤ 1e-11. The solved digits (G1) decide acceptance.
-    @testset "Split-sphere near-edge rows" begin
-        s1, s5 = ss[1][2], ss[5][2]
-        targets = ((1.5s1, 0.37), (s1, 0.37), (s5, 0.0))
-        # Same-chart errors with the local self region and the 3e-16 copy tail threshold.
-        measured_dt_errors = (1.136445e-11, 5.383903e-13, 1.367772e-10)
-        D = BI._gcq_curved_diam(S)
-        ws = BI._CurvedNearWS(S)
-        for (on, ref, measured) in zip(targets, SPLIT_SPHERE_NEAR_EDGE_ROWS, measured_dt_errors)
-            @test on == ref.on && on[1] <= 1e-11
-            x = BI.curved_lpoint(S, on...)
-            n = BI.curved_frame(S, on...)[3]
-            @test abs(dot(n, S.anchor .+ x)) ≈ 1
-            rd = BI.gcq_curved_row(:dt, S, x; n, on, ws)
-            rs = BI.gcq_curved_row(:sl, S, x; on, ws)
-            @test gcq_row_error(:dt, rd, ref.dt, ref.sl, D) <= min(3 * measured, 1e-9)
-            @test gcq_row_error(:sl, rs, ref.sl, ref.sl, D) <= 1e-12
-        end
-    end
+    @test all(err_sphere .<= 1e-12)
 
     # (c) the affine CurvedPanel of (off-panel targets, a) on the box's GCQ edge TensorPanel: single-layer rows of own
     # nodes against tensor_near_row, whose quadtree recurses toward a target on the panel to maxdepth. Nodes: the
@@ -535,8 +450,8 @@ end
     # edge segment that does not move with η
     e_flat3t = maximum(on -> flat_err(Pt, Pc, on), ((1.5 * s1, 0.37), (s1, 0.37)))
     @test e_flat3t <= 2e-11                                             # 1.9e-12 measured (tensor_near_row's leaf)
-    # n_quad 16: a v-end own node of the last segment and a point near its corner (u0, v0) = (0.501, 0.001), where 16
-    # Gauss points in ρ left 6.9e-14 and 1.4e-12 (now 20, from the basis' degree)
+    # n_quad 16: a v-end own node of the last segment and a point near its corner (u0, v0) = (0.501, 0.001), where a radial
+    # rule of order 16 left 6.9e-14 and 1.4e-12
     Pt16 = first(p for p in boxpanels(16) if p.kind == :edge); Pc16 = affine(Pt16)
     e_flat4 = maximum(on -> flat_err(Pt16, Pc16, on), ((Pc16.ru.x[11], Pc16.rv.x[1]), (0.501, 0.001)))
     @test e_flat4 <= 1e-12
@@ -595,7 +510,7 @@ end
     # Tighten the adaptive reference's per-tile accuracy at the boundary.
     # At (0.7, 0.0) two Dᵀ references agree to rounding. The copy limits this row.
     check_lens(kP, boundary, (:dt, :sl); sl_atol = 1e-16,
-               bounds = [1e-12 1e-12; 1e-12 1e-12; 3.5e-12 1e-12])
+               bounds = 1e-12)
     check_lens(kG, gl, (:dt, :sl))
 
     # Both charts leave a nonempty complement, and the edge target uses both sides of a break.
