@@ -78,14 +78,15 @@ function _fit_chart_copy(P::CurvedPanel, degree::Int, D; truncate)
     nu = nv = ne = degree
     if truncate
         # Measure the tails relative to the full tangent series, including its affine slope.
+        tail_tol = 3e-16
         max_u = max(maximum(k -> abs(coeff_u[1, 1, k] + du[k]), 1:3),
                     maximum(abs, view(coeff_u, 2:degree, :, :); init = 0.0),
                     maximum(abs, view(coeff_u, 1, 2:degree, :); init = 0.0))
         max_v = max(maximum(k -> abs(coeff_v[1, k] + dv[k]), 1:3),
                     maximum(abs, view(coeff_v, 2:degree, :); init = 0.0))
-        nu = something(findlast(i -> maximum(abs, view(coeff_u, i, :, :)) > 1e-15 * max_u, 1:degree), 1)
-        nv = something(findlast(j -> maximum(abs, view(coeff_u, :, j, :)) > 1e-15 * max_u, 1:degree), 1)
-        ne = something(findlast(j -> maximum(abs, view(coeff_v, j, :)) > 1e-15 * max_v, 1:degree), 1)
+        nu = something(findlast(i -> maximum(abs, view(coeff_u, i, :, :)) > tail_tol * max_u, 1:degree), 1)
+        nv = something(findlast(j -> maximum(abs, view(coeff_u, :, j, :)) > tail_tol * max_u, 1:degree), 1)
+        ne = something(findlast(j -> maximum(abs, view(coeff_v, j, :)) > tail_tol * max_v, 1:degree), 1)
     end
     # Integration raises the degree by one in u for the interior and in v for the edge.
     n, m = nu + 1, max(nv, ne + 1)

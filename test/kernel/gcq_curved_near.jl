@@ -8,6 +8,7 @@ using Test
 
 include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
 include(joinpath(@__DIR__, "near_reference.jl"))      # _near_row_ref
+include("../references/split_sphere_rows.jl")
 
 # Brute-force rows (:dt, :sl) of P for targets X (P's anchor frame) with normals N: nq-point Gauss-Legendre on each fine
 # u-segment × nq points on each of 8 equal v-pieces, Gauss-Jacobi for the weight u^pw on the weighted edge segment (the
@@ -407,8 +408,8 @@ end
     pss = ms.interface.panels
     S = pss[findfirst(k -> ms.panel_patch[k] <= 5 && pss[k].kind == :edge, eachindex(pss))]       # upper cap
     nus, nvs, ss = length(S.ru.x), length(S.rv.x), S.ru.segs
-    sph = [[(S.ru.x[a], S.rv.x[b]) for a in (1, nus) for b in (1, nvs)];
-           [(1.5 * ss[1][2], 0.37), (ss[1][2], 0.37), (ss[5][2], 0.0), (0.77, 1e-5)]]
+    sph = [(S.ru.x[a], S.rv.x[b]) for a in (1, nus) for b in (1, nvs)]
+    push!(sph, (0.77, 1e-5))
     err_sphere = zeros(length(sph)); nx = zeros(length(sph))
     Threads.@threads for q in eachindex(sph)
         local on, x, n
@@ -420,9 +421,27 @@ end
         err_sphere[q] = sum(abs, rd .- sign(nx[q]) .* rs ./ 2) / sum(abs, rs)     # outward (+1) or inward (-1)
     end
     @test all(t -> abs(t) ≈ 1, nx)
-    # Targets within 1e-12 of the panel edge show Float64 rounding scatter in the copy recurrence.
-    # Their errors do not converge with quadrature order. The solved digits (G1) decide acceptance.
-    @test all(err_sphere .<= ifelse.(first.(sph) .<= 1e-12, 1e-10, 5.7e-11))
+    @test all(err_sphere .<= 5.7e-11)
+
+    # R25: Chebyshev endpoint curvature amplification of the copy's tail coefficients limits Dᵀ
+    # at u₀ ≤ 1e-11. The solved digits (G1) decide acceptance.
+    @testset "Split-sphere near-edge rows" begin
+        s1, s5 = ss[1][2], ss[5][2]
+        targets = ((1.5s1, 0.37), (s1, 0.37), (s5, 0.0))
+        measured_dt_errors = (9.793894e-12, 3.951163e-12, 8.115529e-11)  # Same-chart sweep at the 3e-16 tail threshold.
+        D = BI._gcq_curved_diam(S)
+        ws = BI._CurvedNearWS(S)
+        for (on, ref, measured) in zip(targets, SPLIT_SPHERE_NEAR_EDGE_ROWS, measured_dt_errors)
+            @test on == ref.on && on[1] <= 1e-11
+            x = BI.curved_lpoint(S, on...)
+            n = BI.curved_frame(S, on...)[3]
+            @test abs(dot(n, S.anchor .+ x)) ≈ 1
+            rd = BI.gcq_curved_row(:dt, S, x; n, on, ws)
+            rs = BI.gcq_curved_row(:sl, S, x; on, ws)
+            @test gcq_row_error(:dt, rd, ref.dt, ref.sl, D) <= min(3 * measured, 1e-9)
+            @test gcq_row_error(:sl, rs, ref.sl, ref.sl, D) <= 1e-12
+        end
+    end
 
     # (c) the affine CurvedPanel of (off-panel targets, a) on the box's GCQ edge TensorPanel: single-layer rows of own
     # nodes against tensor_near_row, whose quadtree recurses toward a target on the panel to maxdepth. Nodes: the
