@@ -12,6 +12,8 @@ include(joinpath(@__DIR__, "near_reference.jl"))      # _near_row_ref
 include("../references/split_sphere_rows.jl")
 include("../references/cubic_sphere_reference.jl")
 include("../references/cubic_sphere_rows.jl")
+include("../references/sphere12_rows.jl")
+include("../references/lens12_rows.jl")
 
 # Brute-force rows (:dt, :sl) of P for targets X (P's anchor frame) with normals N: nq-point Gauss-Legendre on each fine
 # u-segment × nq points on each of 8 equal v-pieces, Gauss-Jacobi for the weight u^pw on the weighted edge segment (the
@@ -435,16 +437,21 @@ function curved_self_tiles(panel, on)
 end
 
 @testset "gcq_curved_row: targets on the panel" begin
-    @testset "Stretched cubic sphere own row" begin
-        P = cubic_sphere_row_panel()
-        ref = CUBIC_SPHERE_OWN_ROW
-        @test (last(P.ru.x), last(P.rv.x)) == ref.on
-        x, n = P.lpoints[64], P.normals[64]
-        ws = BI._CurvedNearWS(P)
-        for kind in (:dt, :sl)
-            row = BI.gcq_curved_row(kind, P, x; n, on = ref.on, ws)
-            @test gcq_row_error(kind, row, getproperty(ref, kind), ref.sl, ws.diam) <= 1e-12
-            @test iszero(ws.caps)
+    for (label, make_panel, node, ref) in (
+        ("Stretched cubic sphere own row", cubic_sphere_row_panel, 64, CUBIC_SPHERE_OWN_ROW),
+        ("Sphere p12 corner own row", sphere12_row_panel, 12, SPHERE12_OWN_ROW),
+        ("Lens p12 corner own row", lens12_row_panel, 277, LENS12_OWN_ROW),
+    )
+        @testset "$label" begin
+            P = make_panel()
+            @test own_row_parameters(P, node) == ref.on
+            x, n = P.lpoints[node], P.normals[node]
+            ws = BI._CurvedNearWS(P)
+            for kind in (:dt, :sl)
+                row = BI.gcq_curved_row(kind, P, x; n, on = ref.on, ws)
+                @test gcq_row_error(kind, row, getproperty(ref, kind), ref.sl, ws.diam) <= 1e-12
+                @test iszero(ws.caps)
+            end
         end
     end
 
@@ -476,7 +483,7 @@ end
         s1, s5 = ss[1][2], ss[5][2]
         targets = ((1.5s1, 0.37), (s1, 0.37), (s5, 0.0))
         # Same-chart errors with the local self region and the 3e-16 copy tail threshold.
-        measured_dt_errors = (9.793894e-12, 1.043558e-11, 1.821159e-10)
+        measured_dt_errors = (1.136445e-11, 5.383903e-13, 1.367772e-10)
         D = BI._gcq_curved_diam(S)
         ws = BI._CurvedNearWS(S)
         for (on, ref, measured) in zip(targets, SPLIT_SPHERE_NEAR_EDGE_ROWS, measured_dt_errors)

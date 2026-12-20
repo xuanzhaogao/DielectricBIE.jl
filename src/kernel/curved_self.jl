@@ -1,7 +1,9 @@
 const CURVED_SELF_ASPECT = 1.5
 const CURVED_SELF_METRIC = 2.0
-const CURVED_SELF_NRHO = 18
-const CURVED_SELF_NSIDE = 24
+# Rays crossing a whole curved segment need the higher radial order.
+const CURVED_SELF_NRHO = 24
+# Sides spanning a whole curved segment need the higher angular order.
+const CURVED_SELF_NSIDE = 32
 const CURVED_SELF_WEIGHTED_NRHO = 24
 const CURVED_SELF_WEIGHTED_POWER = 8
 
