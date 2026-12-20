@@ -10,6 +10,8 @@ using Test
 include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
 include(joinpath(@__DIR__, "near_reference.jl"))      # _near_row_ref
 include("../references/split_sphere_rows.jl")
+include("../references/cubic_sphere_reference.jl")
+include("../references/cubic_sphere_rows.jl")
 
 # Brute-force rows (:dt, :sl) of P for targets X (P's anchor frame) with normals N: nq-point Gauss-Legendre on each fine
 # u-segment × nq points on each of 8 equal v-pieces, Gauss-Jacobi for the weight u^pw on the weighted edge segment (the
@@ -433,6 +435,19 @@ function curved_self_tiles(panel, on)
 end
 
 @testset "gcq_curved_row: targets on the panel" begin
+    @testset "Stretched cubic sphere own row" begin
+        P = cubic_sphere_row_panel()
+        ref = CUBIC_SPHERE_OWN_ROW
+        @test (last(P.ru.x), last(P.rv.x)) == ref.on
+        x, n = P.lpoints[64], P.normals[64]
+        ws = BI._CurvedNearWS(P)
+        for kind in (:dt, :sl)
+            row = BI.gcq_curved_row(kind, P, x; n, on = ref.on, ws)
+            @test gcq_row_error(kind, row, getproperty(ref, kind), ref.sl, ws.diam) <= 1e-12
+            @test iszero(ws.caps)
+        end
+    end
+
     # On the unit sphere n·(x − y) = ±|x − y|²/2.
     gs = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 2.0, 8.0, 1.0))
     # Match the BLAS setting used to construct the reference rows' GCQ density basis.
@@ -460,8 +475,8 @@ end
     @testset "Split-sphere near-edge rows" begin
         s1, s5 = ss[1][2], ss[5][2]
         targets = ((1.5s1, 0.37), (s1, 0.37), (s5, 0.0))
-        # Same-chart errors at aspect 1.5 with the 3e-16 copy tail threshold.
-        measured_dt_errors = (6.052762e-12, 1.043558e-11, 1.821159e-10)
+        # Same-chart errors with the local self region and the 3e-16 copy tail threshold.
+        measured_dt_errors = (9.793894e-12, 1.043558e-11, 1.821159e-10)
         D = BI._gcq_curved_diam(S)
         ws = BI._CurvedNearWS(S)
         for (on, ref, measured) in zip(targets, SPLIT_SPHERE_NEAR_EDGE_ROWS, measured_dt_errors)
@@ -578,7 +593,7 @@ end
 
     # Both charts leave a nonempty complement, and the edge target uses both sides of a break.
     r = BI.gl_tensor_rule(8)
-    thin = BI.CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u / 8, v, 0.0), r, r)
+    thin = BI.CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u / 32, v, 0.0), r, r)
     @test curved_self_tiles(thin, (0.4, 0.6))
     @test curved_self_tiles(P, boundary[2])
 

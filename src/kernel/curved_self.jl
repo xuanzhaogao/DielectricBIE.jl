@@ -1,7 +1,5 @@
-# The polar rule needs a self rectangle R that is nearly isotropic in physical size.
-# A looser limit left 1e-12-level α errors on panels stretched 20:1 by their parametrization,
-# and aspects 1–2 agree to the self rows' ~1e-13 scatter.
 const CURVED_SELF_ASPECT = 1.5
+const CURVED_SELF_METRIC = 2.0
 const CURVED_SELF_NRHO = 18
 const CURVED_SELF_NSIDE = 24
 const CURVED_SELF_WEIGHTED_NRHO = 24
@@ -35,27 +33,49 @@ function _curved_self_segments(ru, u)
     return u, k:k
 end
 
-function _curved_self_vrange(v, width, Lv)
-    # CurvedPanel uses a single GL segment in v, so the walk's v-cuts are dyadic.
-    h = 1.0
-    while true
-        j = min(floor(v / h), inv(h) - 1)
-        a, b = max(0.0, (j - 1) * h), min(1.0, (j + 2) * h)
-        (b - a) * Lv <= width && return a, b
-        @assert h > eps() "Self region v-level exceeds Float64 resolution"
-        h /= 2
+# Take the cell and its neighbours inside each segment, using the same midpoint cuts as the walk.
+# Halve the longer physical cell side for aspect, then halve both sides if the corner tangents vary too much.
+function _curved_self_rects!(rects, ru, copy, u, v, cells, Lu, Lv)
+    function cut(a, b, t)
+        t == 0 && return a
+        t == 1 && return b
+        m = (a + b) / 2
+        t == 0.5 && return m
+        return t < 0.5 ? cut(a, m, 2t) : cut(m, b, 2t - 1)
     end
-end
-
-function _curved_self_rects!(rects, ru, v, cells, Lu, Lv)
-    ua, ub = ru.segs[first(cells)][1], ru.segs[last(cells)][2]
-    a, b = _curved_self_vrange(v, CURVED_SELF_ASPECT * Lu * (ub - ua), Lv)
-    empty!(rects)
-    for k in cells
-        s, t = ru.segs[k]
-        push!(rects, (s, t, a, b))
+    bounds(a, b, x, h) = begin
+        j = min(floor((x - a) / (b - a) / h), inv(h) - 1)
+        (cut(a, b, max(0.0, (j - 1) * h)), cut(a, b, min(1.0, (j + 2) * h)))
     end
-    return rects
+    widths = map((first(cells), last(cells))) do k
+        a, b = ru.segs[k]
+        (b - a) * Lu
+    end
+    hu, hv = (1.0, 1.0), 1.0
+    while min(hu..., hv) >= eps()
+        U, V = hu .* widths, hv * Lv
+        if maximum(U) > CURVED_SELF_ASPECT * V
+            hu = map((h, w) -> w > CURVED_SELF_ASPECT * V ? h / 2 : h, hu, U)
+        elseif V > CURVED_SELF_ASPECT * minimum(U)
+            hv /= 2
+        else
+            a, b = bounds(0.0, 1.0, v, hv)
+            empty!(rects)
+            for (i, k) in enumerate(cells)
+                s, t = bounds(ru.segs[k]..., u, hu[i])
+                push!(rects, (s, t, a, b))
+            end
+            affine = all(Iterators.product((first(rects)[1], last(rects)[2]), (a, b))) do (s, t)
+                A, B = map(_norm3, _copy_tangents(copy, s, t))
+                Lu / CURVED_SELF_METRIC <= A <= Lu * CURVED_SELF_METRIC &&
+                    Lv / CURVED_SELF_METRIC <= B <= Lv * CURVED_SELF_METRIC
+            end
+            affine && return rects
+            hu = hu ./ 2
+            hv /= 2
+        end
+    end
+    error("Self region exceeds Float64 resolution")
 end
 
 function _curved_self_basis!(L, τ, denom, r, k, u0, offsets, pw)
@@ -185,7 +205,7 @@ function _curved_self_row!(rows, ws, kind, x, on, η, maxdepth)
     if work === nothing
         work = ws.self = _CurvedSelfWS(ws, nρ)
     end
-    rects = _curved_self_rects!(work.rects, P.ru, v, cells, sqrt(G[1]), sqrt(G[3]))
+    rects = _curved_self_rects!(work.rects, P.ru, ws.copy, u, v, cells, sqrt(G[1]), sqrt(G[3]))
     for (k, rect) in zip(cells, rects)
         weighted = _curved_self_weighted(rect[1], P.ru.pw)
         order = weighted ? max(nρ, CURVED_SELF_WEIGHTED_NRHO) : nρ

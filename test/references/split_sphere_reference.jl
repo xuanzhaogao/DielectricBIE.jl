@@ -269,6 +269,8 @@ function main()
     println(")")
 end
 
-setprecision(BigFloat, 192) do
-    main()
+if abspath(PROGRAM_FILE) == @__FILE__
+    setprecision(BigFloat, 192) do
+        main()
+    end
 end
