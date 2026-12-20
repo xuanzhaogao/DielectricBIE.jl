@@ -5,8 +5,8 @@ function _curved_gl_order(P::CurvedPanel, k::Integer)
     nu, nv = length(P.ru.x), length(P.rv.x)
     nu == nv && nu in _CURVED_GL_ORDERS ||
         throw(ArgumentError("curved GL×GL panel $k has $nu × $nv nodes. Curved GL panels need the same order in " *
-                            "u and v and an order supported by SCTL on this branch ($_CURVED_GL_ORDERS). " *
-                            "Curved work continues on perf/curved-builder."))
+                            "u and v and an order supported by SCTL ($_CURVED_GL_ORDERS). " *
+                            "Use curved_gl = :julia for other orders."))
     return nu
 end
 
@@ -15,8 +15,7 @@ _empty_curved_near_blocks(ps) = ([Int[] for _ in ps], [zeros(0, num_points(P)) f
 """
     _curved_gl_near_blocks(interface, gl, kernel, X, Nrm, owners; tol, policy) -> (tsl, blocks)
 
-Replacement point for the curved builder (`perf/curved-builder`). Build the curved engine's GL×GL rows
-with SCTL elements and subtract the node rule under `policy`. Each source panel in `gl` gets a list of
+Build the GL×GL rows with SCTL elements and subtract the node rule under `policy`. Each source panel in `gl` gets a list of
 target indices and a block with one row per listed target. `kernel = :dt` takes one normal per
 target in `Nrm`, and `kernel = :sl` takes `nothing`.
 

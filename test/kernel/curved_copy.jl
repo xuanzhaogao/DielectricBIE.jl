@@ -26,6 +26,12 @@ function copy_big_point(c, u, v)
     end
 end
 
+function copy_grid_diff_point(c, u0, v0, u, v)
+    D = Array{Float64, 3}(undef, 3, 1, 1)
+    BI._copy_grid_diff!(D, c, u0, v0, (u,), (v,))
+    return Tuple(D[:, 1, 1])
+end
+
 @testset "curved chart copy" begin
     lens, sphere = copy_test_meshes()
     @testset "copy_degree" begin
@@ -75,33 +81,34 @@ end
     @testset "copy_diff_relative" begin
         yu, yv = BI._copy_tangents(c, u0, v0)
         n0 = normalize(cross(collect(yu), collect(yv)))
-        @test BI._copy_diff(c, u0, v0, u0, v0) === (0.0, 0.0, 0.0)
+        @test copy_grid_diff_point(c, u0, v0, u0, v0) === (0.0, 0.0, 0.0)
         setprecision(BigFloat, 256) do
             p0 = copy_big_point(c, u0, v0)
             # The second v node admits a step of 0.3 in the (1, -0.25) direction.
             for Δ in (10.0 .^ (-12:3:-3)..., 0.3), (du, dv) in ((1, 0), (0, 1), (1, 1), (1, -0.25))
                 u, v = u0 + Δ * du, v0 + Δ * dv
                 ref = copy_big_point(c, u, v) .- p0
-                d = BI._copy_diff(c, u0, v0, u, v)
+                d = copy_grid_diff_point(c, u0, v0, u, v)
                 @test norm(d .- ref) <= 1e-14 * norm(ref)
                 @test abs(dot(n0, d) - dot(n0, ref)) <= 1e-14 * norm(ref)
             end
             u = nextfloat(u0)
             ref = copy_big_point(c, u, v0) .- p0
-            @test norm(BI._copy_diff(c, u0, v0, u, v0) .- ref) <= 1e-14 * norm(ref)
+            @test norm(copy_grid_diff_point(c, u0, v0, u, v0) .- ref) <= 1e-14 * norm(ref)
         end
     end
 
     @testset "copy_grid_diff" begin
-        c = BI._chart_copy(P; n = 48)
-        @test size(c.A) == (49, 49, 3)
         us = [u0; nextfloat(u0); range(0.0, 1.0; length = 16)]
         vs = [v0; nextfloat(v0); range(0.0, 1.0; length = 16)]
         D = Array{Float64, 3}(undef, 3, length(us), length(vs))
         BI._copy_grid_diff!(D, c, u0, v0, us, vs)
-        for (j, v) in enumerate(vs), (i, u) in enumerate(us)
-            d = BI._copy_diff(c, u0, v0, u, v)
-            @test norm(Tuple(D[:, i, j]) .- d) <= 4eps(Float64) * norm(d)
+        setprecision(BigFloat, 256) do
+            p0 = copy_big_point(c, u0, v0)
+            for (j, v) in enumerate(vs), (i, u) in enumerate(us)
+                ref = copy_big_point(c, u, v) .- p0
+                @test norm(Tuple(D[:, i, j]) .- ref) <= 1e-14 * norm(ref)
+            end
         end
     end
 

@@ -403,7 +403,8 @@ end
     y, n = first(p.points), first(p.normals)
     X = hcat(collect(y), collect(y .+ 1e-14 .* n), collect(first(T)))
     ev = GCQPotential(curved_gl = :julia, far = :direct, verbose = true)
-    S = @test_logs (:info, r"^curved near kernel=sl rows=\d+ boxes=\d+ caps=\d+ seconds=") potential_operator(ev, m.interface, X)
+    log = r"^curved near kernel=sl rows=\d+ boxes=\d+ caps=\d+ copy_error=[0-9.e+-]+ seconds="
+    S = @test_logs (:info, log) potential_operator(ev, m.interface, X)
     u = S * ones(BI.num_points(m.interface))
     @test u[1] == u[2]
     @test maximum(abs, u .- [1.0, 1.0, 1 / 1.8]) < 1e-6

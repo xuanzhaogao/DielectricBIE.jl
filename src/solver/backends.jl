@@ -440,14 +440,15 @@ The defaults elsewhere are `2.0` and `120`. Each explicit setting overrides its 
   panel's diameter of one of its nodes; a target in a panel's plane with a parallel normal gets a zero Dᵀ row), flat
   panels only (polyhedron panels; a flat callable map with `assume_flat = true`).
 - `CurvedPanel`s using the Julia rule (GCQ rule in u, the edge at u = 0): the rows of
-  [`DielectricBIE.gcq_curved_row`](@ref) minus the node rule. A target is near a panel when it lies within `η_gcq` × L of one of its
-  nodes, L the panel's larger mean chord (across u or across v; with `gcq_far = :direction` the one across u), and the
-  panel's own nodes always are: they get its on-surface rows. A curved GCQ rule must have no node in its weighted
+  [`DielectricBIE.gcq_curved_row`](@ref) minus the node rule. A target is near a panel when it lies within
+  `η_gcq` × L of one of its nodes, where L is the larger mean chord across u or v (`gcq_far = :direction`
+  uses the u chord). The panel's own nodes always get on-surface rows. A curved GCQ rule must have no node in its weighted
   edge segment [0, 2^-K] (else an `ArgumentError`, before any row is computed); graded grids, the default, guarantee
   it. The Julia quadrature uses a polynomial copy of the chart for box geometry. Nearly grazing rows may lose
   digits as the gap approaches the scale of the Float64 input rounding.
   `reuse` is ignored. With `curved_gl = :sctl`, the GL×GL panels are SCTL elements of their own order, whose geometry
-  is SCTL's interpolant of the map.
+  is SCTL's interpolant of the map. With `curved_gl = :julia`, `quad_tol`, `η_leaf` and `max_depth`
+  do not affect curved rows under tensor admission.
 
 `gcq_far` other than `:max` and `:direction`, `admission` other than `:auto`, `:tensor` and `:planar`, `quad_tol` or `η_gcq`
 not positive, `η_leaf` < 0, `max_depth` < 0, and `curved_gl` outside `(:sctl, :julia)` are `ArgumentError`s.
@@ -500,9 +501,9 @@ function _curved_sources(ps, sources, curved_gl)
     return gl, gcq
 end
 
-function _log_curved_build(kernel, rows, boxes, caps, start)
+function _log_curved_build(kernel, rows, boxes, caps, copy_error, start)
     seconds = round(time() - start; digits = 3)
-    @info "curved near kernel=$kernel rows=$rows boxes=$boxes caps=$caps seconds=$seconds"
+    @info "curved near kernel=$kernel rows=$rows boxes=$boxes caps=$caps copy_error=$copy_error seconds=$seconds"
 end
 
 function _gcq_curved_near_corrections(q::GCQNearQuad, interface::DielectricInterface{<:CurvedPanel},
@@ -524,15 +525,16 @@ function _gcq_curved_near_corrections(q::GCQNearQuad, interface::DielectricInter
         _curved_gl_near_blocks(interface, gl, :dt, X, Nrm, _node_owners(interface); tol = q.quad_tol, policy)
     end
     boxes = caps = 0
+    copy_error = 0.0
     if !isempty(gcq)
         targets, gcq_blocks, stats = _gcq_curved_dt_blocks(interface, gcq; η_gcq = q.η_gcq, gcq_far = q.gcq_far,
                                                           policy, ntasks)
         tsl[gcq] = getproperty.(targets, :ts)
         blocks[gcq] = gcq_blocks
-        boxes, caps = stats.boxes, stats.caps
+        boxes, caps, copy_error = stats.boxes, stats.caps, stats.copy_error
     end
     C = _blocks_to_csc(n, n, tsl, panel_column_ranges(interface), blocks; keep_zeros = true)
-    q.verbose && _log_curved_build(:dt, sum(length, tsl; init = 0), boxes, caps, start)
+    q.verbose && _log_curved_build(:dt, sum(length, tsl; init = 0), boxes, caps, copy_error, start)
     return C
 end
 
@@ -567,7 +569,7 @@ function _gcq_curved_dt_blocks(interface, gcq; η_gcq, gcq_far, policy, ntasks)
         on = [owner[t] == k ? (P.ru.x[(loc[t] - 1) ÷ nv + 1], P.rv.x[mod1(loc[t], nv)]) : (NaN, NaN) for t in ts]
         targets[i] = (; ts, X = local_x, N = normals, on)
     end
-    blocks, stats = _curved_rows_threaded(ps[gcq], :dt, targets; ntasks)
+    blocks, stats = _curved_rows_threaded(ps[gcq], :dt, targets; ntasks, panel_ids = gcq)
     _tforeach(eachindex(gcq)) do i
         P = ps[gcq[i]]
         _sub_node_rule!(blocks[i], P.points, P.weights, targets[i].ts, X, Nrm, :dt, policy)
@@ -593,7 +595,10 @@ function _gcq_curved_nearest(P::CurvedPanel, X::Matrix{Float64}, tree, rad::Real
     return cand, dmin
 end
 
+# Fixed chunks keep task scheduling independent of row arithmetic and amortize each workspace.
 const CURVED_NEAR_CHUNK = 64
+# Allow 1e-13 relative chart error or the coordinate rounding budget on a translated panel.
+const CURVED_COPY_WARN_TOL = 1e-13
 
 function _curved_rows_threaded(P::CurvedPanel, kind::Symbol, X, N, on; ntasks::Int = Threads.nthreads())
     blocks, _ = _curved_rows_threaded([P], kind, [(; X, N, on)]; ntasks)
@@ -601,7 +606,8 @@ function _curved_rows_threaded(P::CurvedPanel, kind::Symbol, X, N, on; ntasks::I
 end
 
 # The source panels arrive in order. Each task reuses its workspace while its chunks belong to the same panel.
-function _curved_rows_threaded(ps, kind::Symbol, targets; ntasks::Int = Threads.nthreads())
+function _curved_rows_threaded(ps, kind::Symbol, targets;
+                              ntasks::Int = Threads.nthreads(), panel_ids = eachindex(ps))
     ntasks > 0 || throw(ArgumentError("ntasks must be positive"))
     kind in (:dt, :sl) || throw(ArgumentError("kind must be :dt or :sl, got :$kind"))
     for T in targets
@@ -614,12 +620,26 @@ function _curved_rows_threaded(ps, kind::Symbol, targets; ntasks::Int = Threads.
              for j in 1:CURVED_NEAR_CHUNK:size(B, 1)]
     counts = fill((0, 0), min(ntasks, length(items)))
     next = Threads.Atomic{Int}(1)
-    _blas_single() do
+    copy_error = _blas_single() do
         # Fit each active panel's chart once. The copy is read-only during row integration.
         copies = Vector{_ChartCopy}(undef, length(ps))
         _tforeach(eachindex(ps)) do k
             isempty(targets[k].X) || (copies[k] = _chart_copy(ps[k]))
         end
+        max_error = warn_error = 0.0
+        warn_panel = 0
+        for k in eachindex(copies)
+            isempty(targets[k].X) && continue
+            err = copies[k].err
+            max_error = max(max_error, err)
+            if err > max(warn_error, CURVED_COPY_WARN_TOL)
+                P = ps[k]
+                if err > 1e3 * eps() * _norm3(P.anchor) / _gcq_curved_diam(P)
+                    warn_panel, warn_error = panel_ids[k], err
+                end
+            end
+        end
+        warn_panel != 0 && @warn "Curved panel chart copy exceeds the relative error budget" panel = warn_panel err = warn_error
         @sync for worker in eachindex(counts)
             Threads.@spawn begin
                 panel = boxes = caps = 0
@@ -641,9 +661,10 @@ function _curved_rows_threaded(ps, kind::Symbol, targets; ntasks::Int = Threads.
                 counts[worker] = (boxes, caps)
             end
         end
+        max_error
     end
-    return blocks, (rows = sum(B -> size(B, 1), blocks; init = 0),
-                    boxes = sum(first, counts; init = 0), caps = sum(last, counts; init = 0))
+    return blocks, (; rows = sum(B -> size(B, 1), blocks; init = 0),
+                    boxes = sum(first, counts; init = 0), caps = sum(last, counts; init = 0), copy_error)
 end
 
 """
@@ -1106,7 +1127,7 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:C
     tsl[gcq] = getproperty.(targets, :ts)
     blocks[gcq] = gcq_blocks
     C = _blocks_to_csc(size(Xt, 2), num_points(interface), tsl, panel_column_ranges(interface), blocks; keep_zeros = true)
-    ev.verbose && _log_curved_build(:sl, sum(length, tsl; init = 0), stats.boxes, stats.caps, start)
+    ev.verbose && _log_curved_build(:sl, sum(length, tsl; init = 0), stats.boxes, stats.caps, stats.copy_error, start)
     F = _pottrg_far(ev.far, interface, Xt)
     return _serial_map(σ -> F * σ .+ C * σ, size(Xt, 2), num_points(interface))
 end
@@ -1165,7 +1186,7 @@ function _gcq_curved_sl_blocks(ps, gcq, Xt::Matrix{Float64}, hit, near)
         X = [isnan(uv[1]) ? _gcq_target_frame(ps, P, Xt, hit, t) : curved_lpoint(P, uv...) for (t, uv) in zip(ts, on)]
         targets[i] = (; ts, X, N = nothing, on)
     end
-    blocks, stats = _curved_rows_threaded(ps[gcq], :sl, targets)
+    blocks, stats = _curved_rows_threaded(ps[gcq], :sl, targets; panel_ids = gcq)
     _tforeach(eachindex(gcq)) do i
         blocks[i] .-= _sl_node_rule_block(ps[gcq[i]], Xt, targets[i].ts)
     end

@@ -1,8 +1,3 @@
-# The largest distance between the panel's corners sets the scale of the on-panel test.
-_gcq_curved_diam(P::CurvedPanel) = _curved_diam(P, 0.0, 1.0, 0.0, 1.0)
-# On-panel classification also allows for the curved potential's snapping floor.
-_gcq_on_tol(diam::Real, hbox::Real = 0.0) = max(GCQ_CURVED_ON * diam, hbox)
-
 """
     DielectricBIE.gcq_curved_row(kind, P, x; n = nothing, on = nothing, η = nothing, maxdepth = nothing, ws = nothing)
         -> Vector{Float64}
@@ -45,16 +40,12 @@ function gcq_curved_row(kind::Symbol, P::CurvedPanel, x::NTuple{3, Float64}; n =
                                   η = something(η, pws.η), maxdepth = something(maxdepth, pws.maxdepth)))
 end
 
-# The conditions of a target on the panel, checked by the on-panel rows and, before their threaded rows, by GCQNearQuad
-# and GCQPotential (`who`, the caller named in the ArgumentError). The panel's rule in v must have one segment and no
-# weight (the Duffy region's v-basis; its GCQ rule is in u)
+# Self rows require a single unweighted segment in v.
 _gcq_check_vrule(P::CurvedPanel, who::AbstractString) =
     length(P.rv.segs) == 1 && P.rv.pw == 0 ||
     throw(ArgumentError("$who: a CurvedPanel's GCQ rule must be in u, its rule in v of one unweighted segment (GCQ " *
                         "rules in v are not supported)"))
-# and the target's parameter u0 must lie past the weighted edge segment [0, 2^-K] (ru.pw ≠ 0), where the density's u^pw
-# is singular in the Duffy region: the target's fine u-segment k, taken from u0, never from x (a target at u0 = 0 is in
-# the edge segment); `what` names the target
+# The target must lie past any weighted edge segment, where the density is singular.
 function _gcq_check_edge_segment(ru::TensorRule1D, u0, who::AbstractString, what::AbstractString)
     k = clamp(searchsortedlast(ru.segs, (u0, Inf)), 1, length(ru.segs))
     ru.segs[k][1] == 0 && ru.pw != 0 &&

@@ -414,13 +414,10 @@ The GCQ solvers take the same keywords:
 
 ### Curved surfaces
 
-With `admission = :tensor`, curved surfaces keep their existing engine. GCQ rows use the exact panel map
-via [`DielectricBIE.gcq_curved_row`](@ref). Each Gauss–Legendre × Gauss–Legendre panel goes through one SCTL
-element, with the same order in both directions. Use `n_quad = 8, 12, 16` or `20` for all-GL curved meshes
-with the batch-potential defaults. Unsupported orders below 8, such as `n_quad = 6`, raise an
-`ArgumentError` that identifies the panel and lists the accepted SCTL element orders, which also
-include 4. The meshers limit the aspect ratio to [`GL_MAX_ASPECT`](@ref).
-Unifying the curved engine with the shared builder is future work.
+With `admission = :tensor`, curved GCQ panels use a Float64 box tree and a polar rule for self rows
+via [`DielectricBIE.gcq_curved_row`](@ref). By default, `curved_gl = :sctl` sends Gauss–Legendre panels
+to SCTL, which requires the same order of 4, 8, 12, 16 or 20 in both directions.
+Set `curved_gl = :julia` to use the Julia quadrature for Gauss–Legendre panels as well.
 
 ### Deprecated wrappers
 

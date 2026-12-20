@@ -1,4 +1,7 @@
+# Fit once at 48 to resolve tangent decay on coarse and warped panels.
 const CURVED_COPY_MAX_DEGREE = 48
+# Keep the tangent tail down to rounding scale to limit endpoint curvature error.
+const CURVED_COPY_TAIL_TOL = 3e-16
 
 # A[i, j, k] multiplies T_{i-1}(2u - 1) T_{j-1}(2v - 1) in the residual of coordinate k.
 struct _ChartCopy
@@ -12,14 +15,7 @@ end
 
 @inline _copy_affine(c::_ChartCopy, u, v) = c.origin .+ u .* c.du .+ v .* c.dv
 
-function _chart_copy(P::CurvedPanel; n::Union{Nothing, Int} = nothing)
-    D = _curved_diam(P, 0.0, 1.0, 0.0, 1.0)
-    copy = _fit_chart_copy(P, something(n, CURVED_COPY_MAX_DEGREE), D; truncate = n === nothing)
-    if n === nothing && copy.err > max(1e-13, 1e3 * eps() * _norm3(P.anchor) / D)
-        @warn "Curved panel chart copy exceeds the relative error budget" err = copy.err maxlog = 1
-    end
-    return copy
-end
+_chart_copy(P::CurvedPanel) = _fit_chart_copy(P, CURVED_COPY_MAX_DEGREE, _gcq_curved_diam(P))
 
 function _copy_chebyshev_transform(n)
     nodes = [(1 + cospi((2a - 1) / (2n))) / 2 for a in 1:n]
@@ -46,7 +42,7 @@ function _copy_antiderivative!(B, a)
     return nothing
 end
 
-function _fit_chart_copy(P::CurvedPanel, degree::Int, D; truncate)
+function _fit_chart_copy(P::CurvedPanel, degree::Int, D)
     nodes, transform = _copy_chebyshev_transform(degree)
     origin = curved_lpoint(P, 0.0, 0.0)
     # Differentiate the position chart, including any quadrature used to form its local offsets.
@@ -75,19 +71,15 @@ function _fit_chart_copy(P::CurvedPanel, degree::Int, D; truncate)
         mul!(tmp, transform, view(samples_u, :, :, k))
         mul!(view(coeff_u, :, :, k), tmp, transpose(transform))
     end
-    nu = nv = ne = degree
-    if truncate
-        # Measure the tails relative to the full tangent series, including its affine slope.
-        tail_tol = 3e-16
-        max_u = max(maximum(k -> abs(coeff_u[1, 1, k] + du[k]), 1:3),
-                    maximum(abs, view(coeff_u, 2:degree, :, :); init = 0.0),
-                    maximum(abs, view(coeff_u, 1, 2:degree, :); init = 0.0))
-        max_v = max(maximum(k -> abs(coeff_v[1, k] + dv[k]), 1:3),
-                    maximum(abs, view(coeff_v, 2:degree, :); init = 0.0))
-        nu = something(findlast(i -> maximum(abs, view(coeff_u, i, :, :)) > tail_tol * max_u, 1:degree), 1)
-        nv = something(findlast(j -> maximum(abs, view(coeff_u, :, j, :)) > tail_tol * max_u, 1:degree), 1)
-        ne = something(findlast(j -> maximum(abs, view(coeff_v, j, :)) > tail_tol * max_v, 1:degree), 1)
-    end
+    # Measure the tails relative to the full tangent series, including its affine slope.
+    max_u = max(maximum(k -> abs(coeff_u[1, 1, k] + du[k]), 1:3),
+                maximum(abs, view(coeff_u, 2:degree, :, :); init = 0.0),
+                maximum(abs, view(coeff_u, 1, 2:degree, :); init = 0.0))
+    max_v = max(maximum(k -> abs(coeff_v[1, k] + dv[k]), 1:3),
+                maximum(abs, view(coeff_v, 2:degree, :); init = 0.0))
+    nu = something(findlast(i -> maximum(abs, view(coeff_u, i, :, :)) > CURVED_COPY_TAIL_TOL * max_u, 1:degree), 1)
+    nv = something(findlast(j -> maximum(abs, view(coeff_u, :, j, :)) > CURVED_COPY_TAIL_TOL * max_u, 1:degree), 1)
+    ne = something(findlast(j -> maximum(abs, view(coeff_v, j, :)) > CURVED_COPY_TAIL_TOL * max_v, 1:degree), 1)
     # Integration raises the degree by one in u for the interior and in v for the edge.
     n, m = nu + 1, max(nv, ne + 1)
     A = zeros(n, m, 3)
@@ -213,60 +205,6 @@ function _copy_grid!(Y, Yu, Yv, c::_ChartCopy, us, vs, ws::_CopyGridWS)
     return nothing
 end
 
-# Successive triples (T_k(x), T_k(x0), D_k). Form the first difference before translating the parameters.
-struct _CopyDiffBasis
-    x::Float64
-    x0::Float64
-    dx::Float64
-end
-
-_copy_diff_basis(u0, u) = _CopyDiffBasis(2u - 1, 2u0 - 1, 2 * (u - u0))
-Base.IteratorSize(::Type{_CopyDiffBasis}) = Base.IsInfinite()
-
-@inline function Base.iterate(b::_CopyDiffBasis)
-    first = (1.0, 1.0, 0.0)
-    return first, ((b.x, b.x0, b.dx), first)
-end
-
-@inline function Base.iterate(b::_CopyDiffBasis, state)
-    t, t0, d = state[1]
-    pt, pt0, pd = state[2]
-    next = (muladd(2b.x, t, -pt), muladd(2b.x0, t0, -pt0), _copy_diff_step(2b.x, 2b.dx, d, t0, pd))
-    return state[1], (next, state[1])
-end
-
-@inline function _copy_diff_column(A, j, k, us)
-    ad = a0 = 0.0
-    @inbounds for (i, (_, t0, d)) in zip(axes(A, 1), us)
-        a = A[i, j, k]
-        ad = muladd(a, d, ad)
-        a0 = muladd(a, t0, a0)
-    end
-    return ad, a0
-end
-
-@inline _copy_diff_sum(s, ad, a0, t, d) = muladd(a0, d, muladd(ad, t, s))
-
-@inline function _copy_diff_component(A, k, us, vs)
-    s = 0.0
-    for (j, (t, _, d)) in zip(axes(A, 2), vs)
-        ad, a0 = _copy_diff_column(A, j, k, us)
-        s = _copy_diff_sum(s, ad, a0, t, d)
-    end
-    return s
-end
-
-function _copy_diff(c::_ChartCopy, u0::Float64, v0::Float64, u::Float64, v::Float64)
-    us, vs = _copy_diff_basis(u0, u), _copy_diff_basis(v0, v)
-    affine = (u - u0) .* c.du .+ (v - v0) .* c.dv
-    # Reuse the u basis across columns at every fitted degree.
-    basis = Vector{NTuple{3, Float64}}(undef, size(c.A, 1))
-    @inbounds for (i, term) in zip(eachindex(basis), us)
-        basis[i] = term
-    end
-    return affine .+ ntuple(k -> _copy_diff_component(c.A, k, basis, vs), Val(3))
-end
-
 @inline _copy_diff_step(x, dx, d, t0, prev) = muladd(x, d, muladd(dx, t0, -prev))
 
 function _copy_target_basis!(T0, u0)
@@ -371,8 +309,9 @@ function _copy_point_basis!(basis, u0, Δ, n)
     return T, D, dT
 end
 
-# A Duffy triangle repeats the coordinate perpendicular to its side on
-# every ray. Pack its radial tables so each coordinate uses one product with A.
+# The first nρ rows hold the radial basis, and the next nρ its differences from the target.
+# Rows 2nρ + 1 through 3nρ hold radial derivatives, and the last row holds the target basis.
+# The packed rows share one multiplication by the chart coefficients per coordinate.
 function _copy_polar_triangle!(Y, Yn, Yt, c, u0, v0, du, dv, nρ, radial, U0, along, tmp, swap)
     n, m, _ = size(c.A)
     nr, ns = swap ? (m, n) : (n, m)

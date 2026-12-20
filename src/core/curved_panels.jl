@@ -18,7 +18,8 @@ ForwardDiff. Stores per-node local and absolute points,
 unit normals (along y_u × y_v, negated with `flip`) and weights J ru.w rv.w, J = |y_u × y_v|.
 Nodes are ordered (i_u, j_v) -> (i-1) n_v + j, as for `TensorPanel`.
 
-The Julia curved near and self quadrature works throughout in Float64. Relative row accuracy is
+The Julia curved near and self quadrature differentiates `lmap` even when `dmap` is supplied,
+so `lmap` must accept ForwardDiff dual numbers. The quadrature works throughout in Float64. Relative row accuracy is
 about 1e-12, including for self rows. For nearly grazing targets, the relative error can grow
 roughly as the input rounding error divided by the gap. Accuracy is judged by the retained digits
 in the solved densities, polarizabilities, capacitances and potentials on the standard fixtures.

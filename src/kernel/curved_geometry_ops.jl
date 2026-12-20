@@ -6,6 +6,11 @@ _curved_diam(P, ua, ub, va, vb) = (c = [collect(curved_lpoint(P, u, v)) for (u, 
                                          ((ua, va), (ub, va), (ub, vb), (ua, vb))];
                                    maximum(norm(c[i] - c[j]) for i in 1:4 for j in 1:4))
 
+# The largest distance between the panel's corners sets the scale of the on-panel test.
+_gcq_curved_diam(P::CurvedPanel) = _curved_diam(P, 0.0, 1.0, 0.0, 1.0)
+# On-panel classification also allows for the curved potential's snapping floor.
+_gcq_on_tol(diam::Real, hbox::Real = 0.0) = max(GCQ_CURVED_ON * diam, hbox)
+
 _dot3(a, b) = a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
 _cross3(a, b) = (a[2] * b[3] - a[3] * b[2], a[3] * b[1] - a[1] * b[3], a[1] * b[2] - a[2] * b[1])
 _norm3(a) = sqrt(_dot3(a, a))

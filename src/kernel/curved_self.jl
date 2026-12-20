@@ -1,13 +1,38 @@
+# Aspect 1.5 resolved the stretched-panel rows at modest build cost.
 const CURVED_SELF_ASPECT = 1.5
+# Refine until corner tangent lengths are within a factor of two of the target lengths.
 const CURVED_SELF_METRIC = 2.0
 # Rays crossing a whole curved segment need the higher radial order.
 const CURVED_SELF_NRHO = 24
 # Sides spanning a whole curved segment need the higher angular order.
 const CURVED_SELF_NSIDE = 32
-const CURVED_SELF_WEIGHTED_NRHO = 24
+# The eighth-power map smooths the weighted density at the first segment endpoint.
 const CURVED_SELF_WEIGHTED_POWER = 8
 
 _curved_self_weighted(ua, pw) = iszero(ua) && !iszero(pw)
+
+struct _CurvedSelfWS
+    rects::Vector{NTuple{4, Float64}}
+    du::Vector{Float64}
+    dv::Vector{Float64}
+    w::Vector{Float64}
+    counts::Vector{Int}
+    radial::Matrix{Float64}
+    center::Vector{Float64}
+    along::_CopyPointBasis
+    tmp::Matrix{Float64}
+    D::Matrix{Float64}
+    Yu::Matrix{Float64}
+    Yv::Matrix{Float64}
+    Lu::Matrix{Float64}
+    Lv::Matrix{Float64}
+    basis_points::Vector{Float64}
+    basis_denom::Vector{Float64}
+    fine_row::Matrix{Float64}
+    basis_tmp::Matrix{Float64}
+    grid_work::_CopyGridDiffWS
+    grid_diff::Array{Float64, 3}
+end
 
 function _CurvedSelfWS(ws, nρ)
     P = ws.P
@@ -15,7 +40,6 @@ function _CurvedSelfWS(ws, nρ)
     degree_size = max(n, m)
     nz, mz = length(P.ru.z0), length(P.rv.z0)
     nside = CURVED_SELF_NSIDE
-    _curved_self_weighted(first(P.ru.segs)[1], P.ru.pw) && (nρ = max(nρ, CURVED_SELF_WEIGHTED_NRHO))
     N = 8 * nρ * nside
     du, dv, w = ntuple(_ -> sizehint!(Float64[], N), 3)
     return _CurvedSelfWS(sizehint!(NTuple{4, Float64}[], 2), du, dv, w, zeros(Int, 4),
@@ -30,6 +54,7 @@ end
 function _curved_self_segments(ru, u)
     k = clamp(searchsortedlast(ru.segs, (u, Inf)), 1, length(ru.segs))
     a, b = ru.segs[k]
+    # Four machine epsilons absorb rounding when locating a target at a segment break.
     k > 1 && abs(u - a) <= 4eps() && return a, (k - 1):k
     k < length(ru.segs) && abs(u - b) <= 4eps() && return b, k:(k + 1)
     return u, k:k
@@ -37,23 +62,18 @@ end
 
 # Take the cell and its neighbours inside each segment, using the same midpoint cuts as the walk.
 # Halve the longer physical cell side for aspect, then halve both sides if the corner tangents vary too much.
-function _curved_self_rects!(rects, ru, copy, u, v, cells, Lu, Lv)
-    function cut(a, b, t)
-        t == 0 && return a
-        t == 1 && return b
-        m = (a + b) / 2
-        t == 0.5 && return m
-        return t < 0.5 ? cut(a, m, 2t) : cut(m, b, 2t - 1)
-    end
+function _curved_self_rects!(rects, ru, chart, u, v, cells, Lu, Lv)
     bounds(a, b, x, h) = begin
         j = min(floor((x - a) / (b - a) / h), inv(h) - 1)
-        (cut(a, b, max(0.0, (j - 1) * h)), cut(a, b, min(1.0, (j + 2) * h)))
+        (_curved_dyadic_cut(a, b, max(0.0, (j - 1) * h)),
+         _curved_dyadic_cut(a, b, min(1.0, (j + 2) * h)))
     end
-    widths = map((first(cells), last(cells))) do k
+    segments = length(cells) == 1 ? (first(cells),) : (first(cells), last(cells))
+    widths = map(segments) do k
         a, b = ru.segs[k]
         (b - a) * Lu
     end
-    hu, hv = (1.0, 1.0), 1.0
+    hu, hv = map(_ -> 1.0, widths), 1.0
     while min(hu..., hv) >= eps()
         U, V = hu .* widths, hv * Lv
         if maximum(U) > CURVED_SELF_ASPECT * V
@@ -68,7 +88,7 @@ function _curved_self_rects!(rects, ru, copy, u, v, cells, Lu, Lv)
                 push!(rects, (s, t, a, b))
             end
             affine = all(Iterators.product((first(rects)[1], last(rects)[2]), (a, b))) do (s, t)
-                A, B = map(_norm3, _copy_tangents(copy, s, t))
+                A, B = map(_norm3, _copy_tangents(chart, s, t))
                 Lu / CURVED_SELF_METRIC <= A <= Lu * CURVED_SELF_METRIC &&
                     Lv / CURVED_SELF_METRIC <= B <= Lv * CURVED_SELF_METRIC
             end
@@ -94,6 +114,7 @@ function _curved_self_basis!(L, τ, denom, r, k, u0, offsets, pw)
             denom[j] += term
         end
     end
+    # Reuse τ to hold the weights after forming the barycentric terms.
     @inbounds for j in eachindex(offsets)
         weight = iszero(pw) ? 1.0 : (u0 + offsets[j])^pw
         τ[j] = weight
@@ -202,7 +223,14 @@ function _curved_self_row!(rows, ws, kind, x, on, η, maxdepth)
     G = (_dot3(yu, yu), _dot3(yu, yv), _dot3(yv, yv))
     normal = _cross3(yu, yv)
     normal = ((P.flip ? -1.0 : 1.0) / _norm3(normal)) .* normal
-    nρ = max(CURVED_SELF_NRHO, max(length(P.ru.z0), length(P.rv.z0)) + 4)
+    nz_u, nz_v = length(P.ru.z0), length(P.rv.z0)
+    nρ = if is_gl_panel(P)
+        # Along a ray the tensor basis has degree nz_u + nz_v − 2, and GL with nρ points is exact to 2nρ − 1.
+        max(CURVED_SELF_NRHO, cld(nz_u + nz_v, 2) + 12)
+    else
+        # Keep the established order on GCQ panels, where each polar rectangle lies inside one fine segment.
+        max(CURVED_SELF_NRHO, max(nz_u, nz_v) + 4)
+    end
     work = ws.self
     if work === nothing
         work = ws.self = _CurvedSelfWS(ws, nρ)
@@ -210,8 +238,7 @@ function _curved_self_row!(rows, ws, kind, x, on, η, maxdepth)
     rects = _curved_self_rects!(work.rects, P.ru, ws.copy, u, v, cells, sqrt(G[1]), sqrt(G[3]))
     for (k, rect) in zip(cells, rects)
         weighted = _curved_self_weighted(rect[1], P.ru.pw)
-        order = weighted ? max(nρ, CURVED_SELF_WEIGHTED_NRHO) : nρ
-        _curved_polar_row!(ws.row, ws, work, kind, normal, (u, v), G, rect, k, order, weighted)
+        _curved_polar_row!(ws.row, ws, work, kind, normal, (u, v), G, rect, k, nρ, weighted)
         _curved_add_row!(rows, 1, ws.row)
     end
     exclusion = (first(rects)[1], last(rects)[2], first(rects)[3], first(rects)[4])

@@ -16,9 +16,8 @@
 #   height (within the mesh floor hb) and a parallel target normal [R-jj, R-nn, R-rr]. A TensorPanel can omit the
 #   row when all its node terms are zero. A retained zero row contributes -(node rule), which cancels the far
 #   sum's term. A target at a resolved gap gets a product row.
-# - placement: a target on a panel node (its owner) as a node, its own panel's at its parameters (a self row for the
-#   single layer, and on a curved panel for Dᵀ too), another panel's through the side they share (_near_target; by its
-#   closest point on a curved panel), any other point by its foot (_near_point);
+# - placement: use the node parameters for own targets, the shared side for neighbouring owners (_near_target),
+#   and the planar foot for other targets (_near_point);
 # - rows: guarded reuse (_reuse_plan) and the traversal's rows (_near_pair_rows!), written into the blocks batch by
 #   batch, then the shared rows copied from their representatives' blocks;
 # - assembly: the zero rows, then the node rule subtracted under the policy (_sub_node_rule!, the decision of the far
@@ -196,7 +195,7 @@ end
 # 1e-9-diameter gap, the smallest the scope's meshes have, stays far above it). The mesh's alone [Codex P4 1(a),
 # ruling R-ll]: a target's snapping and its on-surface test depend on its own coordinate and the mesh, never on the
 # other targets of a batch (a floor of the nodes' and the targets' extent let a far target move every other one onto
-# the surface). (The curved engine keeps its old floor, _snap_hbox, until it goes: Task 5.3.)
+# the surface).
 function _snap_floor(panels)
     box = (Inf, Inf, Inf, -Inf, -Inf, -Inf)
     for P in panels
@@ -416,11 +415,9 @@ end
 """
     _panel_targets(ps, gs, k, ts, X, Nrm, owners, kernel; hon = -1) -> _NearTargets
 
-The targets ts (columns of X, their owners) of source panel k placed on it (gs: the panels' geometries, affine or
-curved): a target that P owns at its node's parameters (w = 0), in its owned cell for the single layer and, on a
-curved panel, for Dᵀ (_self_cell: an ArgumentError in the weighted edge segment of a polyhedron or curved panel's GCQ
-rule); one on another panel's node through the side they share (_near_target; by its closest point on a curved
-panel); any other point by its foot (_near_point), on a TensorPanel in a single-layer build
+Place the targets ts (columns of X) in the source panel's affine frame. An own target uses its node parameters
+(w = 0), with its cell found by _self_cell for the single layer. A neighbouring owner uses the shared side
+(_near_target). Other targets use their planar foot (_near_point). On a TensorPanel in a single-layer build
 (`hon` ≥ 0, the on-surface tolerance) at its foot on the panel when it lies on it (_place_points!). The normals
 Nrm[:, ts] for Dᵀ. The targets go by runs of one owner panel through _place!, a function barrier: the panels of a
 polyhedron mesh differ in their closures' types, so a vector of them is abstract, and placing each target through it
@@ -454,8 +451,8 @@ _placing_panel(ow::Vector{_Owner}, k::Int) = isempty(ow) ? 0 : _owns(ow, k) ? k 
 _placing_owner(ow::Vector{_Owner}, k::Int) = (i = findfirst(o -> o.panel == k, ow); ow[i === nothing ? 1 : i])
 
 # targets rr (owned; the placing owner, _placing_owner, on panel Pt of geometry gt) placed on P (geometry g); own
-# (P === Pt): a target of P's own node at its parameters, in its cell for the single layer and on a curved panel for
-# Dᵀ (an affine panel's own Dᵀ rows are zero: its nodes are no Dᵀ targets of it, the lists' analytic zero rows)
+# (P === Pt): use the node parameters and its cell for the single layer.
+# The analytic zero rows already account for these targets in a Dᵀ build.
 function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, cell::Vector{NTuple{2, Int}},
                  rr::UnitRange{Int}, P, g, Pt, gt, own::Bool, sl::Bool, ts::Vector{Int}, owners, k::Int)
     at = Pt.anchor .- P.anchor
@@ -475,7 +472,7 @@ function _place!(ur::Vector{Float64}, vr::Vector{Float64}, W::Matrix{Float64}, c
     return nothing
 end
 
-# targets rr without owners placed on P by their feet (a curved panel's: closest points)
+# Place targets rr without owners at their feet in P's affine frame.
 function _place_points!(ur, vr, W, cell, rr::UnitRange{Int}, P, g, X::Matrix{Float64}, ts::Vector{Int},
                         hon::Float64)
     @inbounds for r in rr
@@ -488,11 +485,9 @@ end
 
 # On a TensorPanel in a single-layer build (hon ≥ 0), a target on the panel: its projection inside [0, 1]² and its
 # height within hon, the mesh's rounding floor (_snap_floor: coplanar to the rounding of coordinates), is placed at its
-# foot with w = 0, its row the panel's integral at that point of the panel [R-mm]. Not within the curved engine's
-# max(1e-13 × the panel's diameter, floor) (_gcq_on_tol): at a weighted edge the single layer changes like δ^(1 + p)
-# with the height δ (2e-9 of the potential at δ = 8e-14 by a u^-1/3 edge: Codex P4 verify 1, item 1), so a target any
-# farther off keeps its height, its row the off-surface one (_near_point's foot and w). Inside the panel it gets its
-# fine cell (_self_cell), so that its row is Task 1.5's self row: the Duffy rectangle around it plus the walk of the
+# foot with w = 0. A target farther off keeps its height because the single layer at a weighted edge changes like
+# δ^(1 + p) with height δ. Inside the panel, _self_cell identifies the fine cell for the self rule,
+# which integrates a Duffy rectangle around the foot and walks the
 # rest (inside a weighted edge segment too, at a positive parameter: the rectangle's u-extent in [u0/2, 3u0/2]). At a
 # weighted rule's endpoint (u = 0 of a GCQ rule with pw ≠ 0, or v = 0; a GCQ × GCQ vertex: both), where the density's
 # factor is singular and no rectangle fits, and where the rectangle would be narrower than its parameters carry
@@ -835,8 +830,9 @@ sparse matrix, nonzero only in the columns of the panels `sources` (positional; 
 interfaces and for `CurvedPanel` ones under `admission = :planar`, every block entry stored (`_blocks_to_csc`). The
 node rule is subtracted under `policy`, by default that of `default_far_field()` on the nodes
 (`node_rule_policy(default_far_field(), X)`: rcut = 0, the coincident pairs only): the far
-sum this correction is meant for. `CurvedPanel` interfaces under `admission = :tensor`: the curved engine
-(`gcq_curved_row`) and SCTL's GL×GL blocks, the node rule subtracted under the same `policy`.
+sum this correction is meant for. For `CurvedPanel` interfaces under `admission = :tensor`, Dᵀ uses
+`gcq_curved_row` and, with `curved_gl = :sctl`, SCTL's GL×GL blocks. Both subtract the node rule under
+`policy`. Use `GCQPotential` for the curved single layer.
 """
 function near_corrections(q::GCQNearQuad, interface::DielectricInterface,
                           sources::AbstractVector{<:Integer} = eachindex(interface.panels);
@@ -850,8 +846,7 @@ function near_corrections(q::GCQNearQuad, interface::DielectricInterface,
     return _gcq_curved_near_corrections(q, interface, sources; policy = pol)
 end
 
-# dielectric_operator's parts: the builder's (matched far, BlockCorrection), or for the curved branch the same far
-# operator and its policy with the curved engine's CSC
+# Pair the matched far operator with its near correction, using CSC for curved tensor admission.
 function _dt_parts(far::FarField, near::GCQNearQuad, interface::DielectricInterface)
     _on_builder(near, interface) && return _builder_dt_parts(far, near, interface)[1:2]
     F = _matched_far(far, interface)
@@ -863,10 +858,9 @@ end
 """
     near_potential_blocks(itf, X; q::GCQPotential) -> (Xs, owners, tsl, blocks)
 
-The near part of GCQPotential `q`'s single layer at the targets X (3 × m) on the interfaces whose potential is the one
-builder's (TensorPanels; flat CurvedPanels under `admission = :planar`: an ArgumentError for CurvedPanels under
-`admission = :tensor`, the curved engine's, as potential_operator routes them), built in the order of a matched build [R3-3,
-R5-2]: the targets snapped onto the nodes they lie on (_snap_targets, `q.scope`'s panels: Xs, the one coordinate the
+The near part of GCQPotential `q`'s single layer at the targets X (3 × m) for TensorPanels and flat CurvedPanels
+under `admission = :planar`. Curved tensor admission uses `potential_operator` instead.
+The builder first snaps targets onto the nodes they lie on (_snap_targets, `q.scope`'s panels: Xs, the one coordinate the
 far sum and the node rule see, and each target's owners), the far operator at Xs (`q.far`: _matched_pottrg_far), its
 pair decision, then the blocks (_near_panel_blocks, :sl): per source panel its near targets tsl[k] (sorted columns of
 Xs) and its block = exact row − node rule under that decision. With `summation = :replace`, the block contains
@@ -877,9 +871,8 @@ foot (_place_points!).
 """
 function near_potential_blocks(itf::DielectricInterface, X::AbstractMatrix; q::GCQPotential)
     _on_builder(q, itf) ||
-        throw(ArgumentError("near_potential_blocks: GCQPotential's potential of CurvedPanels under admission = :tensor " *
-                            "is the curved engine's (gcq_curved_row; potential_operator routes it there), not the one " *
-                            "builder's: pass admission = :planar for flat panels"))
+        throw(ArgumentError("near_potential_blocks: use potential_operator for curved tensor admission, " *
+                            "or pass admission = :planar for flat panels"))
     p = _near_potential(itf, X, q)
     return p.Xs, p.owners, p.tsl, p.blocks
 end

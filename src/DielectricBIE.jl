@@ -137,8 +137,8 @@ include("kernel/curved_geometry_ops.jl")
 include("kernel/duffy.jl")
 include("kernel/curved_copy.jl")
 include("kernel/curved_moments.jl")
-include("kernel/curved_tree.jl")
 include("kernel/curved_self.jl")
+include("kernel/curved_tree.jl")
 include("kernel/near_self.jl")      # self rows: the owned-cell Duffy rectangle and the near traversal of its complement
 include("kernel/gcq_curved_near.jl")
 

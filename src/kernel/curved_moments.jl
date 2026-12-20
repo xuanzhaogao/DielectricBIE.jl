@@ -10,6 +10,7 @@ end
 
 function _CurvedMomentWS(r::TensorRule1D, qz, qbw)
     Q, nz = length(qz), length(r.z0)
+    # The product has degree nz + Q − 2, with four extra points to resolve a smooth weight away from the edge.
     m = cld(nz + Q, 2) + 4
     gl = gausslegendre(m)
     gj = iszero(r.pw) ? gl : gaussjacobi(m, 0.0, r.pw)

@@ -444,9 +444,10 @@ function _near_admit!(leaf!::F, g, ru, rv, T, ws, b::_NearBox, rest::Vector{Int}
         foreach(t -> T.gap[t] = min(T.gap[t], m), near)
     end
     isempty(far) || leaf!(b, far)
+    # Circumradius admission uses one geometry-based split for all remaining targets.
     if !isempty(near) && fac isa Float64
         su, sv = _split_dirs(g, b, T, near[1], sh, fac)
-        su || sv || (su = sv = true)                                # (a geometry that chooses neither: both)
+        su || sv || (su = sv = true)
         _near_split!(leaf!, g, ru, rv, T, ws, b, near, su, sv, fac, max_depth)
     elseif !isempty(near)
         grp = _near_take!(ws)

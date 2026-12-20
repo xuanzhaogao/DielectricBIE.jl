@@ -1,6 +1,10 @@
+# This box order and admission ratio resolved the measured cross rows at the lowest tested build cost.
 const CURVED_NEAR_Q = 24
+# This separation ratio balances box count against quadrature error at order 24.
 const CURVED_NEAR_ETA = 1.5
+# Sixty levels cover dyadic refinement down to the resolution of Float64 panel coordinates.
 const CURVED_NEAR_MAXDEPTH = 60
+# Enlarge the sampled ball to allow for chart curvature between samples.
 const CURVED_BALL_MARGIN = 0.05
 
 struct _CurvedBox
@@ -35,29 +39,6 @@ function _CurvedBoxGrid(copy, Q)
     n = Q + 3
     return _CurvedBoxGrid(zeros(n), zeros(n), zeros(3, n, n), zeros(3, n, n),
                           zeros(3, n, n), _CopyGridWS(copy, n, n))
-end
-
-struct _CurvedSelfWS
-    rects::Vector{NTuple{4, Float64}}
-    du::Vector{Float64}
-    dv::Vector{Float64}
-    w::Vector{Float64}
-    counts::Vector{Int}
-    radial::Matrix{Float64}
-    center::Vector{Float64}
-    along::_CopyPointBasis
-    tmp::Matrix{Float64}
-    D::Matrix{Float64}
-    Yu::Matrix{Float64}
-    Yv::Matrix{Float64}
-    Lu::Matrix{Float64}
-    Lv::Matrix{Float64}
-    basis_points::Vector{Float64}
-    basis_denom::Vector{Float64}
-    fine_row::Matrix{Float64}
-    basis_tmp::Matrix{Float64}
-    grid_work::_CopyGridDiffWS
-    grid_diff::Array{Float64, 3}
 end
 
 # A workspace belongs to one source panel and one task. Each level uses a flat
@@ -144,7 +125,7 @@ end
 
 # Prefer the fine-segment break closest to the midpoint, strictly inside the box.
 function _curved_cut(rule, a, b)
-    mid = (a + b) / 2
+    mid = _curved_midpoint(a, b)
     cut, dist = mid, Inf
     for (s, _) in rule.segs
         d = abs(s - mid)
@@ -155,6 +136,18 @@ function _curved_cut(rule, a, b)
     return cut
 end
 
+# The walk and the self region must form identical midpoints for their cuts to align.
+_curved_midpoint(a, b) = (a + b) / 2
+
+function _curved_dyadic_cut(a, b, t)
+    t == 0 && return a
+    t == 1 && return b
+    mid = _curved_midpoint(a, b)
+    t == 0.5 && return mid
+    return t < 0.5 ? _curved_dyadic_cut(a, mid, 2t) : _curved_dyadic_cut(mid, b, 2t - 1)
+end
+
+# Leave eight ulps of room so rounded cuts can still make progress.
 _curved_can_halve(a, b) = b - a > 8 * max(eps(a), eps(b))
 
 function _curved_split!(visits, P, box, targets)
@@ -213,7 +206,8 @@ function _curved_walk!(rows, ws, kind, X, N, η, maxdepth;
             end
             box = _curved_box!(ws, visit.rect)
             if overlap
-                # These cuts also define the exclusion. Overlapping boxes must split.
+                # These cuts also define the exclusion, which must align even with a smaller user depth cap.
+                depth >= CURVED_NEAR_MAXDEPTH && error("Curved box still overlaps the self region at depth $depth")
                 start = length(rejected) + 1
                 for j in visit.targets
                     push!(rejected, targets[j])
@@ -254,7 +248,7 @@ function _curved_walk!(rows, ws, kind, X, N, η, maxdepth;
         targets, rejected = rejected, targets
         depth += 1
     end
-    return rows
+    return nothing
 end
 
 function _curved_kernel!(G, Y, JW, kind, x, n)
