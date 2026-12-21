@@ -1,9 +1,8 @@
 # Potentials on the one near builder [R2-4]: GCQPotential's TensorPanel and flat CurvedPanel (polyhedron) methods
 # (src/solver/backends.jl), near_potential_blocks and the build in the order of a matched build (src/solver/near_blocks.jl:
 # the targets snapped, the far operator at the snapped coordinates, its policy, then the blocks), potential_tensor and
-# the planar potentials as its wrappers. The configuration; the owners' coordinates; SCTL's element-local self rows of
-# a shared coordinate whatever the order of its owners; the integrated rows of the snapping (shared coordinates, rounding
-# aliases) on TensorPanel and polyhedron interfaces; the absolute accuracy against closed forms (rect_sl_big,
+# the planar potentials as its wrappers. The configuration, target ownership, and integrated rows at shared or snapped
+# coordinates on TensorPanel and CurvedPanel interfaces; the absolute accuracy against closed forms (rect_sl_big,
 # weighted_sl_big, the polygon's) off the surface, on it inside a weighted edge segment and at its endpoint; the direct
 # and SCTL's far sums; the planar call forms; the differences from the baseline's potentials (reported, not asserted
 # [R4-7]; the real nearbase is compared outside the suite: results/polyhedra3d/110_near_quad_throughput/t42/). Absorbs
@@ -12,7 +11,7 @@ using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra, SparseArrays, Random
 using Test
-using SCTL                                    # SCTL's elements (QuadElemList, node_coord), SCTLFarField
+using SCTL
 include(joinpath(@__DIR__, "..", "kernel", "near_reference.jl"))   # rect_sl_big, weighted_sl_big, _near_row_ref
 include("near_baseline_refs.jl")                                     # ref_snap_to_gl_nodes, ref_gcq_potential_tensor
 
@@ -34,20 +33,6 @@ pp_rect(ru, rv, A, B; kind = :edge) =
 # the box of the absorbed tests (n_quad 3 or 4: GL(3) or GL(4) panels between its GCQ edges and corners)
 pp_box(nq) = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 1, n_quad = nq,
                                          rule = edge_gcq_rule(10.0, 1.0; tol = 1e-4))
-# a TensorPanel with the given points (and weights): a copy of P whose anchor and local origin split the same
-# position differently (its SCTL element, P.anchor + its local map, is the same surface rounded otherwise)
-pp_resplit(P, d, points) = (Q = TensorPanel(P.normal, P.anchor .+ d, P.o .- d, P.eu, P.ev, P.Lu, P.Lv, P.ru, P.rv, P.kind,
-                                            P.plane);
-                            TensorPanel{Float64}(Q.normal, Q.corners, Q.is_edge, Q.kind, Q.anchor, Q.o, Q.eu, Q.ev, Q.Lu,
-                                                 Q.Lv, Q.ru, Q.rv, Q.plane, points, Q.weights))
-# SCTL's element nodes of a panel that is its own element (order p)
-function pp_elem_nodes(P, p)
-    el = QuadElemList(p, 1) do e, u, v
-        collect(P.anchor .+ DB.curved_lpoint(P, u, v))
-    end
-    X = Matrix{Float64}(first(node_coord(el))); close(el)
-    return X
-end
 # ∫_c dA / (4π |x - y|) over the flat convex polygon c (corners in order) at x, in BigFloat (planar_near_rows.jl's
 # sp_polygon_sl: the edges' h ln((ℓ⁺ + R⁺) / (ℓ⁻ + R⁻)) less |d| Ω)
 function pp_polygon_sl(c, x)
@@ -136,62 +121,21 @@ pp_okey(ow) = [(o.panel, o.node) for o in ow]
     @test DB.near_potential_blocks(oct, To; q = GCQPotential()) == planar
 end
 
-# ---- SCTL's element-local self rows of a shared coordinate ----
-
-@testset "pot_sctl_owner_order: each element its own copy of a shared node, whatever the owners' order" begin
-    # Two GL(4) × GL(4) TensorPanels over one square, with the same stored nodes but their maps split differently
-    # between anchor and local origin. The product builder handles their shared nodes, and the public potentials
-    # there are finite. The element-local GL hook applies only to CurvedPanel interfaces.
-    g = DB.gl_tensor_rule(4)
-    A = TensorPanel((0.0, 0.0, 1.0), (0.3, 0.1, 0.7), (0.013, 0.027, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 0.5, 0.4, g, g,
-                    :gl, 1)
-    B = pp_resplit(A, (0.1, 0.1, 0.1), A.points)
-    itf = pp_itf([A, B])
-    T = hcat(reduce(hcat, collect.(A.points)), [0.55, 0.3, 0.9])
-    Xs, owners = DB._snap_targets(itf.panels, :all, T)
-    @test Xs == T && all(t -> pp_okey(owners[t]) == [(1, t), (2, t)], 1:16)
-    tol = 1e-10
-    @test_throws MethodError DB._curved_gl_near_blocks(itf, [1, 2], :sl, Xs, nothing, owners; tol, policy = PP_NR0)
-    σ = [cos(3y[1]) + y[2] for P in (A, B) for y in P.points]
-    u = potential_operator(GCQPotential(far = :direct), itf, T) * σ
-    @test all(isfinite, u)
-end
-
-@testset "pot_sctl_owner_order_polyhedron: the same on flat CurvedPanels (an octahedron's GL panel and a re-split twin)" begin
-    # P: a GL(4) × GL(4) panel of the octahedron (a bilinear map, its own SCTL element of order 4); Q: the same surface
-    # with its anchor moved by d and its map by -d (a callable map), its stored nodes P's, so that SCTL's element nodes
-    # (anchor + map at SCTL's parameters) differ from P's by rounding at some nodes. A target on a stored node owns
-    # both; each element gets its own copy, whatever the owners' order, and its rows are its own self rows (_owner_of's
-    # anchor-frame positions and separate element coordinates).
-    oct = pp_octahedron(nlev = 1, n_quad = 4, tol = 1e-8)
-    P = first(p for p in oct.panels if p.kind == :gl)
-    d = (0.1, 0.1, 0.1)
-    Q0 = CurvedPanel(P.anchor .+ d, (u, v) -> P.lmap(u, v) .- d, P.ru, P.rv; kind = :gl, flip = P.flip)
-    Q = CurvedPanel(Q0.anchor, Q0.lmap, Q0.dmap, Q0.ru, Q0.rv, Q0.kind, Q0.flip, Q0.lpoints, P.points, P.normals, P.weights)
-    itf = DB.DielectricInterface{CurvedPanel, Float64}([P, Q], [2.0, 2.0], [1.0, 1.0])
-    XP, XQ = pp_elem_nodes(P, 4), pp_elem_nodes(Q, 4)
-    @test count(j -> XP[:, j] != XQ[:, j], 1:16) > 0
-    @test maximum(j -> norm(XQ[:, j] .- collect(P.points[j])), 1:16) <= 1e-13 * DB._gl_diam(P)
-    T = hcat(reduce(hcat, collect.(P.points)), collect(P.points[6]) .+ 0.3 .* collect(P.normals[6]))
-    Xs, owners = DB._snap_targets(itf.panels, :all, T)
-    @test Xs == T && all(t -> pp_okey(owners[t]) == [(1, t), (2, t)], 1:16) && isempty(owners[17])
-    @test owners[3][1].local_x == P.lpoints[3] && owners[3][2].local_x == Q.lpoints[3]
-    tol = 1e-10
-    blk(ow, src) = DB._curved_gl_near_blocks(itf, src, :sl, Xs, nothing, ow; tol, policy = PP_NR0)
-    t12, b12 = blk(owners, [1, 2])
-    t21, b21 = blk([reverse(ow) for ow in owners], [1, 2])
-    @test t12 == t21 && b12 == b21
-    q = ElemQuadrature(Laplace3D_FxU())
-    for (k, R) in enumerate((P, Q))
-        el = QuadElemList(4, 1) do e, u, v
-            collect(R.anchor .+ DB.curved_lpoint(R, u, v))
-        end
-        S = self_matrices(q, el; tol)[:, :, 1]; close(el)
-        nr = [i == j ? 0.0 : R.weights[j] / (4π * norm(collect(R.points[i] .- R.points[j]))) for i in 1:16, j in 1:16]
-        @test t12[k][1:16] == 1:16
-        @test maximum(abs, b12[k][1:16, :] .- (S .- nr)) <= 1e-13 * maximum(abs, S)
-    end
-    close(q)
+@testset "curved GL potential: each panel contributes at a shared node" begin
+    u, v = DB.gl_tensor_rule(5), DB.gl_tensor_rule(6)
+    P = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, u^2 / 4), u, v)
+    Q = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, u^2 / 4), u, v)
+    y = collect(P.points[7])
+    targets = [y y .+ 1e-14 .* collect(P.normals[7])]
+    q = GCQPotential(far = :direct)
+    density = [1.0 + x[1] for x in P.points]
+    expected = potential_operator(q, pp_itf([P]), targets) * density
+    both = pp_itf([P, Q])
+    op = potential_operator(q, both, targets)
+    @test expected[1] == expected[2] > 0
+    @test op * [density; 2 .* density] ≈ 3 .* expected rtol = 1e-13
+    changed = GCQPotential(far = :direct, quad_tol = 1e-5, η_leaf = 0.25, max_depth = 0)
+    @test potential_operator(changed, both, targets) * [density; 2 .* density] == op * [density; 2 .* density]
 end
 
 # ---- the integrated rows of the snapping [R4-6] ----
@@ -645,12 +589,7 @@ end
 end
 
 @testset "pot_owner_any_scope: a target on a stored node owns it under every scope" begin
-    # scope decides where a target may be moved (the snapping), not what it lies on: a target equal to a stored node
-    # owns it under :none and :gl as under :all, with the same (panel, node) order and records (Codex P4 3(b): under
-    # :none it had none, so SCTL integrated it with its off-node rule at the node and its proxy-order check passed it).
-    # On a node of a GL panel and of a GCQ edge panel (their self rows) the value is the same under every scope, bit for
-    # bit (GL(3) panels too: SCTL's proxies had no self row there, an ArgumentError). A target 1e-15 off the GCQ node is
-    # moved and owns it under :all only
+    # Targets at stored nodes get the same self rows under every scope. Only :all snaps a nearby target to a GCQ node.
     e = normalize([0.6, -0.48, 0.64])
     for nq in (4, 3)
         itf = pp_box(nq); ps = itf.panels
@@ -851,7 +790,6 @@ end
 @testset "GL panels: potential by the product route" begin
     G(d) = 1 / (4π * sqrt(d[1]^2 + d[2]^2 + d[3]^2))
     rng = MersenneTwister(11)
-    # GL(3) and GL(4) panels (once proxies of SCTL order 4 and SCTL elements themselves)
     boxes = Dict(nq => pp_box(nq) for nq in (3, 4))
     for nq in (3, 4)
         itf = boxes[nq]
@@ -876,8 +814,6 @@ end
         for qt in (1e-12, 1e-6)
             u = DB.potential_tensor(itf, σ, Tt; quad_tol = qt)
             ref = [part(x, qt) for x in Tt]
-            # 2.7e-15, 2.3e-15 (n_quad 3), 1.6e-15, 2.4e-15 (n_quad 4) measured (relative to max|u|; with SCTL's GL
-            # rows the check was absolute, 1e-13 × max|Cσ|, Cσ SCTL's correction ~2)
             @test maximum(abs, u - ref) / maximum(abs, ref) < 3e-14
         end
         u = DB.potential_tensor(itf, σ, Tt; quad_tol = 1e-12)
@@ -934,8 +870,7 @@ end
         end
         @test abs(ug[1] - un[1]) <= 1e-10 * abs(un[1])
     end
-    # on a node of a GL(3) panel (once an SCTL proxy without a self row, an ArgumentError): the product self row, as
-    # GCQPotential's
+    # Both entry points give the same self row at a node of a GL(3) panel.
     p3 = boxes[3].panels[findfirst(is_gl_panel, boxes[3].panels)]
     σ3 = randn(rng, DB.num_points(boxes[3]))
     u3 = DB.potential_tensor(boxes[3], σ3, [p3.points[1]])

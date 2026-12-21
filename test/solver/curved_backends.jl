@@ -1,109 +1,31 @@
-# GCQNearQuad on curved interfaces: the GCQ edge panels' near and self rows in Julia (gcq_curved_row), SCTL's for the
-# Gauss-Legendre × Gauss-Legendre panels, and solves on curved bodies (patches from test/shape/lens_patches.jl).
+# Curved near corrections, potentials, and solves.
 using DielectricBIE
 import DielectricBIE as BI
 using LinearAlgebra, SparseArrays, Random
-using SCTL
 using HCubature
 using Test
 
 include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
 
 # Dᵀ alone: SCTL's far field plus the near correction
-function dt_operator(itf, q::BI.NearQuadrature)
-    return dt_operator(itf, near_corrections(q, itf))
-end
 function dt_operator(itf, Cm::AbstractMatrix)
     F = BI.far_field_operator(SCTLFarField(tol = 1e-12), itf)
     C = BlockCorrection(Cm, itf)
     return x -> BI.apply_far!(zeros(length(x), 1), F, reshape(x, :, 1))[:, 1] .+ C * x
 end
 nodes_of(itf) = reduce(vcat, [p.points for p in itf.panels])
-@testset "Curved GL: snapped own nodes get SCTL's Duffy self rows" begin
-    sphere = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 4.0, 4.0, 1.0))
-    panels = curved_gcq_mesh(sphere; n_quad = 8, m = 2).interface.panels
-    P = first(filter(p -> is_gl_panel(p) && p.flip, panels))
-    @test !(P.lmap isa BI._BilinearMap)
-    el = QuadElemList(8, 1) do _, u, v
-        collect(P.anchor .+ curved_lpoint(P, u, v))
-    end
-    quad = ElemQuadrature(Laplace3D_FxdU())
-    Xe, Ne, self = try
-        nodes, normals = node_coord(el)
-        rows = self_matrices(quad, el; tol = 1e-12, trg_normal_dot_prod = true)[:, :, 1]
-        nodes, normals, rows
-    finally
-        close(quad)
-        close(el)
-    end
-
-    # The far rule keeps this displaced stored node. Only the element-local copy gets a Duffy row.
-    diam = BI._gl_diam(P)
-    P.points[1] = Tuple(Xe[:, 1] .+ (4e-14 * diam) .* Ne[:, 1])
-    itf = DielectricInterface([P], [4.0], [1.0])
-    X, Nrm = BI._interface_targets_normals(itf)
-    @test 0 < norm(X[:, 1] - Xe[:, 1]) < 1e-13 * diam
-    @test dot(Ne[:, 1], Nrm[:, 1]) < 0
-    targets = collect(axes(X, 2))
-    tsl, blocks = BI._curved_gl_near_blocks(itf, [1], :dt, X, Nrm, BI._node_owners(itf);
-                                          tol = 1e-12, policy = BI._NodeRulePolicy(0.0))
-    @test only(tsl) == targets
-    # SCTL returns -Dᵀ with the element's normal. The flipped panel reverses that sign.
-    ref = self .- dt_node_rule_block(itf, 1, targets)
-    @test maximum(abs, only(blocks) - ref) <= 16eps(Float64) * maximum(abs, ref)
-end
-
-@testset "Curved GL: argument errors" begin
-    function check_error(itf, k, kernel, message)
-        X, Nrm = BI._interface_targets_normals(itf)
-        err = try
-            BI._curved_gl_near_blocks(itf, [k], kernel, X, kernel === :sl ? nothing : Nrm, BI._node_owners(itf);
-                                     tol = 1e-10, policy = BI._NodeRulePolicy(0.0))
-            nothing
-        catch err
-            err
-        end
-        @test err isa ArgumentError && occursin(message, err.msg)
-    end
-
-    graded = BI._precompile_sphere_mesh().interface
-    gcq = findfirst(!is_gl_panel, graded.panels)
-    sphere = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 4.0, 4.0, 1.0))
-    order6 = curved_gcq_mesh(sphere; n_quad = 6, m = 1).interface
-    P = curved_gcq_mesh(sphere; n_quad = 8, m = 2).interface.panels[1]
-    r = P.ru
-    shifted = TensorRule1D(r.x .+ 1e-7, r.w, r.segs, r.z0, r.wz, r.P, 0.0)
-    panel_interface(ru, rv) = DielectricInterface(
-        [CurvedPanel(P.anchor, P.lmap, ru, rv; flip = P.flip, dmap = P.dmap)], [4.0], [1.0])
-    uneven = panel_interface(r, BI.gl_tensor_rule(4))
-    moved = panel_interface(shifted, shifted)
-
-    for kernel in (:dt, :sl)
-        check_error(graded, gcq, kernel, "has a GCQ rule")
-        check_error(order6, 1, kernel, "6 × 6 nodes")
-        check_error(uneven, 1, kernel, "8 × 4 nodes")
-        check_error(moved, 1, kernel, "not those of SCTL's order-8 element")
-    end
-    check_error(order6, 1, :d, "kernel must be :dt or :sl")
-end
 
 # the lens (θ1 = θ2 = π/3, singular rim) with its corrections at tol = 1e-12: built once, used by the Gauss-identity
 # test, the source-column test and the solves (the most expensive object here: the GCQ edge panels' own-node rows)
-sctl_curved_lens_cache = Dict{Symbol, Any}()
-sctl_curved_lens() = get!(sctl_curved_lens_cache, :coarse) do
+curved_lens_cache = Dict{Symbol, Any}()
+curved_lens() = get!(curved_lens_cache, :coarse) do
     g = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
     m = curved_gcq_mesh(g; nlev = 0, n_quad = 8, tol = 1e-6)
     (g, m, near_corrections(GCQNearQuad(quad_tol = 1e-12), m.interface))
 end
 
 @testset "GCQNearQuad (curved): Dᵀ on the unit sphere, one panel per patch" begin
-    # θ1 = θ2 = π/2, one ε: the unit sphere; the equator graded, with GCQ edge panels. One panel per patch: the
-    # caps' top charts have their pole at the centre of a panel, where the tangents vanish, and panels span ~90° of
-    # the sphere. The Julia quadrature supplies the GCQ panels' rows. The GL×GL panels are SCTL
-    # elements of their own order, their geometry SCTL's order-n_quad interpolant of the map, which on these ~90°
-    # panels bounds every row near them (the GCQ nodes next to a GL panel included): Dᵀ1 - 1/2 is 6.3e-2 at
-    # n_quad = 8, 9.8e-5 at 16, 4.8e-6 at 20, 7.0e-9 with m = 2 at 16. Hence n_quad = 16 here (8 before SCTL's GL
-    # routine). The values below are unchanged, to 4 digits, from SCTLCurvedNearQuad's (SCTL proxies for the GCQ panels)
+    # The caps have one panel per patch and the equator has graded GCQ panels.
     g = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 4.0, 4.0, 1.0))
     m = curved_gcq_mesh(g; nlev = 0, across = 1, m = 1, n_quad = 16, tol = 1e-6, grade = c -> abs(c.midpoint[3]) < 1e-12)
     itf = m.interface
@@ -112,15 +34,13 @@ end
     Cm = near_corrections(GCQNearQuad(quad_tol = 1e-10), itf)
     @test all(isfinite, nonzeros(Cm))
     Dt = dt_operator(itf, Cm)
-    # Dᵀ Y_l = Y_l / (2(2l + 1)) on the unit sphere (DielectricBIE's sign), limited by the GL panels' geometry
-    # (n_quad = 8 with DielectricBIE's split proxies for the GL panels, before SCTL's GL routine: 2.5e-11 for Dᵀ1,
-    # 2.0e-6 for Y_1, 1.1e-5 for Y_2)
+    # On the unit sphere Dᵀ Y_l = Y_l / (2(2l + 1)).
     e0 = Dt(ones(length(X))) .- 0.5
-    @test maximum(abs, e0) < 2e-4                                 # 9.8e-5 measured
-    @test maximum(abs, e0[isedge]) < 8e-5                         # GCQ edge-panel nodes: 4.0e-5
-    @test maximum(abs, Dt(z) .- z ./ 6) < 1.5e-4                  # 7.6e-5
+    @test maximum(abs, e0) < 2e-4
+    @test maximum(abs, e0[isedge]) < 8e-5
+    @test maximum(abs, Dt(z) .- z ./ 6) < 1.5e-4
     y2 = (3 .* z .^ 2 .- 1) ./ 2
-    @test maximum(abs, Dt(y2) .- y2 ./ 10) < 8e-5                 # 4.0e-5
+    @test maximum(abs, Dt(y2) .- y2 ./ 10) < 8e-5
     # Restrict to the curved engine's GL×GL panels and compare with the full correction.
     gl = findall(is_gl_panel, itf.panels)
     glc = falses(length(X)); foreach(r -> glc[r] .= true, panel_column_ranges(itf)[gl])
@@ -131,43 +51,31 @@ end
 @testset "GCQNearQuad (curved): Gauss identity on the lens (singular edge rules)" begin
     # D1 = 1/2 on a closed surface, so wᵀ Dᵀ σ = ½ wᵀ σ for every σ; with σ ~ s^p₁ at the rim (s the distance to
     # it) this exercises the weighted GCQ edge panels (pw ≠ 0): strip, Gauss-Jacobi weights, s^pw interpolation
-    g, m, Cm = sctl_curved_lens()
+    g, m, Cm = curved_lens()
     itf = m.interface; w = BI.all_weights(itf)
     p1 = m.powers[findfirst(c -> !c.smooth, g.curves)][1]
     @test all(p -> p.kind != :edge || p.ru.pw ≈ p1, itf.panels) && p1 < -0.1
     s = [hypot(hypot(x[1], x[2]) - 1, x[3]) for x in nodes_of(itf)]
     gauss(Dt, σ) = abs(dot(w, Dt(σ)) - dot(w, σ) / 2) / dot(abs.(w), abs.(σ))
     Dt = dt_operator(itf, Cm)
-    # limited by the GL panels' geometry at n_quad = 8 (SCTL's order-8 elements; with DielectricBIE's split proxies
-    # for them, before SCTL's GL routine: 3.0e-8 and 4.5e-8; without the panel-level near criterion it is 0.2-0.4)
-    @test gauss(Dt, s .^ p1) < 5e-6                                 # 2.7e-6 measured
-    @test gauss(Dt, s .^ (p1 + 1)) < 1e-5                           # 5.7e-6
+    @test gauss(Dt, s .^ p1) < 5e-6
+    @test gauss(Dt, s .^ (p1 + 1)) < 1e-5
 end
 
 @testset "GCQNearQuad (curved): the columns of some source panels" begin
-    # with `sources` (panel indices, in any order) only their columns are computed: the full call's, exactly for the
-    # GCQ edge panels (gcq_curved_row) and to rounding for the GL×GL panels (SCTL elements). SCTL gets the nodes
-    # of the GL panels in `sources` at its elements' coordinates, which can differ from the interface's in the last bit
-    # (on Julia 1.14, 12 to 24 of a panel's 64 nodes; none on 1.13), so the rows of the other GL panels' nodes depend on
-    # the source set: by 3.2e-16 on 1.14, 2.3e-14 of the largest GL entry. GCQNearQuad() has quad_tol = 1e-12, as the
-    # lens's corrections
-    g, m, Cm = sctl_curved_lens()
+    _, m, Cm = curved_lens()
     itf = m.interface
     gcq = findall(!is_gl_panel, itf.panels); gl = findall(is_gl_panel, itf.panels)
-    srcs = [gcq[end], gl[1], gcq[1], gl[end], gcq[cld(length(gcq), 2)]]
+    srcs = [gcq[end], gl[1], gcq[1], gl[end], gcq[cld(length(gcq), 2)], gl[1]]
     Cs = near_corrections(GCQNearQuad(), itf, srcs)
-    Ck = BI._keep_source_columns(Cm, itf, srcs)
-    cols = panel_column_ranges(itf)
-    gc = reduce(vcat, cols[intersect(srcs, gcq)]); lc = reduce(vcat, cols[intersect(srcs, gl)])
     @test Cs isa SparseMatrixCSC{Float64, Int} && nnz(Cs) > 0
-    @test Cs[:, gc] == Ck[:, gc]
-    @test maximum(abs, Cs - Ck) <= 1e-13 * maximum(abs, Ck[:, lc])
+    @test Cs == BI._keep_source_columns(Cm, itf, srcs)
 end
 
 @testset "GCQNearQuad (curved): the near test" begin
     # a GCQ panel P's columns hold exactly its own nodes and the nodes within η_gcq × L of P's nearest node, L its
     # larger mean chord (gcq_far = :max) or the one across u (:direction); the rows do not depend on the near set
-    g, m, Cm = sctl_curved_lens()
+    g, m, Cm = curved_lens()
     itf = m.interface
     k = findfirst(!is_gl_panel, itf.panels); P = itf.panels[k]
     cols = panel_column_ranges(itf)[k]
@@ -253,18 +161,11 @@ square_int(f, c) = c === nothing ?
             worst[s, k] = max(worst[s, k], abs(sum(A[r, :]) - ref) / abs(ref))
         end
     end
-    # P's own rows and G's nodes: gcq_curved_row, 4.1e-13 measured (2.3e-12 with SCTLCurvedNearQuad's proxies and
-    # thin rows, under a bound of 1e-9; now ~10× the measured value)
     @test worst[1, 1] < 4e-12
-    # across the edge the target's offset from P is formed from two patch maps (two anchors, ~2e-16 each) that meet
-    # at the equator only to rounding: for Q's nodes 6e-8 from it that limits the geometry, and so the row (and
-    # the identity behind the reference; 1.5e-9 at nlev = 6, n_quad = 12, Q's nodes 1.6e-8 from it)
-    @test worst[1, 2] < 1e-8                                          # 7.5e-11 measured (as SCTLCurvedNearQuad's)
-    # the GL panel G is an SCTL element of order 8, its geometry the order-8 interpolant of the map (before SCTL's
-    # GL routine, with DielectricBIE's split proxies, at most 9.2e-12 and 7.5e-11, as for P). These are G's columns,
-    # the same under either quadrature: the worst, 4.6e-6, is P's node next to G (a = n_u)
-    @test worst[2, 1] < 1e-5                                          # 4.6e-6 measured
-    @test worst[2, 2] < 5e-8                                          # 2.0e-8 measured
+    # The two patch maps meet to rounding at the equator.
+    @test worst[1, 2] < 1e-8
+    @test worst[2, 1] < 1e-5
+    @test worst[2, 2] < 5e-8
 end
 
 # induced potential u(x) = Σ w σ / (4π |x - y|), by direct summation (targets well away from the surface)
@@ -297,10 +198,7 @@ function sphere_series(eps_in, eps_out, a, d, x; lmax = 80)
 end
 
 @testset "GCQPotential (curved): the single layer on and inside the split sphere" begin
-    # S[z] = z/3 on and inside the unit sphere (S Y_l = r^l Y_l / (2l + 1)), and σ = z vanishes on the disk z = 0. The
-    # GCQ edge panels of both caps and of the disk meet at the equator; their rows are gcq_curved_row's (a target on the
-    # panel: the Duffy region at its parameters). The GL×GL panels are SCTL's order-8 elements, their geometry the
-    # order-8 interpolant of the map on panels spanning ~45°: they set the floor of the values against z/3
+    # S[z] = z/3 on and inside the unit sphere, and z vanishes on the disk.
     g = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 2.0, 8.0, 1.0))
     m = curved_gcq_mesh(g; nlev = 0, n_quad = 8, tol = 1e-6)
     itf = m.interface; ps = itf.panels
@@ -354,16 +252,13 @@ end
                       end)
     e = abs.(u .- [x[3] / 3 for x in T])
     err(A) = maximum(e[part(A)])
-    # against z/3 (|u| ≤ 1/3), set by the GL panels' geometry: largest next to the caps' GL panels (u → 1 on the GCQ
-    # panels), ≤ 3e-15 on the disk (z = 0, by symmetry). The GCQ nodes at the first u-node (4e-5 from the equator) are
-    # farthest from them
     first_u = Set(cols[k][b] for k in gcq if oncap(k) for b in 1:length(ps[k].rv.x))
-    @test maximum(e[findall(in(first_u), inX)]) < 1e-9          # 4.1e-10 measured
-    @test err(XN) < 2.5e-6                            # nodes: 1.17e-6 (a GL node)
-    @test err(S) < 1.5e-7                             # non-node points: 6.6e-8
-    @test err(B) < 2e-6                               # shared boundaries: 9.5e-7 (u = 1, on a GL panel)
-    @test err(I9) < 2.5e-7                            # r = 0.9: 1.14e-7
-    @test err(I99) < 1.2e-6                           # r = 0.99: 6.0e-7
+    @test maximum(e[findall(in(first_u), inX)]) < 1e-9
+    @test err(XN) < 2.5e-6
+    @test err(S) < 1.5e-7
+    @test err(B) < 2e-6
+    @test err(I9) < 2.5e-7
+    @test err(I99) < 1.2e-6
     uY = u[[part(S); part(B)[gg]]]
     cons = abs.(uY .- (u[part(Yp)] .+ u[part(Ym)] .+ δ .* [y[3] for y in Y]) ./ 2)
     @test maximum(cons[1:20]) < 1.5e-14               # non-node points: 1.35e-15 measured
@@ -387,22 +282,14 @@ end
     end
 end
 
-@testset "curved_gl opt-in" begin
-    @test_throws ArgumentError GCQNearQuad(curved_gl = :foo)
-    @test_throws ArgumentError GCQPotential(curved_gl = :foo)
+@testset "curved potential logs its build and snaps targets" begin
     g = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 4.0, 4.0, 1.0))
     m = curved_gcq_mesh(g; n_quad = 8)
-    A = dielectric_operator(m.interface; far = SCTLFarField(tol = 1e-12),
-                            near = GCQNearQuad(quad_tol = 1e-10, curved_gl = :julia))
-    σ = solve_point(A, m, (0.0, 0.0, 2.5))
     T = fib(1.8)
-    uref = [sphere_series(4.0, 1.0, 1.0, 2.5, collect(t)) for t in T]
-    @test maximum(abs, u_ind(m.interface, σ, T) .- uref) / maximum(abs, uref) < 1e-6
-
     p = first(m.interface.panels)
     y, n = first(p.points), first(p.normals)
     X = hcat(collect(y), collect(y .+ 1e-14 .* n), collect(first(T)))
-    ev = GCQPotential(curved_gl = :julia, far = :direct, verbose = true)
+    ev = GCQPotential(far = :direct, verbose = true)
     log = r"^curved near kernel=sl rows=\d+ boxes=\d+ caps=\d+ copy_error=[0-9.e+-]+ seconds="
     S = @test_logs (:info, log) potential_operator(ev, m.interface, X)
     u = S * ones(BI.num_points(m.interface))
@@ -417,14 +304,12 @@ end
     σ = solve_point(curved_operator(m), m, (0.0, 0.0, 2.5))
     T = fib(1.8)
     uref = [sphere_series(4.0, 1.0, 1.0, 2.5, collect(t)) for t in T]
-    # 4.5e-5 measured: the panels' geometry at n_quad = 8 (SCTL's order-8 elements; 4.5e-8 with DielectricBIE's
-    # split proxies before SCTL's GL routine)
-    @test maximum(abs, u_ind(m.interface, σ, T) .- uref) / maximum(abs, uref) < 1e-4
+    @test maximum(abs, u_ind(m.interface, σ, T) .- uref) / maximum(abs, uref) < 1e-6
 
     x1 = (0.3, -0.2, 1.7); x2 = (-1.4, 0.5, -0.9)
     for name in ("lens", "split sphere")
         if name == "lens"                             # the Gauss-identity test's mesh and corrections
-            g, m, Cm = sctl_curved_lens()
+            g, m, Cm = curved_lens()
             A = dielectric_operator(m.interface; far = SCTLFarField(tol = 1e-12), near = Cm)
         else
             g = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 2.0, 8.0, 1.0))
@@ -433,9 +318,7 @@ end
         end
         w = BI.all_weights(m.interface)
         σ1 = solve_point(A, m, x1); σ2 = solve_point(A, m, x2)
-        # every body is neutral; neutrality and reciprocity are limited by the GL panels' geometry at n_quad = 8
-        # (SCTL's order-8 elements; lens: 7.0e-6 and 4.6e-5, split sphere: 1.8e-5 and 1.4e-4; with DielectricBIE's
-        # split proxies before SCTL's GL routine: 9.7e-8 and 3.2e-6, 1.8e-7 and 1.5e-5)
+        # Every body is neutral.
         tn, tr = name == "lens" ? (2e-5, 1e-4) : (1e-4, 1e-3)
         @test abs(sum(w .* σ1)) / sum(w .* abs.(σ1)) < tn
         # reciprocity of the induced potential: u(x2; charge at x1) = u(x1; charge at x2)

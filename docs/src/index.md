@@ -51,8 +51,8 @@ The public API is exported, so `using DielectricBIE` brings it into scope direct
 
 DielectricBIE.jl requires Julia 1.10 or later.
 
-On `dev`, SCTL.jl is an unregistered hard dependency. It supplies the far field and the Gauss–Legendre
-element rows of the curved engine. Develop and build SCTL.jl first, then install DielectricBIE from its
+On `dev`, SCTL.jl is an unregistered hard dependency. It supplies the particle far field.
+Develop and build SCTL.jl first, then install DielectricBIE from its
 repository. The registered DielectricBIE 0.1.0 release predates the SCTL dependency.
 
 ```julia

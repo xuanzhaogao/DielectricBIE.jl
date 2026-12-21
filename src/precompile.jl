@@ -108,7 +108,7 @@ _precompile_four_index(toml, far) =
             potential_operator(GCQPotential(far = SCTLFarField(tol = 1e-6)), gi, T) * σi
             solve_dielectric_box3d_gcq(dielectric_operator(gi), bi, gi; rtol = 1e-6)
             point_charge_field(SCTLFarField(), rand(3, 20), rand(20), rand(3, 5))
-            # curved sphere with GCQ edge panels: GCQNearQuad (the GCQ rows in Julia, SCTL's for the GL panels)
+            # Curved sphere with Julia near rows for GCQ and GL panels.
             m = _precompile_sphere_mesh()
             solve_dielectric_box3d_gcq(dielectric_operator(m.interface; near = GCQNearQuad(quad_tol = 1e-6)),
                                        rhs_dielectric_box3d(m.interface, PointSource((0.0, 0.0, 2.0), 1.0), 1.0),

@@ -20,10 +20,9 @@ end
 """
     SCTLCurvedNearQuad(; tol = 1e-10, order = nothing, η = 1.5, ε_rel = 1e-9) -> GCQNearQuad
 
-Kept for old scripts: [`GCQNearQuad`](@ref)`(quad_tol = tol)`, the near quadrature of `CurvedPanel` interfaces (their
-default, with `quad_tol = 1e-12`): the GCQ edge panels' rows in Julia ([`DielectricBIE.gcq_curved_row`](@ref)), SCTL element
-rows at `tol` for the Gauss-Legendre × Gauss-Legendre panels. `order`, `η` and `ε_rel`
-(the proxy elements, near radius and principal value of the former SCTL quadrature of the GCQ panels) are ignored.
+Deprecated in favor of [`GCQNearQuad`](@ref)`(quad_tol = tol)`. Under tensor admission the Julia quadrature
+supplies the rows of every curved panel, and `quad_tol`, `η_leaf` and `max_depth` do not affect those rows.
+This wrapper ignores `order`, `η` and `ε_rel`.
 """
 function SCTLCurvedNearQuad(; tol::Real = 1e-10, order = nothing, η::Real = 1.5, ε_rel::Real = 1e-9)
     Base.depwarn("`SCTLCurvedNearQuad(; tol)` is deprecated, use `GCQNearQuad(quad_tol = tol)` (`order`, `η` and " *

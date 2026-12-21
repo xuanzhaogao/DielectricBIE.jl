@@ -355,8 +355,7 @@ Near-field quadrature of the dielectric operator: [`near_corrections`](@ref)`(q,
 
 Built in:
 - [`GCQNearQuad`](@ref): the product-integration rules of every panel, GCQ edge and corner panels and
-  Gauss-Legendre ones alike (`TensorPanel` and `CurvedPanel` interfaces, default; SCTL's for the Gauss-Legendre
-  panels of `CurvedPanel` interfaces under `admission = :tensor`);
+  Gauss-Legendre ones alike (`TensorPanel` and `CurvedPanel` interfaces, default);
 - [`CorrectionMatrix`](@ref) (a precomputed `C`) and [`FunctionNearQuad`](@ref) (`C = f(interface)`).
 
 A self-defined quadrature is a subtype with a `near_corrections` method:
@@ -416,13 +415,10 @@ end
 
 """
     GCQNearQuad(; quad_tol = 1e-12, η_gcq = nothing, reuse = true, gcq_far = :max, admission = :auto,
-                assume_flat = false, η_leaf = 1.0, max_depth = nothing, verbose = false, curved_gl = :sctl)
+                assume_flat = false, η_leaf = 1.0, max_depth = nothing, verbose = false)
 
-Near corrections of GCQ interfaces, `TensorPanel` and `CurvedPanel` ones: DielectricBIE's product integration, in
-Julia, for every panel the one near builder takes (the GCQ edge and corner panels and the Gauss-Legendre ×
-Gauss-Legendre ones, [`is_gl_panel`](@ref), alike); on `CurvedPanel` interfaces under `admission = :tensor` the GL×GL
-panels' corrections use SCTL elements at `quad_tol` by default. Set `curved_gl = :julia` to use the curved Julia
-quadrature for these panels too.
+Near corrections for `TensorPanel` and `CurvedPanel` interfaces. Julia product integration supplies the rows
+for GCQ panels and Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref)).
 
 With `admission = :auto`, an interface whose panels all use the polyhedron mesher's typed maps uses `:planar`.
 Every other interface uses `:tensor`. Automatic planar admission defaults to `η_gcq = 1.5` and `max_depth = 80`.
@@ -439,19 +435,17 @@ The defaults elsewhere are `2.0` and `120`. Each explicit setting overrides its 
 - `CurvedPanel`s with `admission = :planar`: the same builder with the planar rule (a target within `η_gcq` × a
   panel's diameter of one of its nodes; a target in a panel's plane with a parallel normal gets a zero Dᵀ row), flat
   panels only (polyhedron panels; a flat callable map with `assume_flat = true`).
-- `CurvedPanel`s using the Julia rule (GCQ rule in u, the edge at u = 0): the rows of
+- `CurvedPanel`s with `admission = :tensor` (GCQ rule in u, the edge at u = 0): the rows of
   [`DielectricBIE.gcq_curved_row`](@ref) minus the node rule. A target is near a panel when it lies within
   `η_gcq` × L of one of its nodes, where L is the larger mean chord across u or v (`gcq_far = :direction`
   uses the u chord). The panel's own nodes always get on-surface rows. A curved GCQ rule must have no node in its weighted
   edge segment [0, 2^-K] (else an `ArgumentError`, before any row is computed); graded grids, the default, guarantee
   it. The Julia quadrature uses a polynomial copy of the chart for box geometry. Nearly grazing rows may lose
   digits as the gap approaches the scale of the Float64 input rounding.
-  `reuse` is ignored. With `curved_gl = :sctl`, the GL×GL panels are SCTL elements of their own order, whose geometry
-  is SCTL's interpolant of the map. With `curved_gl = :julia`, `quad_tol`, `η_leaf` and `max_depth`
-  do not affect curved rows under tensor admission.
+  `reuse` is ignored. `quad_tol`, `η_leaf` and `max_depth` do not affect these rows.
 
 `gcq_far` other than `:max` and `:direction`, `admission` other than `:auto`, `:tensor` and `:planar`, `quad_tol` or `η_gcq`
-not positive, `η_leaf` < 0, `max_depth` < 0, and `curved_gl` outside `(:sctl, :julia)` are `ArgumentError`s.
+not positive, `η_leaf` < 0, and `max_depth` < 0 are `ArgumentError`s.
 `verbose` logs counts and timings from the builder.
 """
 struct GCQNearQuad <: NearQuadrature
@@ -466,21 +460,14 @@ struct GCQNearQuad <: NearQuadrature
     verbose::Bool
     default_η_gcq::Bool
     default_max_depth::Bool
-    curved_gl::Symbol
 end
 
 GCQNearQuad(quad_tol, η_gcq, reuse, gcq_far, admission, assume_flat, η_leaf, max_depth, verbose = false) =
     GCQNearQuad(quad_tol, η_gcq, reuse, gcq_far, admission, assume_flat, η_leaf, max_depth, verbose, false, false)
 
-GCQNearQuad(quad_tol, η_gcq, reuse, gcq_far, admission, assume_flat, η_leaf, max_depth, verbose,
-            default_η_gcq, default_max_depth) =
-    GCQNearQuad(quad_tol, η_gcq, reuse, gcq_far, admission, assume_flat, η_leaf, max_depth, verbose,
-                default_η_gcq, default_max_depth, :sctl)
-
 function GCQNearQuad(; quad_tol::Real = 1e-12, η_gcq::Union{Nothing, Real} = nothing, reuse::Bool = true,
                      gcq_far::Symbol = :max, admission::Symbol = :auto, assume_flat::Bool = false,
-                     η_leaf::Real = 1.0, max_depth::Union{Nothing, Integer} = nothing, verbose::Bool = false,
-                     curved_gl::Symbol = :sctl)
+                     η_leaf::Real = 1.0, max_depth::Union{Nothing, Integer} = nothing, verbose::Bool = false)
     _check_gcq_far(gcq_far)
     admission === :auto || _check_admission(admission)
     η = something(η_gcq, 2.0)
@@ -488,17 +475,8 @@ function GCQNearQuad(; quad_tol::Real = 1e-12, η_gcq::Union{Nothing, Real} = no
     quad_tol > 0 && η > 0 || throw(ArgumentError("GCQNearQuad: quad_tol and η_gcq must be positive"))
     η_leaf >= 0 || throw(ArgumentError("GCQNearQuad: η_leaf must be ≥ 0, got $η_leaf"))
     depth >= 0 || throw(ArgumentError("GCQNearQuad: max_depth must be ≥ 0, got $depth"))
-    curved_gl in (:sctl, :julia) || throw(ArgumentError("GCQNearQuad: curved_gl must be :sctl or :julia, got :$curved_gl"))
     return GCQNearQuad(Float64(quad_tol), Float64(η), reuse, gcq_far, admission, assume_flat, Float64(η_leaf),
-                       Int(depth), verbose, η_gcq === nothing, max_depth === nothing, curved_gl)
-end
-
-function _curved_sources(ps, sources, curved_gl)
-    gl, gcq = Int[], Int[]
-    for k in sort!(unique(sources))
-        push!(curved_gl === :sctl && is_gl_panel(ps[k]) ? gl : gcq, k)
-    end
-    return gl, gcq
+                       Int(depth), verbose, η_gcq === nothing, max_depth === nothing)
 end
 
 function _log_curved_build(kernel, rows, boxes, caps, copy_error, start)
@@ -511,30 +489,22 @@ function _gcq_curved_near_corrections(q::GCQNearQuad, interface::DielectricInter
                                       ntasks::Int = Threads.nthreads())
     start = time()
     ps = interface.panels
-    gl, gcq = _curved_sources(ps, sources, q.curved_gl)
-    foreach(k -> _gcq_check_vrule(ps[k], "GCQNearQuad"), gcq)          # (own nodes are targets on the panel)
-    # and none of them in a weighted edge segment (the smallest u-node decides): a plain ArgumentError here, before the
-    # threaded rows
-    foreach(k -> _gcq_check_edge_segment(ps[k].ru, minimum(ps[k].ru.x), "GCQNearQuad",
-                                         "the smallest u-node of panel $k"), gcq)
+    ids = sort!(unique(sources))
+    # Check the rules at the panels' own nodes before building rows in parallel.
+    for k in ids
+        P = ps[k]
+        _gcq_check_vrule(P, "GCQNearQuad")
+        _gcq_check_edge_segment(P.ru, minimum(P.ru.x), "GCQNearQuad", "the smallest u-node of panel $k")
+    end
     n = num_points(interface)
-    tsl, blocks = if isempty(gl)
-        _empty_curved_near_blocks(ps)
-    else
-        X, Nrm = _node_coords(interface)
-        _curved_gl_near_blocks(interface, gl, :dt, X, Nrm, _node_owners(interface); tol = q.quad_tol, policy)
+    if isempty(ids)
+        q.verbose && _log_curved_build(:dt, 0, 0, 0, 0.0, start)
+        return spzeros(n, n)
     end
-    boxes = caps = 0
-    copy_error = 0.0
-    if !isempty(gcq)
-        targets, gcq_blocks, stats = _gcq_curved_dt_blocks(interface, gcq; η_gcq = q.η_gcq, gcq_far = q.gcq_far,
-                                                          policy, ntasks)
-        tsl[gcq] = getproperty.(targets, :ts)
-        blocks[gcq] = gcq_blocks
-        boxes, caps, copy_error = stats.boxes, stats.caps, stats.copy_error
-    end
-    C = _blocks_to_csc(n, n, tsl, panel_column_ranges(interface), blocks; keep_zeros = true)
-    q.verbose && _log_curved_build(:dt, sum(length, tsl; init = 0), boxes, caps, copy_error, start)
+    targets, blocks, stats = _gcq_curved_dt_blocks(interface, ids; η_gcq = q.η_gcq, gcq_far = q.gcq_far, policy, ntasks)
+    tsl = getproperty.(targets, :ts)
+    C = _blocks_to_csc(n, n, tsl, panel_column_ranges(interface)[ids], blocks; keep_zeros = true)
+    q.verbose && _log_curved_build(:dt, sum(length, tsl; init = 0), stats.boxes, stats.caps, stats.copy_error, start)
     return C
 end
 
@@ -577,7 +547,7 @@ function _gcq_curved_dt_blocks(interface, gcq; η_gcq, gcq_far, policy, ntasks)
     return targets, blocks, stats
 end
 
-# The near radius of the curved GCQ panel P: η_gcq × L, L its larger mean chord (across u or across v), or with
+# The near radius of a curved panel P: η_gcq × L, L its larger mean chord (across u or across v), or with
 # gcq_far = :direction the one across u
 function _gcq_curved_radius(P::CurvedPanel, η_gcq::Real, gcq_far::Symbol)
     su, sv = _mean_chords((u, v) -> curved_lpoint(P, u, v))
@@ -849,7 +819,7 @@ function potential_operator end
 """
     GCQPotential(; quad_tol = 1e-12, η_gcq = nothing, gcq_far = :max, far = SCTLFarField(tol = 1e-12),
                  scope = :all, admission = :auto, assume_flat = false, η_leaf = 1.0, max_depth = nothing,
-                 reuse = false, verbose = false, summation = :correction, curved_gl = :sctl)
+                 reuse = false, verbose = false, summation = :correction)
 
 Single-layer potential for `TensorPanel` and `CurvedPanel` (GCQ) interfaces, off and on the surface.
 With `summation = :correction`, the far field `far` ([`SCTLFarField`](@ref) or `:direct`) sums the node rule.
@@ -891,12 +861,12 @@ the GL-only snapping of `potential_tensor`. Build the operator with targets as a
 - `CurvedPanel`s under `admission = :tensor` (GCQ rule in u, the edge at u = 0; its own snapping, onto every panel's
   nodes within max(1e-13 × a panel's size, 2^-48 × the extent of nodes and targets)): the Julia quadrature uses
   [`DielectricBIE.gcq_curved_row`](@ref)'s method for the targets within `η_gcq` × L of one of a
-  panel's nodes (L and `gcq_far` as for [`GCQNearQuad`](@ref)) and those on it. A target lies on a GCQ panel within
+  panel's nodes (L and `gcq_far` as for [`GCQNearQuad`](@ref)) and those on it. A target lies on a panel within
   max(1e-13 × the panel's diameter, 2^-48 × the extent of nodes and targets) of its closest point there: it gets the
   panel's on-surface row at those parameters (the Duffy region around it), from every panel it lies on (a boundary
   shared by panels). A target on a GCQ panel in its weighted edge segment [0, 2^-K] (`ru.pw ≠ 0`; the edge u = 0
-  included) is an `ArgumentError`, raised before any row is computed. The GL×GL panels' rows use SCTL elements by default.
-  Set `curved_gl = :julia` to use the curved Julia quadrature for those panels too. This admission requires `scope = :all`.
+  included) is an `ArgumentError`, raised before any row is computed. This admission requires `scope = :all`.
+  `quad_tol`, `η_leaf` and `max_depth` do not affect these rows.
 
 One `potential_operator` map may be applied by several tasks at once: its applications run one at a time.
 
@@ -904,7 +874,7 @@ With `summation = :correction`, the far sum and correction on the product builde
 at an off-surface target outside the snap radius to about 40 eps of the node's term (limitation L1).
 The direct sum and SCTL with
 `SCTL.has_feature(:EXACT_NEAR)` use the original coordinates. Other SCTL builds sum close sources directly by default.
-Nonpositive `quad_tol` or `η_gcq`, and values of `gcq_far`, `far`, `scope`, `admission`, `summation` or `curved_gl`
+Nonpositive `quad_tol` or `η_gcq`, and values of `gcq_far`, `far`, `scope`, `admission` or `summation`
 outside the listed choices, raise `ArgumentError`.
 """
 struct GCQPotential{F} <: PotentialEvaluator
@@ -922,7 +892,6 @@ struct GCQPotential{F} <: PotentialEvaluator
     default_η_gcq::Bool
     default_max_depth::Bool
     summation::Symbol
-    curved_gl::Symbol
 end
 
 GCQPotential(quad_tol, η_gcq, gcq_far, far, scope, admission, assume_flat) =
@@ -937,16 +906,10 @@ GCQPotential(quad_tol, η_gcq, gcq_far, far, scope, admission, assume_flat, η_l
     GCQPotential{typeof(far)}(quad_tol, η_gcq, gcq_far, far, scope, admission, assume_flat, η_leaf, max_depth,
                               reuse, verbose, default_η_gcq, default_max_depth, summation)
 
-GCQPotential{F}(quad_tol, η_gcq, gcq_far, far, scope, admission, assume_flat, η_leaf, max_depth, reuse, verbose,
-                default_η_gcq, default_max_depth, summation) where {F} =
-    GCQPotential{F}(quad_tol, η_gcq, gcq_far, far, scope, admission, assume_flat, η_leaf, max_depth, reuse, verbose,
-                    default_η_gcq, default_max_depth, summation, :sctl)
-
 function GCQPotential(; quad_tol::Real = 1e-12, η_gcq::Union{Nothing, Real} = nothing, gcq_far::Symbol = :max,
                       far = SCTLFarField(tol = 1e-12), scope::Symbol = :all, admission::Symbol = :auto,
                       assume_flat::Bool = false, η_leaf::Real = 1.0, max_depth::Union{Nothing, Integer} = nothing,
-                      reuse::Bool = false, verbose::Bool = false, summation::Symbol = :correction,
-                      curved_gl::Symbol = :sctl)
+                      reuse::Bool = false, verbose::Bool = false, summation::Symbol = :correction)
     _check_gcq_far(gcq_far)
     admission === :auto || _check_admission(admission)
     η = something(η_gcq, 2.0)
@@ -961,10 +924,9 @@ function GCQPotential(; quad_tol::Real = 1e-12, η_gcq::Union{Nothing, Real} = n
         throw(ArgumentError("GCQPotential: summation must be :correction or :replace, got :$summation"))
     summation === :replace && far !== :direct &&
         throw(ArgumentError("GCQPotential: summation = :replace requires far = :direct"))
-    curved_gl in (:sctl, :julia) || throw(ArgumentError("GCQPotential: curved_gl must be :sctl or :julia, got :$curved_gl"))
     return GCQPotential(Float64(quad_tol), Float64(η), gcq_far, far, scope, admission, assume_flat,
                         Float64(η_leaf), Int(depth), reuse, verbose, η_gcq === nothing, max_depth === nothing,
-                        summation, curved_gl)
+                        summation)
 end
 
 _default_potential(::DielectricInterface{<:Union{TensorPanel, CurvedPanel}}, tol::Real) =
@@ -1107,29 +1069,16 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:C
                             "only, got scope = :$(ev.scope)"))
     start = time()
     ps = interface.panels
-    gl, gcq = _curved_sources(ps, eachindex(ps), ev.curved_gl)
-    foreach(k -> _curved_gl_order(ps[k], k), gl)
-    foreach(k -> _gcq_check_vrule(ps[k], "GCQPotential"), gcq)
-    # every target within the snap radius of a node, of any panel, moved onto it (`hit`: which), so that the far field,
-    # SCTL's correction and the node rule subtracted below all skip that pair (r = 0)
+    sources = eachindex(ps)
+    foreach(P -> _gcq_check_vrule(P, "GCQPotential"), ps)
+    # Snap targets so the far field and the node-rule subtraction skip the same coincident pairs.
     X0 = Matrix{Float64}(targets)
     hbox = _snap_hbox(ps, X0)
     hit = fill((0, 0), size(X0, 2))
-    Xt = _snap_to_gl_nodes(ps, eachindex(ps), X0; hit, hbox)
-    # the GCQ panels' near targets and the targets on them, before any rows (one in a weighted edge segment throws)
-    near = _gcq_curved_sl_targets(ps, gcq, Xt, hit; η_gcq = ev.η_gcq, gcq_far = ev.gcq_far, hbox)
-    # the GL×GL panels: SCTL's (before the GCQ rows)
-    tsl, blocks = if isempty(gl)
-        _empty_curved_near_blocks(ps)
-    else
-        # Use mesh-only snapping for the GL element owners. The node rule uses Xt, the far sum's coordinates.
-        _, owners = _snap_targets(ps, :all, Xt; eligible = gl)
-        _curved_gl_near_blocks(interface, gl, :sl, Xt, nothing, owners;
-                               tol = ev.quad_tol, policy = _NodeRulePolicy(0.0))
-    end
-    targets, gcq_blocks, stats = _gcq_curved_sl_blocks(ps, gcq, Xt, hit, near)
-    tsl[gcq] = getproperty.(targets, :ts)
-    blocks[gcq] = gcq_blocks
+    Xt = _snap_to_gl_nodes(ps, sources, X0; hit, hbox)
+    near = _gcq_curved_sl_targets(ps, sources, Xt, hit; η_gcq = ev.η_gcq, gcq_far = ev.gcq_far, hbox)
+    panel_targets, blocks, stats = _gcq_curved_sl_blocks(ps, sources, Xt, hit, near)
+    tsl = getproperty.(panel_targets, :ts)
     C = _blocks_to_csc(size(Xt, 2), num_points(interface), tsl, panel_column_ranges(interface), blocks; keep_zeros = true)
     ev.verbose && _log_curved_build(:sl, sum(length, tsl; init = 0), stats.boxes, stats.caps, stats.copy_error, start)
     F = _pottrg_far(ev.far, interface, Xt)
@@ -1142,7 +1091,7 @@ _gcq_target_frame(ps, P, Xt, hit, t) =
     hit[t][1] == 0 ? (Xt[1, t] - P.anchor[1], Xt[2, t] - P.anchor[2], Xt[3, t] - P.anchor[3]) :
                      (ps[hit[t][1]].anchor .- P.anchor) .+ ps[hit[t][1]].lpoints[hit[t][2]]
 
-# GCQPotential's targets of the curved GCQ panels `gcq` (Xt: 3 × Nt, moved onto nodes as `hit` records): per panel P,
+# GCQPotential's targets of the curved panels `gcq` (Xt: 3 × Nt, moved onto nodes as `hit` records): per panel P,
 # (ts, on), the targets within η_gcq × L of one of its nodes (_gcq_curved_radius) and those on P, with their parameters
 # on P, (NaN, NaN) for the others. A target lies on P on node j of P (its parameters), or within _gcq_on_tol(P's
 # diameter, hbox) of its closest point (u*, v*) on P (_curved_closest; at least the rows' own test, on the same x), so

@@ -94,7 +94,7 @@ end
 
     @testset "Build equality across tasks" begin
         itf = DielectricInterface([sphere], [4.0], [1.0])
-        q = GCQNearQuad(curved_gl = :julia)
+        q = GCQNearQuad()
         policy = BI._NodeRulePolicy(0.0)
         C = BI._gcq_curved_near_corrections(q, itf, [1]; policy, ntasks = 1)
         @test length(nzrange(C, 1)) > 2 * BI.CURVED_NEAR_CHUNK

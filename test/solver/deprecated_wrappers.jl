@@ -1,6 +1,4 @@
-# The old entry points kept for scripts (src/deprecated.jl): thin wrappers over GCQPotential and GCQNearQuad. The
-# in-house upsampling, adaptive-quadtree and HCubature near code they used to call is gone, and so is the SCTL path of
-# SCTLCurvedNearQuad's GCQ panels; the operators of the removed far field went with it (Task 5.2).
+# The deprecated entry points wrap GCQPotential and GCQNearQuad.
 using DielectricBIE
 import DielectricBIE as BI
 using LinearAlgebra, Random

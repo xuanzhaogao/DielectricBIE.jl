@@ -1,6 +1,6 @@
 # The one near builder (src/solver/near_blocks.jl) and what it pairs with: the node-rule policy (one pair decision
 # for the far sum and the subtraction, backends.jl), the one CSC writer (_blocks_to_csc), the builder's blocks for
-# TensorPanels (box Dᵀ), polyhedron panels (planar Dᵀ and single layer) and SCTL's GL×GL panels, against the
+# TensorPanels (box Dᵀ), polyhedron panels (planar Dᵀ and single layer) and curved GL×GL panels, against the
 # independent references (near_reference.jl), the BigFloat direct sum, and test-local verbatim copies of the baseline's
 # structure where the package tests cannot load nearbase (a script outside the suite compares with nearbase itself:
 # results/polyhedra3d/110_near_quad_throughput/t32/). Absorbs planar_near_assembly.jl.
@@ -314,25 +314,6 @@ function pnb_cutoff_diff(itf, gl, t0, B0, B1, X, Nrm, rc)
     return nsk, ok
 end
 
-@testset "assembled_action_policy: SCTL's GL×GL blocks subtract the node rule under the policy" begin
-    rule = DB.gl_tensor_rule(4)
-    square(z) = CurvedPanel((0.0, 0.0, z), (u, v) -> (u, v, zero(u)), rule, rule)
-    itf = DielectricInterface([square(0.0), square(0.04)], [4.0, 4.0], [1.0, 1.0])
-    X, Nrm = DB._node_coords(itf); owners = DB._node_owners(itf)
-    gl = findall(is_gl_panel, itf.panels)
-    t0, B0 = DB._curved_gl_near_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = DB._NodeRulePolicy(0.0))
-    rc = 0.05                                                             # a cutoff that skips real pairs here
-    t1, B1 = DB._curved_gl_near_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = DB._NodeRulePolicy(rc))
-    @test t0 == t1
-    nsk, ok = pnb_cutoff_diff(itf, gl, t0, B0, B1, X, Nrm, rc)
-    @test nsk > 0 && ok
-    # The curved GCQ correction stores every entry of these blocks under rcut = 0.
-    C = near_corrections(GCQNearQuad(quad_tol = 1e-12, admission = :tensor), itf, gl)
-    cols = panel_column_ranges(itf)
-    @test all(k -> all(j -> rowvals(C)[nzrange(C, cols[k][j])] == t0[k] && nonzeros(C)[nzrange(C, cols[k][j])] == B0[k][:, j],
-                       eachindex(cols[k])), gl)
-end
-
 # ---- a stack of GCQ squares (the self-defined far field's test below) ----
 
 # Three equal squares (side 1/16) with a GCQ rule in u, stacked over the origin, normal +z: A at z = 0, B at
@@ -369,6 +350,24 @@ function pnb_csc_blocks(C, itf)
     cols = panel_column_ranges(itf)
     tsl = [rowvals(C)[nzrange(C, first(c))] for c in cols]
     return tsl, [Matrix(C[t, c]) for (t, c) in zip(tsl, cols)]
+end
+
+@testset "assembled_action_policy: curved GL rows subtract the node rule under the policy" begin
+    u, v = DB.gl_tensor_rule(5), DB.gl_tensor_rule(6)
+    square(z) = CurvedPanel((0.0, 0.0, z), (u, v) -> (u, v, zero(u)), u, v)
+    itf = DielectricInterface([square(0.0), square(0.04)], [4.0, 4.0], [1.0, 1.0])
+    X, Nrm = DB._node_coords(itf)
+    q = GCQNearQuad(admission = :tensor)
+    rc = 0.05
+    C0 = near_corrections(q, itf; policy = DB._NodeRulePolicy(0.0))
+    C1 = near_corrections(q, itf; policy = DB._NodeRulePolicy(rc))
+    t0, B0 = pnb_csc_blocks(C0, itf)
+    t1, B1 = pnb_csc_blocks(C1, itf)
+    @test t0 == t1
+    nsk, ok = pnb_cutoff_diff(itf, eachindex(itf.panels), t0, B0, B1, X, Nrm, rc)
+    @test nsk > 0 && ok
+    changed = GCQNearQuad(admission = :tensor, quad_tol = 1e-5, η_leaf = 0.25, max_depth = 0)
+    @test near_corrections(changed, itf; policy = DB._NodeRulePolicy(0.0)) == C0
 end
 
 @testset "the curved branch of GCQNearQuad: the curved engine's subtraction under the policy, SCTL's far field" begin
@@ -631,7 +630,7 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
     gm = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
     itf = curved_gcq_mesh(gm; nlev = 0, n_quad = 8, tol = 1e-6).interface
     ps = itf.panels
-    q = GCQNearQuad(curved_gl = :julia)
+    q = GCQNearQuad()
     sources = [findall(p -> p.kind == :edge, ps)[1:2]; findfirst(DB.is_gl_panel, ps)]
     @test_throws ArgumentError DB._builder_geom(ps[1], DB._near_config(q))
     @test_throws ArgumentError DB._builder_geom(ps[1], DB._near_config(GCQNearQuad(admission = :planar)))
@@ -659,7 +658,7 @@ include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
         own = findall(in(cols[k]), ts)
         rows = unique([own[1], own[cld(length(own), 2)], own[end],
                        off[argmin(gaps)], off[resolved[argmin(gaps[resolved])]], off[argmax(gaps)]])
-        pot = potential_operator(GCQPotential(curved_gl = :julia, far = :direct), itf, X[:, ts[rows]])
+        pot = potential_operator(GCQPotential(far = :direct), itf, X[:, ts[rows]])
         σ = zeros(size(X, 2))
         sl = zeros(length(rows), length(cols[k]))
         for (j, c) in enumerate(cols[k])
@@ -750,7 +749,7 @@ end
 # would take for gaps
 
 # the regular octahedron as a PEC (polyhedron panels: slanted faces), its vertices moved by o
-function pnb_octa_pec(o; nlev = 1, n_quad = 8, tol = 1e-8)      # (n_quad an SCTL order: its GL panels are elements)
+function pnb_octa_pec(o; nlev = 1, n_quad = 8, tol = 1e-8)
     V = [1.0 -1.0 0.0 0.0 0.0 0.0; 0.0 0.0 1.0 -1.0 0.0 0.0; 0.0 0.0 0.0 0.0 1.0 -1.0] .+ o
     F0 = reduce(hcat, [(i == 1 ? 1 : -1) * (j == 3 ? 1 : -1) * (k == 5 ? 1 : -1) > 0 ? [i, j, k] : [i, k, j]
                        for i in (1, 2), j in (3, 4), k in (5, 6)])
@@ -785,20 +784,13 @@ end
         # the product route: the analytic zero rows (in-plane targets with parallel normals), each -(node rule)
         tsl, B, st = DB._near_panel_blocks(itf, :dt, X, Nrm, owners; q = pnb_planar(reuse = false), policy = pol)
         okp = all(k -> pnb_inplane_rows(itf, k, tsl, B, X, Nrm, pol)[2], eachindex(itf.panels))
-        # SCTL's GL×GL panels: their in-plane targets get -(node rule), never SCTL's row
-        gl = findall(DB.is_gl_panel, itf.panels)
-        ts2, B2 = DB._curved_gl_near_blocks(itf, gl, :dt, X, Nrm, owners; tol = 1e-12, policy = pol)
-        ins = [pnb_inplane_rows(itf, k, ts2, B2, X, Nrm, pol) for k in gl]
-        (; s, zero = st.analytic_zero, okp, nsctl = sum(r -> length(r[1]), ins), oks = all(last, ins),
+        (; s, zero = st.analytic_zero, okp,
          C = pnb_capacitance(itf, PlanarProductNearQuad()))
     end
     for r in res
-        @test r.okp && r.oks
-        @test r.zero > 0 && r.nsctl > 0          # (counts may differ by a borderline candidate of the rounded meshes)
+        @test r.okp && r.zero > 0
     end
-    # C (0.72048161257 at this size) within the solved quantities' tolerance b = 1e-12 of the centred mesh's: measured
-    # -7.8e-16 at 1e2 and -1.4e-14 at 1e3 diameters, the rounding of the moved mesh (with the SCTL route's GL rows the
-    # same; at nlev 2, n_quad 8 bb6e929 and this give the same C bit for bit at all three offsets: t51/fix1)
+    # Compare each translated capacitance with the centered mesh.
     C0 = res[1].C
     @test all(r -> abs(r.C / C0 - 1) <= 1e-12, res[2:3])
 end

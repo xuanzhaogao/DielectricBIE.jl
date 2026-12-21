@@ -1,7 +1,6 @@
 # Snapping (src/solver/near_blocks.jl: _snap_targets) [R2-4]: the node a potential target is moved onto, and the panel
 # nodes it then lies on (its owners). Selection and ownership only: the integrated rows (one row per target and source
-# panel, every coincident node term skipped, SCTL's element-local self rows) are product_near_potential.jl's (and Task
-# 5.2's for curved panels). The old helpers,
+# panel with every coincident node term skipped) are checked in product_near_potential.jl. The old helpers,
 # now forwarding adapters (_snap_to_gl_nodes, _snap_hbox), against test-local verbatim copies of 2e740d4's on that
 # commit's test cases.
 using DielectricBIE
@@ -188,10 +187,8 @@ end
 end
 
 @testset "snap_adapters: _snap_to_gl_nodes and _snap_hbox unchanged on 2e740d4's test cases" begin
-    # the targets of every 2e740d4 test that reached the old helpers (test/solver/gcq_batched_potential.jl,
-    # test/ext/sctl_curved.jl, test/shape/polyhedron_mesh.jl's potential_tensor): the adapters' moved targets, `hit`
-    # and hbox bit for bit equal to the baseline's verbatim copies, with gl = all panels (GCQPotential) and the GL×GL
-    # ones (potential_tensor)
+    # On the 2e740d4 test targets, compare snapped coordinates, node hits and hbox bitwise with the baseline
+    # for the two source selections: all panels in GCQPotential and GL×GL panels in potential_tensor.
     nmoved = Ref(0); nhit = Ref(0)
     function same(ps, T; name)
         T = Matrix{Float64}(T)
@@ -246,7 +243,7 @@ end
         same(ps, [y y .+ δ .* e [1000.0, 0.1, 0.2]]; name = "GL node, far target, δ = $δ")
     end
     p3 = boxes[3].panels
-    same(p3, reshape(collect(p3[findfirst(is_gl_panel, p3)].points[1]), 3, 1); name = "proxied GL node")
+    same(p3, reshape(collect(p3[findfirst(is_gl_panel, p3)].points[1]), 3, 1); name = "GL(3) node")
     # GCQPotential on the box's surface nodes (n_quad 4): the nodes of an edge, a corner and a GL panel, every 23rd node
     Xb, _ = DB._interface_targets_normals(boxes[4])
     cols = panel_column_ranges(boxes[4])
@@ -259,7 +256,7 @@ end
         y = collect(P.points[cld(DB.num_points(P), 2)])
         same(ps, reduce(hcat, [[y]; [y .+ s * 1e-14 .* (1:3 .== i) for i in 1:3 for s in (-1, 1)]]); name = "GCQ $kd")
     end
-    # sctl_curved.jl, GCQPotential (curved) on the split sphere: nodes, non-node surface points, shared boundaries,
+    # curved_backends.jl, GCQPotential on the split sphere: nodes, non-node surface points, shared boundaries,
     # interior points, ± 1e-12 along the normal; a node and 1e-14 off it
     g = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 2.0, 8.0, 1.0))
     m = curved_gcq_mesh(g; nlev = 0, n_quad = 8, tol = 1e-6)

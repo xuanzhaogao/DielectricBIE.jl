@@ -20,7 +20,7 @@ using Test
     @test length(p1) > length(p0)
     @test sum(BI.all_weights(m1.interface)) ≈ sum(BI.all_weights(m0.interface)) rtol = 1e-10
     # every target is far from every panel (tensor_isfar, which decides for the GL×GL panels too), so GCQPotential is
-    # the plain node rule: no correction (SCTL's GL×GL route, whose near radius is not tensor_isfar's, added 7e-9 here)
+    # the node rule at every target.
     @test all(isfar(p, t) for p in p1, t in axes(X, 2))
     @test !all(isfar(p, t) for p in p0, t in axes(X, 2))
     ev = GCQPotential(quad_tol = 1e-8, gcq_far = :direction, far = :direct)

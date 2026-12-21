@@ -154,8 +154,7 @@ end
 
 # The structure of the box Dᵀ correction: the near targets of every source panel (the rows of each of its columns), by
 # the brute-force pair search of nearbase's laplace3d_DT_tensor_corrections (src/kernel/laplace3d_tensor_near.jl:441-451
-# at 2e740d4), verbatim but for the names (the pairs kept as (target, panel)). nearbase searched the GCQ source panels
-# so; its GL×GL panels had SCTL's near list. Since Task 5.2 every panel is the product route's: the same search.
+# at 2e740d4) applied to every source panel.
 function ref_box_dt_structure(interface; quad_tol = 1e-12, η_gcq = 2.0, gcq_far::Symbol = :max)
     panels = interface.panels
     counts = DB.num_points.(panels)
@@ -215,7 +214,7 @@ end
 # prefix), the DB. of package functions and its far operator (the unmatched one of 2e740d4: SCTL's _pottrg_far, the
 # only far field since Task 5.2). The package functions it calls keep their 2e740d4 algorithm:
 # The near predicate is the baseline's. Its panel integrals use the test-only fine-grid reference at the original
-# 12-point leaf order. This comparison includes GL×GL panels, whose corrections in 2e740d4 came from SCTL. The reference of
+# 12-point leaf order for every panel. The reference of
 # product_near_potential.jl's pot_vs_old ----
 
 ref_pottrg_far(far::SCTLFarField, interface, targets) = DB._pottrg_far(far, interface, targets)
@@ -227,7 +226,7 @@ function ref_gcq_potential_tensor(ev::GCQPotential, interface::DB.DielectricInte
     Xt = ref_snap_to_gl_nodes(panels, eachindex(panels), targets)
     nt = size(Xt, 2)
     offs = cumsum([0; DB.num_points.(panels)])
-    gcq = collect(eachindex(panels))                 # (2e740d4: the non-GL panels; its GL ones were SCTL's)
+    gcq = collect(eachindex(panels))
     G(d) = 1 / (4π * sqrt(d[1]^2 + d[2]^2 + d[3]^2))
     tree = DB.NearestNeighbors.KDTree(Xt)
     rows = [Int[] for _ in panels]; cols = [Int[] for _ in panels]; vals = [T[] for _ in panels]
