@@ -166,11 +166,21 @@ end
 function _curved_panel_rows(ws::_CurvedNearWS, kind::Symbol, X::AbstractVector{NTuple{3, Float64}},
                             N::Union{Nothing, AbstractVector{NTuple{3, Float64}}},
                             on::AbstractVector{NTuple{2, Float64}}; η = ws.η, maxdepth = ws.maxdepth)
+    rows = Matrix{Float64}(undef, length(X), num_points(ws.P))
+    return _curved_panel_rows!(rows, ws, kind, X, N, on; η, maxdepth)
+end
+
+function _curved_panel_rows!(rows::AbstractMatrix{Float64}, ws::_CurvedNearWS, kind::Symbol,
+                             X::AbstractVector{NTuple{3, Float64}},
+                             N::Union{Nothing, AbstractVector{NTuple{3, Float64}}},
+                             on::AbstractVector{NTuple{2, Float64}}; η = ws.η, maxdepth = ws.maxdepth)
     kind === :dt || kind === :sl || throw(ArgumentError("kind must be :dt or :sl, got :$kind"))
     kind === :dt && (N === nothing || length(N) != length(X)) &&
         throw(ArgumentError("Dᵀ needs one normal per target"))
     length(on) == length(X) || throw(DimensionMismatch("expected one `on` entry per target"))
-    rows = zeros(length(X), num_points(ws.P))
+    size(rows) == (length(X), num_points(ws.P)) ||
+        throw(DimensionMismatch("expected one output row per target and one column per panel node"))
+    fill!(rows, 0.0)
     ws.caps = ws.nboxes = 0
     _curved_walk!(rows, ws, Val(kind), X, N, Float64(η), maxdepth; on)
     for (t, (x, uv)) in enumerate(zip(X, on))

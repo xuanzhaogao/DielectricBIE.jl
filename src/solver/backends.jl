@@ -658,7 +658,7 @@ function _curved_rows_threaded(ps, kind::Symbol, targets;
                     end
                     T = targets[k]
                     normals = T.N === nothing ? nothing : view(T.N, rr)
-                    blocks[k][rr, :] .= _curved_panel_rows(ws, kind, view(T.X, rr), normals, view(T.on, rr))
+                    _curved_panel_rows!(view(blocks[k], rr, :), ws, kind, view(T.X, rr), normals, view(T.on, rr))
                     boxes += ws.nboxes
                     caps += ws.caps
                 end
