@@ -653,7 +653,7 @@ function _curved_rows_threaded(ps, kind::Symbol, targets;
                     i > length(jobs) && break
                     k, rr = jobs[i]
                     if panel != k
-                        ws = _CurvedNearWS(ps[k], copies[k])
+                        ws = _CurvedNearWS(ps[k], copies[k]; previous = ws)
                         panel = k
                     end
                     T = targets[k]
