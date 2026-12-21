@@ -99,5 +99,10 @@ end
         C = BI._gcq_curved_near_corrections(q, itf, [1]; policy, ntasks = 1)
         @test length(nzrange(C, 1)) > 2 * BI.CURVED_NEAR_CHUNK
         @test C == BI._gcq_curved_near_corrections(q, itf, [1]; policy, ntasks = 3)
+        _, B = BI._dt_parts(SCTLFarField(), q, itf)
+        @test B isa BlockCorrection
+        Bcsc = BlockCorrection(C, itf)
+        @test B.rows == Bcsc.rows && B.cols == Bcsc.cols
+        @test isequal(B.blocks, Bcsc.blocks)
     end
 end

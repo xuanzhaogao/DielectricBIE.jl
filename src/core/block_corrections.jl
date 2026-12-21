@@ -1,6 +1,6 @@
 # Near corrections as dense blocks, one per source panel, stored and applied as SCTL's BoundaryIntegralOp does its
-# near interactions (K_near, ComputeNearInterac): the correction builders return sparse matrices; the operators convert
-# them with BlockCorrection(C, interface). An application computes every block's product (rows chunked for load
+# near interactions (K_near, ComputeNearInterac). The operators take blocks from built-in builders or convert a sparse
+# correction with BlockCorrection(C, interface). An application computes every block's product (rows chunked for load
 # balance, in parallel) into one contiguous buffer, then each target row sums its contributions from the buffer (in
 # parallel, no two threads write one row) -- SCTL's GEMM per near block, then sort-scatter and accumulate by target.
 
