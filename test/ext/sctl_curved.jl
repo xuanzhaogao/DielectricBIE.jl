@@ -99,7 +99,7 @@ end
 @testset "GCQNearQuad (curved): Dᵀ on the unit sphere, one panel per patch" begin
     # θ1 = θ2 = π/2, one ε: the unit sphere; the equator graded, with GCQ edge panels. One panel per patch: the
     # caps' top charts have their pole at the centre of a panel, where the tangents vanish, and panels span ~90° of
-    # the sphere. The GCQ panels' rows are gcq_curved_row's on the exact maps (all finite). The GL×GL panels are SCTL
+    # the sphere. The Julia quadrature supplies the GCQ panels' rows. The GL×GL panels are SCTL
     # elements of their own order, their geometry SCTL's order-n_quad interpolant of the map, which on these ~90°
     # panels bounds every row near them (the GCQ nodes next to a GL panel included): Dᵀ1 - 1/2 is 6.3e-2 at
     # n_quad = 8, 9.8e-5 at 16, 4.8e-6 at 20, 7.0e-9 with m = 2 at 16. Hence n_quad = 16 here (8 before SCTL's GL
@@ -347,7 +347,7 @@ end
     T = [XN; S; B; I9; I99; Yp; Ym]
     t0 = time()
     u = potential_operator(GCQPotential(), itf, reduce(hcat, collect.(T))) * σ
-    @info "GCQPotential (curved): $(length(T)) targets in $(round(time() - t0, digits = 1)) s"
+    get(ENV, "BI_TEST_VERBOSE", "0") == "1" && @info "GCQPotential (curved): $(length(T)) targets in $(round(time() - t0, digits = 1)) s"
     @test all(isfinite, u)
     part(r) = (o = 0; for A in (XN, S, B, I9, I99, Yp, Ym)
                           r === A && return o .+ eachindex(A); o += length(A)
@@ -385,6 +385,29 @@ end
         end
         @test thrown isa ArgumentError && occursin("edge segment", thrown.msg)
     end
+end
+
+@testset "curved_gl opt-in" begin
+    @test_throws ArgumentError GCQNearQuad(curved_gl = :foo)
+    @test_throws ArgumentError GCQPotential(curved_gl = :foo)
+    g = CurvedGeometry(lens_patches(1.0, π / 2, π / 2, 4.0, 4.0, 1.0))
+    m = curved_gcq_mesh(g; n_quad = 8)
+    A = dielectric_operator(m.interface; far = SCTLFarField(tol = 1e-12),
+                            near = GCQNearQuad(quad_tol = 1e-10, curved_gl = :julia))
+    σ = solve_point(A, m, (0.0, 0.0, 2.5))
+    T = fib(1.8)
+    uref = [sphere_series(4.0, 1.0, 1.0, 2.5, collect(t)) for t in T]
+    @test maximum(abs, u_ind(m.interface, σ, T) .- uref) / maximum(abs, uref) < 1e-6
+
+    p = first(m.interface.panels)
+    y, n = first(p.points), first(p.normals)
+    X = hcat(collect(y), collect(y .+ 1e-14 .* n), collect(first(T)))
+    ev = GCQPotential(curved_gl = :julia, far = :direct, verbose = true)
+    log = r"^curved near kernel=sl rows=\d+ boxes=\d+ caps=\d+ copy_error=[0-9.e+-]+ seconds="
+    S = @test_logs (:info, log) potential_operator(ev, m.interface, X)
+    u = S * ones(BI.num_points(m.interface))
+    @test u[1] == u[2]
+    @test maximum(abs, u .- [1.0, 1.0, 1 / 1.8]) < 1e-6
 end
 
 @testset "curved solves: sphere, lens, split sphere" begin

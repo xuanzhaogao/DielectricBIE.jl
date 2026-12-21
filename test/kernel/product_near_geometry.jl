@@ -1,5 +1,4 @@
-# Geometry types of the near traversal: _AffineGeom of TensorPanels and of polyhedron panels (their _BilinearMap),
-# _CurvedGeom of any other CurvedPanel; the bilinear map against the closures it replaced.
+# Affine near-traversal geometry and the bilinear maps used by the polyhedron mesher.
 using DielectricBIE
 import DielectricBIE as DB
 using LinearAlgebra, Random
@@ -189,6 +188,5 @@ end
     @test gp isa DB._AffineGeom && gp.c == (0.0, 0.0, 0.0) && gp.a == (1.0, 0.0, 0.0) && gp.b == (0.0, 2.0, 0.0)
     # any other CurvedPanel: a lens patch panel
     lens = curved_gcq_mesh(CurvedGeometry(lens_patches(1.0, π / 3, π / 4, 4.0, 4.0, 1.0)); nlev = 1, n_quad = 4, tol = 1e-6)
-    gc = DB._near_geom(first(lens.interface.panels))
-    @test gc isa DB._CurvedGeom && gc.diam > 0 && gc.P === first(lens.interface.panels)
+    @test_throws ArgumentError DB._builder_geom(first(lens.interface.panels), DB._near_config(GCQNearQuad()))
 end

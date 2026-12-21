@@ -195,12 +195,12 @@ end
     q = GCQNearQuad(reuse = false)
     tsl, B, st = pnb_rows(itf, :dt, q)
     w = pnb_rows_vs_ref(itf, B, tsl)
-    @info "box blocks vs _near_row_ref (2-box mesh, nlev 1)" rows = w.n w.kinds worst_cardinal = w.card worst_density = w.dens
+    get(ENV, "BI_TEST_VERBOSE", "0") == "1" && @info "box blocks vs _near_row_ref (2-box mesh, nlev 1)" rows = w.n w.kinds worst_cardinal = w.card worst_density = w.dens
     @test w.n >= 50 && Set(w.kinds) == Set([:gl, :edge, :corner]) && w.fails == 0
     # reuse on: the same lists, rows shared exactly (bit for bit) or by the gated tier (the boxes differ in size and
     # place: within its bound, 1e-12 of a row's absolute term sum)
     tsr, Br, sr = pnb_rows(itf, :dt, GCQNearQuad(reuse = true))
-    @info "box rows with reuse" sr.computed sr.exact sr.gated sr.uncertified
+    get(ENV, "BI_TEST_VERBOSE", "0") == "1" && @info "box rows with reuse" sr.computed sr.exact sr.gated sr.uncertified
     @test tsr == tsl && sr.exact > 0 && sr.computed + sr.exact + sr.gated == st.computed
     @test all(k -> isempty(B[k]) || maximum(abs, Br[k] .- B[k]) <= 1e-11 * maximum(abs, B[k]), eachindex(B))
     # Check the correction sign on a sample of GCQ entries against an independent quadrature minus the node rule.
@@ -219,7 +219,7 @@ end
             append!(new, [C[t, c] for c in cols[k]])
         end
     end
-    @info "box Dᵀ correction vs the independent sign reference (2-box mesh, nlev 1, sample)" entries = length(old) max_abs_diff = maximum(abs, new .- old) max_entry = maximum(abs, old)
+    get(ENV, "BI_TEST_VERBOSE", "0") == "1" && @info "box Dᵀ correction vs the independent sign reference (2-box mesh, nlev 1, sample)" entries = length(old) max_abs_diff = maximum(abs, new .- old) max_entry = maximum(abs, old)
     big = findall(>(1e-3 * maximum(abs, old)), abs.(old))
     @test length(old) > 1000 && !isempty(big) && all(sign.(new[big]) .== sign.(old[big]))
 end
@@ -293,7 +293,7 @@ end
     # are cancelled by the blocks, bit for bit
     σ = 1 .+ 0.5 .* cos.(1:n)
     e, _ = pnb_action_err(itf, pnb_cut_op(itf, 0.0), q, σ)
-    @info "assembled action vs BigFloat, tilted coplanar panels" err_rel_S_plus_K = e
+    get(ENV, "BI_TEST_VERBOSE", "0") == "1" && @info "assembled action vs BigFloat, tilted coplanar panels" err_rel_S_plus_K = e
     @test e < 64eps()
 end
 
@@ -395,7 +395,7 @@ end
     σ = 1 .+ 0.5 .* sin.(1:n)
     yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, 0.0)
     r = abs.(Aop * σ .- yr) ./ (S .+ K)
-    @info "assembled action vs BigFloat, two curved GCQ panels" err_rel_S_plus_K = maximum(r) skipped_below_rc = nsk
+    get(ENV, "BI_TEST_VERBOSE", "0") == "1" && @info "assembled action vs BigFloat, two curved GCQ panels" err_rel_S_plus_K = maximum(r) skipped_below_rc = nsk
     @test maximum(r) < 64eps()
 end
 
@@ -439,7 +439,7 @@ end
         yr, S, K = pnb_ref_action(itf, tsl, Bx, σ, 0.0)
         y = Aop * σ
         r = abs.(y .- yr) ./ (S .+ K)
-        @info "assembled action vs BigFloat, a self-defined direct far field" alias err_rel_S_plus_K = maximum(r)
+        get(ENV, "BI_TEST_VERBOSE", "0") == "1" && @info "assembled action vs BigFloat, a self-defined direct far field" alias err_rel_S_plus_K = maximum(r)
         @test all(isfinite, y) && maximum(r) < 64eps()
     end
 end
@@ -564,7 +564,7 @@ end
             worst = max(worst, card); rows += 1
         end
         @test rows == length(Tp.rv.x)
-        @info "shared side through the builder vs _near_row_ref" twin = Tp === Ps rows worst
+        get(ENV, "BI_TEST_VERBOSE", "0") == "1" && @info "shared side through the builder vs _near_row_ref" twin = Tp === Ps rows worst
     end
 end
 
@@ -591,7 +591,7 @@ end
             rm(err; force = true)
         end
     end
-    @info "builder hashes by thread count" threads = (Threads.nthreads(), 1, 3) hashes = (h, hs...)
+    get(ENV, "BI_TEST_VERBOSE", "0") == "1" && @info "builder hashes by thread count" threads = (Threads.nthreads(), 1, 3) hashes = (h, hs...)
     @test hs == (h, h)
 end
 
@@ -625,41 +625,62 @@ end
                                                      policy = DB._NodeRulePolicy(0.0))
 end
 
-# ---- curved panels on the builder (Task 5.1: the builder's storage, placement and traversal take _CurvedGeom) ----
 include(joinpath(@__DIR__, "..", "shape", "lens_patches.jl"))
 
-@testset "curved_panels_on_builder: a curved mesh's blocks, Dᵀ and single layer at the nodes, are the curved rows'" begin
+@testset "public curved Dᵀ corrections and single-layer potentials" begin
     gm = CurvedGeometry(lens_patches(1.0, π / 3, π / 3, 4.0, 4.0, 1.0))
     itf = curved_gcq_mesh(gm; nlev = 0, n_quad = 8, tol = 1e-6).interface
-    ps = itf.panels; np = length(ps)
-    q = GCQNearQuad()                                      # admission :tensor: every panel of the lens is curved
-    cf = DB._near_config(q); pol = DB._NodeRulePolicy(0.0)
-    @test all(P -> DB._builder_geom(P, cf) isa DB._CurvedGeom, ps)
-    @test !DB._on_builder(q, itf)                          # (the public route stays the curved engine's until Task 5.3)
+    ps = itf.panels
+    q = GCQNearQuad(curved_gl = :julia)
+    sources = [findall(p -> p.kind == :edge, ps)[1:2]; findfirst(DB.is_gl_panel, ps)]
+    @test_throws ArgumentError DB._builder_geom(ps[1], DB._near_config(q))
     @test_throws ArgumentError DB._builder_geom(ps[1], DB._near_config(GCQNearQuad(admission = :planar)))
-    # Dᵀ at the nodes, two edge panels and a GL panel (own nodes' rows on the panel included): the builder's CSC is the
-    # curved engine's (its own list and CSC writer, gcq_curved_row's rows on the same traversal), entry for entry
-    src = [findall(p -> p.kind == :edge, ps)[1:2]; findfirst(DB.is_gl_panel, ps)]
-    Cb = DB._near_csc(q, itf, :dt; policy = pol, sources = src)
-    Ce = DB._gcq_curved_corrections(itf, src; η_gcq = q.η_gcq, gcq_far = q.gcq_far, policy = pol)
-    @test Cb == Ce && findnz(Cb)[1:2] == findnz(Ce)[1:2]
-    @test count(!iszero, Cb) > 0
-    # the single layer at the nodes, exact rows (node_rule = false) of an edge panel and a GL panel: gcq_curved_row's
-    X, _ = DB._node_coords(itf); owners = DB._node_owners(itf)
-    offs = cumsum([0; DB.num_points.(ps)])
-    ks = [findfirst(p -> p.kind == :edge, ps), findfirst(DB.is_gl_panel, ps)]
-    tsl, blocks, st = DB._near_panel_blocks(itf, :sl, X, nothing, owners; sources = ks, q, policy = pol,
-                                            node_rule = false)
-    @test st.self_rows == sum(k -> DB.num_points(ps[k]), ks)
-    for k in ks
-        P = ps[k]; nv = length(P.rv.x)
-        @test !isempty(tsl[k])
-        rows = map(tsl[k]) do t
-            o = searchsortedlast(offs, t - 1); j = t - offs[o]
-            o == k || return DB.gcq_curved_row(:sl, P, (ps[o].anchor .- P.anchor) .+ ps[o].lpoints[j])
-            DB.gcq_curved_row(:sl, P, P.lpoints[j]; on = (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[(j - 1) % nv + 1]))
+
+    C = near_corrections(q, itf, sources; policy = DB._NodeRulePolicy(Inf))
+    targets, blocks = pnb_csc_blocks(C, itf)
+    cols = panel_column_ranges(itf)
+    nodes = [(k, j) for (k, P) in enumerate(ps) for j in eachindex(P.lpoints)]
+    X, _ = DB._node_coords(itf)
+    @test findall(!isempty, targets) == sort(sources)
+    for k in sources
+        P = ps[k]
+        D = DB._curved_diam(P, 0.0, 1.0, 0.0, 1.0)
+        nv = length(P.rv.x)
+        ts = targets[k]
+        @test all(in(ts), cols[k])
+
+        # Sample self, grazing and resolved cross-panel rows. The reference uses
+        # 36-point box rules and a tighter admission factor than the public build.
+        local_points = [(ps[o].anchor .- P.anchor) .+ ps[o].lpoints[j] for (o, j) in nodes[ts]]
+        off = findall(!in(cols[k]), ts)
+        gaps = [DB._curved_closest(P, local_points[r])[3] for r in off]
+        resolved = findall(>=(1e-3 * D), gaps)
+        @test !isempty(resolved)
+        own = findall(in(cols[k]), ts)
+        rows = unique([own[1], own[cld(length(own), 2)], own[end],
+                       off[argmin(gaps)], off[resolved[argmin(gaps[resolved])]], off[argmax(gaps)]])
+        pot = potential_operator(GCQPotential(curved_gl = :julia, far = :direct), itf, X[:, ts[rows]])
+        σ = zeros(size(X, 2))
+        sl = zeros(length(rows), length(cols[k]))
+        for (j, c) in enumerate(cols[k])
+            σ[c] = 1.0
+            sl[:, j] = pot * σ
+            σ[c] = 0.0
         end
-        @test reduce(vcat, permutedims.(rows)) == blocks[k]
+
+        ws = DB._CurvedNearWS(P; Q = 36, η = 3.0)
+        for (i, r) in enumerate(rows)
+            o, j = nodes[ts[r]]
+            x = local_points[r]
+            on = o == k ? (P.ru.x[(j - 1) ÷ nv + 1], P.rv.x[mod1(j, nv)]) : nothing
+            ref_dt = DB.gcq_curved_row(:dt, P, x; n = ps[o].normals[j], on, ws)
+            ref_sl = DB.gcq_curved_row(:sl, P, x; on, ws)
+            gap = o == k ? Inf : DB._curved_closest(P, x)[3]
+            bound_dt = gap >= 1e-3 * D ? 1e-12 : 1e-14 * D / gap
+            err_dt = sum(abs, view(blocks[k], r, :) .- ref_dt) / max(sum(abs, ref_dt), sum(abs, ref_sl) / D)
+            @test err_dt <= bound_dt
+            @test sum(abs, view(sl, i, :) .- ref_sl) / sum(abs, ref_sl) <= 1e-12
+        end
     end
 end
 
@@ -840,7 +861,7 @@ end
             return (r === nothing ? 0.0 : sum(@view B[src][r, :]), ref)
         end
         err = maximum(((s, r),) -> abs(s - r) / abs(r), sums)
-        @info "rounded plane ID collision" src trg sample = sums[6] max_rel_error = err
+        get(ENV, "BI_TEST_VERBOSE", "0") == "1" && @info "rounded plane ID collision" src trg sample = sums[6] max_rel_error = err
         @test err <= 3e-14
     end
 end

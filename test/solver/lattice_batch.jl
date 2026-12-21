@@ -331,7 +331,7 @@ end
             err
         end
         @test err isa ArgumentError && occursin("order supported by SCTL", err.msg) &&
-              occursin("perf/curved-builder", err.msg)
+              occursin("curved_gl = :julia", err.msg)
     end
 end
 

@@ -184,8 +184,8 @@ Total potential `Φ_a = u_inc[ρ_a] + u[σ_a]` of a solved batch at arbitrary ta
 
 - `u[σ_a]`: the layer-potential map of `potential`, a [`PotentialEvaluator`](@ref), by
   default [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))`.
-  Gauss–Legendre panels evaluated by the curved engine require an equal order of 4, 8, 12, 16 or 20
-  in both directions. Curved work continues on `perf/curved-builder`.
+  With `curved_gl = :sctl`, Gauss–Legendre panels require an equal order of 4, 8, 12, 16 or 20
+  in both directions. Use `GCQPotential(curved_gl = :julia)` for other orders.
   The map is built once for the target set and applied per column of Σ. `range_factor` (of the former HCubature evaluator) is
   accepted and ignored.
 - `u_inc[rho_a]`: batch-level near/far split on the Section 3 padded near region

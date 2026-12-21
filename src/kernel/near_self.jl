@@ -14,21 +14,12 @@
 # exit, an exception included: a rectangle left behind would be dropped silently by any later walk of the target.
 #
 # A target in the weighted edge segment [0, s₁] of a GCQ direction (the density's factor s^pw, pw ≠ 0, singular at
-# s = 0): no rule node lies there, and a polyhedron or curved panel has no self row there (an ArgumentError, as their
-# planar and curved rows). A TensorPanel target at a positive interior u0 ∈ (0, s₁) (an on-surface target, which the
-# box engine integrates) gets a rectangle whose u-extent lies in [u0/2, min(s₁, 3u0/2)], a distance u0/2 from the edge,
+# s = 0): no rule node lies there, and a flat CurvedPanel has no self row there. A TensorPanel target at a
+# positive interior u0 ∈ (0, s₁) gets a rectangle whose u-extent lies in [u0/2, min(s₁, 3u0/2)], a distance u0/2 from the edge,
 # where u^pw times the polynomial is analytic along every ray (singular at twice a ray's length at least), sized by the
 # same shorter-side rule inside that range; the endpoint u0 = 0 itself has none (a potential's target there is walked
 # to the depth cap, near_blocks.jl's _place_points!, as is one whose rectangle would be narrower than its parameters
 # carry: _self_rect_wide).
-#
-# A curved panel (_CurvedGeom) has the curved rows' rectangle: the target's fine u-segment whole × a v-interval of the
-# same physical length centred on it, clipped to its v-cell (the Duffy region; wider was worse: 2h left 4.4e-11, 3h
-# 9.8e-11 of max|row| in spike curved3d/53), and its self rows of both kernels: x - y from the tangents' path integral
-# (_curved_step), the Jacobian at every point, and Dᵀ's n·(x - y) from the map's second derivatives in the rectangle
-# (_curved_nd_hess: the target's normal must be the panel's, which _self_rows! checks for all its targets first) and
-# at the leaf points within GCQ_CURVED_HESS × the diameter (near_leaf.jl). An affine panel's own Dᵀ rows are zero: no
-# Dᵀ self row there.
 
 const SELF_BATCH = 64       # targets per walk of a panel's self rows (their kernel buffers, the walk's lists)
 
@@ -91,7 +82,7 @@ shorter side (in G) whole, along the longer an interval of the same physical len
 clipped to the cell; in a TensorPanel's weighted edge segment the span [u0/2, min(s₁, 3u0/2)] in place of the cell's
 (see the file's header). An `ArgumentError` if the rectangle has no width (an interval below the parameters' ulp).
 """
-function _self_region(g::Union{_AffineGeom, _CurvedGeom}, ru::TensorRule1D, rv::TensorRule1D, k::Int, l::Int,
+function _self_region(g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, k::Int, l::Int,
                       u0::Float64, v0::Float64)
     rect, G = _self_rect(g, ru, rv, k, l, u0, v0)
     rect[1] < rect[2] && rect[3] < rect[4] ||
@@ -115,16 +106,6 @@ function _self_rect(g::_AffineGeom, ru::TensorRule1D, rv::TensorRule1D, k::Int, 
     return rect, G
 end
 
-# a curved panel's (see the file's header): fine u-segment k whole, along v the same physical length h = (s_b - s_a)
-# |y_u| / |y_v| at the target, centred on it and clipped to v-cell l
-function _self_rect(g::_CurvedGeom, ru::TensorRule1D, rv::TensorRule1D, k::Int, l::Int, u0::Float64, v0::Float64)
-    (sa, sb), (ta, tb) = ru.segs[k], rv.segs[l]
-    yu, yv = _tangents(g.P, u0, v0)
-    G = (_dot3(yu, yu), _dot3(yu, yv), _dot3(yv, yv))
-    Δv = (sb - sa) * sqrt(G[1] / G[3])
-    return (sa, sb, max(ta, v0 - Δv / 2), min(tb, v0 + Δv / 2)), G
-end
-
 # Whether a rectangle is wide in both directions: wider than 2^-40 of its bounds' size, far above their ulp, so that the
 # rectangle the rows form again in the build's canonical frame (its metric rounded differently, _self_region) has a
 # width too, and its walk splits around it on ordinary absolute boxes
@@ -138,11 +119,10 @@ _self_nrho(ru::TensorRule1D, rv::TensorRule1D) =
     (n = max(DUFFY_NRHO, cld(length(ru.z0) + length(rv.z0) + 9, 2)); n + isodd(n))
 
 """
-    _self_duffy!(R, geom, ru, rv, t, u0, v0, k, l, rect, G, ws[, tu, tv, kern, n]) -> R
+    _self_duffy!(R, geom, ru, rv, t, u0, v0, k, l, rect, G, ws[, tu, tv]) -> R
 
 R[:, t, :] += ∫_rect φ_i(u) φ_j(v) J / (4π r) du dv for the target at (u0, v0) on the panel (geometry `geom`, rules ru,
-rv; w = 0), or with kern = Val(:dt) and the target normal n (a curved panel's: n·(x - y) from the second derivatives)
-∫_rect φ_i φ_j J n·(x - y) / (4π r³), rect ⊂ its cell (k, l) and G from _self_region, by duffy_rule's points and
+rv; w = 0). The rectangle lies in its cell (k, l) and G comes from _self_region. The quadrature uses duffy_rule's points and
 weights (_self_nrho radial, DUFFY_NSIDE along a side, twice that along a near one; the same, bit for bit) contracted
 triangle by triangle. The rectangle's sides are axis-aligned in the parameters, so on the triangle of a side along u
 every ray has v = v0 + ρ p0_v, and on one along v, u = u0 + ρ p0_u: that direction's basis (times its s^pw) is formed
@@ -155,21 +135,19 @@ rows moved by rounding (~1e-16 of Σ|row|). On a parallelogram (c = 0) the map's
 |step(q)|, and the ρ of the polar Jacobian cancels the ρ of r: the kernel is formed once per side point, not at every
 point. The products are _fma_mul!'s (entries that depend on their own row and column alone), into the task's buffers,
 and the last is added to R: nothing here depends on the batch, and nothing is allocated (given the rules' near tables
-tu, tv, whose lookup allocates; _self_rows! looks them up once). On a curved panel x - y and J come from the tangents
-at every point (_step, _jac of _CurvedGeom).
+tu, tv, whose lookup allocates). _self_rows! looks them up once.
 """
-function _self_duffy!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _CurvedGeom}, ru::TensorRule1D,
+function _self_duffy!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRule1D,
                       rv::TensorRule1D, t::Int, u0::Float64, v0::Float64, k::Int, l::Int, rect::NTuple{4, Float64},
                       G::NTuple{3, Float64}, ws::_NearWS, tu::_TensorNearTables = _tensor_near_tables(ru)::_TensorNearTables,
-                      tv::_TensorNearTables = _tensor_near_tables(rv)::_TensorNearTables,
-                      kern::Union{Val{:sl}, Val{:dt}} = Val(:sl), n::NTuple{3, Float64} = (0.0, 0.0, 0.0))
+                      tv::_TensorNearTables = _tensor_near_tables(rv)::_TensorNearTables)
     nzu, nzv = length(ru.z0), length(rv.z0); nbu, nbv = size(ru.P, 2), size(rv.P, 2)
     nρ = _self_nrho(ru, rv); nk = 4nρ
     _duffy_check(G)
     ρs, wρ = _duffy_gl(nρ)
     (sa, sb), (ta, tb) = ru.segs[k], rv.segs[l]
     xu = u0 - sa; hu = sb - sa; xv = v0 - ta; hv = tb - ta     # the target in its segments' coordinates
-    J0 = kern isa Val{:sl} ? _self_j0(g) : NaN                   # a parallelogram's J is the same at every point
+    J0 = _self_j0(g)                                      # a parallelogram's J is the same at every point
     U = ws.Bu; V = ws.Bv; ℓ = ws.ℓ
     length(U) < nzu * nk && resize!(U, nzu * nk)
     length(V) < nzv * nk && resize!(V, nzv * nk)
@@ -180,11 +158,9 @@ function _self_duffy!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _Curve
         det == 0 && continue
         col = (i - 1) * nρ
         if e[2] == 0                                     # along u: v on the rays is v0 + ρ p0_v
-            _self_triangle!(U, V, col, ℓ, g, u0, v0, p0, e, det, map, τ, wτ, true, ru, xu, hu, rv, xv, hv, ρs, wρ, J0,
-                            kern, n)
+            _self_triangle!(U, V, col, ℓ, g, u0, v0, p0, e, det, map, τ, wτ, true, ru, xu, hu, rv, xv, hv, ρs, wρ, J0)
         else                                             # along v: u on the rays is u0 + ρ p0_u
-            _self_triangle!(V, U, col, ℓ, g, u0, v0, p0, e, det, map, τ, wτ, false, rv, xv, hv, ru, xu, hu, ρs, wρ, J0,
-                            kern, n)
+            _self_triangle!(V, U, col, ℓ, g, u0, v0, p0, e, det, map, τ, wτ, false, rv, xv, hv, ru, xu, hu, ρs, wρ, J0)
         end
     end
     # M = U Vᵀ (nz_u × nz_v), PM = P_kᵀ M (nb_u × nz_v), Q = PM P_lᵀ (nb_u × nb_v), into the task's buffers
@@ -203,26 +179,19 @@ end
 
 # a parallelogram's J (c = 0: the self rows' single layer forms its kernel once per ray), NaN for any other panel
 _self_j0(g::_AffineGeom) = g.c == (0.0, 0.0, 0.0) ? _jac(g, 0.0, 0.0) : NaN
-_self_j0(g::_CurvedGeom) = NaN
 
-# w J K(x - y) at the point (u0 + du, v0 + dv) of a self row's rectangle (x - y = -step): the single layer w J / (4π r),
-# or on a curved panel Dᵀ, w J n·(x - y) / (4π r³) with n·(x - y) = -n·(y - y(u0, v0)) from the second derivatives
-@inline _self_kval(::Val{:sl}, g, u0::Float64, v0::Float64, du::Float64, dv::Float64, w::Float64, n) =
+# The single-layer integrand w J / (4π r) at (u0 + du, v0 + dv).
+@inline _self_kval(g, u0::Float64, v0::Float64, du::Float64, dv::Float64, w::Float64) =
     w * _jac(g, u0 + du, v0 + dv) / (4π * _norm3(_step(g, u0, v0, du, dv)))
-@inline function _self_kval(::Val{:dt}, g::_CurvedGeom, u0::Float64, v0::Float64, du::Float64, dv::Float64, w::Float64, n)
-    s, nd = _curved_step_nd(g.P, (u0, v0), (du, dv), n); r2 = _dot3(s, s)
-    return w * _jac(g, u0 + du, v0 + dv) * -nd / (4π * r2 * sqrt(r2))
-end
 
 # One triangle (the target, a side) of _self_duffy!, duffy_rule's (p0, e, det, the side's map and rule (τ, wτ), from
 # _duffy_triangle): the side runs along the point direction p (rule rp, the target at xp of a segment of length hp), and
 # on every ray the radial direction q (rq, xq, hq) is the target's plus ρ p0_q. Columns col + 1 … col + nρ: of Qm
 # (nz_q × ·) the q basis at the radial points times q^pw, of Pm (nz_p × ·) the sums over the side's points of the p basis
-# times the rest of the integrand, f = w J K s_p^pw (_self_kval: K = 1 / (4π r), or the curved Dᵀ kernel with the
-# target normal n), with the rule's points and weights w (_duffy_side_point, _duffy_ray_point).
+# times the rest of the integrand, f = w J K s_p^pw, with K = 1 / (4π r) and the rule's points and weights w.
 function _self_triangle!(Pm::Vector{Float64}, Qm::Vector{Float64}, col::Int, ℓ::Vector{Float64}, g, u0::Float64,
                          v0::Float64, p0, e, det::Float64, map, τ, wτ, alongu::Bool, rp::TensorRule1D, xp::Float64,
-                         hp::Float64, rq::TensorRule1D, xq::Float64, hq::Float64, ρs, wρ, J0::Float64, kern, n)
+                         hp::Float64, rq::TensorRule1D, xq::Float64, hq::Float64, ρs, wρ, J0::Float64)
     nρ = length(ρs); nzp, nzq = length(rp.z0), length(rq.z0)
     qr = alongu ? v0 : u0; pr = alongu ? u0 : v0
     @inbounds for m in 1:nρ
@@ -242,7 +211,7 @@ function _self_triangle!(Pm::Vector{Float64}, Qm::Vector{Float64}, col::Int, ℓ
         kq = ray ? wj * det * J0 / (4π * _norm3(_step(g, u0, v0, dzu, dzv))) : 0.0
         for m in 1:nρ
             du, dv, w = _duffy_ray_point(dzu, dzv, wj, det, ρs[m], wρ[m])
-            f = ray ? wρ[m] * kq : _self_kval(kern, g, u0, v0, du, dv, w, n)
+            f = ray ? wρ[m] * kq : _self_kval(g, u0, v0, du, dv, w)
             dp = alongu ? du : dv
             rp.pw == 0 || (f *= (pr + dp)^rp.pw)
             f /= _barycentric!(lp, rp.z0, rp.bw, 2 * (xp + dp) / hp - 1)
@@ -258,28 +227,24 @@ end
 """
     _self_rows!(R, geom, ru, rv, T, ws; tix, kern = Val(:sl), η_leaf = 1, max_depth = 120, panel = 0) -> R
 
-R[:, t, :] += the single-layer rows (on a curved panel also the Dᵀ rows, `kern = Val(:dt)`, with T's normals) of the
-panel (geometry `geom`, rules ru, rv) at the targets `tix` of T (default all), R as _near_rows!'s (nb_u × all targets
-× nb_v). An owned target (T.cell[t] ≠ (0, 0): on the panel at (T.ur[t], T.vr[t]) with w = 0, in that fine cell) gets
+R[:, t, :] += the single-layer rows of the panel (geometry `geom`, rules ru, rv) at the targets `tix` of T
+(default all), R as _near_rows!'s (nb_u × all targets × nb_v). An owned target (T.cell[t] ≠ (0, 0): on the
+panel at (T.ur[t], T.vr[t]) with w = 0, in that fine cell) gets
 its self row: its Duffy rectangle and metric are formed once (_self_region), the rectangle is its exclusion T.excl[t]
 while the rest of the panel is walked with the batch, and _self_duffy! adds the rectangle. Any other target gets its
 near row (_near_rows!, with its own T.excl[t]). The owned targets' entries of T.excl belong to the call: all owned
 targets are checked and their rectangles formed before any is written, and the caller's entries are restored on every
 exit, an exception in the walk included, so that T serves later rows as it came (T's other fields are only read). The
-cells are taken as given: the weighted-segment guard (no self row in the weighted edge segment of a polyhedron or
-curved panel, none at a TensorPanel's edge) is _self_cell's, so T.cell must come from it (_self_targets does). The
+cells come from _self_cell, which guards against unsupported targets in a weighted edge segment. The
 walk takes the targets in batches of SELF_BATCH, in the order of `tix`; `ws` one task's workspace.
 """
-function _self_rows!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _CurvedGeom}, ru::TensorRule1D,
+function _self_rows!(R::AbstractArray{Float64, 3}, g::_AffineGeom, ru::TensorRule1D,
                      rv::TensorRule1D, T::_NearTargets, ws::_NearWS; tix::Vector{Int} = collect(eachindex(T.ur)),
                      kern::Union{Val{:sl}, Val{:dt}} = Val(:sl), η_leaf::Real = 1.0, max_depth::Int = 120,
                      panel::Int = 0)
-    kern isa Val{:dt} && g isa _AffineGeom &&
+    kern isa Val{:dt} &&
         throw(ArgumentError("_self_rows!: an affine panel's own Dᵀ rows are zero (its nodes lie in its plane): no Dᵀ " *
                             "self row"))
-    # a curved panel's Dᵀ targets on it: their normals checked, all of them before any row is written (_near_rows!
-    # checks each batch's again)
-    kern isa Val{:dt} && g isa _CurvedGeom && _curved_check_normals(g, T, tix)
     # the owned targets' rectangles and metrics (reg[i] for tix[i]), all of them before T is touched
     reg = Vector{Tuple{NTuple{4, Float64}, NTuple{3, Float64}}}(undef, length(tix))
     for (i, t) in enumerate(tix)
@@ -308,7 +273,7 @@ function _self_rows!(R::AbstractArray{Float64, 3}, g::Union{_AffineGeom, _Curved
     for (i, t) in enumerate(tix)
         T.cell[t] == (0, 0) && continue
         (k, l), u0, v0 = T.cell[t], T.ur[t], T.vr[t]
-        _self_duffy!(R, g, ru, rv, t, u0, v0, k, l, reg[i]..., ws, tu, tv, kern, _near_nrm(T.nrm, t))
+        _self_duffy!(R, g, ru, rv, t, u0, v0, k, l, reg[i]..., ws, tu, tv)
     end
     return R
 end
