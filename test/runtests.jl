@@ -130,7 +130,7 @@ using Test
     include("ext/sctl.jl")                          # dense and off-surface potential accuracy regressions
     # Full curved solves and the large close-pair FMM fixture.
     if !quick
-        include("ext/sctl_curved.jl")
+        include("solver/curved_backends.jl")
         include("ext/sctl_far_close.jl")
     end
 

@@ -51,6 +51,7 @@ mutable struct _CurvedNearWS{P <: CurvedPanel}
     maxdepth::Int
     diam::Float64
     boxes::Dict{NTuple{4, Float64}, _CurvedBox}
+    spare::Vector{_CurvedBox}
     moments::Dict{Tuple{Int, Float64, Float64}, Matrix{Float64}}
     caps::Int
     nboxes::Int
@@ -66,12 +67,19 @@ mutable struct _CurvedNearWS{P <: CurvedPanel}
 end
 
 function _CurvedNearWS(P::CurvedPanel, copy::_ChartCopy = _chart_copy(P);
-                       Q = CURVED_NEAR_Q, η = CURVED_NEAR_ETA, maxdepth = CURVED_NEAR_MAXDEPTH)
+                       Q = CURVED_NEAR_Q, η = CURVED_NEAR_ETA, maxdepth = CURVED_NEAR_MAXDEPTH,
+                       previous = nothing)
     nodes, weights = gausslegendre(Q)
     bw = gl_barycentric_weights(nodes, weights)
     nu, nv = length(P.ru.x), length(P.rv.x)
+    # Take over the retired workspace's buffers to avoid reallocating them across panels.
+    spare = if previous === nothing || previous.Q != Q
+        _CurvedBox[]
+    else
+        append!(previous.spare, values(previous.boxes))
+    end
     return _CurvedNearWS(P, copy, Q, Float64(η), maxdepth, _gcq_curved_diam(P),
-                         Dict{NTuple{4, Float64}, _CurvedBox}(),
+                         Dict{NTuple{4, Float64}, _CurvedBox}(), spare,
                          Dict{Tuple{Int, Float64, Float64}, Matrix{Float64}}(), 0, 0, nodes,
                          _CurvedBoxGrid(copy, Q), (_CurvedMomentWS(P.ru, nodes, bw), _CurvedMomentWS(P.rv, nodes, bw)),
                          (_CurvedVisit[], _CurvedVisit[]), (Int[], Int[]),
@@ -112,10 +120,16 @@ function _curved_box!(ws, rect)
     return get!(ws.boxes, rect) do
         P = ws.P
         ua, ub, va, vb = rect
-        u = ua .+ ((ub - ua) / 2) .* (1 .+ ws.nodes)
-        v = va .+ ((vb - va) / 2) .* (1 .+ ws.nodes)
-        Y = Array{Float64}(undef, 3, ws.Q, ws.Q)
-        JW = Matrix{Float64}(undef, ws.Q, ws.Q)
+        if isempty(ws.spare)
+            u = Vector{Float64}(undef, ws.Q)
+            v = similar(u)
+            Y = Array{Float64}(undef, 3, ws.Q, ws.Q)
+            JW = Matrix{Float64}(undef, ws.Q, ws.Q)
+        else
+            (; u, v, Y, JW) = pop!(ws.spare)
+        end
+        u .= ua .+ ((ub - ua) / 2) .* (1 .+ ws.nodes)
+        v .= va .+ ((vb - va) / 2) .* (1 .+ ws.nodes)
         center, radius, lengths = _curved_box_geometry!(Y, JW, ws.grid, ws.copy, u, v, rect)
         Mu = get!(() -> _curved_moments(P.ru, ua, ub, ws.moment_work[1]), ws.moments, (1, ua, ub))
         Mv = get!(() -> _curved_moments(P.rv, va, vb, ws.moment_work[2]), ws.moments, (2, va, vb))
@@ -166,11 +180,21 @@ end
 function _curved_panel_rows(ws::_CurvedNearWS, kind::Symbol, X::AbstractVector{NTuple{3, Float64}},
                             N::Union{Nothing, AbstractVector{NTuple{3, Float64}}},
                             on::AbstractVector{NTuple{2, Float64}}; η = ws.η, maxdepth = ws.maxdepth)
+    rows = Matrix{Float64}(undef, length(X), num_points(ws.P))
+    return _curved_panel_rows!(rows, ws, kind, X, N, on; η, maxdepth)
+end
+
+function _curved_panel_rows!(rows::AbstractMatrix{Float64}, ws::_CurvedNearWS, kind::Symbol,
+                             X::AbstractVector{NTuple{3, Float64}},
+                             N::Union{Nothing, AbstractVector{NTuple{3, Float64}}},
+                             on::AbstractVector{NTuple{2, Float64}}; η = ws.η, maxdepth = ws.maxdepth)
     kind === :dt || kind === :sl || throw(ArgumentError("kind must be :dt or :sl, got :$kind"))
     kind === :dt && (N === nothing || length(N) != length(X)) &&
         throw(ArgumentError("Dᵀ needs one normal per target"))
     length(on) == length(X) || throw(DimensionMismatch("expected one `on` entry per target"))
-    rows = zeros(length(X), num_points(ws.P))
+    size(rows) == (length(X), num_points(ws.P)) ||
+        throw(DimensionMismatch("expected one output row per target and one column per panel node"))
+    fill!(rows, 0.0)
     ws.caps = ws.nboxes = 0
     _curved_walk!(rows, ws, Val(kind), X, N, Float64(η), maxdepth; on)
     for (t, (x, uv)) in enumerate(zip(X, on))

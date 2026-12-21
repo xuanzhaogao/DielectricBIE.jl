@@ -1,7 +1,7 @@
 # Gauss-Legendre × Gauss-Legendre panels and their aspect ratio.
 #
 # GL×GL panels have Gauss-Legendre rules in both directions, including GL corner panels.
-# The meshers split high-aspect GL×GL panels. The curved engine checks this limit for its SCTL elements.
+# The meshers split high-aspect GL×GL panels.
 #
 # The aspect ratio is longer side / shorter side; a curved panel's sides are its mean chords across u and
 # across v at 1/4, 1/2 and 3/4 of the other parameter (also the length of GCQNearQuad's curved near test).
@@ -93,7 +93,7 @@ end
 function _gl_aspect_rects(f, U0, U1, V0, V1; out = NTuple{4, Float64}[], depth = 0)
     su, sv = _mean_chords((u, v) -> f(U0 + u * (U1 - U0), V0 + v * (V1 - V0)))
     a = _aspect(su, sv)
-    if !(a > _GL_ASPECT_LIMIT) || !isfinite(a) || depth >= 16      # degenerate panels are left to check_gl_aspect
+    if !(a > _GL_ASPECT_LIMIT) || !isfinite(a) || depth >= 16
         push!(out, (U0, U1, V0, V1)); return out
     end
     n = _gl_pieces(a)

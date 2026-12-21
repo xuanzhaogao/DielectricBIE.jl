@@ -11,11 +11,10 @@ using ForwardDiff
 using TOML
 
 import FFTW, FINUFFT
-# SCTL supplies the particle far field and the curved engine's GL×GL element rows.
+# SCTL supplies the particle far field.
 import SCTL
 using SCTL: ParticleFMM, set_sources!, set_targets!, set_density!, fmm_evaluate!, fmm_eval, Laplace3D_FxU,
-            Laplace3D_DxU, Laplace3D_FxdU, Laplace3D_Fxd2U, QuadElemList, node_coord, far_field_nodes,
-            NearList, near_list, near_targets, ElemQuadrature, near_blocks
+            Laplace3D_DxU, Laplace3D_FxdU, Laplace3D_Fxd2U
 
 # truncated-kernel method for volume-source potentials (internal submodule)
 include("tkm3d/TKM3D.jl")
@@ -168,7 +167,6 @@ include("utils/xsf_reader.jl")
 include("solver/backends.jl") # operator backends: far field x near quadrature
 include("solver/product_near.jl") # the near builder's pairs: guarded reuse of rows (above kernel/product_near.jl)
 include("solver/near_blocks.jl") # the one near builder: per-panel blocks of every near build, its entry points
-include("solver/curved_gl_near.jl") # GL×GL rows for the curved engine
 include("solver/dielectric_box3d.jl")
 include("solver/dielectric_box3d_gcq.jl")
 include("solver/dielectric_box3d_gcq_precond.jl")

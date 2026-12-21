@@ -36,9 +36,7 @@ include("../kernel/near_reference.jl")
 end
 
 @testset "GL columns by the product route" begin
-    # laplace3d_DT_tensor_corrections takes the columns of the GL×GL source panels from the product integration, as
-    # those of the GCQ edge and corner panels (until Task 5.2 the GL columns were SCTL's at quad_tol, proxy elements of
-    # order 4 and 8 for n_quad = 3 and 5)
+    # Product integration supplies the columns for GL, edge, and corner panels.
     gauss(Dt, w, σ) = abs(dot(w, Dt(σ)) - dot(w, σ) / 2) / dot(w, abs.(σ))
     # Gauss identity wᵀ Dᵀ σ = ½ wᵀ σ on the closed box, for the rough σ = sin(97x - 89y + 83z + 1) at the nodes (the
     # phase: an odd σ gives 0 = 0 by the box's symmetry): on every node (limited by the GCQ edge panels), and on the GL
@@ -47,10 +45,8 @@ end
     # 1.13, whose ggl at nq = 3 ranged over 2e-7 to 3.1e-6 with the seed. Old bounds (random σ, 1.5 times the values
     # of the product-integration GL columns of commit 844db1c, ggl at nq = 3 raised to cover lts): gall 5e-5, 7e-5;
     # ggl 1.5e-6, 1.3e-9.
-    # Measured with the product GL columns (Task 5.2): 2.23e-5, 5.49e-7 at n_quad 3 (as with SCTL's), 1.47e-5,
-    # 1.32e-10 at n_quad 5 (SCTL's 1.91e-10).
     for (nq, tol, gall, ggl) in ((3, 1e-3, 4.5e-5, 1.1e-6),   # 2.23e-5, 5.49e-7 measured (random σ: 3.55e-5, 5.35e-7)
-                                 (5, 1e-6, 3e-5, 4e-10))      # 1.47e-5, 1.32e-10 (random σ, SCTL's: 4.81e-5, 7.54e-10)
+                                 (5, 1e-6, 3e-5, 4e-10))      # 1.47e-5, 1.32e-10 measured
         itf = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 1, n_quad = nq, rule = edge_gcq_rule(10.0, 1.0; tol))
         gl = findall(is_gl_panel, itf.panels); gcq = findall(!is_gl_panel, itf.panels)
         @test !isempty(gl) && !isempty(gcq)
@@ -72,8 +68,8 @@ end
 @testset "GL TensorPanel columns against the independent fine-grid reference" begin
     # The 8 closest near targets off each GL panel's plane, with n_quad = 4 and 5.
     # The error is relative to the row's largest entry.
-    for (nq, bound) in ((4, 1e-14),     # 5.8e-16 measured (SCTL's columns: 1.8e-15; the bound was 1e-12)
-                        (5, 1e-14))     # 1.3e-15 (SCTL's proxies of order 8: 1.0e-14)
+    for (nq, bound) in ((4, 1e-14),     # 5.8e-16 measured
+                        (5, 1e-14))     # 1.3e-15 measured
         itf = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 10.0, 1.0; nlev = 1, n_quad = nq,
                                           rule = edge_gcq_rule(10.0, 1.0; tol = 1e-6))
         ps = itf.panels; gl = findall(is_gl_panel, ps)

@@ -93,7 +93,7 @@ h-graded reference). Directions without a graded side get `m` equal panels; acro
 first split into `across` equal panels, the `nlev` levels then grade the one at the curve (`nlev = 0`, `across = a`:
 uniform panels of width 1/a, the GCQ rule on the one at the curve, for h-refinement studies). Gauss-Legendre ×
 Gauss-Legendre panels are then cut along their longer side (mean chords) until their aspect ratio is ≤ `GL_MAX_ASPECT`
-(GCQ panels are not); `n_quad = 16`, an SCTL order, by default. `edge_rule` replaces the
+(GCQ panels are not). The default is `n_quad = 16`. `edge_rule` replaces the
 junction's own rule on every graded curve: an `EdgeGCQRule`, or a function of the curve's `CurveJunction` returning one
 (needed for edges of varying angle, e.g. `universal_gcq_rule(pmin)` with pmin the smallest power along the edge). Vertices,
 where graded curves meet, are not supported yet: graded curves on two adjacent sides of a patch throw an `ArgumentError`.

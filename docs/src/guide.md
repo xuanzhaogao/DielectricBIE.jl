@@ -414,10 +414,8 @@ The GCQ solvers take the same keywords:
 
 ### Curved surfaces
 
-With `admission = :tensor`, curved GCQ panels use a Float64 box tree and a polar rule for self rows
-via [`DielectricBIE.gcq_curved_row`](@ref). By default, `curved_gl = :sctl` sends Gauss–Legendre panels
-to SCTL, which requires the same order of 4, 8, 12, 16 or 20 in both directions.
-Set `curved_gl = :julia` to use the Julia quadrature for Gauss–Legendre panels as well.
+With `admission = :tensor`, curved GCQ and Gauss–Legendre panels use a Float64 box tree and a polar rule for self rows
+via [`DielectricBIE.gcq_curved_row`](@ref). `quad_tol`, `η_leaf` and `max_depth` do not affect these rows.
 
 ### Deprecated wrappers
 
@@ -444,8 +442,8 @@ Set `curved_gl = :julia` to use the Julia quadrature for Gauss–Legendre panels
 - Replace `potential_tensor` with `potential_operator(ev, itf, X) * σ` and
   `ev = GCQPotential(; quad_tol, η_gcq, gcq_far, far = :direct, scope = :gl, summation = :replace)`.
   Pass targets as a 3 × Nt matrix `X`. The `:gl` scope preserves Gauss–Legendre-only snapping.
-- Replace `SCTLCurvedNearQuad(tol = t)` with `GCQNearQuad(quad_tol = t)`. Use `t = 1e-10`
-  to reproduce the old tolerance default.
+- Replace `SCTLCurvedNearQuad(tol = t)` with `GCQNearQuad(quad_tol = t)`. Under curved tensor admission,
+  `quad_tol` does not affect the rows.
 
 ### Removed APIs
 

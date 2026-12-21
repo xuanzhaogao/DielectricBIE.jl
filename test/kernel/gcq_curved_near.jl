@@ -35,7 +35,7 @@ include("../references/sphere20_rows.jl")
               BI._curved_rows_threaded(P, :dt, X, N, on; ntasks = 8)
     end
 
-    q = GCQNearQuad(curved_gl = :julia)
+    q = GCQNearQuad()
     sources = eachindex(ps)
     policy = BI._NodeRulePolicy(0.0)
     C = BI._gcq_curved_near_corrections(q, itf, sources; policy, ntasks = 1)
@@ -111,7 +111,7 @@ end
     @test worst[1] <= 1e-12
     @test worst[2] <= 1e-12
 
-    # (c) across the rim: the nodes of the other cap's edge panel Q nearest P (as in test/ext/sctl_curved.jl), offsets
+    # (c) across the rim: the nodes of the other cap's edge panel Q nearest P, offsets
     # from the anchors' difference; all rows finite, and the 4 targets farthest from the rim against brute force
     mid(p, u, v) = p.anchor .+ BI.curved_lpoint(p, u, v)
     kQ = argmin(k -> m.panel_patch[k] in 6:10 && ps[k].kind == :edge ?

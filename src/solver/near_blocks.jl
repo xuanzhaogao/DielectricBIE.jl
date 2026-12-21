@@ -830,8 +830,8 @@ interfaces and for `CurvedPanel` ones under `admission = :planar`, every block e
 node rule is subtracted under `policy`, by default that of `default_far_field()` on the nodes
 (`node_rule_policy(default_far_field(), X)`: rcut = 0, the coincident pairs only): the far
 sum this correction is meant for. For `CurvedPanel` interfaces under `admission = :tensor`, Dᵀ uses
-`gcq_curved_row` and, with `curved_gl = :sctl`, SCTL's GL×GL blocks. Both subtract the node rule under
-`policy`. Use `GCQPotential` for the curved single layer.
+`gcq_curved_row` for every panel and subtracts the node rule under `policy`. `quad_tol`, `η_leaf` and `max_depth`
+do not affect these rows. Use `GCQPotential` for the curved single layer.
 """
 function near_corrections(q::GCQNearQuad, interface::DielectricInterface,
                           sources::AbstractVector{<:Integer} = eachindex(interface.panels);
