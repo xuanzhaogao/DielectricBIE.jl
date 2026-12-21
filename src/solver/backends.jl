@@ -1191,20 +1191,10 @@ function _gcq_curved_sl_blocks(ps, gcq, Xt::Matrix{Float64}, hit, near)
         targets[i] = (; ts, X, N = nothing, on)
     end
     blocks, stats = _curved_rows_threaded(ps[gcq], :sl, targets; panel_ids = gcq)
+    policy = _NodeRulePolicy(0.0)
     _tforeach(eachindex(gcq)) do i
-        blocks[i] .-= _sl_node_rule_block(ps[gcq[i]], Xt, targets[i].ts)
+        P = ps[gcq[i]]
+        _sub_node_rule!(blocks[i], P.points, P.weights, targets[i].ts, Xt, nothing, :sl, policy)
     end
     return targets, blocks, stats
-end
-
-# the node rule of the single layer from panel P's nodes to the targets ts (columns of X): w_j / (4π |x - y_j|), zero
-# where x = y_j (the pair the far field skips)
-function _sl_node_rule_block(P, X::AbstractMatrix, ts)
-    B = zeros(length(ts), num_points(P))
-    for j in 1:num_points(P), (r, t) in enumerate(ts)
-        y = P.points[j]
-        r2 = (X[1, t] - y[1])^2 + (X[2, t] - y[2])^2 + (X[3, t] - y[3])^2
-        r2 == 0 || (B[r, j] = P.weights[j] / (4π * sqrt(r2)))
-    end
-    return B
 end
