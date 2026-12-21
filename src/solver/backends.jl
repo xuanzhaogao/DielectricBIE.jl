@@ -419,19 +419,21 @@ end
 
 Near corrections for `TensorPanel` and `CurvedPanel` interfaces. Julia product integration supplies the rows
 for GCQ panels and Gauss-Legendre × Gauss-Legendre panels ([`is_gl_panel`](@ref)).
+`dielectric_operator` uses the per-panel blocks directly as a `BlockCorrection`; `near_corrections` stores every
+block entry in a sparse matrix.
 
 With `admission = :auto`, an interface whose panels all use the polyhedron mesher's typed maps uses `:planar`.
 Every other interface uses `:tensor`. Automatic planar admission defaults to `η_gcq = 1.5` and `max_depth = 80`.
 The defaults elsewhere are `2.0` and `120`. Each explicit setting overrides its default.
 
-- `TensorPanel`s: the one near builder (`DielectricBIE._near_panel_blocks`; `near_corrections` keeps every entry of
-  its blocks, `dielectric_operator` takes them as a `BlockCorrection`). A pair is near when `DielectricBIE.gcq_near`
-  says so at `quad_tol` (`admission = :tensor`); `gcq_far = :direction` measures the near distance of edge panels
-  against their GCQ direction instead of their larger side; `reuse` shares the rows of congruent pairs (the guarded
-  reuse of `solver/product_near.jl`). A target certified on the source panel's plane with a parallel normal has
-  a zero accurate Dᵀ row. Its correction is −(node rule) and can be omitted when that rule is zero too. The rows
-  are the near traversal's: a box of a panel is a leaf once the target is (1 + 2 `η_leaf`) circumradii from it, or after
-  `max_depth` halvings. The node rule is subtracted under the far field's pair decision (`node_rule_policy`).
+- `TensorPanel`s: the shared near builder (`DielectricBIE._near_panel_blocks`). A pair is near when
+  `DielectricBIE.gcq_near` says so at `quad_tol` (`admission = :tensor`); `gcq_far = :direction` measures the near
+  distance of edge panels against their GCQ direction instead of their larger side; `reuse` shares the rows of
+  congruent pairs (the guarded reuse of `solver/product_near.jl`). A target certified on the source panel's plane
+  with a parallel normal has a zero accurate Dᵀ row. Its correction is −(node rule) and can be omitted when that rule
+  is zero too. The rows are the near traversal's: a box of a panel is a leaf once the target is (1 + 2 `η_leaf`)
+  circumradii from it, or after `max_depth` halvings. The node rule is subtracted under the far field's pair decision
+  (`node_rule_policy`).
 - `CurvedPanel`s with `admission = :planar`: the same builder with the planar rule (a target within `η_gcq` × a
   panel's diameter of one of its nodes; a target in a panel's plane with a parallel normal gets a zero Dᵀ row), flat
   panels only (polyhedron panels; a flat callable map with `assume_flat = true`).
@@ -484,9 +486,9 @@ function _log_curved_build(kernel, rows, boxes, caps, copy_error, start)
     @info "curved near kernel=$kernel rows=$rows boxes=$boxes caps=$caps copy_error=$copy_error seconds=$seconds"
 end
 
-function _gcq_curved_near_corrections(q::GCQNearQuad, interface::DielectricInterface{<:CurvedPanel},
-                                      sources::AbstractVector{<:Integer}; policy::_NodeRulePolicy,
-                                      ntasks::Int = Threads.nthreads())
+function _gcq_curved_near_blocks(q::GCQNearQuad, interface::DielectricInterface{<:CurvedPanel},
+                                 sources::AbstractVector{<:Integer}; policy::_NodeRulePolicy,
+                                 ntasks::Int = Threads.nthreads())
     start = time()
     ps = interface.panels
     ids = sort!(unique(sources))
@@ -496,16 +498,29 @@ function _gcq_curved_near_corrections(q::GCQNearQuad, interface::DielectricInter
         _gcq_check_vrule(P, "GCQNearQuad")
         _gcq_check_edge_segment(P.ru, minimum(P.ru.x), "GCQNearQuad", "the smallest u-node of panel $k")
     end
-    n = num_points(interface)
     if isempty(ids)
         q.verbose && _log_curved_build(:dt, 0, 0, 0, 0.0, start)
-        return spzeros(n, n)
+        return Vector{Int}[], UnitRange{Int}[], Matrix{Float64}[]
     end
     targets, blocks, stats = _gcq_curved_dt_blocks(interface, ids; η_gcq = q.η_gcq, gcq_far = q.gcq_far, policy, ntasks)
-    tsl = getproperty.(targets, :ts)
-    C = _blocks_to_csc(n, n, tsl, panel_column_ranges(interface)[ids], blocks; keep_zeros = true)
-    q.verbose && _log_curved_build(:dt, sum(length, tsl; init = 0), stats.boxes, stats.caps, stats.copy_error, start)
-    return C
+    rows = getproperty.(targets, :ts)
+    q.verbose && _log_curved_build(:dt, stats.rows, stats.boxes, stats.caps, stats.copy_error, start)
+    return rows, panel_column_ranges(interface)[ids], blocks
+end
+
+function _gcq_curved_near_corrections(q::GCQNearQuad, interface::DielectricInterface{<:CurvedPanel},
+                                      sources::AbstractVector{<:Integer}; policy::_NodeRulePolicy,
+                                      ntasks::Int = Threads.nthreads())
+    rows, cols, blocks = _gcq_curved_near_blocks(q, interface, sources; policy, ntasks)
+    n = num_points(interface)
+    return _blocks_to_csc(n, n, rows, cols, blocks; keep_zeros = true)
+end
+
+function _gcq_curved_block_correction(q::GCQNearQuad, interface::DielectricInterface{<:CurvedPanel};
+                                      policy::_NodeRulePolicy)
+    rows, cols, blocks = _gcq_curved_near_blocks(q, interface, eachindex(interface.panels); policy)
+    n = num_points(interface)
+    return _block_correction(n, n, rows, cols, blocks)
 end
 
 const _CurvedTargetList{Normals} = @NamedTuple{ts::Vector{Int}, X::Vector{NTuple{3, Float64}}, N::Normals,

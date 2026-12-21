@@ -825,9 +825,10 @@ end
     near_corrections(q::GCQNearQuad, interface, sources = eachindex(interface.panels); kernel = :dt, policy = nothing)
 
 The near correction of Dᵀ (`kernel = :dt`) or the single layer (`kernel = :sl`) at the nodes as an `N × N`
-sparse matrix, nonzero only in the columns of the panels `sources` (positional; repeats ignored; full dimensions): the one builder (`_near_panel_blocks`) for `TensorPanel`
-interfaces and for `CurvedPanel` ones under `admission = :planar`, every block entry stored (`_blocks_to_csc`). The
-node rule is subtracted under `policy`, by default that of `default_far_field()` on the nodes
+sparse matrix, with entries only in the columns of the panels `sources` (positional; repeats ignored; full dimensions).
+Every block entry is stored (`_blocks_to_csc`). `TensorPanel` interfaces and `CurvedPanel` interfaces under
+`admission = :planar` use `_near_panel_blocks`. The node rule is subtracted under `policy`, by default that of
+`default_far_field()` on the nodes
 (`node_rule_policy(default_far_field(), X)`: rcut = 0, the coincident pairs only): the far
 sum this correction is meant for. For `CurvedPanel` interfaces under `admission = :tensor`, Dᵀ uses
 `gcq_curved_row` for every panel and subtracts the node rule under `policy`. `quad_tol`, `η_leaf` and `max_depth`
@@ -845,11 +846,11 @@ function near_corrections(q::GCQNearQuad, interface::DielectricInterface,
     return _gcq_curved_near_corrections(q, interface, sources; policy = pol)
 end
 
-# Pair the matched far operator with its near correction, using CSC for curved tensor admission.
+# Pair the matched far operator with its near correction in block form.
 function _dt_parts(far::FarField, near::GCQNearQuad, interface::DielectricInterface)
     _on_builder(near, interface) && return _builder_dt_parts(far, near, interface)[1:2]
     F = _matched_far(far, interface)
-    return F, _gcq_curved_near_corrections(near, interface, eachindex(interface.panels); policy = node_rule_policy(F))
+    return F, _gcq_curved_block_correction(near, interface; policy = node_rule_policy(F))
 end
 
 # ---- potentials [R2-4] ----
