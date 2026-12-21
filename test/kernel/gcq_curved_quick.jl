@@ -59,7 +59,9 @@ function gcq_row_error(kind, row, ref, ref_sl, D)
 end
 
 function test_curved_own_row(P, node, ref)
-    @test own_row_parameters(P, node) == ref.on
+    # the rule's node can differ in the last bit between machines (CI 2026-12-21: 0.9801449282487681 against the stored
+    # 0.9801449282487682), so compare to a few ulps; the rows below are evaluated at the stored ref.on
+    @test all(isapprox.(own_row_parameters(P, node), ref.on; rtol = 0, atol = 4eps()))
     x, n = P.lpoints[node], P.normals[node]
     ws = BI._CurvedNearWS(P)
     for kind in (:dt, :sl)
@@ -99,7 +101,8 @@ end
         C = BI._gcq_curved_near_corrections(q, itf, [1]; policy, ntasks = 1)
         @test length(nzrange(C, 1)) > 2 * BI.CURVED_NEAR_CHUNK
         @test C == BI._gcq_curved_near_corrections(q, itf, [1]; policy, ntasks = 3)
-        _, B = BI._dt_parts(SCTLFarField(), q, itf)
+        F, B = BI._dt_parts(SCTLFarField(), q, itf)
+        close(F.fmm)
         @test B isa BlockCorrection
         Bcsc = BlockCorrection(C, itf)
         @test B.rows == Bcsc.rows && B.cols == Bcsc.cols

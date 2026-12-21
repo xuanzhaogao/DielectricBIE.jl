@@ -40,8 +40,13 @@ function pnb_hash_builds()
         for k in ks
             C = k == :dt ? near_corrections(q, itf) : planar_slp_corrections(itf; q)
             c = h(h(h(c, C.colptr), C.rowval), C.nzval)
-            B = q isa GCQNearQuad ? DB._dt_parts(SCTLFarField(tol = 1e-12), q, itf)[2] :
-                                    DB._pn_corrections(q, itf, k; blocks = true)
+            B = if q isa GCQNearQuad
+                F, Bq = DB._dt_parts(SCTLFarField(tol = 1e-12), q, itf)
+                close(F.fmm)
+                Bq
+            else
+                DB._pn_corrections(q, itf, k; blocks = true)
+            end
             for M in B.blocks
                 c = h(c, M)
             end

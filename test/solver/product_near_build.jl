@@ -234,7 +234,8 @@ end
     @test all(k -> all(j -> rowvals(C)[nzrange(C, j)] == ref[k], cols[k]), eachindex(cols))
     @test count(iszero, nonzeros(C)) == 0          # (no zero rows to keep: the targets on a panel's plane get none)
     # the operator's BlockCorrection, built from the blocks without the CSC: sparse() drops the zeros
-    _, Bc = DB._dt_parts(SCTLFarField(tol = 1e-12), GCQNearQuad(), itf)
+    F, Bc = DB._dt_parts(SCTLFarField(tol = 1e-12), GCQNearQuad(), itf)
+    close(F.fmm)
     @test Bc isa BlockCorrection
     S = sparse(Bc)
     @test S == dropzeros(C) && rowvals(S) == rowvals(dropzeros(C)) && nnz(S) == nnz(dropzeros(C))
