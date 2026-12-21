@@ -595,8 +595,10 @@ function _gcq_curved_nearest(P::CurvedPanel, X::Matrix{Float64}, tree, rad::Real
     return cand, dmin
 end
 
-# Fixed chunks keep task scheduling independent of row arithmetic and amortize each workspace.
+# Keep full jobs at least this large to amortize workspace setup.
 const CURVED_NEAR_CHUNK = 64
+# Use this many jobs per task to size the contiguous row ranges within each panel.
+const JOBS_PER_TASK = 4
 # Allow 1e-13 relative chart error or the coordinate rounding budget on a translated panel.
 const CURVED_COPY_WARN_TOL = 1e-13
 
@@ -605,7 +607,7 @@ function _curved_rows_threaded(P::CurvedPanel, kind::Symbol, X, N, on; ntasks::I
     return only(blocks)
 end
 
-# The source panels arrive in order. Each task reuses its workspace while its chunks belong to the same panel.
+# The source panels arrive in order. Each task reuses its workspace while its jobs belong to the same panel.
 function _curved_rows_threaded(ps, kind::Symbol, targets;
                               ntasks::Int = Threads.nthreads(), panel_ids = eachindex(ps))
     ntasks > 0 || throw(ArgumentError("ntasks must be positive"))
@@ -616,9 +618,11 @@ function _curved_rows_threaded(ps, kind::Symbol, targets;
             throw(ArgumentError("Dᵀ needs one normal per target"))
     end
     blocks = [Matrix{Float64}(undef, length(T.X), num_points(P)) for (P, T) in zip(ps, targets)]
-    items = [(k, j:min(j + CURVED_NEAR_CHUNK - 1, size(B, 1))) for (k, B) in enumerate(blocks)
-             for j in 1:CURVED_NEAR_CHUNK:size(B, 1)]
-    counts = fill((0, 0), min(ntasks, length(items)))
+    total_rows = sum(B -> size(B, 1), blocks; init = 0)
+    job_length = max(CURVED_NEAR_CHUNK, cld(cld(total_rows, ntasks), JOBS_PER_TASK))
+    jobs = [(k, j:min(j + job_length - 1, size(B, 1))) for (k, B) in enumerate(blocks)
+            for j in 1:job_length:size(B, 1)]
+    counts = fill((0, 0), min(ntasks, length(jobs)))
     next = Threads.Atomic{Int}(1)
     copy_error = _blas_single() do
         # Fit each active panel's chart once. The copy is read-only during row integration.
@@ -646,8 +650,8 @@ function _curved_rows_threaded(ps, kind::Symbol, targets;
                 ws = nothing
                 while true
                     i = Threads.atomic_add!(next, 1)
-                    i > length(items) && break
-                    k, rr = items[i]
+                    i > length(jobs) && break
+                    k, rr = jobs[i]
                     if panel != k
                         ws = _CurvedNearWS(ps[k], copies[k])
                         panel = k
@@ -663,7 +667,7 @@ function _curved_rows_threaded(ps, kind::Symbol, targets;
         end
         max_error
     end
-    return blocks, (; rows = sum(B -> size(B, 1), blocks; init = 0),
+    return blocks, (; rows = total_rows,
                     boxes = sum(first, counts; init = 0), caps = sum(last, counts; init = 0), copy_error)
 end
 
