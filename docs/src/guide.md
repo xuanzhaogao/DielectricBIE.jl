@@ -399,8 +399,39 @@ The GCQ solvers take the same keywords:
 
 ### Curved surfaces
 
+Build a [`CurvedGeometry`](@ref) from oriented [`SurfacePatch`](@ref) maps on the unit square.
+Shared sides form curves. A side that maps to one point represents a tip or a smooth pole and has
+`side_curve[s, k] == 0`. The list `g.vertices` contains these points and the ends of non-smooth
+edges. A chart seam crossing a continuing edge, such as the rim of a lens, adds no vertex.
+Each [`CurvedVertex`](@ref) records its position, incident corners and collapsed sides.
+
+For a geometry with vertices, pass `vertex_powers` to [`curved_gcq_mesh`](@ref).
+The function receives the position as a 3-tuple and returns **density** exponents.
+Subtract one from the potential exponents γ of the tangent cone. At smooth poles return
+an empty vector to use ordinary Gauss–Legendre quadrature. For example, these four sphere
+charts each have two collapsed sides.
+
+```julia
+function sphere_patch(j)
+    f(u, v) = (sinpi(u) * cospi((v+j)/2), sinpi(u) * sinpi((v+j)/2), cospi(u))
+    SurfacePatch(f; eps_in = 10.0, eps_out = 1.0)
+end
+g = CurvedGeometry(sphere_patch.(0:3))
+mesh = curved_gcq_mesh(g; vertex_powers = c -> Float64[], nlev = 1, m = 1, n_quad = 12)
+```
+
+The mesh grades both coordinates at a corner, including corners reached through smooth seams.
+Each final corner rectangle splits along its diagonal into two curved Duffy triangles.
+The radial rule uses the vertex powers, with GCQ nodes at normalized radii ≥ `vertex_floor`
+(default `1e-6`). At a collapsed side the patch is already radial and the first strip takes
+this rule directly. The angular rule resolves the adjacent edge at angular coordinate zero,
+or uses Gauss–Legendre along a smooth seam. For a varying edge angle use
+`CurvedGeometry(patches; varying = true)` and supply an `edge_rule` valid along the edge.
+
 With `admission = :tensor`, curved GCQ and Gauss–Legendre panels use a Float64 box tree and a polar rule for self rows
-via [`DielectricBIE.gcq_curved_row`](@ref). `quad_tol`, `η_leaf` and `max_depth` do not affect these rows.
+via [`DielectricBIE.gcq_curved_row`](@ref). Either coordinate can have a weighted, segmented rule.
+On-panel targets must lie at or beyond the first break of each weighted rule.
+`quad_tol`, `η_leaf` and `max_depth` do not affect these rows.
 
 ### Deprecated wrappers
 

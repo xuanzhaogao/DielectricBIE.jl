@@ -4,6 +4,10 @@
 
 ### Added
 
+- `CurvedGeometry` records vertices and collapsed patch sides. `curved_gcq_mesh` uses supplied
+  `vertex_powers` for curved Duffy triangles and polar charts, including tips without edges.
+  Curved near quadrature now accepts weighted GCQ rules in both coordinates.
+
 - `polyhedron_mesh(...; corner = :vertex)`: corner panels split into two triangles with a radial GCQ rule for the
   density powers of the vertex, computed from its tangent cone or given as `vertex_powers`.
 
