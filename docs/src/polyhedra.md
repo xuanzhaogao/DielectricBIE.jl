@@ -112,6 +112,8 @@ Each incident face gives a great-circle arc with its own interface contrast. Arc
 only across smooth seams. This includes reentrant faces that span more than half a circle.
 Coplanar faces with different contrasts stay separate. Internal interfaces and bodies
 touching only at the vertex contribute to the same network of arcs.
+[`curved_gcq_mesh`](@ref) uses the same pencil and radial rules. A collapsed side
+can also contribute a curved arc, as described in [Curved surfaces](@ref).
 
 The mesher finds non-integer potential exponents ``0 < γ < 7`` by a Beyn contour search
 on a coarse one-dimensional Mellin pencil, then refines them on a finer grid by real
@@ -203,7 +205,7 @@ For screened electron repulsion integrals (Sec. 5.3), see [Lattice campaigns](ca
 
 ## Limitations
 
-- The automatic vertex search uses double precision and a fixed exponent range. It can miss nearly
+- The automatic vertex search uses double precision and covers ``0 < γ < 7``. It can miss nearly
   coincident exponents or exponents very close to integer poles. Use `vertex_powers` to supply known powers.
 - Two sides of a panel that both lie on edges must be adjacent, which the splitting into one quadrilateral per corner
   ensures.

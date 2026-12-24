@@ -4,9 +4,11 @@
 
 ### Added
 
-- `CurvedGeometry` records vertices and collapsed patch sides. `curved_gcq_mesh` uses supplied
-  `vertex_powers` for curved Duffy triangles and polar charts, including tips without edges.
-  Curved near quadrature now accepts weighted GCQ rules in both coordinates.
+- `CurvedGeometry` records vertices and collapsed patch sides. `curved_gcq_mesh` computes
+  radial density powers from the tangent cone by default, including smooth closed links,
+  mixed curved and flat faces, and multiple materials. The search covers noninteger
+  potential exponents `0 < γ < 7`. Use `vertex_powers` to supply density powers directly.
+  Curved near quadrature accepts weighted GCQ rules in both coordinates.
 
 - `polyhedron_mesh(...; corner = :vertex)`: corner panels split into two triangles with a radial GCQ rule for the
   density powers of the vertex. The automatic Mellin search handles multiple materials, internal
