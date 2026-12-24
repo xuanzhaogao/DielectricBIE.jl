@@ -92,11 +92,14 @@ function polyhedron_quad_rects(nlev::Int)
 end
 
 """
-    polyhedron_mesh(g, quads; nlev = 4, n_quad = 10, n_corner = n_quad, tol = 1e-10, gmax = 20.0, edge = :gcq,
-                    corner = :gl, ninterp = 14, grid_tol = :auto, density_tol = nothing,
+    polyhedron_mesh(g, quads; nlev = 4, n_quad = 10, n_corner = n_quad, tol = 1e-10, gmax = 20.0, qmax = nothing,
+                    edge = :gcq, corner = :gl, ninterp = 14, grid_tol = :auto, density_tol = nothing,
                     floor = 0.0, integers = true)
 
-Mesh the patches of `polyhedron_patches` (the file header). `integers = false` leaves the integer powers out of the
+Mesh the patches of `polyhedron_patches` (the file header). `qmax` cuts every GCQ rule's family at this largest
+exponent (`edge_gcq_rule`; the cut-off Q of arXiv:2612.32916, which takes `qmax = 12` for its results), with the
+junction powers computed up to at least `qmax + 2`; `nothing` keeps 20 integer shifts of each power up to `gmax`,
+a larger family with a few more nodes. `integers = false` leaves the integer powers out of the
 GCQ rules' families (`edge_gcq_rule`). `edge = :gl` puts Gauss-Legendre on the edge panels
 too (an h-graded reference, with `nlev` levels toward the vertices only: use it with care). `corner = :gcq` gives
 the corner panels the GCQ rule in both directions (`n_corner` is then unused; uses `GCQNearQuad` with planar admission).
@@ -109,16 +112,18 @@ at s ≥ floor (`edge_gcq_rule`; these change the rules' nodes, hence the unknow
 the density powers of every curve (rules are shared between curves of equal powers).
 """
 function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 10, n_corner::Int = n_quad,
-                         tol::Real = 1e-10, gmax::Real = 20.0, edge::Symbol = :gcq, corner::Symbol = :gl,
+                         tol::Real = 1e-10, gmax::Real = 20.0, qmax::Union{Nothing, Real} = nothing,
+                         edge::Symbol = :gcq, corner::Symbol = :gl,
                          ninterp::Int = 14, grid_tol::Union{Nothing, Real, Symbol} = :auto,
                          density_tol::Union{Nothing, Real} = nothing, floor::Real = 0.0, integers::Bool = true)
     corner in (:gcq, :gl) || throw(ArgumentError("corner must be :gcq or :gl"))
+    qmax === nothing || (gmax = max(gmax, qmax + 2))         # every power up to qmax, not only shifts of the lower ones
     powers = [c.smooth ? Float64[] : _junction_density_powers(c.angles, c.eps; gmax) for c in g.curves]
     rgl = gl_tensor_rule(n_quad); rcorner = gl_tensor_rule(n_corner)
     cache = Dict{Vector{Float64}, TensorRule1D}()
     grid_tol === :auto && (grid_tol = density_tol === nothing ? Float64(tol) : nothing)
     grid_tol isa Symbol && throw(ArgumentError("grid_tol must be a positive number, nothing or :auto, got :$grid_tol"))
-    rule(i) = edge == :gl ? rgl : get!(() -> gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, ninterp, grid_tol, density_tol, floor,
+    rule(i) = edge == :gl ? rgl : get!(() -> gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, qmax, ninterp, grid_tol, density_tol, floor,
                                                                            integers)),
                                        cache, round.(powers[i], digits = 9))
     gid = objectid(g)

@@ -58,6 +58,22 @@ end
     @test 0.0 in round.(DB.gcq_global_interp(rr).q .+ rr.pw, digits = 9)
 end
 
+@testset "polyhedron mesh: the cut-off qmax of the GCQ families" begin
+    F, _ = orient_outward(OCT_V, OCT_F)
+    patches, quads = polyhedron_patches(OCT_V, F; eps_in = Inf)
+    g = CurvedGeometry(patches)
+    kw = (; nlev = 1, n_quad = 5, tol = 1e-10, corner = :gcq)
+    top(rule) = maximum(DB.gcq_global_interp(rule).q .+ rule.pw)       # the largest exponent of its family
+    i0, r0, _ = polyhedron_mesh(g, quads; kw...)
+    iq, rq, _ = polyhedron_mesh(g, quads; kw..., qmax = 12.0)
+    @test top(only(values(rq))) <= 12 + 1e-9 < top(only(values(r0)))
+    @test length(iq.panels) == length(i0.panels) && DB.num_points(iq) < DB.num_points(i0)
+    # a cut-off beyond gmax brings in the powers up to it, not only their integer shifts
+    _, rh, ph = polyhedron_mesh(g, quads; kw..., gmax = 4.0, qmax = 12.0)
+    @test maximum(maximum, filter(!isempty, ph)) > 11
+    @test only(values(rh)).x == only(values(rq)).x
+end
+
 @testset "polyhedron mesh and planar near quadrature" begin
     F, _ = orient_outward(OCT_V, OCT_F)
     patches, quads = polyhedron_patches(OCT_V, F; eps_in = 2.0)
