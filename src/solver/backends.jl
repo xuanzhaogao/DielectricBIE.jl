@@ -441,8 +441,8 @@ The defaults elsewhere are `2.0` and `120`. Each explicit setting overrides its 
   [`DielectricBIE.gcq_curved_row`](@ref) minus the node rule. A target is near a panel when it lies within
   `η_gcq` × L of one of its nodes, where L is the larger mean chord across u or v (`gcq_far = :direction`
   uses the u chord). The panel's own nodes always get on-surface rows. A curved GCQ rule must have no node in its weighted
-  edge segment [0, 2^-K] (else an `ArgumentError`, before any row is computed); graded grids, the default, guarantee
-  it. The Julia quadrature uses a polynomial copy of the chart for box geometry. Nearly grazing rows may lose
+  edge segment `[0, 2^-K)`. The default graded grids guarantee this. A violation raises an `ArgumentError`
+  before any row is computed. The Julia quadrature uses a polynomial copy of the chart for box geometry. Nearly grazing rows may lose
   digits as the gap approaches the scale of the Float64 input rounding.
   `reuse` is ignored. `quad_tol`, `η_leaf` and `max_depth` do not affect these rows.
 
@@ -878,8 +878,8 @@ the GL-only snapping of `potential_tensor`. Build the operator with targets as a
   panel's nodes (L and `gcq_far` as for [`GCQNearQuad`](@ref)) and those on it. A target lies on a panel within
   max(1e-13 × the panel's diameter, 2^-48 × the extent of nodes and targets) of its closest point there: it gets the
   panel's on-surface row at those parameters (the Duffy region around it), from every panel it lies on (a boundary
-  shared by panels). A target on a GCQ panel in its weighted edge segment [0, 2^-K] in either coordinate (including
-  zero) is an `ArgumentError`, raised before any row is computed. This admission requires `scope = :all`.
+  shared by panels). A target on a GCQ panel in its weighted edge segment `[0, 2^-K)` in either coordinate
+  raises an `ArgumentError` before any row is computed. This admission requires `scope = :all`.
   `quad_tol`, `η_leaf` and `max_depth` do not affect these rows.
 
 One `potential_operator` map may be applied by several tasks at once: its applications run one at a time.
