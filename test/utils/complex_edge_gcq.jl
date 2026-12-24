@@ -89,6 +89,19 @@ using Test
         end
     end
 
+    @testset "terminal cardinal consistency, ε = $ε" for (ε, a) in ((-3.1+0im, π/2), (-1+0.3im, π/4))
+        p = edge_density_powers_complex(ε, 1.0; angle = a)
+        r = complex_edge_gcq_rule(p; tol = 1e-12)
+        d = complex_gcq_diagnostics(r, p)
+        @test d.cardinal_weight < 1e-13
+        # A constant kernel integrated by the full near cluster must give
+        # the same regularized weights as the far rule.
+        G = last(DielectricBIE._tensor_near_tables(gcq_tensor_rule(r)).clu)
+        scale = r.x .^ r.pw
+        err = maximum(abs, scale .* (vec(sum(G; dims = 2)) - r.w))
+        @test err / sum(abs, scale .* r.w) < 1e-13
+    end
+
     @testset "loss guard" begin
         p = edge_density_powers_complex(-2+0.05im, 1.0)
         err = @test_throws ArgumentError complex_edge_gcq_rule(p; tol = 1e-12)

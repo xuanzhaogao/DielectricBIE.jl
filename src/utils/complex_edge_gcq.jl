@@ -86,7 +86,7 @@ function _complex_gcq_grid(q, a0, tol, grid_tol)
         append!(xq, x)
         append!(ωq, (b - a) / 2 .* w .* x .^ a0)
     end
-    return segs, z, w, xq, ωq, ngj
+    return segs, z, w, xq, ωq, tj
 end
 
 """
@@ -118,7 +118,8 @@ function complex_edge_gcq_rule(dpows::AbstractVector{<:Number}; tol::Real = 1e-1
     grid_tol === nothing || grid_tol > 0 || throw(ArgumentError("grid_tol must be positive"))
     0 <= floor < 1 || throw(ArgumentError("floor must be in [0, 1)"))
     q = _complex_gcq_family(p, a0, nsmooth, qmax, integers)
-    segs, z, w, xq, ωq, ngj = _complex_gcq_grid(q, a0, Float64(tol), grid_tol)
+    segs, z, w, xq, ωq, tj = _complex_gcq_grid(q, a0, Float64(tol), grid_tol)
+    ngj = length(tj)
     sw = sqrt.(ωq)
     A = _complex_gcq_samples(xq, q)
     A .*= sw
@@ -132,11 +133,13 @@ function complex_edge_gcq_rule(dpows::AbstractVector{<:Number}; tol::Real = 1e-1
     moments = U' * sw
     W = sw[inds] .* (U[inds, :]' \ moments)
 
-    # Positive GL rows are training samples. Recomputing them via F V / Σ
-    # loses the weak singular directions and spoils the cardinal identity.
+    # Use the training rows throughout: F V / Σ loses weak singular directions.
+    # On the terminal cell project the Gauss-Jacobi samples onto the GL
+    # Lagrange basis. The weighted least-squares residual is orthogonal to
+    # every basis polynomial, so even the constant moment agrees with W.
+    L = _tensor_lagrange_mat(z, gl_barycentric_weights(z, w), tj)'
+    Ut = (sw[1:ngj] .* L) \ U[1:ngj, :]
     U ./= sw
-    xt = segs[1][2] / 2 .* (1 .+ z)
-    Ut = _complex_gcq_samples(xt, q) * (S.V[:, 1:r] ./ S.S[1:r]')
     Ui = vcat(Ut, @view U[ngj+1:end, :])
     P = (Ui / U[inds, :]) * Diagonal(x .^ (-a0))
     return EdgeGCQRule(x, W ./ x .^ a0, a0, segs, z, w, P, real.(q) .+ a0, Float64(tol))
