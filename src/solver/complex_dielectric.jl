@@ -33,21 +33,39 @@ end
 
 _complex_parts(far, near, itf) = _dt_parts(far, near, itf)
 
-function _complex_parts(far::SCTLFarField, near::GCQNearQuad, itf::DielectricInterface{<:CurvedPanel})
-    cfg = _near_config(near, itf)
-    cfg.admission === :planar && !isempty(itf.panels) || return _dt_parts(far, near, itf)
-    F = _matched_far(far, itf)
-    lo, hi = extrema(_planar_diam, itf.panels)
-    # Switch only on tightly clustered meshes. At separations below eps^(1/3)
-    # panel lengths the r^-3 kernel factor exceeds 1/eps in panel coordinates.
-    # Include neighbouring scales too: cutting just at that threshold still
-    # lost digits on singular edges. Planar admission guarantees a near row
-    # within η times the source diameter, so cap by the smallest such radius.
-    rcut = min(cfg.η * lo, 1e-3 * hi)
-    if !isempty(_close_nodes(F.sources, min(rcut, cbrt(eps(Float64)) * hi)))
-        close = _close_nodes(F.sources, rcut)
-        F = _ComplexPlanarFar(F, close, _NodeRulePolicy(rcut))
+# Only withhold pairs guaranteed a near row. Planar admission measures
+# distance to a source node in units of the panel diameter.
+function _complex_cutoff(ps::AbstractVector{<:CurvedPanel}, cfg)
+    lo, hi = extrema(_planar_diam, ps)
+    return min(cfg.η * lo, 1e-3 * hi)
+end
+
+function _tensor_near_radius(p::TensorPanel, cfg)
+    if is_gcq(p.ru) || is_gcq(p.rv)
+        return cfg.η * _gcq_length(p, cfg.gcq_far)
     end
+    # GL × GL: within distance d of the rectangle the sum of distances
+    # to the two foci in either direction is at most L + 2d. The ellipse
+    # for ρ^(-2n) = quad_tol/2 has focal sum L cosh(log(ρ)). Thus both
+    # GL terms meet half the tolerance inside the smaller of these tubes.
+    t = max(0.0, log(2 / cfg.quad_tol))
+    radius(L, r) = L * sinh(t / (4 * length(r.x)))^2
+    return min(radius(p.Lu, p.ru), radius(p.Lv, p.rv))
+end
+
+function _complex_cutoff(ps::AbstractVector{<:TensorPanel}, cfg)
+    hi = maximum(p -> hypot(p.Lu, p.Lv), ps)
+    # Leave slack between the absolute node distances and local projections.
+    return min(0.5 * minimum(p -> _tensor_near_radius(p, cfg), ps), 1e-3 * hi)
+end
+
+function _complex_parts(far::SCTLFarField, near::GCQNearQuad,
+                        itf::DielectricInterface{<:Union{TensorPanel, CurvedPanel}})
+    _on_builder(near, itf) && !isempty(itf.panels) || return _dt_parts(far, near, itf)
+    F = _matched_far(far, itf)
+    rcut = _complex_cutoff(itf.panels, _near_config(near, itf))
+    close = _close_nodes(F.sources, rcut)
+    isempty(close) || (F = _ComplexPlanarFar(F, close, _NodeRulePolicy(rcut)))
     C, _ = _near_block_correction(near, itf, :dt; policy = node_rule_policy(F))
     return F, C
 end
@@ -57,8 +75,8 @@ end
                                 far = default_far_field(), near = default_near_quadrature(interface))
 
 Build the dielectric operator using one finite permittivity per panel on each side.
-The real permittivities of `interface` are placeholders. With SCTL and planar GCQ
-on polyhedra, very close pairs use only the near quadrature to avoid cancellation
+The real permittivities of `interface` are placeholders. With SCTL and GCQ on
+TensorPanels or planar polyhedra, very close pairs use only the near quadrature to avoid cancellation
 of large node-rule terms. Other backends use the same far and correction parts
 as [`dielectric_operator`](@ref).
 """

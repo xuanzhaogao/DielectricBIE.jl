@@ -4,6 +4,13 @@ using LinearAlgebra, Random, Test
 
 isdefined(@__MODULE__, :ComplexPolyhedra) || include("complex_polyhedra.jl")
 
+# Give the other operator the same far evaluator. Its builder independently
+# assembles the real correction using that evaluator's node-pair policy.
+struct _FixedComplexTestFar{F} <: DB.FarField
+    evaluator::F
+end
+DB.far_field_operator(f::_FixedComplexTestFar, ::DielectricInterface) = f.evaluator
+
 @testset "complex operator on a curved panel" begin
     gl = gl_tensor_rule(4)
     panel = CurvedPanel((0.0, 0.0, 0.0), (u, v) -> (u, v, (u^2 + v^2) / 4), gl, gl)
@@ -37,6 +44,30 @@ end
     @test st.solved && iszero(st.wres) && iszero(st.relres) && iszero(z)
     @test_throws ArgumentError solve_complex_dielectric(A, x, itf; memory = 0)
     @test_throws ArgumentError solve_complex_dielectric(A, x, itf; scaling_power = NaN)
+end
+
+@testset "close pairs on a unit cube" begin
+    opts = (; nlev = 1, n_quad = 2, corner = :gl, tol = 1e-12)
+    @testset "$mesher, ε = $ε" for (mesher, ε) in ((:box, -3 + 0.02im), (:polyhedron, -1.05 + 0.005im))
+        powers = edge_density_powers_complex(ε, 1.0)
+        if mesher === :box
+            rule = complex_edge_gcq_rule(powers; tol = opts.tol)
+            itf = single_dielectric_box3d_gcq(1.0, 1.0, 1.0, 2.0, 1.0; opts..., rule)
+        else
+            patches, quads = ComplexPolyhedra.unit_cube(2.0)
+            itf, rules, _ = polyhedron_mesh(CurvedGeometry(patches), quads; opts..., edge_powers = c -> powers)
+            # Just above the former activation threshold.
+            @test minimum(only(values(rules)).x) > cbrt(eps())
+        end
+        np = length(itf.panels)
+        A = complex_dielectric_operator(itf, fill(ε, np), ones(np); far = SCTLFarField(tol = 1e-12))
+        @test DB.node_rule_policy(A.far).rcut > 0
+        _, Nr = DB._interface_targets_normals(itf)
+        _, st = solve_complex_dielectric(A, -Nr[3, :], itf; rtol = 1e-12, itmax = 1100)
+        @info "close cube" mesher ε st.niter st.solved st.wres
+        @test st.solved
+        @test st.wres <= 1e-11
+    end
 end
 
 # The real ε = 2 marks the dielectric sector on each curve, independent of
@@ -163,17 +194,22 @@ end
         @test_throws ArgumentError complex_dielectric_operator(itf, fill(-1.0, np), ones(np); far)
         A = complex_dielectric_operator(itf, ein, ones(np); far)
         Ar = dielectric_operator(itf; far)
+        # The default complex operator withholds close pairs on this mesh.
+        # Test both summation orders against their matching real operators.
+        @test DB.node_rule_policy(A.far).rcut > 0
+        split = dielectric_operator(itf; far = _FixedComplexTestFar(A.far))
+        plain = complex_dielectric_operator(itf, ein, ones(np); far = _FixedComplexTestFar(Ar.far))
         τ = reduce(vcat, [fill((1 + e) / (2 * (1 - e)), DB.num_points(P)) for (e, P) in zip(ein, itf.panels)])
         @test A isa ComplexDielectricOperator
         @test A.diag ≈ τ
         @test size(A) == size(Ar)
         @test eltype(A) == ComplexF64
         X = randn(MersenneTwister(1), ComplexF64, DB.num_points(itf), 3)
-        for x in (X, X[:, 1])
-            ref = Ar * real(x) + im * (Ar * imag(x)) + (τ - Ar.diag) .* x
-            @test norm(A * x - ref) / norm(ref) <= 1e-14
+        for (op, R) in ((A, split), (plain, Ar)), x in (X, X[:, 1])
+            ref = R * real(x) + im * (R * imag(x)) + (τ - R.diag) .* x
+            @test norm(op * x - ref) / norm(ref) <= 1e-14
             y = similar(x)
-            @test mul!(y, A, x) === y
+            @test mul!(y, op, x) === y
             @test norm(y - ref) / norm(ref) <= 1e-14
         end
     end
