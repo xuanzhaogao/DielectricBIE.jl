@@ -113,7 +113,8 @@ end
 """
     polyhedron_mesh(g, quads; nlev = 4, n_quad = 10, n_corner = n_quad, tol = 1e-10, gmax = 20.0, qmax = nothing,
                     edge = :gcq, corner = :gl, ninterp = 14, grid_tol = :auto, density_tol = nothing,
-                    floor = 0.0, integers = true, vertex_powers = nothing, vertex_floor = 1e-6)
+                    floor = 0.0, integers = true, edge_powers = nothing,
+                    vertex_powers = nothing, vertex_floor = 1e-6)
 
 Mesh the flat patches of [`polyhedron_patches`](@ref), grading each quadrilateral toward its vertex.
 The edge panels use GCQ across each edge and Gauss–Legendre along it. With `edge = :gl` both directions
@@ -130,8 +131,9 @@ For `:vertex`, `vertex_powers(c)` may supply the density powers `γ - 1` at the 
 of the tangent cone, including internal interfaces, different contrasts and bodies touching only
 at the vertex. Congruent cones with matching interface contrasts share one calculation.
 `gmax` applies to edges only.
+With `edge_powers` the automatic search is not available (the geometry holds no complex permittivity): supply `vertex_powers`.
 
-`qmax` cuts every GCQ rule's family at this largest exponent (`edge_gcq_rule`; the cut-off Q of arXiv:2612.32916,
+`qmax` cuts every real GCQ rule's family at this largest exponent (`edge_gcq_rule`; the cut-off Q of arXiv:2612.32916,
 which takes `qmax = 12` for its results), the radial rules of `:vertex` included, with the junction powers computed up
 to at least `qmax + 2`; `nothing` keeps 20 integer shifts of each power up to `gmax`, a larger family with a few more
 nodes. `integers = false` leaves the integer family out of the GCQ rules ([`edge_gcq_rule`](@ref)).
@@ -141,18 +143,43 @@ nodes. `integers = false` leaves the integer family out of the GCQ rules ([`edge
 and the certified rank for edge rules. `floor` keeps the edge nodes at s ≥ floor (`edge_gcq_rule`; these change the rules' nodes, hence the unknowns). Returns
 (interface, rules, powers): the `DielectricInterface` of `CurvedPanel`s, the GCQ rule of every edge curve and
 the density powers of every curve (rules are shared between curves of equal powers).
+
+For each non-smooth curve, `edge_powers(curve)` may return a vector of density powers for
+[`complex_edge_gcq_rule`](@ref) or `nothing` to keep the real junction rule. The mesh keywords
+`gmax` and `qmax` apply only to real junction rules. For supplied powers the complex builder
+keeps shifts 0 through 20. Its own `qmax` only filters those shifts by real part, while
+`edge_gcq_rule` generates as many shifts as needed to reach the cut-off.
+
+The complex builder uses a positive `floor` (default 1e-9) and a separate cache keyed by the real and imaginary power
+vectors rounded to 12 digits. Both caches appear in `rules`. The hook requires GCQ edges,
+`ninterp = 14` and no `density_tol`. Only two-sector junctions support complex powers.
 """
 function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 10, n_corner::Int = n_quad,
                          tol::Real = 1e-10, gmax::Real = 20.0, qmax::Union{Nothing, Real} = nothing,
                          edge::Symbol = :gcq, corner::Symbol = :gl,
                          ninterp::Int = 14, grid_tol::Union{Nothing, Real, Symbol} = :auto,
                          density_tol::Union{Nothing, Real} = nothing, floor::Real = 0.0, integers::Bool = true,
-                         vertex_powers = nothing, vertex_floor::Real = 1e-6)
+                         edge_powers = nothing, vertex_powers = nothing, vertex_floor::Real = 1e-6)
     corner in (:gcq, :gl, :vertex) || throw(ArgumentError("corner must be :gcq, :gl or :vertex"))
+    corner == :vertex && edge_powers !== nothing && vertex_powers === nothing &&
+        throw(ArgumentError("corner = :vertex with edge_powers needs vertex_powers"))
     qmax === nothing || (gmax = max(gmax, qmax + 2))         # every power up to qmax, not only shifts of the lower ones
-    powers = [c.smooth ? Float64[] : _junction_density_powers(c.angles, c.eps; gmax) for c in g.curves]
+    if edge_powers !== nothing
+        edge == :gcq || throw(ArgumentError("edge_powers requires edge = :gcq"))
+        density_tol === nothing || throw(ArgumentError("edge_powers does not support density_tol"))
+        ninterp == 14 || throw(ArgumentError("edge_powers requires ninterp = 14"))
+    end
+    powers = map(g.curves) do c
+        c.smooth && return Float64[]
+        p = edge_powers === nothing ? nothing : edge_powers(c)
+        p === nothing && return _junction_density_powers(c.angles, c.eps; gmax)
+        length(c.angles) == 2 || throw(ArgumentError("complex edge powers require a two-sector junction"))
+        p isa AbstractVector{<:Number} || throw(ArgumentError("edge_powers must return a numeric vector or nothing"))
+        return Vector{ComplexF64}(p)
+    end
     rgl = gl_tensor_rule(n_quad); rcorner = gl_tensor_rule(n_corner)
     cache = Dict{Vector{Float64}, TensorRule1D}()
+    complex_cache = Dict{Tuple{Vector{Float64}, Vector{Float64}}, TensorRule1D}()
     grid_tol === :auto && (grid_tol = density_tol === nothing ? Float64(tol) : nothing)
     grid_tol isa Symbol && throw(ArgumentError("grid_tol must be a positive number, nothing or :auto, got :$grid_tol"))
     if corner == :vertex
@@ -160,8 +187,15 @@ function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 
     end
     function rule(i)
         (edge == :gl || (corner == :vertex && g.curves[i].smooth)) && return rgl
-        return get!(cache, round.(powers[i], digits = 9)) do
-            gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, qmax, ninterp, grid_tol, density_tol, floor, integers))
+        p = powers[i]
+        if p isa Vector{ComplexF64}
+            key = (round.(real.(p); digits = 12), round.(imag.(p); digits = 12))
+            return get!(complex_cache, key) do
+                gcq_tensor_rule(complex_edge_gcq_rule(p; tol, grid_tol, floor = floor > 0 ? floor : 1e-9, integers))
+            end
+        end
+        return get!(cache, round.(p; digits = 9)) do
+            gcq_tensor_rule(edge_gcq_rule(p; tol, qmax, ninterp, grid_tol, density_tol, floor, integers))
         end
     end
     gid = objectid(g)
@@ -214,5 +248,6 @@ function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 
         end
     end
     itf = DielectricInterface{CurvedPanel, Float64}(panels, ein, eout)
-    return itf, cache, powers
+    rules = isempty(complex_cache) ? cache : isempty(cache) ? complex_cache : merge(cache, complex_cache)
+    return itf, rules, powers
 end

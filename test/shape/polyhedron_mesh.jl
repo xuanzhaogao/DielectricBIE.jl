@@ -420,3 +420,12 @@ end
     weak = origin(octant_patches(Dict((1, 1, 1) => 1.000001))...)
     @test DB._cone_exponents(weak)[1:2] ≈ [0.999999840845099, 1.000000079577437] atol = 1e-12
 end
+
+@testset "Vertex corners with edge_powers need vertex_powers" begin
+    patches, quads = polyhedron_patches(OCT_V, OCT_F; eps_in = 10.0)
+    g = CurvedGeometry(patches)
+    kw = (; nlev = 0, corner = :vertex, tol = 1e-6, edge_powers = c -> nothing)
+    @test_throws "vertex_powers" polyhedron_mesh(g, quads; kw...)
+    itf, _, _ = polyhedron_mesh(g, quads; kw..., vertex_powers = c -> [-0.4])
+    @test length(itf.panels) == 48
+end

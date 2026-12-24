@@ -29,6 +29,8 @@ export TensorPanel, TensorRule1D, gl_tensor_rule, gcq_tensor_rule
 export CurvedPanel, curved_lpoint
 export GL_MAX_ASPECT, is_gl_panel, panel_aspect, check_gl_aspect
 export EdgeGCQRule, edge_gcq_rule, universal_gcq_rule, edge_density_powers, junction_powers, edge_gcq_family_error
+export edge_density_powers_complex
+export complex_edge_gcq_rule, complex_gcq_diagnostics
 
 export PointSource, VolumeSource
 export PrecomputedVolumeField, volume_field_potential, volume_field_gradient, volume_field_hessian, volume_field_derivatives,
@@ -75,6 +77,7 @@ export solve_dielectric_box3d_block, dielectric_diagonal_scaling
 export FarField, SCTLFarField, far_field_operator, apply_far!, point_charge_field, layer_field
 export NearQuadrature, near_corrections, GCQNearQuad, CorrectionMatrix, FunctionNearQuad
 export default_near_quadrature, default_far_field, DielectricOperator, dielectric_operator
+export ComplexDielectricOperator, complex_dielectric_operator, solve_complex_dielectric
 export BlockCorrection, panel_column_ranges
 export dt_node_rule_block
 export PlanarProductNearQuad, planar_slp_corrections, planar_slp_nodes, planar_slp_potential
@@ -116,6 +119,7 @@ export plot_campaign_geometry
 # core types
 include("core/panels.jl")
 include("utils/edge_gcq.jl")       # needed by the tensor panels (EdgeGCQRule)
+include("utils/complex_edge_gcq.jl")
 include("core/tensor_panels.jl")
 include("core/curved_panels.jl")
 include("core/bilinear_map.jl")    # BilinearQuad and the polyhedron panels' map as data
@@ -159,6 +163,7 @@ include("shape/polyhedron_mesh.jl")  # flat-faced polyhedra from OBJ triangles, 
 # # utilities
 include("utils/linear_algebra.jl")
 include("utils/corner_singularity.jl")
+include("utils/complex_powers.jl")
 include("utils/fftw_threads.jl")    # a non-yielding FFTW threads callback (FFTW.jl's can crash)
 include("utils/best_grid.jl")
 include("utils/gaussians.jl")
@@ -170,6 +175,7 @@ include("solver/product_near.jl") # the near builder's pairs: guarded reuse of r
 include("solver/near_blocks.jl") # the one near builder: per-panel blocks of every near build, its entry points
 include("solver/dielectric_box3d.jl")
 include("solver/dielectric_box3d_gcq.jl")
+include("solver/complex_dielectric.jl")
 include("solver/dielectric_box3d_gcq_precond.jl")
 include("solver/dielectric_boxes_gcq.jl")
 include("solver/box_capacitance_gcq.jl")

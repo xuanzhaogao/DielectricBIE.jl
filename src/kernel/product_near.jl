@@ -216,9 +216,12 @@ function _tensor_near_tables_build(r::TensorRule1D)
     # the clusters [0, s_k]: each the moment builder's map, from the tables without them (it reads none)
     clu = Matrix{Float64}[]; cx = Vector{Float64}[]
     ws = _NearDirWS()
+    # On deep grids the first segments have exactly the same moment contributions
+    # for all larger clusters. Keep their running sum in the original segment order.
+    prefix = (sum = zeros(nb, Q), next = Ref(1))
     for k in 1:ns
         G = zeros(nb, Q)
-        pts, _ = _moment_map!(G, r, tb, 0.0, 0.0, r.segs[k][2], ws)
+        pts, _ = _moment_map!(G, r, tb, 0.0, 0.0, r.segs[k][2], ws, prefix)
         push!(cx, collect(pts)); push!(clu, G)
     end
     return _TensorNearTables(seg, pk, clu, cx, pgl, pgj, fx, zq, bq, mgl, mgj, wx, wseg)

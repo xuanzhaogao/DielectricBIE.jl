@@ -27,6 +27,8 @@ using Test
     include("utils/barycentric.jl")
     include("utils/best_grid.jl")
     include("utils/edge_gcq.jl")
+    include("utils/complex_powers.jl")
+    include("utils/complex_edge_gcq.jl")
     # The interpolation and family accuracy sweeps build high-order GCQ rules and BigFloat references.
     if !quick
         include("utils/gcq_global_interpolation.jl")
@@ -70,6 +72,7 @@ using Test
         include("kernel/gcq_curved_near.jl")
     end
     include("kernel/product_near_geometry.jl")
+    include("kernel/complex_family_rows.jl")
     if quick
         include("solver/product_near_action.jl")     # assembled cancellation and cutoff regression
     else
@@ -102,6 +105,11 @@ using Test
     # Dense box reference comparisons sweep orders and near rows.
     if !quick
         include("solver/dielectric_box3d_gcq.jl")
+    end
+    include("solver/complex_dielectric_operator.jl")
+    # Cube symmetry and tetrahedron reciprocity require multiple complex dipole solves.
+    if !quick
+        include("solver/complex_dielectric_solves.jl")
     end
     include("solver/dielectric_boxes_gcq.jl")         # small GCQ solves
     include("solver/dielectric_block_precond.jl")
