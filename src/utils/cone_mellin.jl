@@ -1,6 +1,6 @@
-# Polyhedral specialization of RCIP.jl's 1D Mellin pencil (Hua, Lai, Xie & Zhang,
+# Adaptation of RCIP.jl's 1D Mellin pencil (Hua, Lai, Xie & Zhang,
 # arXiv:2610.35664, §4). The link of the vertex on the unit sphere is a network
-# of great-circle arcs. Potential exponents γ are zeros of I + 2 diag(λ) Kγ,
+# of spherical arcs. Potential exponents γ are zeros of I + 2 diag(λ) Kγ,
 # Kγ(x,y) = (x⋅n_y) P'γ(-x⋅y) / (4 sin πγ). Transposition gives the same
 # exponents for the single-layer density r^(γ-1).
 
@@ -10,7 +10,10 @@ struct _ConeArc
     n::SVector{3, Float64}
     length::Float64
     λ::Float64
+    curve::Union{Nothing, Function}  # offset and normal at distance δ from either end
+    closed::Bool
 end
+_ConeArc(a, b, n, l, λ) = _ConeArc(a, b, n, l, λ, nothing, false)
 
 # Travel from A to B about A × B. Orient each interface from higher to
 # lower permittivity: reversing both n and λ conjugates the pencil by a
@@ -69,65 +72,136 @@ function _congruent_cones(a, b)
     return false
 end
 
-function _cone_pencil(arcs, N)
-    # Graded trapezoid, skipping the zero-weight endpoints. Keep offsets
-    # from the nearer endpoint even far below machine epsilon.
-    # Keep at least N intervals per quadrant on long arcs. The grading
-    # otherwise leaves too few nodes in the middle for the higher modes.
-    counts = [max(N, round(Int, 2N * arc.length / π)) for arc in arcs]
-    ends = cumsum(counts .- 1)
-    block(k) = ends[k] - counts[k] + 2:ends[k]
-    p = 0.9sqrt(N)
-    nodes = [begin
-        arc, M = arcs[i], counts[i]
-        τ = min(j, M - j) / M
+# For open curved arcs use Kress's polynomial grading. The cubic keeps
+# ds/dτ = 2 at the midpoint even at high grading order. Directly raising
+# τ and 1-τ to p starves the middle of nodes for the oscillatory modes.
+function _cone_node(arc, j, M, p, curved)
+    left = 2j <= M
+    v = left ? arc.a : arc.b
+    τ = min(j, M - j) / M
+    if arc.closed
+        f, w = τ, arc.length / M
+    elseif curved
+        z = 2τ - 1
+        u = (1/2 - 1/p) * z^3 + z/p + 1/2
+        du = 6(1/2 - 1/p) * z^2 + 2/p
+        f = u^p / (u^p + (1 - u)^p)
+        w = arc.length * p * f * (1 - f) * du / (M * u * (1 - u))
+    else
         f = τ^p / (τ^p + (1 - τ)^p)
-        δ = arc.length * f
         w = arc.length * p * f * (1 - f) / (M * τ * (1 - τ))
-        left = 2j <= M
-        v = left ? arc.a : arc.b
-        t = cross(arc.n, v)
+    end
+    δ = arc.length * f
+    if isnothing(arc.curve)
+        n = arc.n
+        t = cross(n, v)
         r = (-2sin(δ / 2)^2) * v + (left ? sin(δ) : -sin(δ)) * t
-        (; v, r, x = v + r, w)
-    end for i in eachindex(arcs) for j in 1:counts[i]-1]
+    else
+        r, n = arc.curve(δ, left)::Tuple{SVector{3,Float64}, SVector{3,Float64}}
+    end
+    return (; v, r, x = v + r, n, w)
+end
 
+_cone_diff(x, y) = x.v == y.v ? x.r - y.r : x.x - y.x
+
+# Integral of x⋅n/(1-x⋅y). Stereographic projection from z = -x
+# gives twice the change of argument plus the smooth integral with x
+# replaced by z. Move the projection pole if the arc approaches -x.
+# At a self node use both limiting tangents, excluding the π jump.
+function _cone_constant(nodes, I, arc, i)
+    x = nodes[i]
+    z = -x.x
+    clearance(b) = min(1 - dot(b, x.x), minimum(j -> 1 - dot(b, nodes[j].x), I))
+    if clearance(z) < 0.4
+        z = argmax(clearance, [SVector(ntuple(k -> k == d ? s : 0.0, 3)) for d in 1:3 for s in (-1., 1.)])
+    end
+    project(d) = (1 - dot(z, x.x)) * d + dot(z, d) * (x.x - z)
+    angle(a, b) = atan(-dot(z, cross(a, b)), dot(a, b))
+    endpoint(v) = project(x.v == v ? -x.r : v - x.x)
+    tangent = project(cross(x.n, x.x))
+    start = arc.closed ? (i == first(I) ? tangent : project(_cone_diff(nodes[first(I)], x))) : endpoint(arc.a)
+    prev = start
+    Δ = rem = 0.0
+    for j in I
+        y = nodes[j]
+        rem += y.w * dot(z, y.n) / (1 - dot(z, y.x))
+        if j == i
+            (!arc.closed || j != first(I)) && (Δ += angle(prev, -tangent))
+            prev = tangent
+        else
+            d = project(_cone_diff(y, x))
+            Δ += angle(prev, d)
+            prev = d
+        end
+    end
+    stop = arc.closed ? (i == first(I) ? -tangent : start) : endpoint(arc.b)
+    return 2(Δ + angle(prev, stop)) + rem
+end
+
+# Product rule minus trapezoid for log(4sin²(π(τ-τ'))), relative to 1/M.
+# The diagonal log coefficient vanishes because x⋅n_y = O(|x-y|²).
+function _cone_kress(M)
+    return [-2sum(cospi(2l*k/M) / k for k in 1:(M-1)÷2) -
+            (iseven(M) ? 2(-1)^l / M : 0.0) - log(4sinpi(l/M)^2) for l in 1:M-1]
+end
+
+function _cone_pencil(arcs, N)
+    curved = any(a -> !isnothing(a.curve), arcs)
+    counts = [curved ? N : max(N, round(Int, 2N * a.length / π)) for a in arcs]
+    ends = cumsum([M - !a.closed for (a, M) in zip(arcs, counts)])
+    block(k) = ends[k] - counts[k] + 2 - arcs[k].closed:ends[k]
+    p = curved ? 8.0 : 0.9sqrt(N)
+    nodes = [_cone_node(a, j, counts[i], p, curved) for (i, a) in enumerate(arcs)
+             for j in Int(!a.closed):counts[i]-1]
     n = length(nodes)
     h = zeros(n, n)
     diag = ones(n)
+    logweights = curved ? _cone_kress(N) : Float64[]
+    logs = Tuple{Int,Float64}[]
     # P'γ depends only on q = (1 - x⋅y)/2. Tabulate distinct arguments
     # once: q is symmetric and many arc pairs have identical geometry.
     ids = zeros(Int, n, n)
     index = Dict{Float64, Int}()
     qs = Float64[]
     for (s, src) in enumerate(arcs), (t, trg) in enumerate(arcs)
-        norm(cross(src.n, trg.n)) <= 64eps() && continue
+        flat = isnothing(src.curve)
+        flat && isnothing(trg.curve) && norm(cross(src.n, trg.n)) <= 64eps() && continue
         sn, cs = sincos(src.length / 2)
         mid = cs * src.a + sn * cross(src.n, src.a)
         for i in block(t)
             x = nodes[i]
             at_end = x.v == src.a || x.v == src.b
             a = dot(at_end ? x.r : x.x, src.n)
-            iszero(a) && continue
-            # Exact integral of (x⋅n)/(4π(1-x⋅y)) over the source arc.
-            # The tangent half-angle substitution gives the difference of two
-            # arctangents. Combine them with atan(y,x) to keep the right
-            # branch also for lengths ≥ π. At either end v⋅mid = cos(L/2).
-            d = at_end ? -dot(x.r, mid) : cs - dot(x.x, mid)
-            diag[i] += trg.λ / π * atan(a * sn, d)
+            if flat
+                iszero(a) && continue
+                # Exact integral over a great circle by tangent half-angle
+                # substitution. At either end v⋅mid = cos(L/2).
+                d = at_end ? -dot(x.r, mid) : cs - dot(x.x, mid)
+                diag[i] += trg.λ / π * atan(a * sn, d)
+            else
+                diag[i] += trg.λ / (2π) * _cone_constant(nodes, block(s), src, i)
+            end
             for j in block(s)
+                i == j && continue
                 y = nodes[j]
-                r = x.v == y.v ? x.r - y.r : x.x - y.x
+                r = _cone_diff(x, y)
                 q = dot(r, r) / 4
                 ids[i, j] = get!(index, q) do
                     push!(qs, q)
                     length(qs)
                 end
-                h[i, j] = trg.λ * y.w * a / 2
+                h[i, j] = trg.λ * y.w * (flat ? a : dot(r, y.n)) / 2
                 diag[i] -= h[i, j] / (2π * q)
+                # The continuation of the log coefficient is singular
+                # at the antipode. Taper it away from the diagonal.
+                if s == t && q < 1
+                    taper = q < 0.5 ? 1.0 : exp(-((q - 0.5) / (1 - q))^8)
+                    push!(logs, (i + (j-1)*n, taper * logweights[abs(i-j)]))
+                end
             end
         end
     end
-    return (; ids, qs, h, diag)
+    return (; ids, qs, h, diag, logs, nodes, curved, conductor = curved && all(a -> a.λ == 1, arcs))
 end
 
 # P'γ(2q-1)/sin(πγ). Differentiate the hypergeometric series in 1-q
@@ -170,6 +244,10 @@ function _mellin_matrix!(A, P, γ)
         j = P.ids[k]
         A[k] = iszero(j) ? zero(γ) : P.h[k] * values[j]
     end
+    @inbounds for (k, w) in P.logs
+        q = P.qs[P.ids[k]]
+        A[k] -= P.h[k] * w * L.s / π * _mellin_derivative(L, 1 - q)
+    end
     A[diagind(A)] .= P.diag
     return A
 end
@@ -180,6 +258,12 @@ end
 function _beyn_circle(P, V, center)
     nq = 48
     A0, A1 = zero(V), zero(V)
+    # Two roots can have the same angular eigenvector (e.g. interior
+    # Neumann and exterior Dirichlet modes of a conductor). Stack a
+    # second moment row and column to separate their residues.
+    if P.curved
+        A2, A3 = zero(V), zero(V)
+    end
     A = similar(P.h, ComplexF64)
     X = similar(V, ComplexF64)
     scale = 0.0
@@ -190,6 +274,13 @@ function _beyn_circle(P, V, center)
         scale = max(scale, opnorm(X, 1))
         A0 .+= real.((2dz / nq) .* X)
         A1 .+= real.((2dz^2 / nq) .* X)
+        if P.curved
+            A2 .+= real.((2dz^3 / nq) .* X)
+            A3 .+= real.((2dz^4 / nq) .* X)
+        end
+    end
+    if P.curved
+        A0, A1 = [A0 A1; A1 A2], [A1 A2; A2 A3]
     end
     F = svd!(A0)
     # Small residues occur in particular when a zero is close to a pole.
@@ -229,11 +320,33 @@ function _mellin_root(P, z)
         # A small step alone can also mean stagnation near a pole. Allow
         # for the relative roundoff in the distance to the nearest integer.
         if abs(step) <= tol && abs(fx) <= sqrt(eps()) + eps(x) / abs(x - round(x))
+            if P.conductor
+                u = F \ b
+                _exterior_field(P, x, u) || return NaN
+            end
             return x - step
         end
         a, fa, x = x, fx, x - step
     end
     return NaN
+end
+
+# A conductor pencil also vanishes at interior Neumann eigenvalues.
+# Their double layer is identically zero in the exterior. Probe it away
+# from the boundary at several directions on the normal side.
+function _exterior_field(P, γ, u)
+    L = _mellin_series(γ)
+    for i in 1:max(1, length(u) ÷ 16):length(u)
+        y = P.nodes[i]
+        x = normalize(y.x + 0.5y.n)
+        field = 0.0
+        for (j, a) in enumerate(P.nodes)
+            q = sum(abs2, x - a.x) / 4
+            field += dot(x, a.n) * a.w * _mellin_derivative(L, q) * u[j]
+        end
+        abs(field) > 1e-6 * norm(u, Inf) && return true
+    end
+    return false
 end
 
 function _cone_exponents(arcs; N = 128)
