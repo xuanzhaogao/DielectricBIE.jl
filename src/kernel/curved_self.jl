@@ -50,7 +50,7 @@ function _CurvedSelfWS(ws, nρ)
                          _CopyGridDiffWS(ws.copy, ws.Q, ws.Q), zeros(3, ws.Q, ws.Q))
 end
 
-# Use both sides of an internal segment break, with a common v-interval.
+# Use both sides of an internal segment break, in either parameter.
 function _curved_self_segments(ru, u)
     k = clamp(searchsortedlast(ru.segs, (u, Inf)), 1, length(ru.segs))
     a, b = ru.segs[k]
@@ -62,31 +62,32 @@ end
 
 # Take the cell and its neighbours inside each segment, using the same midpoint cuts as the walk.
 # Halve the longer physical cell side for aspect, then halve both sides if the corner tangents vary too much.
-function _curved_self_rects!(rects, ru, chart, u, v, cells, Lu, Lv)
+function _curved_self_rects!(rects, P, chart, u, v, ucells, vcells, Lu, Lv)
     bounds(a, b, x, h) = begin
         j = min(floor((x - a) / (b - a) / h), inv(h) - 1)
         (_curved_dyadic_cut(a, b, max(0.0, (j - 1) * h)),
          _curved_dyadic_cut(a, b, min(1.0, (j + 2) * h)))
     end
-    segments = length(cells) == 1 ? (first(cells),) : (first(cells), last(cells))
-    widths = map(segments) do k
-        a, b = ru.segs[k]
-        (b - a) * Lu
+    widths(rule, cells, L) = map(length(cells) == 1 ? (first(cells),) : (first(cells), last(cells))) do k
+        a, b = rule.segs[k]
+        (b - a) * L
     end
-    hu, hv = map(_ -> 1.0, widths), 1.0
-    while min(hu..., hv) >= eps()
-        U, V = hu .* widths, hv * Lv
-        if maximum(U) > CURVED_SELF_ASPECT * V
-            hu = map((h, w) -> w > CURVED_SELF_ASPECT * V ? h / 2 : h, hu, U)
-        elseif V > CURVED_SELF_ASPECT * minimum(U)
-            hv /= 2
+    wu, wv = widths(P.ru, ucells, Lu), widths(P.rv, vcells, Lv)
+    hu, hv = map(one, wu), map(one, wv)
+    while min(hu..., hv...) >= eps()
+        U, V = hu .* wu, hv .* wv
+        if maximum(U) > CURVED_SELF_ASPECT * minimum(V)
+            hu = map((h, w) -> w > CURVED_SELF_ASPECT * minimum(V) ? h / 2 : h, hu, U)
+        elseif maximum(V) > CURVED_SELF_ASPECT * minimum(U)
+            hv = map((h, w) -> w > CURVED_SELF_ASPECT * minimum(U) ? h / 2 : h, hv, V)
         else
-            a, b = bounds(0.0, 1.0, v, hv)
             empty!(rects)
-            for (i, k) in enumerate(cells)
-                s, t = bounds(ru.segs[k]..., u, hu[i])
+            for (j, l) in enumerate(vcells), (i, k) in enumerate(ucells)
+                s, t = bounds(P.ru.segs[k]..., u, hu[i])
+                a, b = bounds(P.rv.segs[l]..., v, hv[j])
                 push!(rects, (s, t, a, b))
             end
+            a, b = first(rects)[3], last(rects)[4]
             affine = all(Iterators.product((first(rects)[1], last(rects)[2]), (a, b))) do (s, t)
                 A, B = map(_norm3, _copy_tangents(chart, s, t))
                 Lu / CURVED_SELF_METRIC <= A <= Lu * CURVED_SELF_METRIC &&
@@ -94,7 +95,7 @@ function _curved_self_rects!(rects, ru, chart, u, v, cells, Lu, Lv)
             end
             affine && return rects
             hu = hu ./ 2
-            hv /= 2
+            hv = hv ./ 2
         end
     end
     error("Self region exceeds Float64 resolution")
@@ -141,31 +142,34 @@ function _curved_radial_basis!(L, work, r, k, u0, offsets, pw, nρ)
     return nothing
 end
 
-function _curved_polar_rule!(work, c, G, rect, nρ, pw, weighted)
-    nside = CURVED_SELF_NSIDE
-    if weighted
-        # At the first break, parameterize the weighted segment by u = b*s^8.
-        # The polar rule then integrates a density with factor s^(8(1+pw)-1).
-        power = CURVED_SELF_WEIGHTED_POWER
-        metric = (power^2 * G[1], power * G[2], G[3])
-        du, dv, w = _duffy_rule!(work.du, work.dv, work.w, c, rect, metric, nρ, nside, work.counts)
-        b = rect[2]
-        weight = power * b^pw
-        exponent = power * (1 + pw) - 1
-        @inbounds for j in eachindex(du)
-            s = 1 + du[j] / b
-            s2 = s * s
-            du[j] *= (1 + s) * (1 + s2) * (1 + s2 * s2)
-            w[j] *= weight * s^exponent
-        end
-        return du, dv, w, 0.0
+# At the upper endpoint of the weighted segment, map x = b*s^8. The
+# weights absorb the Jacobian and x^pw. Keep offsets from b factored.
+function _curved_stretch!(offsets, w, b, pw)
+    power = CURVED_SELF_WEIGHTED_POWER
+    weight = power * b^pw
+    exponent = power * (1 + pw) - 1
+    @inbounds for j in eachindex(offsets)
+        s = 1 + offsets[j] / b
+        s2 = s * s
+        offsets[j] *= (1 + s) * (1 + s2) * (1 + s2 * s2)
+        w[j] *= weight * s^exponent
     end
-    du, dv, w = _duffy_rule!(work.du, work.dv, work.w, c, rect, G, nρ, nside, work.counts)
-    return du, dv, w, pw
 end
 
-function _curved_polar_row!(row, ws, work, kind, n, c, G, rect, ku, nρ, weighted)
-    du, dv, w, pw = _curved_polar_rule!(work, c, G, rect, nρ, ws.P.ru.pw, weighted)
+function _curved_polar_row!(row, ws, work, kind, n, c, G, rect, ku, kv, nρ)
+    pu, pv = ws.P.ru.pw, ws.P.rv.pw
+    a = _curved_self_weighted(rect[1], pu) ? CURVED_SELF_WEIGHTED_POWER : 1
+    b = _curved_self_weighted(rect[3], pv) ? CURVED_SELF_WEIGHTED_POWER : 1
+    metric = (a^2 * G[1], a * b * G[2], b^2 * G[3])
+    du, dv, w = _duffy_rule!(work.du, work.dv, work.w, c, rect, metric, nρ, CURVED_SELF_NSIDE, work.counts)
+    if a > 1
+        _curved_stretch!(du, w, rect[2], pu)
+        pu = 0.0
+    end
+    if b > 1
+        _curved_stretch!(dv, w, rect[4], pv)
+        pv = 0.0
+    end
     copy, P = ws.copy, ws.P
     radial = view(work.radial, 1:3nρ+1, :)
     tmp = view(work.tmp, 1:3nρ+1, :)
@@ -178,12 +182,12 @@ function _curved_polar_row!(row, ws, work, kind, n, c, G, rect, ku, nρ, weighte
         u, v = view(du, I), view(dv, I)
         if isodd(i)
             _copy_polar_triangle!(D, Yv, Yu, copy, c[2], c[1], v, u, nρ, radial, work.center, work.along, tmp, true)
-            _curved_radial_basis!(Lv, work, P.rv, 1, c[2], v, 0.0, nρ)
-            _curved_self_basis!(Lu, work.basis_points, work.basis_denom, P.ru, ku, c[1], u, pw)
+            _curved_radial_basis!(Lv, work, P.rv, kv, c[2], v, pv, nρ)
+            _curved_self_basis!(Lu, work.basis_points, work.basis_denom, P.ru, ku, c[1], u, pu)
         else
             _copy_polar_triangle!(D, Yu, Yv, copy, c[1], c[2], u, v, nρ, radial, work.center, work.along, tmp, false)
-            _curved_radial_basis!(Lu, work, P.ru, ku, c[1], u, pw, nρ)
-            _curved_self_basis!(Lv, work.basis_points, work.basis_denom, P.rv, 1, c[2], v, 0.0)
+            _curved_radial_basis!(Lu, work, P.ru, ku, c[1], u, pu, nρ)
+            _curved_self_basis!(Lv, work.basis_points, work.basis_denom, P.rv, kv, c[2], v, pv)
         end
         first += count
     end
@@ -204,21 +208,23 @@ function _curved_polar_row!(row, ws, work, kind, n, c, G, rect, ku, nρ, weighte
     mul!(work.fine_row, transpose(Lu), Lv)
     nz = size(Lu, 2)
     block = view(P.ru.P, ((ku - 1) * nz + 1):(ku * nz), :)
-    mul!(work.basis_tmp, work.fine_row, P.rv.P)
+    mz = size(Lv, 2)
+    vblock = view(P.rv.P, ((kv - 1) * mz + 1):(kv * mz), :)
+    mul!(work.basis_tmp, work.fine_row, vblock)
     mul!(row, transpose(block), work.basis_tmp)
     return nothing
 end
 
 function _curved_self_row!(rows, ws, kind, x, on, η, maxdepth)
     P = ws.P
-    u0, v = on
-    (0 <= u0 <= 1 && 0 <= v <= 1) || throw(ArgumentError("gcq_curved_row: `on` must lie in [0, 1]², got $on"))
-    _gcq_check_vrule(P, "gcq_curved_row")
-    _gcq_check_edge_segment(P.ru, u0, "gcq_curved_row", "the target")
-    _norm3(x .- curved_lpoint(P, u0, v)) <= _gcq_on_tol(ws.diam) ||
+    u0, v0 = on
+    (0 <= u0 <= 1 && 0 <= v0 <= 1) || throw(ArgumentError("gcq_curved_row: `on` must lie in [0, 1]², got $on"))
+    _gcq_check_segments(P, on, "gcq_curved_row", "the target")
+    _norm3(x .- curved_lpoint(P, u0, v0)) <= _gcq_on_tol(ws.diam) ||
         throw(ArgumentError("gcq_curved_row: x is not the point of the panel at `on`"))
 
-    u, cells = _curved_self_segments(P.ru, u0)
+    u, ucells = _curved_self_segments(P.ru, u0)
+    v, vcells = _curved_self_segments(P.rv, v0)
     yu, yv = _copy_tangents(ws.copy, u, v)
     G = (_dot3(yu, yu), _dot3(yu, yv), _dot3(yv, yv))
     normal = _cross3(yu, yv)
@@ -231,13 +237,12 @@ function _curved_self_row!(rows, ws, kind, x, on, η, maxdepth)
     if work === nothing
         work = ws.self = _CurvedSelfWS(ws, nρ)
     end
-    rects = _curved_self_rects!(work.rects, P.ru, ws.copy, u, v, cells, sqrt(G[1]), sqrt(G[3]))
-    for (k, rect) in zip(cells, rects)
-        weighted = _curved_self_weighted(rect[1], P.ru.pw)
-        _curved_polar_row!(ws.row, ws, work, kind, normal, (u, v), G, rect, k, nρ, weighted)
+    rects = _curved_self_rects!(work.rects, P, ws.copy, u, v, ucells, vcells, sqrt(G[1]), sqrt(G[3]))
+    for ((k, l), rect) in zip(Iterators.product(ucells, vcells), rects)
+        _curved_polar_row!(ws.row, ws, work, kind, normal, (u, v), G, rect, k, l, nρ)
         _curved_add_row!(rows, 1, ws.row)
     end
-    exclusion = (first(rects)[1], last(rects)[2], first(rects)[3], first(rects)[4])
+    exclusion = (first(rects)[1], last(rects)[2], first(rects)[3], last(rects)[4])
     exclusion == (0.0, 1.0, 0.0, 1.0) ||
         _curved_walk!(rows, ws, kind, (x,), (normal,), η, maxdepth; self_target = (u, v), exclusion)
     return nothing

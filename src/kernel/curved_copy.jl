@@ -4,12 +4,14 @@ const CURVED_COPY_MAX_DEGREE = 48
 const CURVED_COPY_TAIL_TOL = 3e-16
 
 # A[i, j, k] multiplies T_{i-1}(2u - 1) T_{j-1}(2v - 1) in the residual of coordinate k.
+# With a collapsed side the u basis is u² T_{i-1}, with u in the last slot.
 struct _ChartCopy
     A::Array{Float64, 3}
     Aflat::Matrix{Float64}
     origin::NTuple{3, Float64}
     du::NTuple{3, Float64}
     dv::NTuple{3, Float64}
+    collapsed::Bool
     err::Float64
 end
 
@@ -93,56 +95,115 @@ function _fit_chart_copy(P::CurvedPanel, degree::Int, D)
         view(A, 1, 1:ne+1, k) .+= edge
     end
     Aflat = reshape(A, n, 3m)
-    c = _ChartCopy(A, Aflat, origin, du, dv, 0.0)
+    collapsed = (P.kind == :corner || is_gcq(P.rv)) && iszero(_norm3(dv)) &&
+                all(v -> curved_lpoint(P, 0.0, v) == origin, (0.25, 0.5, 0.75, 1.0))
+    # Factor the integrated series as u*slope(v) + u²*R(u,v). A plain
+    # Chebyshev sum loses the first several digits at the innermost nodes.
+    if collapsed
+        for k in 1:3, j in 1:m
+            a = view(A, :, j, k)
+            _divide_by_u!(a)
+            slope = sum(i -> iseven(i) ? a[i] : -a[i], 2:n)
+            n > 2 && _divide_by_u!(view(a, 2:n))
+            for i in 1:n-2
+                a[i] = a[i + 2]
+            end
+            a[n - 1], a[n] = 0.0, slope
+        end
+        # A Duffy triangle has a linear tangent fan. Remove roundoff in its
+        # higher angular modes, whose curvature would grow as 1/u.
+        if maximum(abs, view(A, n, 3:m, :); init = 0.0) < 64eps() * max_u
+            A[n, 3:m, :] .= 0
+            A[n, 1, :] .= 0
+            A[n, 2, :] .= (tangent_u(0.0, 1.0) .- tangent_u(0.0, 0.0)) ./ 2
+        end
+    end
+    c = _ChartCopy(A, Aflat, origin, du, dv, collapsed, 0.0)
     checks, _ = _gl01(max(n, m) + 1)
     err = 0.0
     for v in checks, u in checks
         err = max(err, _norm3(_copy_point(c, u, v) .- curved_lpoint(P, u, v)))
     end
-    return _ChartCopy(A, Aflat, origin, du, dv, err / D)
+    return _ChartCopy(A, Aflat, origin, du, dv, collapsed, err / D)
 end
 
 @inline _copy_clenshaw_step(x, b, prev, a) = muladd(2x, b, a - prev)
 @inline _copy_clenshaw_end(x, b, prev, a) = muladd(x, b, a - prev)
 
-@inline function _copy_series_column(A, x, j, k, ::Val{tangents}) where {tangents}
+@inline function _copy_series_column(c, u, j, k, ::Val{tangents}) where {tangents}
+    A, x = c.A, 2u - 1
     a = prev = ax = prevx = 0.0
-    @inbounds for i in size(A, 1):-1:2
+    @inbounds for i in (size(A, 1) - c.collapsed):-1:2
         if tangents
             ax, prevx = _copy_clenshaw_step(x, ax, prevx, 2a), ax
         end
         a, prev = _copy_clenshaw_step(x, a, prev, A[i, j, k]), a
     end
     value = @inbounds _copy_clenshaw_end(x, a, prev, A[1, j, k])
-    return value, tangents ? _copy_clenshaw_end(x, ax, prevx, a) : 0.0
+    dx = tangents ? _copy_clenshaw_end(x, ax, prevx, a) : 0.0
+    if c.collapsed
+        slope = A[end, j, k]
+        return u * (slope + u * value), slope / 2 + u * (value + u * dx)
+    end
+    return value, dx
 end
 
 # Clenshaw in u, then v. When requested, propagate the derivatives of the two recurrences.
-@inline function _copy_series(A, x, y, k, mode::Val{tangents}) where {tangents}
+@inline function _copy_series(c, u, y, k, mode::Val{tangents}) where {tangents}
+    A = c.A
     b = prev = bx = prevx = by = prevy = 0.0
     for j in size(A, 2):-1:2
-        a, ax = _copy_series_column(A, x, j, k, mode)
+        a, ax = _copy_series_column(c, u, j, k, mode)
         if tangents
             bx, prevx = _copy_clenshaw_step(y, bx, prevx, ax), bx
             by, prevy = _copy_clenshaw_step(y, by, prevy, 2b), by
         end
         b, prev = _copy_clenshaw_step(y, b, prev, a), b
     end
-    a, ax = _copy_series_column(A, x, 1, k, mode)
+    a, ax = _copy_series_column(c, u, 1, k, mode)
     if tangents
         return 2 * _copy_clenshaw_end(y, bx, prevx, ax), 2 * _copy_clenshaw_end(y, by, prevy, b)
     end
     return _copy_clenshaw_end(y, b, prev, a)
 end
 
+# Divide a Chebyshev series less its value at u = 0 by u, placing
+# the quotient in a[2:end]. Use 4u T_j = T_{j+1} + 2T_j + T_{j-1}.
+function _divide_by_u!(a)
+    for j in length(a):-1:3
+        a[j - 1] -= 2a[j]
+        a[j - 2] -= a[j]
+        a[j] *= 4
+    end
+    a[2] *= 2
+end
+
+# Basis for an integrated chart with a collapsed side: u² T_j, u.
+# Form its values, derivatives and two-point differences by the product rule.
+function _copy_tip_basis!(T, dT, D, u0, offsets, points = nothing)
+    for j in 1:size(T, 2)-1
+        @inbounds @simd for i in eachindex(offsets)
+            u = points === nothing ? u0 + offsets[i] : points[i]
+            D === nothing || (D[i, j] = u0^2 * D[i, j] + offsets[i] * (u + u0) * T[i, j])
+            dT === nothing || (dT[i, j] = u^2 * dT[i, j] + 2u * T[i, j])
+            T[i, j] *= u^2
+        end
+    end
+    @inbounds for i in eachindex(offsets)
+        T[i, end] = points === nothing ? u0 + offsets[i] : points[i]
+        D === nothing || (D[i, end] = offsets[i])
+        dT === nothing || (dT[i, end] = 1.0)
+    end
+end
+
 function _copy_point(c::_ChartCopy, u::Float64, v::Float64)
-    x, y = 2u - 1, 2v - 1
-    return _copy_affine(c, u, v) .+ ntuple(k -> _copy_series(c.A, x, y, k, Val(false)), Val(3))
+    y = 2v - 1
+    return _copy_affine(c, u, v) .+ ntuple(k -> _copy_series(c, u, y, k, Val(false)), Val(3))
 end
 
 function _copy_tangents(c::_ChartCopy, u::Float64, v::Float64)
-    x, y = 2u - 1, 2v - 1
-    t = ntuple(k -> _copy_series(c.A, x, y, k, Val(true)), Val(3))
+    y = 2v - 1
+    t = ntuple(k -> _copy_series(c, u, y, k, Val(true)), Val(3))
     return (c.du .+ (t[1][1], t[2][1], t[3][1]), c.dv .+ (t[1][2], t[2][2], t[3][2]))
 end
 
@@ -185,6 +246,7 @@ end
 function _copy_grid!(Y, Yu, Yv, c::_ChartCopy, us, vs, ws::_CopyGridWS)
     _copy_grid_basis!(ws.U, ws.Du, us)
     _copy_grid_basis!(ws.V, ws.Dv, vs)
+    c.collapsed && _copy_tip_basis!(ws.U, ws.Du, nothing, 0.0, us)
     for k in 1:3
         A = view(c.A, :, :, k)
         mul!(ws.tmp, ws.U, A)
@@ -276,6 +338,10 @@ function _copy_grid_diff!(D, c::_ChartCopy, u0, v0, us, vs, ws = _CopyGridDiffWS
     _copy_target_basis!(ws.V0, v0)
     _copy_diff_tables!(ws.U, ws.Du, nothing, ws.U0, u0, ws.du, us)
     _copy_diff_tables!(ws.V, ws.Dv, nothing, ws.V0, v0, ws.dv, vs)
+    if c.collapsed
+        _copy_tip_basis!(ws.U, nothing, ws.Du, u0, ws.du, us)
+        _copy_tip_basis!(transpose(ws.U0), nothing, nothing, 0.0, (u0,))
+    end
     m = size(c.A, 2)
     mul!(ws.tmp, ws.Du, c.Aflat)
     mul!(ws.at_target, transpose(c.Aflat), ws.U0)
@@ -325,6 +391,14 @@ function _copy_polar_triangle!(Y, Yn, Yt, c, u0, v0, du, dv, nρ, radial, U0, al
     _copy_diff_tables!(U, Du, dU, U0, u0, view(du, 1:nρ))
     radial[end, :] .= U0
     V, Dv, dV = _copy_point_basis!(along, v0, dv, ns)
+    if c.collapsed
+        if swap
+            _copy_tip_basis!(V, dV, Dv, v0, dv)
+        else
+            _copy_tip_basis!(U, dU, Du, u0, view(du, 1:nρ))
+            _copy_tip_basis!(view(radial, 3nρ+1:3nρ+1, :), nothing, nothing, 0.0, (u0,))
+        end
+    end
     for k in 1:3
         A = view(c.A, :, :, k)
         mul!(tmp, radial, swap ? transpose(A) : A)
