@@ -153,6 +153,7 @@ include("shape/box3d_multi_gcq.jl") # several boxes with GCQ edge panels, shared
 include("shape/box3d_merged_gcq.jl")
 include("shape/curved_geometry.jl")  # parametric patches, shared curves, junctions
 include("shape/curved_gcq_mesh.jl")  # CurvedPanel meshes graded toward edges
+include("utils/cone_mellin.jl")     # tangent cones and vertex exponents
 include("shape/polyhedron_mesh.jl")  # flat-faced polyhedra from OBJ triangles, graded toward vertices
 
 # # utilities

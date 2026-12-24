@@ -271,3 +271,65 @@ end
         end
     end
 end
+
+@testset "Mellin exponents of polyhedron vertices" begin
+    # Study 78, vertex_exponents.txt, λ = 1. Its last contour stops short of
+    # 7, so include the last octahedron root from the same pencil centred at 7.
+    cube = [0.4541737343014, 1.2308703076124, 1.7842661874605, 2.1176121883964, 2.5145002416219,
+           3.0566911101252, 3.1680129347282, 3.3253756862345, 3.7918593846191, 4.0498569310170,
+           4.1615275227753, 4.1941422415211, 4.4785494868756, 4.5649517996185, 5.0323438087516,
+           5.2340699633615, 5.3655754955867, 5.3830265025625, 5.7867134216728, 5.7972697957239,
+           6.0115607400787, 6.0214675587570, 6.1180252868941, 6.1976418042218, 6.5108228583394,
+           6.5854543081255, 6.5915173126618]
+    octa = [0.4172147982809, 1.1906571970925, 1.7146578687434, 2.0734860423614, 2.1059947162480,
+           2.3235467660367, 2.4345197526233, 2.9971992408563, 3.0424086224908, 3.2228839200453,
+           3.3018977695864, 3.6612904665619, 3.6899980934168, 4.0174991708707, 4.0190567403942,
+           4.1581126777899, 4.2734277021925, 4.4154792120631, 4.5403625013845, 4.7999462045098,
+           4.9408127310254, 5.0132487572979, 5.0566678004211, 5.0811588201553, 5.0942087381878,
+           5.3339898227343, 5.5420534553222, 5.6295964515190, 5.7947425530766, 5.8339336773711,
+           6.0039722461545, 6.0061623312242, 6.0416505141504, 6.1984924776938, 6.2047960704687,
+           6.2321829232813, 6.5467886169304, 6.8042460698555, 6.8522990214299, 6.9950544776708]
+    # Triangulating the six faces adds coplanar neighbours to the fans.
+    V = reduce(hcat, [[x, y, z] for z in (0., 1.) for y in (0., 1.) for x in (0., 1.)])
+    faces = [(1, 5, 7, 3), (2, 4, 8, 6), (1, 2, 6, 5), (3, 7, 8, 4), (1, 3, 4, 2), (5, 6, 8, 7)]
+    F = reduce(hcat, [t for (a, b, c, d) in faces for t in ([a, b, c], [a, c, d])])
+    for (v, f, ref) in ((V, F, cube), (OCT_V, OCT_F, octa))
+        patches, quads = polyhedron_patches(v, f; eps_in = Inf)
+        g = CurvedGeometry(patches)
+        powers = DB._vertex_density_powers(g, quads)
+        p = first(values(powers))
+        @test all(q -> q === p, values(powers))
+        @test p .+ 1 ≈ ref atol = 5e-11
+        v === V && @test p[1] + 1 ≈ 0.454173734301360 atol = 1e-13
+    end
+    patches, quads = polyhedron_patches(OCT_V, OCT_F; eps_in = 10.0)
+    itf, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 0, corner = :vertex)
+    @test length(itf.panels) == 48
+    r = first(itf.panels).ru
+    @test all(P -> P.ru === r, itf.panels)
+    @test minimum(r.x) >= 1e-6
+    @test 1 + r.pw ≈ 0.586308340830376 atol = 1e-12
+    @test itf.panels[1].lmap.side_curves[3] != 0
+end
+
+@testset "Vertex fans" begin
+    # The apex of the inverted square pyramid in study 78's dented cube.
+    V = [-0.5 0.5 0.5 -0.5 0.0; -0.5 -0.5 0.5 0.5 0.0; 0.5 0.5 0.5 0.5 0.25]
+    F = [1 2 3 4 1 1; 2 3 4 1 3 4; 5 5 5 5 2 3]
+    patches, quads = polyhedron_patches(V, F; eps_in = Inf)
+    C = DB._vertex_cone(CurvedGeometry(patches), quads, [3, 6, 9, 12])
+    @test all(>(π), C.angles)
+    @test first(DB._cone_exponents(C)) ≈ 0.864739386634905 atol = 1e-11
+
+    # Two bodies touching at a point. The callback can supply powers even
+    # when a single-contrast pencil on one spherical polygon cannot.
+    p, q = polyhedron_patches(OCT_V, OCT_F; eps_in = Inf)
+    for e in (Inf, 2.0)
+        p2, q2 = polyhedron_patches(OCT_V .+ [2, 0, 0], OCT_F; eps_in = e)
+        g = CurvedGeometry([p; p2])
+        qs = [q; q2]
+        @test_throws "vertex_powers" polyhedron_mesh(g, qs; nlev = 0, corner = :vertex)
+        itf, _, _ = polyhedron_mesh(g, qs; nlev = 0, corner = :vertex, vertex_powers = c -> [-0.2], tol = 1e-5)
+        @test length(itf.panels) == 96
+    end
+end

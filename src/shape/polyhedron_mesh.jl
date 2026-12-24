@@ -101,12 +101,13 @@ function _vertex_triangle(q, e, d, radial, angular, edge, seam, gid, flip)
                        dmap = (ρ, t) -> (e .+ t .* d, ρ .* d))
 end
 
-function _vertex_rules(quads, vertex_powers, vertex_floor; tol, grid_tol, ninterp, integers)
+function _vertex_rules(g, quads, vertex_powers, vertex_floor; tol, grid_tol, ninterp, integers)
     0 <= vertex_floor < 1 || throw(ArgumentError("vertex_floor must be in [0, 1)"))
     cache = Dict{Vector{Float64}, TensorRule1D}()
+    auto = vertex_powers === nothing ? _vertex_density_powers(g, quads) : nothing
     rules = Dict{NTuple{3, Float64}, TensorRule1D}()
     for c in unique(q.c for q in quads)
-        p = collect(Float64, vertex_powers(c))
+        p = auto === nothing ? collect(Float64, vertex_powers(c)) : auto[c]
         rules[c] = get!(cache, p) do
             gcq_tensor_rule(edge_gcq_rule(isempty(p) ? [0.0] : p; tol, grid_tol, ninterp, integers, floor = vertex_floor))
         end
@@ -137,18 +138,20 @@ function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 
                          density_tol::Union{Nothing, Real} = nothing, floor::Real = 0.0, integers::Bool = true,
                          vertex_powers = nothing, vertex_floor::Real = 1e-6)
     corner in (:gcq, :gl, :vertex) || throw(ArgumentError("corner must be :gcq, :gl or :vertex"))
-    corner == :vertex && vertex_powers === nothing && throw(ArgumentError("provide vertex_powers for :vertex"))
     powers = [c.smooth ? Float64[] : _junction_density_powers(c.angles, c.eps; gmax) for c in g.curves]
     rgl = gl_tensor_rule(n_quad); rcorner = gl_tensor_rule(n_corner)
     cache = Dict{Vector{Float64}, TensorRule1D}()
     grid_tol === :auto && (grid_tol = density_tol === nothing ? Float64(tol) : nothing)
     grid_tol isa Symbol && throw(ArgumentError("grid_tol must be a positive number, nothing or :auto, got :$grid_tol"))
     if corner == :vertex
-        radial = _vertex_rules(quads, vertex_powers, vertex_floor; tol, grid_tol, ninterp, integers)
+        radial = _vertex_rules(g, quads, vertex_powers, vertex_floor; tol, grid_tol, ninterp, integers)
     end
-    rule(i) = edge == :gl || (corner == :vertex && g.curves[i].smooth) ? rgl : get!(() -> gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, ninterp, grid_tol, density_tol, floor,
-                                                                           integers)),
-                                       cache, round.(powers[i], digits = 9))
+    function rule(i)
+        (edge == :gl || (corner == :vertex && g.curves[i].smooth)) && return rgl
+        return get!(cache, round.(powers[i], digits = 9)) do
+            gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, ninterp, grid_tol, density_tol, floor, integers))
+        end
+    end
     gid = objectid(g)
     panels = CurvedPanel[]; ein = Float64[]; eout = Float64[]
     for (k, P) in enumerate(g.patches)
