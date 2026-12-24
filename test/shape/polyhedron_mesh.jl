@@ -246,3 +246,28 @@ end
     @test all(isfinite, nonzeros(C))
     @test Matrix(C) == -DB.dt_node_rule_block(one, 1, collect(1:n))   # minus the node rule, bit for bit
 end
+
+@testset "Duffy corner panels" begin
+    patches, quads = polyhedron_patches(OCT_V, OCT_F; eps_in = Inf)
+    g = CurvedGeometry(patches)
+    calls = NTuple{3, Float64}[]
+    powers(c) = (push!(calls, c); [-0.58, 0.19])
+    itf, rules, _ = polyhedron_mesh(g, quads; nlev = 1, corner = :vertex, vertex_powers = powers,
+                                    vertex_floor = 1e-5, tol = 1e-9)
+    @test length(calls) == length(unique(calls)) == 6
+    @test length(itf.panels) == 5length(quads)
+    @test sum(DB.all_weights(itf)) ≈ 4sqrt(3) rtol = 1e-8
+    for (k, q) in enumerate(quads)
+        p, t = itf.panels[5k - 1:5k]
+        @test p.ru === t.ru === itf.panels[4].ru
+        @test p.ru.pw == -0.58 && minimum(p.ru.x) >= 1e-5
+        @test p.rv === t.rv === only(values(rules))
+        for (P, side, edge) in ((p, 3, q.A), (t, 1, q.B))
+            @test P.kind == :corner && P.lmap isa DB._BilinearMap
+            @test P.lmap.side_curves == (0, g.side_curve[side, k], 0, 0)
+            @test P.lmap(0.25, 0.0) == 0.125 .* edge
+            @test collect(P.anchor .+ P.lmap(1.0, 1.0)) ≈ collect(q(0.5, 0.5))
+            @test dot(P.normals[1], itf.panels[5k - 2].normals[1]) ≈ 1
+        end
+    end
+end

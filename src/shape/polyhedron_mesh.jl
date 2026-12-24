@@ -7,7 +7,8 @@
 # split like a face quadrant of `single_dielectric_box3d_gcq`: 2×2 toward the vertex `nlev` times, the two children
 # touching an edge are edge panels (weighted GCQ across, Gauss-Legendre along), the third is GL×GL, and the last
 # vertex child is the corner panel: GCQ × GCQ (`corner = :gcq`, each direction the rule of the edge it is measured
-# from, as in the cube) or GL × GL (`corner = :gl`). Offsets from a panel's anchor are formed from parameter differences of the
+# from, as in the cube) or GL × GL (`corner = :gl`), or two Duffy triangles (`corner = :vertex`).
+# Offsets from a panel's anchor are formed from parameter differences of the
 # bilinear map, so nodes near an edge keep their offsets to full relative precision.
 
 """
@@ -91,6 +92,28 @@ function polyhedron_quad_rects(nlev::Int)
     return rects
 end
 
+# The two halves of [0,a]². The collapsed side ρ = 0 and diagonal t = 1 have no curve id.
+# At level zero the outer sides ρ = 1 are the patch seams U = 1 and V = 1.
+function _vertex_triangle(q, e, d, radial, angular, edge, seam, gid, flip)
+    tri = BilinearQuad(q.c, e, (0.0, 0.0, 0.0), d)
+    lmap = _BilinearMap(tri, 0.0, 0.0, 1.0, 1.0, false, (0, edge, seam, 0), gid)
+    return CurvedPanel(q.c, lmap, radial, angular; kind = :corner, flip,
+                       dmap = (ρ, t) -> (e .+ t .* d, ρ .* d))
+end
+
+function _vertex_rules(quads, vertex_powers, vertex_floor; tol, grid_tol, ninterp, integers)
+    0 <= vertex_floor < 1 || throw(ArgumentError("vertex_floor must be in [0, 1)"))
+    cache = Dict{Vector{Float64}, TensorRule1D}()
+    rules = Dict{NTuple{3, Float64}, TensorRule1D}()
+    for c in unique(q.c for q in quads)
+        p = collect(Float64, vertex_powers(c))
+        rules[c] = get!(cache, p) do
+            gcq_tensor_rule(edge_gcq_rule(isempty(p) ? [0.0] : p; tol, grid_tol, ninterp, integers, floor = vertex_floor))
+        end
+    end
+    return rules
+end
+
 """
     polyhedron_mesh(g, quads; nlev = 4, n_quad = 10, n_corner = n_quad, tol = 1e-10, gmax = 20.0, edge = :gcq,
                     corner = :gl, ninterp = 14, grid_tol = :auto, density_tol = nothing,
@@ -111,14 +134,19 @@ the density powers of every curve (rules are shared between curves of equal powe
 function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 10, n_corner::Int = n_quad,
                          tol::Real = 1e-10, gmax::Real = 20.0, edge::Symbol = :gcq, corner::Symbol = :gl,
                          ninterp::Int = 14, grid_tol::Union{Nothing, Real, Symbol} = :auto,
-                         density_tol::Union{Nothing, Real} = nothing, floor::Real = 0.0, integers::Bool = true)
-    corner in (:gcq, :gl) || throw(ArgumentError("corner must be :gcq or :gl"))
+                         density_tol::Union{Nothing, Real} = nothing, floor::Real = 0.0, integers::Bool = true,
+                         vertex_powers = nothing, vertex_floor::Real = 1e-6)
+    corner in (:gcq, :gl, :vertex) || throw(ArgumentError("corner must be :gcq, :gl or :vertex"))
+    corner == :vertex && vertex_powers === nothing && throw(ArgumentError("provide vertex_powers for :vertex"))
     powers = [c.smooth ? Float64[] : _junction_density_powers(c.angles, c.eps; gmax) for c in g.curves]
     rgl = gl_tensor_rule(n_quad); rcorner = gl_tensor_rule(n_corner)
     cache = Dict{Vector{Float64}, TensorRule1D}()
     grid_tol === :auto && (grid_tol = density_tol === nothing ? Float64(tol) : nothing)
     grid_tol isa Symbol && throw(ArgumentError("grid_tol must be a positive number, nothing or :auto, got :$grid_tol"))
-    rule(i) = edge == :gl ? rgl : get!(() -> gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, ninterp, grid_tol, density_tol, floor,
+    if corner == :vertex
+        radial = _vertex_rules(quads, vertex_powers, vertex_floor; tol, grid_tol, ninterp, integers)
+    end
+    rule(i) = edge == :gl || (corner == :vertex && g.curves[i].smooth) ? rgl : get!(() -> gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, ninterp, grid_tol, density_tol, floor,
                                                                            integers)),
                                        cache, round.(powers[i], digits = 9))
     gid = objectid(g)
@@ -145,6 +173,14 @@ function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 
                 lmap = _BilinearMap(q, 0.0, V0, dU, dV, false, (sU0, sV0, sU1, sV1), gid)
                 dmap = (u, v) -> (dU .* xU(V0 + v * dV), dV .* xV(u * dU))
                 ru, rv, kind, flip = rule(sc[1]), rgl, :edge, false
+            elseif s == -1 && corner == :vertex
+                a = U1
+                r = radial[q.c]
+                p = _vertex_triangle(q, a .* q.A, a .* xV(a), r, rule(sc[3]), sV0, sU1, gid, false)
+                t = _vertex_triangle(q, a .* q.B, a .* xU(a), r, rule(sc[1]), sU0, sV1, gid, true)
+                push!(panels, p, t)
+                push!(ein, P.eps_in, P.eps_in); push!(eout, P.eps_out, P.eps_out)
+                continue
             else                 # GL × GL (s = -1: the corner panel at the vertex)
                 anchor = q(U0, V0)
                 lmap = _BilinearMap(q, U0, V0, dU, dV, false, (sU0, sV0, sU1, sV1), gid)
