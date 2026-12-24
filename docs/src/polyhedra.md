@@ -107,13 +107,18 @@ interface, rules, powers = polyhedron_mesh(CurvedGeometry(patches), quads; corne
                                            nlev = 1, n_quad = 12, tol = 1e-12)
 ```
 
-With `vertex_powers = nothing` the mesher joins the incident faces into a tangent cone,
-merging coplanar neighbours. It finds the non-integer potential exponents ``0 < γ < 7``
-by a Beyn contour search on the one-dimensional Mellin pencil. This also works at reentrant
-vertices. Congruent cones with the same contrast share a calculation within the mesh.
-The returned `rules` and `powers` still describe the edges.
+With `vertex_powers = nothing`, the mesher intersects the tangent cone with the unit sphere.
+Each incident face gives a great-circle arc with its own interface contrast. Arcs merge
+only across smooth seams. This includes reentrant faces that span more than half a circle.
+Coplanar faces with different contrasts stay separate. Internal interfaces and bodies
+touching only at the vertex contribute to the same network of arcs.
 
-For a vertex with multiple interface contrasts or more than one fan of faces, supply
+The mesher finds non-integer potential exponents ``0 < γ < 7`` by a Beyn contour search
+on a coarse one-dimensional Mellin pencil, then refines them on a finer grid by real
+secant iteration. Congruent networks with matching contrasts share a calculation within
+the mesh, including reflected copies. The returned `rules` and `powers` still describe the edges.
+
+To override the automatic calculation, supply
 `vertex_powers = c -> density_powers[c]`, where `density_powers` maps each vertex coordinate
 (a tuple of three `Float64`s) to a vector of **density** powers. Subtract one from potential
 exponents before passing them in. For example, the leading density power of a conducting
@@ -198,7 +203,7 @@ For screened electron repulsion integrals (Sec. 5.3), see [Lattice campaigns](ca
 
 ## Limitations
 
-- The exponents for `corner = :vertex` are computed only for vertices with one closed fan of faces and one contrast. Other
-  vertices need `vertex_powers`, or refinement with `corner = :gcq`.
+- The automatic vertex search uses double precision and a fixed exponent range. It can miss nearly
+  coincident exponents or exponents very close to integer poles. Use `vertex_powers` to supply known powers.
 - Two sides of a panel that both lie on edges must be adjacent, which the splitting into one quadrilateral per corner
   ensures.

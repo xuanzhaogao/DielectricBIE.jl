@@ -132,8 +132,9 @@ use Gauss–Legendre. The final corner square has side `2.0^(-nlev)` in patch co
 
 For `:vertex`, `vertex_powers(c)` may supply the density powers `γ - 1` at the vertex position
 `c::NTuple{3,Float64}`. The default `nothing` computes the non-integer potential exponents `0 < γ < 7`
-of the tangent cone, sharing the calculation across congruent vertices of equal contrast. Supply the
-function for vertices with multiple face fans or interface contrasts. `gmax` applies to edges only.
+of the tangent cone, including internal interfaces, different contrasts and bodies touching only
+at the vertex. Congruent cones with matching interface contrasts share one calculation.
+`gmax` applies to edges only.
 
 `qmax` cuts every GCQ rule's family at this largest exponent (`edge_gcq_rule`; the cut-off Q of arXiv:2612.32916,
 which takes `qmax = 12` for its results), the radial rules of `:vertex` included, with the junction powers computed up
