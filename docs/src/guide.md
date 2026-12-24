@@ -466,10 +466,10 @@ via [`DielectricBIE.gcq_curved_row`](@ref). `quad_tol`, `η_leaf` and `max_depth
 A closed triangle mesh, for example from an OBJ file, is meshed with `CurvedPanel`s. Each
 triangle is split into three quadrilaterals, one per vertex. `CurvedGeometry` finds the junction
 of every edge (its sector angles and permittivities) and so the edge's density powers. Each
-quadrilateral is then graded `nlev` times toward its vertex, like a face quadrant of
-`single_dielectric_box3d_gcq`:
-- the panels along an edge get the edge's GCQ rule across it and Gauss–Legendre along it;
-- with `corner = :gcq`, the panel at the vertex gets the GCQ rule in both directions.
+quadrilateral is then graded `nlev` times toward its vertex. Edge panels use GCQ across the
+edge and Gauss–Legendre along it. The final corner square can use Gauss–Legendre in both
+directions (`corner = :gl`, the default), the two edge rules (`corner = :gcq`), or two
+triangles with a radial rule adapted to the vertex (`corner = :vertex`).
 
 ```julia
 V, F = read_obj("model.obj"; snap = [(1 + sqrt(5)) / 2])    # snap six-digit coordinates to exact values
@@ -482,6 +482,39 @@ A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12))
 ev = GCQPotential(far = :direct, scope = :none)
 u = potential_operator(ev, itf, T) * σ                       # Sσ at the targets T (3 × m)
 ```
+
+### Vertex quadrature
+
+Near a vertex the density contains terms of the form ``r^{γ-1} Φ(ω)``. A diagonal cut from the
+vertex divides the corner square into two flat triangles. On each one the Duffy map
+``y(ρ,t) = c + ρ(e + t d)`` follows rays from the vertex ``c``. The angular rule resolves the
+edge at ``t = 0``, and ``t = 1`` lies on the diagonal. The radial GCQ rule integrates the
+density powers ``γ-1`` and their smooth factors. The panel Jacobian supplies the factor ``ρ``.
+
+```julia
+g = CurvedGeometry(patches)
+itf, rules, powers = polyhedron_mesh(g, quads; corner = :vertex, nlev = 1,
+                                     n_quad = 12, tol = 1e-12)
+```
+
+With `vertex_powers = nothing` the mesher joins the incident faces into a tangent cone,
+merging coplanar neighbours. It finds the non-integer potential exponents ``0 < γ < 7``
+by a Beyn contour search on the one-dimensional Mellin pencil. This also works at reentrant
+vertices. Congruent cones with the same contrast share a calculation within the mesh.
+The returned `rules` and `powers` still describe the edges.
+
+For a vertex with multiple interface contrasts or more than one fan of faces, supply
+`vertex_powers = c -> density_powers[c]`, where `density_powers` maps each vertex coordinate
+(a tuple of three `Float64`s) to a vector of **density** powers. Subtract one from potential
+exponents before passing them in. For example, the leading density power of a conducting
+cube is `0.454173734301360 - 1`.
+
+The default `vertex_floor = 1e-6` keeps radial nodes at least that fraction of the way along
+each ray. This limits roundoff in absolute coordinates when a point is close to both the
+vertex and an edge. The separate `floor` keyword controls edge nodes. Both floors restrict
+the choice of nodes while integrating over the entire panel.
+
+### Quadrature and accuracy
 
 **The default pipeline (study 73).** All in Float64:
 1. `polyhedron_mesh` builds its GCQ rules with `grid_tol = tol` (its default): `edge_gcq_rule` refines the graded fine

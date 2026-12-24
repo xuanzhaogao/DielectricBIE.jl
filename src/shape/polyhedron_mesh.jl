@@ -118,17 +118,28 @@ end
 """
     polyhedron_mesh(g, quads; nlev = 4, n_quad = 10, n_corner = n_quad, tol = 1e-10, gmax = 20.0, edge = :gcq,
                     corner = :gl, ninterp = 14, grid_tol = :auto, density_tol = nothing,
-                    floor = 0.0, integers = true)
+                    floor = 0.0, integers = true, vertex_powers = nothing, vertex_floor = 1e-6)
 
-Mesh the patches of `polyhedron_patches` (the file header). `integers = false` leaves the integer powers out of the
-GCQ rules' families (`edge_gcq_rule`). `edge = :gl` puts Gauss-Legendre on the edge panels
-too (an h-graded reference, with `nlev` levels toward the vertices only: use it with care). `corner = :gcq` gives
-the corner panels the GCQ rule in both directions (`n_corner` is then unused; uses `GCQNearQuad` with planar admission).
+Mesh the flat patches of [`polyhedron_patches`](@ref), grading each quadrilateral toward its vertex.
+The edge panels use GCQ across each edge and Gauss–Legendre along it. With `edge = :gl` both directions
+use Gauss–Legendre. The final corner square has side `2.0^(-nlev)` in patch coordinates.
+
+- `corner = :gl` (default) uses `n_corner` Gauss–Legendre nodes in each direction.
+- `corner = :gcq` uses the two edge rules on the square.
+- `corner = :vertex` splits the square along its diagonal into two flat Duffy triangles. Each uses
+  the adjacent edge rule in the angular direction and a radial GCQ rule with nodes at
+  `ρ ≥ vertex_floor` on the unit interval. Both triangles are `:corner` panels.
+
+For `:vertex`, `vertex_powers(c)` may supply the density powers `γ - 1` at the vertex position
+`c::NTuple{3,Float64}`. The default `nothing` computes the non-integer potential exponents `0 < γ < 7`
+of the tangent cone, sharing the calculation across congruent vertices of equal contrast. Supply the
+function for vertices with multiple face fans or interface contrasts. `gmax` applies to edges only.
+
+`integers = false` leaves the integer family out of the GCQ rules ([`edge_gcq_rule`](@ref)).
 `ninterp` is the GCQ rules' interpolation points per fine segment (`edge_gcq_rule`; the nodes are unchanged);
 `grid_tol` (default `:auto`: `tol`, the fine grid resolves the family to `tol`, study 73; `density_tol / 10` with
 `density_tol`; `nothing` the bare dyadic grid, `edge_gcq_rule`) and `density_tol` set the component-resolved training
-and the certified rank, and `floor` keeps the GCQ nodes
-at s ≥ floor (`edge_gcq_rule`; these change the rules' nodes, hence the unknowns). Returns
+and the certified rank for edge rules. `floor` keeps the edge nodes at s ≥ floor (`edge_gcq_rule`; these change the rules' nodes, hence the unknowns). Returns
 (interface, rules, powers): the `DielectricInterface` of `CurvedPanel`s, the GCQ rule of every edge curve and
 the density powers of every curve (rules are shared between curves of equal powers).
 """
