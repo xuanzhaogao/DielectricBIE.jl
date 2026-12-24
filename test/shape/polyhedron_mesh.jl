@@ -347,24 +347,76 @@ end
     end
 end
 
-@testset "Vertex fans" begin
+# Unit cubes in the given octants. Triangulate each interface once, on the
+# side of higher permittivity, so the diagonal of a square is a smooth seam.
+function octant_patches(boxes)
+    patches, quads = SurfacePatch[], DB.BilinearQuad[]
+    e = Matrix(1.0I, 3, 3)
+    for (o, eps_in) in boxes, d in 1:3, s in (-1, 1)
+        neighbour = Base.setindex(o, o[d] + 2s, d)
+        eps_out = get(boxes, neighbour, 1.0)
+        eps_in > eps_out || continue
+        c = (collect(o) .+ s .* e[:, d]) ./ 2
+        u, v = e[:, mod1(d + 1, 3)] / 2, s * e[:, mod1(d + 2, 3)] / 2
+        V = [c-u-v c+u-v c+u+v c-u+v]
+        p, q = polyhedron_patches(V, [1 1; 2 3; 3 4]; eps_in, eps_out)
+        append!(patches, p)
+        append!(quads, q)
+    end
+    return CurvedGeometry(patches), quads
+end
+
+@testset "Vertex networks" begin
     # The apex of the inverted square pyramid in study 78's dented cube.
     V = [-0.5 0.5 0.5 -0.5 0.0; -0.5 -0.5 0.5 0.5 0.0; 0.5 0.5 0.5 0.5 0.25]
     F = [1 2 3 4 1 1; 2 3 4 1 3 4; 5 5 5 5 2 3]
     patches, quads = polyhedron_patches(V, F; eps_in = Inf)
     C = DB._vertex_cone(CurvedGeometry(patches), quads, [3, 6, 9, 12])
-    @test all(>(π), C.angles)
+    @test length(C) == 4 && all(a -> a.n[3] > 0, C)
     @test first(DB._cone_exponents(C)) ≈ 0.864739386634905 atol = 1e-11
 
-    # Two bodies touching at a point. The callback can supply powers even
-    # when a single-contrast pencil on one spherical polygon cannot.
-    p, q = polyhedron_patches(OCT_V, OCT_F; eps_in = Inf)
-    for e in (Inf, 2.0)
-        p2, q2 = polyhedron_patches(OCT_V .+ [2, 0, 0], OCT_F; eps_in = e)
-        g = CurvedGeometry([p; p2])
-        qs = [q; q2]
-        @test_throws "vertex_powers" polyhedron_mesh(g, qs; nlev = 0, corner = :vertex)
-        itf, _, _ = polyhedron_mesh(g, qs; nlev = 0, corner = :vertex, vertex_powers = c -> [-0.2], tol = 1e-5)
-        @test length(itf.panels) == 96
+    A = Dict((1, 1, 1) => 10.0, (1, 1, -1) => 2.0)
+    B = Dict((1, 1, 1) => 10.0, (-1, 1, 1) => 2.0, (1, -1, 1) => 50.0)
+    touching = Dict((1, 1, 1) => 10.0, (-1, -1, -1) => 10.0)
+    origin(g, q) = DB._vertex_cone(g, q, findall(t -> t.c == (0., 0., 0.), q))
+    for (boxes, m, ref) in (
+        (A, 5, [0.658670218305, 1.110847924764, 1.206803452429, 1.796379947646, 2.037882025878]),
+        (B, 7, [0.656558367699, 1.057679478264, 1.265245337966, 1.749636085555, 1.990159671459]),
+        (touching, 6, [0.299784401901, 1.386105073331, 1.490197032075]))
+        g, qs = octant_patches(boxes)
+        arcs = origin(g, qs)
+        @test length(arcs) == m
+        @test DB._cone_exponents(arcs)[1:length(ref)] ≈ ref atol = 1e-11
+        if boxes === B
+            other = DB._vertex_cone(g, qs, findall(t -> t.c == (0., 0., 1.), qs))
+            @test DB._congruent_cones(arcs, reverse(other))   # reflection, different arc order
+        end
     end
+
+    g, qs = octant_patches(A)
+    itf, _, _ = polyhedron_mesh(g, qs; nlev = 0, corner = :vertex, tol = 1e-5)
+    @test length(itf.panels) == 2length(qs)
+    shared = [itf.panels[2k].ru for (k, q) in enumerate(qs) if q.c[3] == 0]
+    @test all(r -> r === first(shared), shared)
+    @test 1 + first(shared).pw ≈ 0.658670218305 atol = 1e-11
+    override, _, _ = polyhedron_mesh(g, qs; nlev = 0, corner = :vertex, vertex_powers = c -> [-0.2], tol = 1e-5)
+    @test all(p -> p.ru.pw == -0.2, override.panels)
+
+    # Without the internal interface in A this is a straight wedge. Its
+    # two noninteger edge exponents recur with every integer shift.
+    wedge = origin(octant_patches(Dict(o => 10.0 for o in keys(A)))...)
+    @test [a.length for a in wedge] ≈ [π, π]
+    γ = 2acos((9/11) / 2) / π
+    @test DB._cone_exponents(wedge) ≈ sort([γ .+ (0:6); (2 - γ) .+ (0:5)]) atol = 1e-11
+
+    # Removing both internal interfaces in B leaves a flat reentrant face.
+    reentrant = origin(octant_patches(Dict(o => 10.0 for o in keys(B)))...)
+    @test sort([a.length for a in reentrant]) ≈ [π/2, π/2, 3π/2]
+    r = DB._cone_exponents(reentrant)
+    @test first(r) ≈ 0.759859994569505 atol = 1e-11
+    @test last(r) ≈ 6.995606676438 atol = 1e-10
+
+    # Weak contrast leaves two distinct roots very close to the pole at 1.
+    weak = origin(octant_patches(Dict((1, 1, 1) => 1.000001))...)
+    @test DB._cone_exponents(weak)[1:2] ≈ [0.999999840845099, 1.000000079577437] atol = 1e-12
 end

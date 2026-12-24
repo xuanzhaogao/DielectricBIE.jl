@@ -1,107 +1,139 @@
 # Polyhedral specialization of RCIP.jl's 1D Mellin pencil (Hua, Lai, Xie & Zhang,
-# arXiv:2610.35664, §4). On the unit sphere each face is a great-circle arc,
-# so its entire self block vanishes. The potential exponents γ are zeros of
-# I + 2λ Kγ, Kγ(x,y) = (x⋅n_y) P'γ(-x⋅y) / (4 sin πγ). Transposition gives
-# the same exponents for the single-layer density r^(γ-1).
+# arXiv:2610.35664, §4). The link of the vertex on the unit sphere is a network
+# of great-circle arcs. Potential exponents γ are zeros of I + 2 diag(λ) Kγ,
+# Kγ(x,y) = (x⋅n_y) P'γ(-x⋅y) / (4 sin πγ). Transposition gives the same
+# exponents for the single-layer density r^(γ-1).
 
-# Follow B -> A around the vertex, so t' × t is the outward normal. Use the
-# geometry's curve ids to join the arcs, including any coplanar subdivisions.
-function _vertex_cone(g, quads, ks)
-    c = quads[first(ks)].c
-    contrast(p) = -0.5 / dielectric_tau(p.eps_in, p.eps_out)
-    λ = contrast(g.patches[first(ks)])
-    fan_error() = throw(ArgumentError("vertex $c needs one closed fan of faces, supply vertex_powers"))
-    next = Dict{Int, Int}()
-    for k in ks
-        contrast(g.patches[k]) == λ ||
-            throw(ArgumentError("vertex $c has multiple interface contrasts, supply vertex_powers"))
-        id = g.side_curve[1, k]
-        haskey(next, id) && fan_error()
-        next[id] = k
-    end
-    ring = Int[]
-    start = id = first(keys(next))
-    while !isempty(next)
-        k = pop!(next, id, 0)
-        k == 0 && fan_error()
-        push!(ring, k)
-        id = g.side_curve[3, k]
-    end
-    id == start || fan_error()
-
-    # Start on a true edge and accumulate arc lengths across smooth seams.
-    j = findfirst(k -> !g.curves[g.side_curve[1, k]].smooth, ring)
-    dirs = SVector{3, Float64}[]
-    normals = similar(dirs)
-    lengths = Float64[]
-    if j !== nothing
-        for k in circshift(ring, 1 - j)
-            a, b = SVector(quads[k].A), SVector(quads[k].B)
-            if !g.curves[g.side_curve[1, k]].smooth
-                push!(dirs, normalize(b))
-                push!(normals, normalize(cross(a, b)))
-                push!(lengths, 0.0)
-            end
-            lengths[end] += atan(norm(cross(a, b)), dot(a, b))
-        end
-    end
-    # Signed spherical interior angles, greater than π at reentrant edges.
-    angles = map(eachindex(dirs)) do i
-        n, p = normals[i], normals[mod1(i - 1, end)]
-        π + atan(dot(dirs[i], cross(n, p)), dot(n, p))
-    end
-    return (; dirs, normals, lengths, angles, λ)
+struct _ConeArc
+    a::SVector{3, Float64}
+    b::SVector{3, Float64}
+    n::SVector{3, Float64}
+    length::Float64
+    λ::Float64
 end
 
-# A spherical polygon is determined by the ordered arc lengths and signed
-# interior angles. Interleave them to compare cyclic shifts and reflections.
-_cone_shape(C) = vec(permutedims(hcat(C.angles, C.lengths)))
+# Travel from A to B about A × B. Orient each interface from higher to
+# lower permittivity: reversing both n and λ conjugates the pencil by a
+# diagonal sign matrix. This also gives a consistent direction across seams.
+function _vertex_cone(g, quads, ks)
+    dirs = Dict{Int, SVector{3, Float64}}()
+    seams = Dict{Int, Int}()
+    pieces = map(ks) do k
+        p, q = g.patches[k], quads[k]
+        λ = -0.5 / dielectric_tau(p.eps_in, p.eps_out)
+        i, j = g.side_curve[3, k], g.side_curve[1, k]
+        a = get!(dirs, i, normalize(SVector(q.A)))
+        b = get!(dirs, j, normalize(SVector(q.B)))
+        if xor(p.flip, λ < 0)
+            i, j = j, i
+            a, b = b, a
+        end
+        n = cross(a, b)
+        (; i, j, n = normalize(n), length = atan(norm(n), dot(a, b)), λ = abs(λ))
+    end
+    for (k, arc) in enumerate(pieces)
+        g.curves[arc.i].smooth && (seams[arc.i] = k)
+    end
 
-function _cone_pencil(C, N)
-    m = length(C.dirs)
-    shape = _cone_shape(C)
-    period = first(k for k in 1:m if m % k == 0 && maximum(abs, shape - circshift(shape, 2k)) < 1e-12)
-    nsym = m ÷ period
+    # Start once per outgoing arc at a true edge. A completely smooth
+    # subdivision vertex has no such arcs and needs only integer powers.
+    arcs = _ConeArc[]
+    for arc in pieces
+        haskey(seams, arc.i) && continue
+        l, j = arc.length, arc.j
+        while haskey(seams, j)
+            next = pieces[seams[j]]
+            l += next.length
+            j = next.j
+        end
+        push!(arcs, _ConeArc(dirs[arc.i], dirs[j], arc.n, l, arc.λ))
+    end
+    return arcs
+end
+
+# Match one arc to every possible image. A reflection maps the start of
+# each arc to the end of its image and reverses the tangent.
+function _congruent_cones(a, b)
+    length(a) == length(b) || return false
+    isempty(a) && return true
+    same(x, y) = abs(x.length - y.length) < 1e-12 && isapprox(x.λ, y.λ; rtol = 1e-14)
+    frame(v, n) = hcat(v, cross(n, v), n)
+    x = first(a)
+    for y in b, hand in (1, -1)
+        same(x, y) || continue
+        start(t) = hand == 1 ? t.a : t.b
+        Q = frame(start(y), y.n) * Diagonal(SVector(1, hand, 1)) * frame(x.a, x.n)'
+        matches(u, v) = same(u, v) && norm(Q * u.a - start(v)) < 1e-12 && norm(Q * u.n - v.n) < 1e-12
+        all(u -> any(v -> matches(u, v), b), a) && return true
+    end
+    return false
+end
+
+function _cone_pencil(arcs, N)
     # Graded trapezoid, skipping the zero-weight endpoints. Keep offsets
     # from the nearer endpoint even far below machine epsilon.
+    # Keep at least N intervals per quadrant on long arcs. The grading
+    # otherwise leaves too few nodes in the middle for the higher modes.
+    counts = [max(N, round(Int, 2N * arc.length / π)) for arc in arcs]
+    ends = cumsum(counts .- 1)
+    block(k) = ends[k] - counts[k] + 2:ends[k]
     p = 0.9sqrt(N)
     nodes = [begin
-        τ = min(j, N - j) / N
+        arc, M = arcs[i], counts[i]
+        τ = min(j, M - j) / M
         f = τ^p / (τ^p + (1 - τ)^p)
-        δ = C.lengths[i] * f
-        w = C.lengths[i] * p * f * (1 - f) / (N * τ * (1 - τ))
-        left = 2j <= N
-        k = left ? i : mod1(i + 1, m)
-        v = C.dirs[k]
-        t = cross(v, C.normals[i])
+        δ = arc.length * f
+        w = arc.length * p * f * (1 - f) / (M * τ * (1 - τ))
+        left = 2j <= M
+        v = left ? arc.a : arc.b
+        t = cross(arc.n, v)
         r = (-2sin(δ / 2)^2) * v + (left ? sin(δ) : -sin(δ)) * t
-        (; i, k, r, x = v + r, w)
-    end for i in 1:m for j in 1:N-1]
+        (; v, r, x = v + r, w)
+    end for i in eachindex(arcs) for j in 1:counts[i]-1]
 
-    n = length(nodes) ÷ nsym
-    q = zeros(n, length(nodes))
-    h = similar(q)
-    area = sum(C.angles) - (m - 2) * π
-    diag = fill(1 + 2C.λ * (area / (4π) - 0.5), n)
-    for (j, y) in enumerate(nodes), i in 1:n
-        x = nodes[i]
-        # q = (1 - x⋅y)/2. If y's arc contains x's nearest endpoint,
-        # the endpoint's dot product with its normal is exactly zero.
-        d = x.k == y.k ? x.r - y.r : x.x - y.x
-        q[i, j] = dot(d, d) / 4
-        on = x.k == y.i || x.k == mod1(y.i + 1, m)
-        a = x.i == y.i ? 0.0 : dot(on ? x.r : x.x, C.normals[y.i])
-        h[i, j] = C.λ * y.w * a / 2
-        # Constant-density subtraction, K₀ = (x⋅n_y)/(8πq).
-        x.i == y.i || (diag[i] -= h[i, j] / (2π * q[i, j]))
+    n = length(nodes)
+    h = zeros(n, n)
+    diag = ones(n)
+    # P'γ depends only on q = (1 - x⋅y)/2. Tabulate distinct arguments
+    # once: q is symmetric and many arc pairs have identical geometry.
+    ids = zeros(Int, n, n)
+    index = Dict{Float64, Int}()
+    qs = Float64[]
+    for (s, src) in enumerate(arcs), (t, trg) in enumerate(arcs)
+        norm(cross(src.n, trg.n)) <= 64eps() && continue
+        sn, cs = sincos(src.length / 2)
+        mid = cs * src.a + sn * cross(src.n, src.a)
+        for i in block(t)
+            x = nodes[i]
+            at_end = x.v == src.a || x.v == src.b
+            a = dot(at_end ? x.r : x.x, src.n)
+            iszero(a) && continue
+            # Exact integral of (x⋅n)/(4π(1-x⋅y)) over the source arc.
+            # The tangent half-angle substitution gives the difference of two
+            # arctangents. Combine them with atan(y,x) to keep the right
+            # branch also for lengths ≥ π. At either end v⋅mid = cos(L/2).
+            d = at_end ? -dot(x.r, mid) : cs - dot(x.x, mid)
+            diag[i] += trg.λ / π * atan(a * sn, d)
+            for j in block(s)
+                y = nodes[j]
+                r = x.v == y.v ? x.r - y.r : x.x - y.x
+                q = dot(r, r) / 4
+                ids[i, j] = get!(index, q) do
+                    push!(qs, q)
+                    length(qs)
+                end
+                h[i, j] = trg.λ * y.w * a / 2
+                diag[i] -= h[i, j] / (2π * q)
+            end
+        end
     end
-    return (; q, h, diag, nsym)
+    return (; ids, qs, h, diag)
 end
 
 # P'γ(2q-1)/sin(πγ). Differentiate the hypergeometric series in 1-q
 # and its logarithmic continuation in q (A&S 15.3.10), each used up to 1/2.
-function _mellin_series(γ)
-    c = ones(ComplexF64, 64)
+function _mellin_series(γ::T) where T
+    c = ones(T, 64)
     a = similar(c)
     a[1] = 2digamma(1.0) - digamma(-γ) - digamma(1 + γ)
     for k in 1:length(c)-1
@@ -112,7 +144,7 @@ function _mellin_series(γ)
 end
 
 function _mellin_derivative(L, q)
-    v = 0.0im
+    v = zero(L.s)
     power = 1.0
     if q <= 0.5
         lq = log(q)
@@ -131,122 +163,123 @@ function _mellin_derivative(L, q)
     return -v / (2L.s)
 end
 
-# One Fourier block when the cone repeats under rotations, otherwise the full pencil.
-function _mellin_matrix(P, γ, mode)
+function _mellin_matrix!(A, P, γ)
     L = _mellin_series(γ)
-    n = length(P.diag)
-    A = zeros(ComplexF64, n, n)
-    for k in 0:P.nsym-1
-        phase = cispi(2mode * k / P.nsym)
-        @inbounds for j in 1:n, i in 1:n
-            col = j + k * n
-            h = P.h[i, col]
-            iszero(h) || (A[i, j] += phase * h * _mellin_derivative(L, P.q[i, col]))
-        end
+    values = [_mellin_derivative(L, q) for q in P.qs]
+    @inbounds for k in eachindex(A)
+        j = P.ids[k]
+        A[k] = iszero(j) ? zero(γ) : P.h[k] * values[j]
     end
-    A[diagind(A)] .+= P.diag
+    A[diagind(A)] .= P.diag
     return A
 end
 
-# Beyn moments of A(z)⁻¹V and z A(z)⁻¹V on overlapping circles. The inverse
-# remains bounded at the integer poles of A. Offset the trapezoid by half a step.
-function _beyn_circle(P, mode, V, center)
+# Beyn moments of A(z)⁻¹V and (z-center) A(z)⁻¹V on overlapping circles. The
+# inverse remains bounded at the integer poles. A real probe lets us
+# pair conjugate samples, shifted half a step off the real line.
+function _beyn_circle(P, V, center)
     nq = 48
-    A0 = zero(V)
-    A1 = zero(V)
+    A0, A1 = zero(V), zero(V)
+    A = similar(P.h, ComplexF64)
+    X = similar(V, ComplexF64)
     scale = 0.0
-    for j in 1:nq
+    for j in 1:nq÷2
         dz = 0.5cispi((2j - 1) / nq)
         z = center + dz
-        X = _mellin_matrix(P, z, mode) \ V
+        ldiv!(lu!(_mellin_matrix!(A, P, z)), copyto!(X, V))
         scale = max(scale, opnorm(X, 1))
-        A0 .+= (dz / nq) .* X
-        A1 .+= (z * dz / nq) .* X
+        A0 .+= real.((2dz / nq) .* X)
+        A1 .+= real.((2dz^2 / nq) .* X)
     end
-    F = svd(A0)
-    k = count(>(1e-9 * scale), F.S)
-    k == 0 && return ComplexF64[]
+    F = svd!(A0)
+    # Small residues occur in particular when a zero is close to a pole.
+    k = count(>(1e-11 * scale), F.S)
+    k == 0 && return Float64[]
     B = F.U[:, 1:k]' * A1 * F.V[:, 1:k] * Diagonal(1 ./ F.S[1:k])
-    return eigvals(B)
+    return [center + real(d) for d in eigvals!(B)
+            if abs(d) < 0.375 && abs(imag(d)) < 1e-3 && 0 < center + real(d) < 7]
 end
 
-# Secant iteration on the eigenvalue nearest zero. Discard candidates
-# that run into a pole or drift away from the contour estimate.
-function _mellin_root(P, mode, z)
-    function residual(γ)
-        A = _mellin_matrix(P, γ, mode)
-        ev = eigvals!(A)
-        return ev[argmin(abs.(ev))]
+# Secant on 1/(cᵀ A(γ)⁻¹ b). A few inverse iterations with the first LU
+# align b and c with the left and right singular vectors of the candidate.
+function _mellin_root(P, z)
+    tol = 1e-13 * max(1, z)
+    δ = z - round(z)
+    abs(δ) > tol || return NaN
+    A = similar(P.h)
+    F = lu!(_mellin_matrix!(A, P, z); check = false)
+    issuccess(F) || return z
+    b = [sin(i * (i + 1)) for i in axes(A, 1)]
+    for _ in 1:2
+        normalize!(ldiv!(F', normalize!(ldiv!(F, b))))
     end
-    a = z
-    b = a + 1e-7 * max(1, abs(a))
-    fa = residual(a)
-    for _ in 1:30
-        abs(b - z) < 0.125 && !isinteger(b) || return NaN
-        fb = residual(b)
-        (fb == fa || abs(b - a) < 1e-15 * max(1, abs(b))) && break
-        a, b, fa = b, b - fb * (b - a) / (fb - fa), fb
-    end
-    γ = real(b)
-    abs(imag(b)) < 1e-10 && 0 < γ < 7 && !isinteger(γ) || return NaN
-    return minimum(svdvals!(_mellin_matrix(P, γ, mode))) < 1e-8 ? γ : NaN
-end
-
-function _cone_exponents(C)
-    isempty(C.dirs) && return Float64[]
-    P = _cone_pencil(C, 128)
-    n = length(P.diag)
-    # Fixed oscillatory probe columns for reproducible contour moments.
-    V = ComplexF64[sin(i * j * (i + j)) for i in 1:n, j in 1:32]
-    jobs = [(k, c) for k in 0:P.nsym÷2 for c in 0.0:0.5:7.0]
-    candidates = Vector{Vector{ComplexF64}}(undef, length(jobs))
-    _tforeach(length(jobs)) do i
-        k, c = jobs[i]
-        candidates[i] = filter(z -> abs(z - c) < 0.375 && 0 < real(z) < 7 && !isinteger(z),
-                               _beyn_circle(P, k, V, c))
-    end
-    roots = [Float64[] for _ in jobs]
-    _tforeach(length(jobs)) do i
-        for z in candidates[i]
-            γ = _mellin_root(P, jobs[i][1], z)
-            isfinite(γ) && push!(roots[i], γ)
+    c = F \ b
+    a, fa = z, inv(norm(c))
+    normalize!(c)
+    # Start on the same side of the nearest integer and scale the first
+    # step to the distance from it. Never evaluate the series at a pole.
+    x = a + copysign(min(1e-6, abs(δ) / 2), δ)
+    for _ in 1:12
+        0 < x < 7 && abs(x - z) < 0.1 && abs(x - round(x)) > tol || return NaN
+        F = lu!(_mellin_matrix!(A, P, x); check = false)
+        issuccess(F) || return x
+        fx = inv(dot(c, F \ b))
+        fx == fa && return NaN
+        step = fx * (x - a) / (fx - fa)
+        # A small step alone can also mean stagnation near a pole. Allow
+        # for the relative roundoff in the distance to the nearest integer.
+        if abs(step) <= tol && abs(fx) <= sqrt(eps()) + eps(x) / abs(x - round(x))
+            return x - step
         end
+        a, fa, x = x, fx, x - step
     end
-    # Merge multiplicities and overlaps between circles.
+    return NaN
+end
+
+function _cone_exponents(arcs; N = 128)
+    isempty(arcs) && return Float64[]
+    coarse = _cone_pencil(arcs, 48)
+    V = [sin(i * j * (i + j)) for i in eachindex(coarse.diag), j in 1:32]
+    centers = 0.0:0.5:7.0
+    candidates = Vector{Vector{Float64}}(undef, length(centers))
+    _tforeach(length(centers)) do i
+        candidates[i] = _beyn_circle(coarse, V, centers[i])
+    end
+    seeds = Float64[]
+    for z in sort!(reduce(vcat, candidates))
+        (isempty(seeds) || z - last(seeds) > 1e-11) && push!(seeds, z)
+    end
+    fine = _cone_pencil(arcs, N)
+    roots = similar(seeds)
+    _tforeach(length(seeds)) do i
+        roots[i] = _mellin_root(fine, seeds[i])
+    end
     distinct = Float64[]
-    for γ in sort!(reduce(vcat, roots))
-        (isempty(distinct) || γ - last(distinct) > 1e-9) && push!(distinct, γ)
+    for γ in sort!(roots)
+        0 < γ < 7 && abs(γ - round(γ)) > 1e-13 * max(1, γ) || continue
+        (isempty(distinct) || γ - last(distinct) > 1e-11) && push!(distinct, γ)
     end
     return distinct
-end
-
-# Compare the cyclic sequences in either direction, keeping angles paired
-# with angles. In reverse order the arc following a vertex is its previous arc.
-function _congruent_cones(a, b)
-    length(a) == length(b) || return false
-    isempty(a) && return true
-    for j in 1:2:length(b), step in (1, -1)
-        all(i -> abs(a[i] - b[mod1(j + step * (i - 1), length(b))]) < 1e-12, eachindex(a)) && return true
-    end
-    return false
 end
 
 function _vertex_density_powers(g, quads)
     fans = Dict{NTuple{3, Float64}, Vector{Int}}()
     for (k, q) in enumerate(quads)
-        push!(get!(Vector{Int}, fans, q.c), k)
+        # A reflection can leave -0.0 at a point shared by two bodies.
+        push!(get!(Vector{Int}, fans, q.c .+ 0.0), k)
     end
-    classes = Tuple{Float64, Vector{Float64}, Vector{Float64}}[]
+    classes = Tuple{Vector{_ConeArc}, Vector{Float64}}[]
     powers = Dict{NTuple{3, Float64}, Vector{Float64}}()
-    for (c, ks) in fans
-        C = _vertex_cone(g, quads, ks)
-        shape = _cone_shape(C)
-        j = findfirst(t -> t[1] == C.λ && _congruent_cones(shape, t[2]), classes)
+    for ks in values(fans)
+        arcs = _vertex_cone(g, quads, ks)
+        j = findfirst(t -> _congruent_cones(arcs, t[1]), classes)
         if j === nothing
-            push!(classes, (C.λ, shape, _cone_exponents(C) .- 1))
+            push!(classes, (arcs, _cone_exponents(arcs) .- 1))
             j = length(classes)
         end
-        powers[c] = classes[j][3]
+        for k in ks
+            powers[quads[k].c] = classes[j][2]
+        end
     end
     return powers
 end
