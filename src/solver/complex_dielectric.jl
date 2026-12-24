@@ -131,6 +131,7 @@ when the density is not square integrable. Power 0.5 gives the L² scaling.
 
 By default GMRES retains the full basis. Set `memory < itmax` to restart after
 that many iterations. Short restarts can stagnate at plasmonic contrasts.
+The relative tolerance `rtol` must lie strictly between zero and one.
 
 Return `(σ, stats)` with Krylov's `niter` and `solved` (implicit stopping test),
 the recomputed residuals `wres = ‖D(Aσ-b)‖ / ‖Db‖` and `relres = ‖Aσ-b‖ / ‖b‖`,
@@ -143,6 +144,8 @@ function solve_complex_dielectric(A::ComplexDielectricOperator, b::AbstractVecto
     n = length(b)
     size(A, 1) == n == num_points(interface) || throw(DimensionMismatch())
     itmax > 0 && memory > 0 || throw(ArgumentError("itmax and memory must be positive"))
+    rtol = Float64(rtol)
+    0 < rtol < 1 || throw(ArgumentError("rtol must be in (0, 1)"))
     β = Float64(scaling_power)
     isfinite(β) || throw(ArgumentError("scaling_power must be finite"))
     w = all_weights(interface)

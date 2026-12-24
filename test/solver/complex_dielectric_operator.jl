@@ -44,6 +44,11 @@ end
     @test st.solved && iszero(st.wres) && iszero(st.relres) && iszero(z)
     @test_throws ArgumentError solve_complex_dielectric(A, x, itf; memory = 0)
     @test_throws ArgumentError solve_complex_dielectric(A, x, itf; scaling_power = NaN)
+    for rtol in (Inf, NaN, -1.0, 0.0, 1.0, 2.0)
+        @test_throws ArgumentError solve_complex_dielectric(A, x, itf; rtol)
+    end
+    _, st32 = solve_complex_dielectric(A, x, itf; rtol = 1f-8)
+    @test st32.solved && st32.wres <= 1e-8
 end
 
 @testset "close pairs on a unit cube" begin
@@ -137,6 +142,13 @@ end
     @testset "complex contrasts" begin
         @test dielectric_tau(ε, 1) ≈ (1 + ε) / (2 * (1 - ε))
         @test dielectric_tau(2, ε) ≈ (ε + 2) / (2 * (ε - 2))
+        # A normwise comparison misses cancellation in the real component.
+        τeq = dielectric_tau(1 + 1e-8im, 1)
+        τcomp = dielectric_tau(-1 + 1e-8im, 1)
+        @test real(τeq) ≈ -0.5
+        @test imag(τeq) ≈ 1e8
+        @test real(τcomp) ≈ -1.25e-17
+        @test imag(τcomp) ≈ 2.5e-9
         @test_throws ArgumentError dielectric_tau(ε, ε)
         @test_throws ArgumentError dielectric_tau(ε, -ε)
         @test_throws ArgumentError dielectric_tau(Inf, ε)
