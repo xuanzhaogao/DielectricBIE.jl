@@ -102,16 +102,11 @@ function _vertex_triangle(q, e, d, radial, angular, edge, seam, gid, flip)
 end
 
 function _vertex_rules(g, quads, vertex_powers, vertex_floor; tol, qmax, grid_tol, ninterp, integers)
-    0 <= vertex_floor < 1 || throw(ArgumentError("vertex_floor must be in [0, 1)"))
-    cache = Dict{Vector{Float64}, TensorRule1D}()
     auto = vertex_powers === nothing ? _vertex_density_powers(g, quads) : nothing
-    rules = Dict{NTuple{3, Float64}, TensorRule1D}()
-    for c in unique(q.c for q in quads)
-        p = auto === nothing ? collect(Float64, vertex_powers(c)) : auto[c]
-        rules[c] = get!(cache, p) do
-            gcq_tensor_rule(edge_gcq_rule(isempty(p) ? [0.0] : p; tol, qmax, grid_tol, ninterp, integers, floor = vertex_floor))
-        end
-    end
+    positions = unique(q.c for q in quads)
+    powers = auto === nothing ? vertex_powers : c -> auto[c]
+    radial = _radial_rules(positions, powers, vertex_floor, nothing; tol, qmax, grid_tol, ninterp, integers)
+    rules = Dict(zip(positions, radial))
     return rules
 end
 

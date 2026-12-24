@@ -262,6 +262,15 @@ function _cone_exponents(arcs; N = 128)
     return distinct
 end
 
+# One spectrum per congruence class within a mesh.
+function _cone_density_powers!(classes, arcs)
+    j = findfirst(t -> _congruent_cones(arcs, t[1]), classes)
+    j === nothing || return classes[j][2]
+    p = _cone_exponents(arcs) .- 1
+    push!(classes, (arcs, p))
+    return p
+end
+
 function _vertex_density_powers(g, quads)
     fans = Dict{NTuple{3, Float64}, Vector{Int}}()
     for (k, q) in enumerate(quads)
@@ -271,14 +280,9 @@ function _vertex_density_powers(g, quads)
     classes = Tuple{Vector{_ConeArc}, Vector{Float64}}[]
     powers = Dict{NTuple{3, Float64}, Vector{Float64}}()
     for ks in values(fans)
-        arcs = _vertex_cone(g, quads, ks)
-        j = findfirst(t -> _congruent_cones(arcs, t[1]), classes)
-        if j === nothing
-            push!(classes, (arcs, _cone_exponents(arcs) .- 1))
-            j = length(classes)
-        end
+        p = _cone_density_powers!(classes, _vertex_cone(g, quads, ks))
         for k in ks
-            powers[quads[k].c] = classes[j][2]
+            powers[quads[k].c] = p
         end
     end
     return powers

@@ -100,15 +100,31 @@ function _pole_panel(P, c, radial, angular, s, e, rect)
     return _ray_panel(P, c, ray, radial, angular, (dr * (b - a) < 0) ⊻ !across_u)
 end
 
-# Index the vertices by patch side or corner. Compute each radial family once.
-function _curved_vertex_rules(g, vertex_powers, vertex_floor, rgl; tol, qmax, integers)
+# Equal families share a rule even when supplied by a callback. For an
+# empty family the curved mesher uses GL, the flat mesher a smooth GCQ.
+function _radial_rules(positions, powers, vertex_floor, rgl; kwargs...)
     0 <= vertex_floor < 1 || throw(ArgumentError("vertex_floor must be in [0, 1)"))
-    !isempty(g.vertices) && vertex_powers === nothing &&
-        throw(ArgumentError("geometry has vertices: supply vertex_powers(position) returning density powers γ - 1"))
-    corners = zeros(Int, 2, 2, length(g.patches))
-    poles = zeros(Int, 4, length(g.patches))
     cache = Dict{Vector{Float64}, TensorRule1D}()
     radial = TensorRule1D[]
+    for c in positions
+        p = collect(Float64, powers(c))
+        rule = get!(cache, p) do
+            isempty(p) && rgl !== nothing && return rgl
+            gcq_tensor_rule(edge_gcq_rule(isempty(p) ? [0.0] : p; floor = vertex_floor, kwargs...))
+        end
+        push!(radial, rule)
+    end
+    return radial
+end
+
+# Index the vertices by patch side or corner.
+function _curved_vertex_rules(g, vertex_powers, vertex_floor, rgl; tol, qmax, integers)
+    !isempty(g.vertices) && vertex_powers === nothing &&
+        throw(ArgumentError("geometry has vertices: supply vertex_powers(position) returning density powers γ - 1"))
+    radial = _radial_rules((v.position for v in g.vertices), vertex_powers, vertex_floor, rgl;
+                           tol, qmax, integers, grid_tol = tol)
+    corners = zeros(Int, 2, 2, length(g.patches))
+    poles = zeros(Int, 4, length(g.patches))
     for (i, v) in enumerate(g.vertices)
         for (k, su, sv) in v.corners
             corners[su, sv - 2, k] = i
@@ -116,11 +132,6 @@ function _curved_vertex_rules(g, vertex_powers, vertex_floor, rgl; tol, qmax, in
         for (k, s) in v.sides
             poles[s, k] = i
         end
-        p = collect(Float64, vertex_powers(v.position))
-        r = get!(cache, p) do
-            isempty(p) ? rgl : gcq_tensor_rule(edge_gcq_rule(p; tol, qmax, integers, grid_tol = tol, floor = vertex_floor))
-        end
-        push!(radial, r)
     end
     return corners, poles, radial
 end
