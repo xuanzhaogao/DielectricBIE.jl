@@ -77,6 +77,7 @@ export solve_dielectric_box3d_block, dielectric_diagonal_scaling
 export FarField, SCTLFarField, far_field_operator, apply_far!, point_charge_field, layer_field
 export NearQuadrature, near_corrections, GCQNearQuad, CorrectionMatrix, FunctionNearQuad
 export default_near_quadrature, default_far_field, DielectricOperator, dielectric_operator
+export ComplexDielectricOperator, complex_dielectric_operator, solve_complex_dielectric
 export BlockCorrection, panel_column_ranges
 export dt_node_rule_block
 export PlanarProductNearQuad, planar_slp_corrections, planar_slp_nodes, planar_slp_potential
@@ -173,6 +174,7 @@ include("solver/product_near.jl") # the near builder's pairs: guarded reuse of r
 include("solver/near_blocks.jl") # the one near builder: per-panel blocks of every near build, its entry points
 include("solver/dielectric_box3d.jl")
 include("solver/dielectric_box3d_gcq.jl")
+include("solver/complex_dielectric.jl")
 include("solver/dielectric_box3d_gcq_precond.jl")
 include("solver/dielectric_boxes_gcq.jl")
 include("solver/box_capacitance_gcq.jl")

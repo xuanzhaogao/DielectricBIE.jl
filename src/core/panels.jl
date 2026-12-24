@@ -22,6 +22,7 @@ Base.show(io::IO, d::DielectricInterface{P, T}) where {P <: AbstractPanel, T} = 
 Diagonal coefficient τ = (ε_out + ε_in) / (2 (ε_out - ε_in)) of the interface equation
 (τ I + Dᵀ) σ = rhs. It is evaluated as τ = (r + 1) / (2 (r - 1)) with r = ε_out / ε_in, so that a
 perfect conductor inside (`eps_in = Inf`) gives τ = -1/2 and `eps_out = Inf` gives τ = +1/2.
+Complex media must be finite, with distinct, non-complementary permittivities.
 """
 function dielectric_tau(eps_in::Real, eps_out::Real)
     isinf(eps_in) && isinf(eps_out) && throw(ArgumentError("eps_in and eps_out cannot both be infinite"))
@@ -29,6 +30,16 @@ function dielectric_tau(eps_in::Real, eps_out::Real)
     isinf(eps_in) && return -0.5
     isinf(eps_out) && return 0.5
     r = eps_out / eps_in
+    return 0.5 * (r + 1) / (r - 1)
+end
+
+function dielectric_tau(eps_in::Number, eps_out::Number)
+    ei, eo = ComplexF64(eps_in), ComplexF64(eps_out)
+    isfinite(ei) && isfinite(eo) || throw(ArgumentError("complex permittivities must be finite"))
+    ei == eo && throw(ArgumentError("equal permittivities: no interface"))
+    ei == -eo && throw(ArgumentError("complementary permittivities give τ = 0"))
+    iszero(ei) && return ComplexF64(0.5)
+    r = eo / ei
     return 0.5 * (r + 1) / (r - 1)
 end
 

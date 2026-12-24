@@ -72,6 +72,7 @@ using Test
         include("kernel/gcq_curved_near.jl")
     end
     include("kernel/product_near_geometry.jl")
+    include("kernel/complex_family_rows.jl")
     if quick
         include("solver/product_near_action.jl")     # assembled cancellation and cutoff regression
     else
@@ -105,6 +106,7 @@ using Test
     if !quick
         include("solver/dielectric_box3d_gcq.jl")
     end
+    include("solver/complex_dielectric_operator.jl")
     include("solver/dielectric_boxes_gcq.jl")         # small GCQ solves
     include("solver/dielectric_block_precond.jl")
     # Capacitance, potential and refinement studies use larger meshes or high-precision references.
