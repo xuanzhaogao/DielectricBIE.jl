@@ -48,6 +48,7 @@ end
 function _pole_arc(y, a, b, λ)
     dy(t) = SVector(_map_derivative(y, t))
     n = normalize(cross(a, dy(0.0)))
+    all(isfinite, n) || throw(ArgumentError("degenerate initial tangent at collapsed side"))
     if all(t -> abs(dot(n, y(t))) < 1e-13, 0:1/16:1)
         θ = atan(dot(n, cross(a, b)), dot(a, b))
         return _ConeArc(a, b, n, θ > 0 ? θ : θ + 2π, λ)
@@ -59,14 +60,15 @@ function _pole_arc(y, a, b, λ)
     speed(t) = norm(dy(t))
     # Invert from the closer end. Keep the last step separate even if
     # the parameter rounds to 1, for offsets below machine precision.
-    lengths = [integrate(speed, k/8, 1/8) for k in 0:7]
+    lengths = [integrate(speed, k / 8, 1 / 8) for k in 0:7]
     L = sum(lengths)
+    isfinite(L) && L > 0 || throw(ArgumentError("degenerate tangent fan at collapsed side"))
     function curve(δ, left)
         base = left ? a : b
         if δ > L / 2
             δ, left = L - δ, !left
         end
-        h = left ? 1/8 : -1/8
+        h = left ? 1 / 8 : -1 / 8
         t = left ? 0.0 : 1.0
         k = left ? 1 : 8
         d = δ
@@ -78,7 +80,7 @@ function _pole_arc(y, a, b, λ)
         step = h * d / lengths[k]
         for _ in 1:10
             e = (integrate(speed, t, step) - copysign(d, h)) / speed(t + step)
-            step -= e
+            step = clamp(step - e, min(0.0, h), max(0.0, h))
             abs(e) <= 2eps() * abs(step) && break
         end
         x = y(t + step)
@@ -90,7 +92,7 @@ end
 
 function _arc_offset(arc, δ, left)
     if arc.curve !== nothing
-        return arc.curve(δ, left)::Tuple{SVector{3,Float64}, SVector{3,Float64}}
+        return arc.curve(δ, left)::Tuple{SVector{3, Float64}, SVector{3, Float64}}
     end
     v = left ? arc.a : arc.b
     r = (-2sin(δ / 2)^2) * v + (left ? sin(δ) : -sin(δ)) * cross(arc.n, v)
@@ -193,8 +195,8 @@ function _congruent_cones(a, b)
             same(u, v) && norm(Q * u.a - start(v)) < 1e-12 && norm(Q * u.n - normal(v)) < 1e-12 || return false
             isnothing(u.curve) && return true
             return all(1:31) do k
-                r, n = _arc_offset(u, u.length * k/32, true)
-                s, m = _arc_offset(v, v.length * k/32, hand == 1)
+                r, n = _arc_offset(u, u.length * k / 32, true)
+                s, m = _arc_offset(v, v.length * k / 32, hand == 1)
                 norm(Q * r - s) < 1e-12 && norm(Q * n - m) < 1e-12
             end
         end
@@ -266,15 +268,19 @@ end
 # Product rule minus trapezoid for log(4sin²(π(τ-τ'))), relative to 1/M.
 # The diagonal log coefficient vanishes because x⋅n_y = O(|x-y|²).
 function _cone_kress(M)
-    return [-2sum(cospi(2l*k/M) / k for k in 1:(M-1)÷2) -
+    return [-2sum(cospi(2l * k / M) / k for k in 1:(M - 1)÷2) -
             (iseven(M) ? 2(-1)^l / M : 0.0) - log(4sinpi(l/M)^2) for l in 1:M-1]
 end
 
 function _cone_pencil(arcs, N)
     curved = any(a -> !isnothing(a.curve), arcs)
+    # Keep the original grid (at least N intervals per quadrant of
+    # long arcs) and analytic constant subtraction on polyhedral links.
     counts = [curved ? N : max(N, round(Int, 2N * a.length / π)) for a in arcs]
-    ends = cumsum([M - !a.closed for (a, M) in zip(arcs, counts)])
-    block(k) = ends[k] - counts[k] + 2 - arcs[k].closed:ends[k]
+    # Graded rules omit both endpoints. Periodic rules include the start.
+    sizes = [a.closed ? M : M - 1 for (a, M) in zip(arcs, counts)]
+    ends = cumsum(sizes)
+    block(k) = ends[k] - sizes[k] + 1:ends[k]
     p = curved ? 8.0 : 0.9sqrt(N)
     nodes = [_cone_node(a, j, counts[i], p, curved) for (i, a) in enumerate(arcs)
              for j in Int(!a.closed):counts[i]-1]
@@ -282,7 +288,7 @@ function _cone_pencil(arcs, N)
     h = zeros(n, n)
     diag = ones(n)
     logweights = curved ? _cone_kress(N) : Float64[]
-    logs = Tuple{Int,Float64}[]
+    logs = Tuple{Int, Float64}[]
     # P'γ depends only on q = (1 - x⋅y)/2. Tabulate distinct arguments
     # once: q is symmetric and many arc pairs have identical geometry.
     ids = zeros(Int, n, n)
@@ -317,12 +323,7 @@ function _cone_pencil(arcs, N)
                 end
                 h[i, j] = trg.λ * y.w * (flat ? a : dot(r, y.n)) / 2
                 diag[i] -= h[i, j] / (2π * q)
-                # The continuation of the log coefficient is singular
-                # at the antipode. Taper it away from the diagonal.
-                if s == t && q < 1
-                    taper = q < 0.5 ? 1.0 : exp(-((q - 0.5) / (1 - q))^8)
-                    push!(logs, (i + (j-1)*n, taper * logweights[abs(i-j)]))
-                end
+                s == t && push!(logs, (i + (j - 1) * n, logweights[abs(i - j)]))
             end
         end
     end
@@ -371,7 +372,14 @@ function _mellin_matrix!(A, P, γ)
     end
     @inbounds for (k, w) in P.logs
         q = P.qs[P.ids[k]]
-        A[k] -= P.h[k] * w * L.s / π * _mellin_derivative(L, 1 - q)
+        # The log coefficient is F′(-γ,1+γ;1;q)/(2π). Use its Taylor
+        # polynomial globally so the split stays regular at antipodes.
+        # The discarded log term is O(q^13 log q) including x⋅n_y.
+        v = zero(γ)
+        for j in 13:-1:2
+            v = v * q + (j - 1) * L.c[j]
+        end
+        A[k] += P.h[k] * w * v / (2π)
     end
     A[diagind(A)] .= P.diag
     return A
@@ -439,16 +447,14 @@ function _mellin_root(P, z)
         0 < x < 7 && abs(x - z) < 0.1 && abs(x - round(x)) > tol || return NaN
         F = lu!(_mellin_matrix!(A, P, x); check = false)
         issuccess(F) || return x
-        fx = inv(dot(c, F \ b))
+        u = F \ b
+        fx = inv(dot(c, u))
         fx == fa && return NaN
         step = fx * (x - a) / (fx - fa)
         # A small step alone can also mean stagnation near a pole. Allow
         # for the relative roundoff in the distance to the nearest integer.
         if abs(step) <= tol && abs(fx) <= sqrt(eps()) + eps(x) / abs(x - round(x))
-            if P.conductor
-                u = F \ b
-                _exterior_field(P, x, u) || return NaN
-            end
+            P.conductor && !_exterior_field(P, x, u) && return NaN
             return x - step
         end
         a, fa, x = x, fx, x - step
