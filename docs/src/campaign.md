@@ -199,7 +199,7 @@ Requirements and tolerances:
   - **Horizontal cut, Gaussian off-centre** (σ = 0.5, h = 0.1): the volume term is accurate to 7e-8 and the face
     field to 1e-8. TKM on the screened samples gives 8e-2, point charges 9e-2.
   - **Surface corrections, at points on the faces of one box and of four boxes meeting along an edge** (down to
-    1e-6 from it): accurate to 2e-12 (test/ext/sctl_surface.jl), where TKM of ρ/ε is off by 1e-2 to 1e-1.
+    1e-6 from it): accurate to 2e-12, where TKM of ρ/ε is off by 1e-2 to 1e-1.
   - **Campaign whose substrate face cuts the orbitals** (test/campaign/fixture_cut.jl, σ = 0.5): V differs from its
     h = 0.067 value by 1.3e-4, 7.5e-6 and 1.1e-6 at h = 0.2, 0.133 and 0.1, with max |V − V'| / max |V| down to
     1.2e-7. `:surface` and `:halfspace` agree to 1.9e-6 at h = 0.133. TKM on the screened samples is off by 2e-2 to
@@ -207,8 +207,8 @@ Requirements and tolerances:
 - The tolerances default to the campaign's `[solve]` values. Further keywords: `nlev`, `quad_tol`, `edge_tol`, `tau`,
   `fg_tol`, `refine_targets`, `target_skin`, `cut_rhs`, `cut_order`, `cut_κ`, `cut_L0`, `cut_tol`, and `far = :sctl`.
 
-Before the near-quadrature change in PR #41, the Sec. 5.3 campaign (198 graphene orbitals, 2623 pairs,
-Si|SiO₂ substrate) gave the following timings.
+Timings for 198 graphene orbitals (2623 pairs) on a Si|SiO₂ substrate, the system of Sec. 5.3 of
+[arXiv:2612.32916](https://arxiv.org/abs/2612.32916), measured during development before version 0.2.0:
 
 | run | resources | wall time | cost |
 |---|---|---|---|

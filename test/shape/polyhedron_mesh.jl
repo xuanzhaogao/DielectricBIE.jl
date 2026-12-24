@@ -58,6 +58,22 @@ end
     @test 0.0 in round.(DB.gcq_global_interp(rr).q .+ rr.pw, digits = 9)
 end
 
+@testset "polyhedron mesh: the cut-off qmax of the GCQ families" begin
+    F, _ = orient_outward(OCT_V, OCT_F)
+    patches, quads = polyhedron_patches(OCT_V, F; eps_in = Inf)
+    g = CurvedGeometry(patches)
+    kw = (; nlev = 1, n_quad = 5, tol = 1e-10, corner = :gcq)
+    top(rule) = maximum(DB.gcq_global_interp(rule).q .+ rule.pw)       # the largest exponent of its family
+    i0, r0, _ = polyhedron_mesh(g, quads; kw...)
+    iq, rq, _ = polyhedron_mesh(g, quads; kw..., qmax = 12.0)
+    @test top(only(values(rq))) <= 12 + 1e-9 < top(only(values(r0)))
+    @test length(iq.panels) == length(i0.panels) && DB.num_points(iq) < DB.num_points(i0)
+    # a cut-off beyond gmax brings in the powers up to it, not only their integer shifts
+    _, rh, ph = polyhedron_mesh(g, quads; kw..., gmax = 4.0, qmax = 12.0)
+    @test maximum(maximum, filter(!isempty, ph)) > 11
+    @test only(values(rh)).x == only(values(rq)).x
+end
+
 @testset "polyhedron mesh and planar near quadrature" begin
     F, _ = orient_outward(OCT_V, OCT_F)
     patches, quads = polyhedron_patches(OCT_V, F; eps_in = 2.0)
@@ -310,6 +326,10 @@ end
     @test minimum(r.x) >= 1e-6
     @test 1 + r.pw ≈ 0.586308340830376 atol = 1e-12
     @test itf.panels[1].lmap.side_curves[3] != 0
+    # qmax cuts the radial family too: fewer nodes, the same surface area.
+    cut, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 0, corner = :vertex, qmax = 12.0)
+    @test length(first(cut.panels).ru.x) < length(r.x)
+    @test sum(DB.all_weights(cut)) ≈ 4sqrt(3) rtol = 1e-9
 
     @testset "Self and diagonal seam on the two triangles of a slanted quad" begin
         pair = DielectricInterface{CurvedPanel, Float64}(itf.panels[1:2], itf.eps_in[1:2], itf.eps_out[1:2])

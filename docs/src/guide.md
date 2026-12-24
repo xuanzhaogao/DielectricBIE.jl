@@ -4,8 +4,9 @@ CurrentModule = DielectricBIE
 
 # User guide
 
-This page covers the solver features beyond the [quickstart](index.md): FMM acceleration,
-volume sources, many-right-hand-side solves, and visualization. For large distributed
+This page covers the solver features beyond the [quickstart](index.md): FMM acceleration, boxes
+with GCQ edge panels, several bodies and conductors, volume sources, many-right-hand-side solves,
+and visualization. For general polyhedra, see [Polyhedra](polyhedra.md); for large distributed
 four-index runs, see [Lattice campaigns](campaign.md).
 
 ## FMM-accelerated solves
@@ -134,17 +135,6 @@ corrections across the mesh. Use `smoother = :diag` to reduce local factor stora
 LU still needs about `8 * panels^2` bytes in either case, and its work grows cubically in the
 panel count. The default RAS overlap of `0.02` is in geometry units and assumes micrometer-scale
 coordinates.
-
-On Sky130, the archived runs used GMRES and far-field tolerances of `1e-9`, four columns per
-block and contrast diagonal scaling, and the two-level RAS runs used GMRES `1e-6`, far-field
-`1e-8` and all columns in one block. The two-level timings were measured with the study
-implementation packaged here. End-to-end times include meshing, near-field assembly,
-preconditioner construction and the solve.
-
-| Window | Threads | Archived end-to-end (s) | Two-level RAS end-to-end (s) |
-|---|---:|---:|---:|
-| W100 | 16 | 7,145 | 915 |
-| W1052 | 24 | 17,315 | 1,902 |
 
 **Touching boxes.** Where two boxes share an edge, that edge is a junction of four sectors and
 needs its own rule, e.g. for two boxes of permittivity R meeting along the z-axis edge with
@@ -350,11 +340,6 @@ sigma, stats = Krylov.gmres(A, rhs; rtol = 1e-8)
 - **Threads.** SCTL uses OpenMP (`OMP_NUM_THREADS`). While SCTL runs, Julia's BLAS is limited to one thread.
   Krylov's vector operations are also faster with `BLAS.set_num_threads(1)` on many cores.
 
-In the PR #41 benchmarks on one AMD EPYC Genoa thread, near-build throughput was 2,660 points/s for
-box Dᵀ, 2,700 points/s for box single-layer self rows, 3,927 points/s for polyhedron Dᵀ, and
-1,508 points/s for the polyhedron single layer. The solved C, α and U agreed with the pre-change
-code to within 2.5e-14.
-
 ### Batch mode
 
 [`solve_dielectric_box3d_block`](@ref) and `solve_dielectric_lattice_batch` accept `far` and `near`.
@@ -463,189 +448,8 @@ via [`DielectricBIE.gcq_curved_row`](@ref). `quad_tol`, `η_leaf` and `max_depth
 
 ## Flat-faced polyhedra
 
-A closed triangle mesh, for example from an OBJ file, is meshed with `CurvedPanel`s. Each
-triangle is split into three quadrilaterals, one per vertex. `CurvedGeometry` finds the junction
-of every edge (its sector angles and permittivities) and so the edge's density powers. Each
-quadrilateral is then graded `nlev` times toward its vertex. Edge panels use GCQ across the
-edge and Gauss–Legendre along it. The final corner square can use Gauss–Legendre in both
-directions (`corner = :gl`, the default), the two edge rules (`corner = :gcq`), or two
-triangles with a radial rule adapted to the vertex (`corner = :vertex`).
-
-```julia
-V, F = read_obj("model.obj"; snap = [(1 + sqrt(5)) / 2])    # snap six-digit coordinates to exact values
-F, vol = orient_outward(V, F)                                 # closed and consistently oriented, outward
-patches, quads = polyhedron_patches(V, F; eps_in = 2.0)
-itf, rules, powers = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 2, n_quad = 8, tol = 1e-8,
-                                     corner = :gcq)
-A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12))
-σ, st = solve_dielectric_box3d_gcq(A, rhs_dielectric_box3d(itf, PointSource((0.1, 0.2, 0.15), 1.0), 2.0), itf)
-ev = GCQPotential(far = :direct, scope = :none)
-u = potential_operator(ev, itf, T) * σ                       # Sσ at the targets T (3 × m)
-```
-
-### Vertex quadrature
-
-Near a vertex the density contains terms of the form ``r^{γ-1} Φ(ω)``. A diagonal cut from the
-vertex divides the corner square into two flat triangles. On each one the Duffy map
-``y(ρ,t) = c + ρ(e + t d)`` follows rays from the vertex ``c``. The angular rule resolves the
-edge at ``t = 0``, and ``t = 1`` lies on the diagonal. The radial GCQ rule integrates the
-density powers ``γ-1`` and their smooth factors. The panel Jacobian supplies the factor ``ρ``.
-
-```julia
-g = CurvedGeometry(patches)
-itf, rules, powers = polyhedron_mesh(g, quads; corner = :vertex, nlev = 1,
-                                     n_quad = 12, tol = 1e-12)
-```
-
-With `vertex_powers = nothing` the mesher joins the incident faces into a tangent cone,
-merging coplanar neighbours. It finds the non-integer potential exponents ``0 < γ < 7``
-by a Beyn contour search on the one-dimensional Mellin pencil. This also works at reentrant
-vertices. Congruent cones with the same contrast share a calculation within the mesh.
-The returned `rules` and `powers` still describe the edges.
-
-For a vertex with multiple interface contrasts or more than one fan of faces, supply
-`vertex_powers = c -> density_powers[c]`, where `density_powers` maps each vertex coordinate
-(a tuple of three `Float64`s) to a vector of **density** powers. Subtract one from potential
-exponents before passing them in. For example, the leading density power of a conducting
-cube is `0.454173734301360 - 1`.
-
-The default `vertex_floor = 1e-6` keeps radial nodes at least that fraction of the way along
-each ray. This limits roundoff in absolute coordinates when a point is close to both the
-vertex and an edge. The separate `floor` keyword controls edge nodes. Both floors restrict
-the choice of nodes while integrating over the entire panel.
-
-### Quadrature and accuracy
-
-**The default pipeline (study 73).** All in Float64:
-1. `polyhedron_mesh` builds its GCQ rules with `grid_tol = tol` (its default): `edge_gcq_rule` refines the graded fine
-   grid until every component of the family is interpolated to `tol`, then takes the singular-value rank, the
-   pivoted-QR nodes, the weights and the Float64 map P from the node values to the fine grid. (`edge_gcq_rule` alone,
-   and the box and curved meshes, keep the bare dyadic grid.)
-2. Near rows (the planar configuration of `GCQNearQuad`): P maps the node values to the fine grid, every fine cell carries its local
-   polynomial, and the near traversal integrates that basis against the kernel: clusters of the cells at an edge and
-   intervals across cells by a moment builder (the kernel interpolated at 18 points, the basis's moments exact),
-   parts of one cell by max(16, ⌈(n + 18)/2⌉) Gauss points (n the cell's interpolation points).
-3. Single-layer self rows: one Duffy rule over a rectangle in the node's own fine cell (the cell's polynomial there);
-   the rest of the panel by the traversal with that rectangle left out.
-
-As a perfect conductor (Dᵀ solve with Q = 1, direct far field, Thomson energy Q²/(4πE)), the unit cube's capacitance
-came to −2.7e-15 of the reference at n_quad = 12, nlev = 12 (study 73, with the near rules of that time), and the
-octahedron conv(±e_i) to C = 0.72048161272881. The floor is set by n_quad (2.9e-12, 3e-14, ≤ 3e-15 at 8, 10, 12),
-not by the edge rules or the self rows (`dielectric_edge_singularity/results/polyhedra3d/73_pec_capacitance_simple`).
-
-**Near quadrature.** The planar builder supports GCQ in both directions.
-- Dᵀ vanishes for targets in a panel's plane, so on-surface rows need no singular quadrature.
-- A target off the plane gets the exact row of the panel's interpolation space, by adaptive
-  refinement over clusters of the GCQ segments and parts of segments.
-- Separations come from parameter differences of the panel's bilinear map, and a node beside an
-  edge is placed by its own panel's parameters, so its distance from the edge is exact however
-  small (nodes come within ~1e-7 of the panel size of a GCQ edge).
-- Rows are shared between congruent pairs (`reuse = true`): pairs whose inputs are equal bit for bit in a
-  canonical frame (a signed permutation of the axes), or rotated pairs at least 1e-2 panel diameters apart whose
-  inputs agree to rounding, whose traversals provably take the same leaves (the representative's walk records how
-  far each of its decisions was from its threshold), and whose computed rows a rigorous bound keeps within 1e-12 of
-  the row's absolute term sum Σ|terms| (the kernel, the Dᵀ numerator, the Jacobian, and the rounding of both rows),
-  within a floating-point range that excludes overflow, so a symmetric polyhedron costs about one symmetry orbit.
-
-**One rule.** Every near row integrates the panel's interpolation space, not only the densities of the GCQ family:
-cardinal rows, densities of the family and random densities of the span alike (the package tests assert 1e-13 of
-the row against independent references). A box is a leaf for the targets `η_leaf` box diameters away (or
-`max_depth` halvings deep). An endpoint cluster [0, s_k] of a GCQ direction and an interval across fine cells take
-the moment builder; a part of one cell takes max(16, ⌈(n + 18)/2⌉) Gauss points, n the cell's interpolation points
-(Gauss–Jacobi for the weight s^p at the edge), with the cell's Lagrange basis (12 points left up to ~1e-11 of a
-cardinal row of a 12-node Gauss–Legendre cell at the admission distance).
-
-**On the surface.** Evaluate the potential at the interface nodes to compute the Thomson energy.
-
-```julia
-X, _ = DielectricBIE._node_coords(itf)
-ev = GCQPotential(far = :direct, reuse = true)
-u = potential_operator(ev, itf, X) * σ
-E = sum(DielectricBIE.all_weights(itf) .* σ .* u)           # ∫σ Sσ for the Thomson energy
-```
-
-A node's own panel is integrated by one sinh-mapped Duffy rule over a rectangle in the node's own fine cell (the
-cell's shorter side whole, along the longer an interval as long, centred on the node), where the density is one
-polynomial, and by the traversal elsewhere with that rectangle left out: exact for every density of the span. A node
-in the weighted segment at a GCQ edge has no self row (no rule's node lies there).
-
-The planar `GCQPotential` accepts on-surface targets inside a panel, along a shared side or at a vertex. The
-traversal places the target on each nearby panel by its projection and halves the boxes around it up to
-`max_depth` times. At depth 80 the remaining tail with a GCQ edge factor s^p scales as (2^-80)^(1 + p). A target that falls on a leaf's
-quadrature point is an error, not a skipped term.
-
-On the small stellated dodecahedron (ε = 2, all 90 edges at 116.57°/243.43°), GCQ × GCQ corners
-take ∫σ to a relative error of 2e-11 at N = 417k. GL × GL corners stall near 1e-5. As a perfect
-conductor, its capacitance from the energy Q²/(4πE) self-converges to about 5e-13. The potential
-at its centre gives about 5e-11.
-
-**Three tolerances (and `ninterp`).** A GCQ rule has three separate accuracies.
-- **Training tolerance (`tol`):** the rank of the weighted SVD and the depth of the dyadic grid. It sets the far-field
-  node rule's accuracy on the trained family in a weighted norm. It is not a pointwise bound: the octahedron's
-  40-power family (tol 1e-12) represents its own members to only ~1e-11 pointwise.
-- **Interpolation accuracy:** how well the near-field density (a polynomial on each fine cell through `P`) follows the
-  rule's continuous interpolant. With the default 14 points per dyadic cell, measured against a 128-bit evaluation
-  (regularized density, relative to its maximum):
-  - ~1e-12 for a one-power family at tol 1e-12;
-  - ~2e-11 for the octahedron's family;
-  - up to 1e-4 in the last cell [0.5, 1] for a solved corner density, with jumps of 2e-7 at u = 0.5.
-
-  `polyhedron_mesh(...; ninterp = 28)` (or `edge_gcq_rule(...; ninterp)`) samples `P` from the continuous
-  interpolant at 28 points per cell. That brings these to ≤ 5e-13 without changing the nodes or weights.
-  - Twenty points suffice only for densities in the trained family.
-  - The cardinal functions of a 40-power family need ~36 points.
-  - On the octahedron the solved potentials moved by 5e-11, with no gain in the total charge. The default is unchanged.
-- **Integration accuracy:** the quadrature of a row for the chosen representation. It stays at rounding
-  (≤ 1e-15 on physical densities) for either interpolation order.
-
-Study 62 has the audit (`dielectric_edge_singularity/results/polyhedra3d/62_gcq_interpolation_audit`).
-
-**Family accuracy (`grid_tol`, `density_tol`).** These options control accuracy on a rule's own
-training family f_j(s) = s^q_j (the regularized original components, maximum 1 on [0, 1]). Five separate layers set it:
-- **Training grid.** The bare 14-point dyadic cells (`edge_gcq_rule`'s default, `grid_tol = nothing`) resolve the
-  octahedron family's components only to 7.5e-5, and even a single-power family's high powers only to ~1e-8.
-  `grid_tol = tol` (`polyhedron_mesh`'s default) halves cells until every component resolves to tol (49 cells for the
-  conductor cube and octahedron at tol 1e-12). A grid that is not resolved also misjudges the norms of weak singular
-  directions (by 800–3400×).
-- **Compression rank.** The weighted SVD tolerance is not a pointwise bound. At the singular-value rank, a resolved
-  840-component rule reconstructs its family to only ~1e-10.
-  - `density_tol` (which sets `grid_tol = density_tol / 10` unless given) takes the smallest rank meeting
-    density_tol / 4 in the selected-node range. The gate is met by the rule's own evaluator (Lagrange per fine cell
-    through its P, measured on the built rule) and by the retained global model. That rank must also keep a Lebesgue
-    constant ≤ `lebesgue_max` (100), a negative share of the regularized weights ≤ `negative_weight_max` (1e-4), and
-    stay within the numerical rank.
-  - The 840-component family takes rank 34 instead of 28 (1.2e-13). The ranks in between often carry
-    sign-alternating weights (shares of 1e-3 to 3e-2) or Lebesgue constants near 200.
-  - `gcq_certificate(rule)` holds the record: certified or not, the evaluator and model errors, the limits and a
-    per-rank trace.
-  - Uncertified domains are reported, not certified: all positive cells, including below the first node (7e-12);
-    and the terminal element, where the evaluator's polynomial misses s^q pointwise by 1e-5 to 1e-2, as for the
-    default rules.
-- **Map precision.** At these ranks the Float64 FV/S map misses cardinal directions (nodal identity error 4e-2), so
-  `density_tol` rules sample P in 128-bit arithmetic. A stable nodal solve, cond(U_selected)
-  ~10, does not make the Float64 basis construction accurate.
-- **Local order:** `ninterp`, as above.
-- **Endpoint integrals:** checked by integrals, not pointwise.
-  - Near and self single-layer integrals of exact family products improve from ~1e-11 (self rows beside a fine
-    boundary: 6e-7) to ≤ 4e-14.
-  - Dᵀ just above an edge (d = 1e-6), relative to max|σ| ∫|K|, improves from 9e-11 to ≤ 1.3e-13 on family powers.
-  - σ = 1 (regularized s^-p) is the exception: the terminal element leaves 3.9e-12 with the `:moment` endpoint in
-    both variants, and 8.7e-13 with `:gcq` on the improved rules (5e-14 on the defaults).
-
-A solved corner density is a useful stability test, but not an exact-family test. Its model error (vertex behaviour
-is not a tensor of edge families) can exceed every layer above.
-
-End to end, the options did not pay on the tested meshes (study 67: the octahedron at ε = 2 and 10, a cube at ε = 10):
-- 33–38% more unknowns;
-- +1 to +3 GMRES iterations;
-- no consistent change in total charge (from 22% better to 2.5× worse);
-- a worse achievable residual of the assembled operator, by 10× to 320×.
-
-The residual floor does not depend on the FMM tolerance (1e-13 and 1e-15 give the same result). Within each
-configuration it is proportional to the near-correction norm ‖C‖_F, which grows as the higher-rank nodes approach the
-edge. With `floor = 2.5e-7`, ‖C‖_F and the residual fall, but the octahedron rules are then not certified and the
-charge does not improve. The defaults are unchanged.
-(`dielectric_edge_singularity/results/polyhedra3d/67_gcq_family_accuracy`.)
+[`polyhedron_mesh`](@ref) meshes bodies with polygonal faces, with one or several materials or perfect conductors. See
+[Polyhedra](polyhedra.md).
 
 ## Potentials off the surface
 

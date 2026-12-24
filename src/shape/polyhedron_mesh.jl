@@ -101,7 +101,7 @@ function _vertex_triangle(q, e, d, radial, angular, edge, seam, gid, flip)
                        dmap = (ρ, t) -> (e .+ t .* d, ρ .* d))
 end
 
-function _vertex_rules(g, quads, vertex_powers, vertex_floor; tol, grid_tol, ninterp, integers)
+function _vertex_rules(g, quads, vertex_powers, vertex_floor; tol, qmax, grid_tol, ninterp, integers)
     0 <= vertex_floor < 1 || throw(ArgumentError("vertex_floor must be in [0, 1)"))
     cache = Dict{Vector{Float64}, TensorRule1D}()
     auto = vertex_powers === nothing ? _vertex_density_powers(g, quads) : nothing
@@ -109,15 +109,15 @@ function _vertex_rules(g, quads, vertex_powers, vertex_floor; tol, grid_tol, nin
     for c in unique(q.c for q in quads)
         p = auto === nothing ? collect(Float64, vertex_powers(c)) : auto[c]
         rules[c] = get!(cache, p) do
-            gcq_tensor_rule(edge_gcq_rule(isempty(p) ? [0.0] : p; tol, grid_tol, ninterp, integers, floor = vertex_floor))
+            gcq_tensor_rule(edge_gcq_rule(isempty(p) ? [0.0] : p; tol, qmax, grid_tol, ninterp, integers, floor = vertex_floor))
         end
     end
     return rules
 end
 
 """
-    polyhedron_mesh(g, quads; nlev = 4, n_quad = 10, n_corner = n_quad, tol = 1e-10, gmax = 20.0, edge = :gcq,
-                    corner = :gl, ninterp = 14, grid_tol = :auto, density_tol = nothing,
+    polyhedron_mesh(g, quads; nlev = 4, n_quad = 10, n_corner = n_quad, tol = 1e-10, gmax = 20.0, qmax = nothing,
+                    edge = :gcq, corner = :gl, ninterp = 14, grid_tol = :auto, density_tol = nothing,
                     floor = 0.0, integers = true, vertex_powers = nothing, vertex_floor = 1e-6)
 
 Mesh the flat patches of [`polyhedron_patches`](@ref), grading each quadrilateral toward its vertex.
@@ -135,7 +135,10 @@ For `:vertex`, `vertex_powers(c)` may supply the density powers `γ - 1` at the 
 of the tangent cone, sharing the calculation across congruent vertices of equal contrast. Supply the
 function for vertices with multiple face fans or interface contrasts. `gmax` applies to edges only.
 
-`integers = false` leaves the integer family out of the GCQ rules ([`edge_gcq_rule`](@ref)).
+`qmax` cuts every GCQ rule's family at this largest exponent (`edge_gcq_rule`; the cut-off Q of arXiv:2612.32916,
+which takes `qmax = 12` for its results), the radial rules of `:vertex` included, with the junction powers computed up
+to at least `qmax + 2`; `nothing` keeps 20 integer shifts of each power up to `gmax`, a larger family with a few more
+nodes. `integers = false` leaves the integer family out of the GCQ rules ([`edge_gcq_rule`](@ref)).
 `ninterp` is the GCQ rules' interpolation points per fine segment (`edge_gcq_rule`; the nodes are unchanged);
 `grid_tol` (default `:auto`: `tol`, the fine grid resolves the family to `tol`, study 73; `density_tol / 10` with
 `density_tol`; `nothing` the bare dyadic grid, `edge_gcq_rule`) and `density_tol` set the component-resolved training
@@ -144,23 +147,25 @@ and the certified rank for edge rules. `floor` keeps the edge nodes at s ≥ flo
 the density powers of every curve (rules are shared between curves of equal powers).
 """
 function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 10, n_corner::Int = n_quad,
-                         tol::Real = 1e-10, gmax::Real = 20.0, edge::Symbol = :gcq, corner::Symbol = :gl,
+                         tol::Real = 1e-10, gmax::Real = 20.0, qmax::Union{Nothing, Real} = nothing,
+                         edge::Symbol = :gcq, corner::Symbol = :gl,
                          ninterp::Int = 14, grid_tol::Union{Nothing, Real, Symbol} = :auto,
                          density_tol::Union{Nothing, Real} = nothing, floor::Real = 0.0, integers::Bool = true,
                          vertex_powers = nothing, vertex_floor::Real = 1e-6)
     corner in (:gcq, :gl, :vertex) || throw(ArgumentError("corner must be :gcq, :gl or :vertex"))
+    qmax === nothing || (gmax = max(gmax, qmax + 2))         # every power up to qmax, not only shifts of the lower ones
     powers = [c.smooth ? Float64[] : _junction_density_powers(c.angles, c.eps; gmax) for c in g.curves]
     rgl = gl_tensor_rule(n_quad); rcorner = gl_tensor_rule(n_corner)
     cache = Dict{Vector{Float64}, TensorRule1D}()
     grid_tol === :auto && (grid_tol = density_tol === nothing ? Float64(tol) : nothing)
     grid_tol isa Symbol && throw(ArgumentError("grid_tol must be a positive number, nothing or :auto, got :$grid_tol"))
     if corner == :vertex
-        radial = _vertex_rules(g, quads, vertex_powers, vertex_floor; tol, grid_tol, ninterp, integers)
+        radial = _vertex_rules(g, quads, vertex_powers, vertex_floor; tol, qmax, grid_tol, ninterp, integers)
     end
     function rule(i)
         (edge == :gl || (corner == :vertex && g.curves[i].smooth)) && return rgl
         return get!(cache, round.(powers[i], digits = 9)) do
-            gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, ninterp, grid_tol, density_tol, floor, integers))
+            gcq_tensor_rule(edge_gcq_rule(powers[i]; tol, qmax, ninterp, grid_tol, density_tol, floor, integers))
         end
     end
     gid = objectid(g)

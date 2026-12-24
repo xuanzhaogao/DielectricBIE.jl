@@ -16,6 +16,7 @@ makedocs(;
     ),
     pages=[
         "Home" => "index.md",
+        "Polyhedra" => "polyhedra.md",
         "User guide" => "guide.md",
         "Lattice campaigns" => "campaign.md",
         "API reference" => "api.md",
