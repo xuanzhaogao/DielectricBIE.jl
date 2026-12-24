@@ -18,6 +18,7 @@ makedocs(;
         "Home" => "index.md",
         "Polyhedra" => "polyhedra.md",
         "User guide" => "guide.md",
+        "Complex permittivity" => "complex.md",
         "Lattice campaigns" => "campaign.md",
         "API reference" => "api.md",
         "Development" => "development.md",
