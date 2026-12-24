@@ -310,6 +310,21 @@ end
     @test minimum(r.x) >= 1e-6
     @test 1 + r.pw ≈ 0.586308340830376 atol = 1e-12
     @test itf.panels[1].lmap.side_curves[3] != 0
+
+    @testset "Self and diagonal seam on the two triangles of a slanted quad" begin
+        pair = DielectricInterface{CurvedPanel, Float64}(itf.panels[1:2], itf.eps_in[1:2], itf.eps_out[1:2])
+        X, N = DB._node_coords(pair)
+        ts, B, _ = DB._near_panel_blocks(pair, :dt, X, N, DB._node_owners(pair); q = GCQNearQuad(),
+                                          policy = DB.node_rule_policy(:direct, X), node_rule = false)
+        @test all(t -> length(t) == size(X, 2), ts)
+        @test all(iszero, B)
+        # For σ = 1 the two single layers add to the closed form on the original quadrilateral.
+        q = quads[1]
+        c = [collect(x) for x in ((0.0, 0.0, 0.0), q.A, q.A .+ q.B .+ q.C, q.B)]
+        u = potential_operator(GCQPotential(far = :direct, summation = :replace), pair, X) * ones(size(X, 2))
+        ue = [polygon_slp(c, collect(y), collect(P.normals[1])) for P in pair.panels for y in P.lpoints]
+        @test maximum(abs.(u .- ue) ./ ue) < 1e-10
+    end
 end
 
 @testset "Vertex fans" begin
