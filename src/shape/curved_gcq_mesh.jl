@@ -119,9 +119,9 @@ end
 
 # Index the vertices by patch side or corner.
 function _curved_vertex_rules(g, vertex_powers, vertex_floor, rgl; tol, qmax, integers)
-    !isempty(g.vertices) && vertex_powers === nothing &&
-        throw(ArgumentError("geometry has vertices: supply vertex_powers(position) returning density powers γ - 1"))
-    radial = _radial_rules((v.position for v in g.vertices), vertex_powers, vertex_floor, rgl;
+    auto = vertex_powers === nothing ? _vertex_density_powers(g) : nothing
+    powers = auto === nothing ? vertex_powers : c -> auto[c]
+    radial = _radial_rules((v.position for v in g.vertices), powers, vertex_floor, rgl;
                            tol, qmax, integers, grid_tol = tol)
     corners = zeros(Int, 2, 2, length(g.patches))
     poles = zeros(Int, 4, length(g.patches))
@@ -175,8 +175,15 @@ Gauss-Legendre panels are then cut along their longer side (mean chords) until t
 (GCQ panels are not). The default is `n_quad = 16`. `edge_rule` replaces the
 junction's own rule on every graded curve: an `EdgeGCQRule`, or a function of the curve's `CurveJunction` returning one
 (needed for edges of varying angle, e.g. `universal_gcq_rule(pmin)` with pmin the smallest power along the edge).
-At each vertex, supply `vertex_powers(position)` returning the density powers γ - 1. Use an empty vector
-at a smooth pole for the ordinary Gauss-Legendre rule. The default `nothing` is valid only without vertices.
+
+With `vertex_powers = nothing` the spherical Mellin pencil of each tangent cone gives the noninteger
+potential exponents 0 < γ < 7. Smooth seams are merged, including on closed cones. Congruent cones
+share a calculation. The radial family uses γ - 1 and, by default, integer powers. A smooth pole
+uses ordinary Gauss-Legendre. To override the search, supply `vertex_powers(position)` returning a
+vector of density powers γ - 1 (empty for Gauss-Legendre). Close roots and roots near integer poles
+can be missed. Accuracy for constant edge angles does not extend to varying angles. Grazing targets
+can lose relative accuracy in individual adjoint double-layer rows.
+
 Both parameter directions grade toward each incident corner, including at smooth seams. Its final rectangle
 becomes two Duffy triangles with radial GCQ nodes at ρ ≥ `vertex_floor`. At a collapsed side the patch
 already has polar coordinates and the first strip takes that radial rule. These `:corner` panels use

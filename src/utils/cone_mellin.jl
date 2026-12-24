@@ -20,7 +20,6 @@ _ConeArc(a, b, n, l, λ) = _ConeArc(a, b, n, l, λ, nothing, false)
 # diagonal sign matrix. This also gives a consistent direction across seams.
 function _vertex_cone(g, quads, ks)
     dirs = Dict{Int, SVector{3, Float64}}()
-    seams = Dict{Int, Int}()
     pieces = map(ks) do k
         p, q = g.patches[k], quads[k]
         λ = -0.5 / dielectric_tau(p.eps_in, p.eps_out)
@@ -32,26 +31,148 @@ function _vertex_cone(g, quads, ks)
             a, b = b, a
         end
         n = cross(a, b)
-        (; i, j, n = normalize(n), length = atan(norm(n), dot(a, b)), λ = abs(λ))
+        (i, j, _ConeArc(a, b, normalize(n), atan(norm(n), dot(a, b)), abs(λ)))
     end
-    for (k, arc) in enumerate(pieces)
-        g.curves[arc.i].smooth && (seams[arc.i] = k)
-    end
+    return _merge_cone(g, pieces)
+end
 
-    # Start once per outgoing arc at a true edge. A completely smooth
-    # subdivision vertex has no such arcs and needs only integer powers.
-    arcs = _ConeArc[]
-    for arc in pieces
-        haskey(seams, arc.i) && continue
-        l, j = arc.length, arc.j
-        while haskey(seams, j)
-            next = pieces[seams[j]]
-            l += next.length
-            j = next.j
+# Inward derivative across the collapsed side, normalized before taking
+# its angular derivative. The surface normal itself is undefined at r=0.
+function _pole_direction(f, s, t)
+    ray(r) = s <= 2 ? f(s == 1 ? r : 1 - r, t) : f(t, s == 3 ? r : 1 - r)
+    return normalize(SVector(_map_derivative(ray, zero(t))))
+end
+
+# Parameterize each piece by spherical arclength so that a chart change
+# cannot introduce a speed jump into the periodic trapezoid rule.
+function _pole_arc(y, a, b, λ)
+    dy(t) = SVector(_map_derivative(y, t))
+    n = normalize(cross(a, dy(0.0)))
+    if all(t -> abs(dot(n, y(t))) < 1e-13, 0:1/16:1)
+        θ = atan(dot(n, cross(a, b)), dot(a, b))
+        return _ConeArc(a, b, n, θ > 0 ? θ : θ + 2π, λ)
+    end
+    function integrate(f, t, h)
+        x, w = _OFFSET_GL
+        return (h / 2) * sum(wi * f(t + (xi + 1) * (h / 2)) for (xi, wi) in zip(x, w))
+    end
+    speed(t) = norm(dy(t))
+    # Invert from the closer end. Keep the last step separate even if
+    # the parameter rounds to 1, for offsets below machine precision.
+    lengths = [integrate(speed, k/8, 1/8) for k in 0:7]
+    L = sum(lengths)
+    function curve(δ, left)
+        base = left ? a : b
+        if δ > L / 2
+            δ, left = L - δ, !left
         end
-        push!(arcs, _ConeArc(dirs[arc.i], dirs[j], arc.n, l, arc.λ))
+        h = left ? 1/8 : -1/8
+        t = left ? 0.0 : 1.0
+        k = left ? 1 : 8
+        d = δ
+        while d > lengths[k]
+            d -= lengths[k]
+            k += left ? 1 : -1
+            t += h
+        end
+        step = h * d / lengths[k]
+        for _ in 1:10
+            e = (integrate(speed, t, step) - copysign(d, h)) / speed(t + step)
+            step -= e
+            abs(e) <= 2eps() * abs(step) && break
+        end
+        x = y(t + step)
+        r = δ < 1e-4 && k == (left ? 1 : 8) ? integrate(dy, t, step) + ((left ? a : b) - base) : x - base
+        return r, normalize(cross(x, dy(t + step)))
+    end
+    return _ConeArc(a, b, n, L, λ, curve, false)
+end
+
+function _arc_offset(arc, δ, left)
+    if arc.curve !== nothing
+        return arc.curve(δ, left)::Tuple{SVector{3,Float64}, SVector{3,Float64}}
+    end
+    v = left ? arc.a : arc.b
+    r = (-2sin(δ / 2)^2) * v + (left ? sin(δ) : -sin(δ)) * cross(arc.n, v)
+    return r, arc.n
+end
+
+function _join_arcs(chain, closed)
+    a, b = first(chain).a, last(chain).b
+    n, λ = first(chain).n, first(chain).λ
+    L = sum(t -> t.length, chain)
+    if all(t -> isnothing(t.curve), chain)
+        return _ConeArc(a, b, n, L, λ)
+    end
+    function curve(δ, left)
+        for arc in (left ? chain : Iterators.reverse(chain))
+            if δ <= arc.length
+                r, normal = _arc_offset(arc, δ, left)
+                return r + (left ? arc.a - a : arc.b - b), normal
+            end
+            δ -= arc.length
+        end
+        error("Distance outside cone arc")
+    end
+    return _ConeArc(a, b, n, L, λ, curve, closed)
+end
+
+# Follow smooth seams from each genuine edge, then any remaining
+# cycles. A smooth sheet contributes a full great circle and no powers.
+function _merge_cone(g, pieces)
+    seams = Dict(i => k for (k, (i, _, _)) in enumerate(pieces) if g.curves[i].smooth)
+    seen = falses(length(pieces))
+    arcs = _ConeArc[]
+    for closed in (false, true), k in eachindex(pieces)
+        (seen[k] || haskey(seams, pieces[k][1]) != closed) && continue
+        chain = _ConeArc[]
+        l = k
+        while !seen[l]
+            seen[l] = true
+            _, j, arc = pieces[l]
+            push!(chain, arc)
+            haskey(seams, j) || break
+            l = seams[j]
+        end
+        arc = _join_arcs(chain, closed)
+        closed && isnothing(arc.curve) && continue
+        push!(arcs, arc)
     end
     return arcs
+end
+
+function _vertex_cone(g, v::CurvedVertex)
+    dirs = Dict{Int, SVector{3, Float64}}()
+    pieces = Tuple{Int, Int, _ConeArc}[]
+    for (k, su, sv) in v.corners
+        p = g.patches[k]
+        λ = -0.5 / dielectric_tau(p.eps_in, p.eps_out)
+        i, j = g.side_curve[sv, k], g.side_curve[su, k]
+        xu, xv, _, _ = patch_frame(p, su - 1.0, sv - 3.0)
+        a = get!(dirs, i, normalize(SVector(xu)) * (su == 1 ? 1 : -1))
+        b = get!(dirs, j, normalize(SVector(xv)) * (sv == 3 ? 1 : -1))
+        if p.flip ⊻ (λ < 0) ⊻ (su == 2) ⊻ (sv == 4)
+            i, j, a, b = j, i, b, a
+        end
+        n = cross(a, b)
+        push!(pieces, (i, j, _ConeArc(a, b, normalize(n), atan(norm(n), dot(a, b)), abs(λ))))
+    end
+    for (k, s) in v.sides
+        p = g.patches[k]
+        λ = -0.5 / dielectric_tau(p.eps_in, p.eps_out)
+        rev = p.flip ⊻ (λ < 0) ⊻ (s == 2 || s == 3)
+        lo = s <= 2 ? 3 : 1
+        i, j = g.side_curve[lo + rev, k], g.side_curve[lo + !rev, k]
+        y = t -> _pole_direction(p.map, s, rev ? 1 - t : t)
+        a, b = get!(dirs, i, y(0.0)), get!(dirs, j, y(1.0))
+        push!(pieces, (i, j, _pole_arc(y, a, b, abs(λ))))
+    end
+    return _merge_cone(g, pieces)
+end
+
+function _vertex_density_powers(g::CurvedGeometry)
+    classes = Tuple{Vector{_ConeArc}, Vector{Float64}}[]
+    return Dict(v.position => _cone_density_powers!(classes, _vertex_cone(g, v)) for v in g.vertices)
 end
 
 # Match one arc to every possible image. A reflection maps the start of
@@ -59,14 +180,24 @@ end
 function _congruent_cones(a, b)
     length(a) == length(b) || return false
     isempty(a) && return true
-    same(x, y) = abs(x.length - y.length) < 1e-12 && isapprox(x.λ, y.λ; rtol = 1e-14)
+    same(x, y) = x.closed == y.closed && isnothing(x.curve) == isnothing(y.curve) &&
+                 abs(x.length - y.length) < 1e-12 && isapprox(x.λ, y.λ; rtol = 1e-14)
     frame(v, n) = hcat(v, cross(n, v), n)
     x = first(a)
     for y in b, hand in (1, -1)
         same(x, y) || continue
         start(t) = hand == 1 ? t.a : t.b
-        Q = frame(start(y), y.n) * Diagonal(SVector(1, hand, 1)) * frame(x.a, x.n)'
-        matches(u, v) = same(u, v) && norm(Q * u.a - start(v)) < 1e-12 && norm(Q * u.n - v.n) < 1e-12
+        normal(t) = hand == 1 || isnothing(t.curve) ? t.n : last(_arc_offset(t, 0.0, false))
+        Q = frame(start(y), normal(y)) * Diagonal(SVector(1, hand, 1)) * frame(x.a, x.n)'
+        function matches(u, v)
+            same(u, v) && norm(Q * u.a - start(v)) < 1e-12 && norm(Q * u.n - normal(v)) < 1e-12 || return false
+            isnothing(u.curve) && return true
+            return all(1:31) do k
+                r, n = _arc_offset(u, u.length * k/32, true)
+                s, m = _arc_offset(v, v.length * k/32, hand == 1)
+                norm(Q * r - s) < 1e-12 && norm(Q * n - m) < 1e-12
+            end
+        end
         all(u -> any(v -> matches(u, v), b), a) && return true
     end
     return false
@@ -92,13 +223,7 @@ function _cone_node(arc, j, M, p, curved)
         w = arc.length * p * f * (1 - f) / (M * τ * (1 - τ))
     end
     δ = arc.length * f
-    if isnothing(arc.curve)
-        n = arc.n
-        t = cross(n, v)
-        r = (-2sin(δ / 2)^2) * v + (left ? sin(δ) : -sin(δ)) * t
-    else
-        r, n = arc.curve(δ, left)::Tuple{SVector{3,Float64}, SVector{3,Float64}}
-    end
+    r, n = _arc_offset(arc, δ, left)
     return (; v, r, x = v + r, n, w)
 end
 
