@@ -26,8 +26,11 @@ end
 
 # map(b) - map(a) along the straight parameter segment a -> b, as ∫ d/ds map(a + s (b - a)) ds
 function _segment_offset(f::F, a, b) where F
+    return _step_offset(f, a, b[1] - a[1], b[2] - a[2])
+end
+
+function _step_offset(f::F, a, du, dv) where F
     t, w = _OFFSET_GL
-    du = b[1] - a[1]; dv = b[2] - a[2]
     acc = zero(du + dv) .* (1, 1, 1)
     (iszero(du) && iszero(dv)) && return acc
     for (ti, wi) in zip(t, w)
@@ -58,6 +61,70 @@ function _graded_breaks(lo::Bool, hi::Bool, nlev::Int, m::Int, across::Int = 1)
     return sort(unique(b))
 end
 
+# A ray is given by its parameter origin and unit-radius step, both functions
+# of t. Keep the step separate even at the upper endpoints (1 - ρ rounds).
+function _ray_panel(P, anchor, ray, radial, angular, reverse)
+    f = P.map
+    pa = (ρ, t) -> begin
+        a, d = ray(t)
+        a .+ ρ .* d
+    end
+    lmap = (ρ, t) -> begin
+        a, d = ray(t)
+        _step_offset(f, a, ρ * d[1], ρ * d[2])
+    end
+    dmap = (ρ, t) -> (_map_derivative(r -> f(pa(r, t)...), ρ),
+                      _map_derivative(s -> f(pa(ρ, s)...), t))
+    return CurvedPanel(anchor, lmap, radial, angular; kind = :corner, flip = P.flip ⊻ reverse, dmap), pa
+end
+
+function _corner_panels(P, c, radial, uedge, vedge, su, sv, dU, dV)
+    a = (su == 1 ? 0.0 : 1.0, sv == 3 ? 0.0 : 1.0)
+    du, dv = su == 1 ? dU : -dU, sv == 3 ? dV : -dV
+    return (_ray_panel(P, c, t -> (a, (du, t * dv)), radial, vedge, du * dv < 0),
+            _ray_panel(P, c, t -> (a, (t * du, dv)), radial, uedge, du * dv > 0))
+end
+
+# A collapsed patch side already supplies the Duffy map. Orient its angular
+# interval away from the edge when a graded meridian ends at the vertex.
+function _pole_panel(P, c, radial, angular, s, e, rect)
+    U0, U1, V0, V1 = rect
+    across_u = s <= 2
+    a, b, h = across_u ? (V0, V1, U1 - U0) : (U0, U1, V1 - V0)
+    if e == 2 || e == 4
+        a, b = b, a
+    end
+    r, dr = isodd(s) ? (0.0, h) : (1.0, -h)
+    ray = across_u ? (t -> ((r, a + t * (b - a)), (dr, 0.0))) :
+                     (t -> ((a + t * (b - a), r), (0.0, dr)))
+    return _ray_panel(P, c, ray, radial, angular, (dr * (b - a) < 0) ⊻ !across_u)
+end
+
+# Index the vertices by patch side or corner. Compute each radial family once.
+function _curved_vertex_rules(g, vertex_powers, vertex_floor, rgl; tol, qmax, integers)
+    0 <= vertex_floor < 1 || throw(ArgumentError("vertex_floor must be in [0, 1)"))
+    !isempty(g.vertices) && vertex_powers === nothing &&
+        throw(ArgumentError("geometry has vertices: supply vertex_powers(position) returning density powers γ - 1"))
+    corners = zeros(Int, 2, 2, length(g.patches))
+    poles = zeros(Int, 4, length(g.patches))
+    cache = Dict{Vector{Float64}, TensorRule1D}()
+    radial = TensorRule1D[]
+    for (i, v) in enumerate(g.vertices)
+        for (k, su, sv) in v.corners
+            corners[su, sv - 2, k] = i
+        end
+        for (k, s) in v.sides
+            poles[s, k] = i
+        end
+        p = collect(Float64, vertex_powers(v.position))
+        r = get!(cache, p) do
+            isempty(p) ? rgl : gcq_tensor_rule(edge_gcq_rule(p; tol, qmax, integers, grid_tol = tol, floor = vertex_floor))
+        end
+        push!(radial, r)
+    end
+    return corners, poles, radial
+end
+
 """
     CurvedMesh
 
@@ -83,7 +150,8 @@ num_points(m::CurvedMesh) = num_points(m.interface)
 
 """
     curved_gcq_mesh(geometry; nlev = 4, n_quad = 16, m = 2, across = 1, tol = 1e-10, qmax = nothing, gmax = 20.0,
-                    edge = :gcq, edge_rule = nothing, grade = c -> !c.smooth, integers = true) -> CurvedMesh
+                    edge = :gcq, edge_rule = nothing, grade = c -> !c.smooth, integers = true,
+                    vertex_powers = nothing, vertex_floor = 1e-6) -> CurvedMesh
 
 Mesh the patches of a `CurvedGeometry`. A curve `c` (a `CurveJunction`) is graded when `grade(c)`: the
 patch sides on it get `nlev` dyadic levels, and the panels touching it the weighted GCQ rule of its junction
@@ -95,17 +163,24 @@ uniform panels of width 1/a, the GCQ rule on the one at the curve, for h-refinem
 Gauss-Legendre panels are then cut along their longer side (mean chords) until their aspect ratio is ≤ `GL_MAX_ASPECT`
 (GCQ panels are not). The default is `n_quad = 16`. `edge_rule` replaces the
 junction's own rule on every graded curve: an `EdgeGCQRule`, or a function of the curve's `CurveJunction` returning one
-(needed for edges of varying angle, e.g. `universal_gcq_rule(pmin)` with pmin the smallest power along the edge). Vertices,
-where graded curves meet, are not supported yet: graded curves on two adjacent sides of a patch throw an `ArgumentError`.
+(needed for edges of varying angle, e.g. `universal_gcq_rule(pmin)` with pmin the smallest power along the edge).
+At each vertex, supply `vertex_powers(position)` returning the density powers γ - 1. Use an empty vector
+at a smooth pole for the ordinary Gauss-Legendre rule. The default `nothing` is valid only without vertices.
+Both parameter directions grade toward each incident corner, including at smooth seams. Its final rectangle
+becomes two Duffy triangles with radial GCQ nodes at ρ ≥ `vertex_floor`. At a collapsed side the patch
+already has polar coordinates and the first strip takes that radial rule. These `:corner` panels use
+the adjacent edge rule in the angular direction, or Gauss-Legendre at a smooth seam.
 """
 function curved_gcq_mesh(g::CurvedGeometry; nlev::Int = 4, n_quad::Int = 16, m::Int = 2, across::Int = 1, tol::Real = 1e-10,
                          qmax::Union{Nothing, Real} = nothing, gmax::Real = 20.0, edge::Symbol = :gcq,
-                         edge_rule = nothing, grade = c -> !c.smooth, integers::Bool = true)
+                         edge_rule = nothing, grade = c -> !c.smooth, integers::Bool = true,
+                         vertex_powers = nothing, vertex_floor::Real = 1e-6)
     edge in (:gcq, :gl) || throw(ArgumentError("edge must be :gcq or :gl"))
     across >= 1 || throw(ArgumentError("across must be at least 1"))
     graded = Bool[grade(c) for c in g.curves]
     powers = [graded[i] ? _junction_density_powers(c.angles, c.eps; gmax) : Float64[] for (i, c) in enumerate(g.curves)]
     rgl = gl_tensor_rule(n_quad)
+    corners, poles, radial = _curved_vertex_rules(g, vertex_powers, vertex_floor, rgl; tol, qmax, integers)
     rules = Dict{Int, TensorRule1D}()
     given = edge_rule isa EdgeGCQRule ? gcq_tensor_rule(edge_rule) : nothing
     rule(i) = get!(rules, i) do
@@ -116,15 +191,41 @@ function curved_gcq_mesh(g::CurvedGeometry; nlev::Int = 4, n_quad::Int = 16, m::
     ppatch = Int[]; pparam = Any[]
     n0 = 0
     for (k, P) in enumerate(g.patches)
-        gs = [graded[g.side_curve[s, k]] for s in 1:4]
-        (gs[1] || gs[2]) && (gs[3] || gs[4]) &&
-            throw(ArgumentError("patch $k has graded curves on adjacent sides (a vertex): not supported yet"))
-        Ub = _graded_breaks(gs[1], gs[2], nlev, m, across); Vb = _graded_breaks(gs[3], gs[4], nlev, m, across)
+        sc = g.side_curve[:, k]
+        gs = [i != 0 && graded[i] for i in sc]
+        patch_corners = corners[:, :, k]
+        bs = gs .| (poles[:, k] .!= 0)
+        for j in 1:2, i in 1:2
+            patch_corners[i, j] == 0 && continue
+            bs[i] = bs[j + 2] = true
+        end
+        Ub = _graded_breaks(bs[1], bs[2], nlev, m, across)
+        Vb = _graded_breaks(bs[3], bs[4], nlev, m, across)
+        angular(s) = s != 0 && gs[s] ? rule(sc[s]) : rgl
+        function add_panel(p, pa)
+            push!(panels, p)
+            push!(ein, P.eps_in); push!(eout, P.eps_out); push!(ppatch, k); push!(pparam, pa)
+        end
         f = P.map
         # the panels' parameter rectangles; the GL×GL ones (no graded side, or edge = :gl) cut to the aspect limit
         rects = NTuple{4, Float64}[]
         for (U0, U1) in zip(Ub[1:end-1], Ub[2:end]), (V0, V1) in zip(Vb[1:end-1], Vb[2:end])
-            if edge == :gl || _touched_side(gs, U0, U1, V0, V1) == 0
+            su = U0 == 0 && bs[1] ? 1 : U1 == 1 && bs[2] ? 2 : 0
+            sv = V0 == 0 && bs[3] ? 3 : V1 == 1 && bs[4] ? 4 : 0
+            corner = su != 0 && sv != 0 ? patch_corners[su, sv - 2] : 0
+            pole = su != 0 && poles[su, k] != 0 ? su : sv != 0 && poles[sv, k] != 0 ? sv : 0
+            if corner != 0
+                c = g.vertices[corner].position
+                for (p, pa) in _corner_panels(P, c, radial[corner], angular(su), angular(sv), su, sv, U1 - U0, V1 - V0)
+                    add_panel(p, pa)
+                end
+            elseif pole != 0
+                i = poles[pole, k]
+                e = pole == su ? sv : su
+                add_panel(_pole_panel(P, g.vertices[i].position, radial[i], angular(e), pole, e, (U0, U1, V0, V1))...)
+            elseif su != 0 && sv != 0 && gs[su] && gs[sv]
+                throw(ArgumentError("patch $k has adjacent graded curves without a vertex"))
+            elseif edge == :gl || _touched_side(gs, U0, U1, V0, V1) == 0
                 _gl_aspect_rects(f, U0, U1, V0, V1; out = rects)
             else
                 push!(rects, (U0, U1, V0, V1))
@@ -155,8 +256,7 @@ function curved_gcq_mesh(g::CurvedGeometry; nlev::Int = 4, n_quad::Int = 16, m::
             end
             ru = s == 0 ? rgl : rule(g.side_curve[s, k])
             kind = s != 0 && edge == :gcq ? :edge : :gl
-            push!(panels, CurvedPanel(anchor, lmap, ru, rgl; kind, flip = P.flip ⊻ (sgn < 0), dmap))
-            push!(ein, P.eps_in); push!(eout, P.eps_out); push!(ppatch, k); push!(pparam, pa)
+            add_panel(CurvedPanel(anchor, lmap, ru, rgl; kind, flip = P.flip ⊻ (sgn < 0), dmap), pa)
         end
         n1 = sum(num_points, panels; init = 0)
         push!(ranges, n0+1:n1); n0 = n1

@@ -48,7 +48,7 @@ export single_dielectric_box3d, multi_dielectric_box3d
 export single_dielectric_box3d_rhs_adaptive, multi_dielectric_box3d_rhs_adaptive
 export single_dielectric_box3d_rhs_adaptive_varquad
 export single_dielectric_box3d_gcq, multi_dielectric_box3d_gcq, merged_dielectric_box3d_gcq, MultiBoxGCQ
-export SurfacePatch, CurvedGeometry, CurveJunction, junction_angles, patch_frame, curved_gcq_mesh, CurvedMesh
+export SurfacePatch, CurvedGeometry, CurvedVertex, CurveJunction, junction_angles, patch_frame, curved_gcq_mesh, CurvedMesh
 export read_obj, orient_outward, polyhedron_patches, polyhedron_quad_rects, polyhedron_mesh
 
 # solvers

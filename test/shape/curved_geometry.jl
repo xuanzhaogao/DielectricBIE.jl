@@ -185,3 +185,73 @@ end
     @test sum(BI.all_weights(mg.interface) .* [dot(collect(x), collect(n)) for (x, n) in zip(X, nr)]) / 3 ≈ V rtol = 1e-8
 end
 
+
+@testset "Curved vertices and radial panels" begin
+    @test isempty(CurvedGeometry(lens_patches(1., π/3, π/4, 4., 4., 1.)).vertices)
+    g = CurvedGeometry(cube_patches(4., 1.))
+    @test length(g.vertices) == 8
+    @test all(v -> length(v.corners) == 3 && isempty(v.sides), g.vertices)
+    @test_throws "vertex_powers" curved_gcq_mesh(g)
+    @test_throws "vertex_floor" curved_gcq_mesh(g; vertex_powers = c -> [-0.4], vertex_floor = 1.0)
+    calls = NTuple{3, Float64}[]
+    powers(c) = (push!(calls, c); [-0.4])
+    m = curved_gcq_mesh(g; nlev = 1, n_quad = 6, tol = 1e-7, vertex_powers = powers, vertex_floor = 1e-5)
+    @test calls == getproperty.(g.vertices, :position)
+    @test length(m.interface.panels) == 48
+    @test sum(BI.all_weights(m.interface)) ≈ 6 rtol = 1e-7
+    for (j, p) in enumerate(m.interface.panels)
+        @test p.kind == :corner && p.ru.pw == -0.4 && minimum(p.ru.x) >= 1e-5 && p.rv.pw < 0
+        patch = g.patches[m.panel_patch[j]]
+        pa = m.panel_param[j]
+        @test p.anchor == patch.map(pa(0., 0.)...)
+        @test p.normals[1] == patch_frame(patch, pa(0.3, 0.4)...)[3]
+        # Also at a high-end corner where subtracting 1 loses most digits.
+        @test norm(curved_lpoint(p, 1e-12, 0.75)) ≈ 0.625e-12 rtol = 2e-15
+    end
+
+    # A sphere in four longitude charts. Both collapsed sides are smooth poles.
+    function longitude(j)
+        f(u, v) = (sinpi(u) * cospi((v+j)/2), sinpi(u) * sinpi((v+j)/2), cospi(u))
+        SurfacePatch(f; eps_in = 10., eps_out = 1.)
+    end
+    sphere = CurvedGeometry(longitude.(0:3))
+    @test length(sphere.curves) == 4 && all(c -> c.smooth, sphere.curves)
+    @test all(iszero, sphere.side_curve[1:2, :])
+    @test length(sphere.vertices) == 2
+    @test all(v -> isempty(v.corners) && length(v.sides) == 4, sphere.vertices)
+    sm = curved_gcq_mesh(sphere; nlev = 1, m = 1, n_quad = 8, vertex_powers = c -> Float64[])
+    itf = sm.interface
+    @test all(p -> is_gl_panel(p) && p.anchor in ((0., 0., 1.), (0., 0., -1.)), itf.panels)
+    @test sum(BI.all_weights(itf)) ≈ 4π rtol = 1e-13
+    b = rhs_dielectric_box3d(itf, PointSource((0., 0., 0.), 1.), 10.)
+    A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12))
+    σ, st = solve_dielectric_box3d_gcq(A, b, itf; rtol = 1e-13)
+    @test st.solved
+    @test dot(BI.all_weights(itf), σ) ≈ 0.9 atol = 1e-10
+
+    # Subdivide the base of a tetrahedron. The fourth patch meets the
+    # origin between two interior seams of the base, with no edge of its own.
+    V = [0. 1. 0. 0. 0.2 0.4; 0. 0. 1. 0. 0.4 0.2; 0. 0. 0. 1. 0. 0.]
+    F = [1 3 5; 1 5 6; 1 6 2; 3 2 5; 5 2 6; 1 2 4; 1 4 3; 2 3 4]'
+    patches, _ = polyhedron_patches(V, F; eps_in = 4.)
+    split = CurvedGeometry(patches)
+    origin = only(v for v in split.vertices if v.position == (0., 0., 0.))
+    @test (4, 1, 3) in origin.corners
+    smesh = curved_gcq_mesh(split; nlev = 0, n_quad = 6, tol = 1e-6, vertex_powers = c -> [-0.4])
+    ps = smesh.interface.panels[findall(==(4), smesh.panel_patch)]
+    @test length(ps) == 2
+    @test all(p -> p.kind == :corner && p.ru.pw == -0.4 && !BI.is_gcq(p.rv), ps)
+
+    # A hemisphere with a flat disk. Its rim meets a collapsed side on the
+    # sphere and an ordinary corner on the disk at each end of the axis.
+    function disk(j)
+        f(u, v) = ((-1)^j * u * sinpi(v), 0., u * cospi(v))
+        SurfacePatch(f; eps_in = 10., eps_out = 1., flip = iseven(j))
+    end
+    hemi = CurvedGeometry(SurfacePatch[longitude(0), longitude(1), disk(0), disk(1)]; varying = true)
+    @test count(v -> length(v.sides) == length(v.corners) == 2, hemi.vertices) == 2
+    erule = edge_gcq_rule([-0.2]; tol = 1e-7)
+    hm = curved_gcq_mesh(hemi; nlev = 1, n_quad = 8, vertex_powers = c -> [-0.3], edge_rule = c -> erule)
+    @test count(p -> p.kind == :corner && p.rv.pw == -0.2, hm.interface.panels[findall(<=(2), hm.panel_patch)]) == 4
+    @test sum(BI.all_weights(hm.interface)) ≈ 3π rtol = 1e-7
+end
