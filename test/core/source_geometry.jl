@@ -64,13 +64,8 @@ end
     sc_box = BI.screened_volume_source(1.0, 1.0, 1.0, gsrc, 2.0, 1.0, BI.SharpScreening())
     @test sc_box.lattice_basis == gsrc.lattice_basis
 
-    # --- interface overload: (interface, vs, mode) ---
-    # Cheapest available fixture: a uniform-eps box interface built the same way
-    # test/core/panels.jl does, via single_dielectric_box3d (single call, no
-    # manual panel/quadrature setup).
     iface = BI.single_dielectric_box3d(1.0, 1.0, 1.0, 3, 0.3, 2.0, 1.0)
-    sc_iface = BI.screened_volume_source(iface, gsrc, BI.SharpScreening())
-    @test sc_iface.lattice_basis == gsrc.lattice_basis
+    @test !applicable(BI.screened_volume_source, iface, gsrc, BI.SharpScreening())
 end
 
 @testset "near_field_geometry matches Section 3 by hand" begin

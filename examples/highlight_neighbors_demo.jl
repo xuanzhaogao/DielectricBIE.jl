@@ -1,10 +1,12 @@
+# Panels holding nodes near a highlighted panel, colored by the number of near nodes.
+# The classification uses the same panel-local near predicate as the product quadrature.
 using DielectricBIE
-using DielectricBIE: build_neighbor_list, AbstractPanel, DielectricInterface
+import DielectricBIE as BI
 using LinearAlgebra
 using CairoMakie
 
 Lx, Ly, Lz = 10.0, 10.0, 1.0
-n_quad = 6
+n_quad = 8
 l_ec = 0.5
 eps_in, eps_out = 2.0, 1.0
 
@@ -12,30 +14,32 @@ interface = single_dielectric_box3d(Lx, Ly, Lz, n_quad, l_ec, eps_in, eps_out)
 n_panels = length(interface.panels)
 println("panels: ", n_panels)
 
-max_order = 30
-atol = 1e-6
-neighbor_list = build_neighbor_list(interface, max_order, atol, true, true)
-println("neighbor pairs total: ", length(neighbor_list))
+q = GCQNearQuad(quad_tol = 1e-6)
+neighbor_list = Dict{Tuple{Int, Int}, Int}()
+for (k, panel) in enumerate(interface.panels), (j, target_panel) in enumerate(interface.panels)
+    j == k && continue
+    n_near = count(target_panel.points) do x
+        BI.gcq_near(panel, x .- panel.anchor; q.quad_tol, q.η_gcq, q.gcq_far)[1]
+    end
+    n_near > 0 && (neighbor_list[(k, j)] = n_near)
+end
+println("near panel pairs total: ", length(neighbor_list))
 
 panel_size(p) = norm(p.corners[2] .- p.corners[1]) * norm(p.corners[3] .- p.corners[2])
-
-groups = [Int[] for _ in 1:n_panels]
-for ((i, j), ord) in neighbor_list
-    push!(groups[i], ord)
-end
 
 # Pick a "large" interior panel (max area, not on edge).
 non_edge = [i for (i, p) in enumerate(interface.panels) if !p.is_edge]
 sizes = [panel_size(interface.panels[i]) for i in non_edge]
 panel_large = non_edge[argmax(sizes)]
+near_of_large = [n for ((i, _), n) in neighbor_list if i == panel_large]
 
 println("large interior -> panel #", panel_large,
         "  size=", round(panel_size(interface.panels[panel_large]); digits=3),
-        "  #neighbors=", length(groups[panel_large]),
-        "  orders=", sort!(unique(groups[panel_large])))
+        "  #near panels=", length(near_of_large),
+        "  near nodes per panel=", sort!(unique(near_of_large)))
 
-all_orders = collect(values(neighbor_list))
-shared_cr = (Float32(minimum(all_orders)), Float32(maximum(all_orders)))
+all_counts = collect(values(neighbor_list))
+shared_cr = (Float32(minimum(all_counts)), Float32(maximum(all_counts)))
 
 fig = viz_3d(
     interface;

@@ -21,6 +21,7 @@ end
 function DielectricBIE.run_phase(c::DielectricBIE.CampaignInput, phase::Symbol; workers::Int = 0)
     phase in (:solve, :eval) || error("run_phase: phase must be :solve or :eval")
     _spawn(workers)
+    # the package on every process (SCTL.jl, which both phases use, loads with it)
     @everywhere eval(:(using DielectricBIE))
     # workers buffer non-TTY stdio (Julia 1.12) — flush periodically so their progress
     # output reaches the master/log live ( @everywhere ships an AST, not a closure ✓ )

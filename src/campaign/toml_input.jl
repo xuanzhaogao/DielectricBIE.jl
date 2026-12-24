@@ -57,6 +57,7 @@ function load_campaign(toml_path::AbstractString)
     toml_path = abspath(toml_path)
     d = TOML.parsefile(toml_path)
     base = dirname(toml_path)
+    _check_campaign_backend(get(d, "backend", Dict()), toml_path)
     haskey(d, "batching") || error("$toml_path: missing [batching] section")
     haskey(d, "orbital") || error("$toml_path: needs at least one [[orbital]] entry")
 
@@ -96,10 +97,44 @@ function load_campaign(toml_path::AbstractString)
         Float64(get(ev, "c_pad", 5.0)), toml_path)
 end
 
+function _check_campaign_backend(b, path)
+    for key in ("near", "potential")
+        haskey(b, key) || continue
+        throw(ArgumentError("$path: [backend] $key = $(repr(b[key])): the campaign's near/potential selection was " *
+                            "removed. Delete $key to use product quadrature."))
+    end
+    far = get(b, "far", "sctl")
+    far == "fmm3d" &&
+        throw(ArgumentError("$path: [backend] far = \"fmm3d\": FMM3D was removed; use far = \"sctl\" or omit far"))
+    far == "sctl" || throw(ArgumentError("$path: [backend] far must be \"sctl\", got $(repr(far))"))
+    return nothing
+end
+
+"""
+    campaign_backend(c) -> (far, near)
+
+The solve uses `SCTLFarField(tol = solve.lhs_tol)` and `GCQNearQuad(quad_tol = solve.lhs_tol)`.
+The optional `[backend]` table can specify `far = "sctl"`. The `near` and `potential` keys were removed.
+"""
+function campaign_backend(c::CampaignInput)
+    tol = c.solve["lhs_tol"]
+    return SCTLFarField(tol = tol), GCQNearQuad(quad_tol = tol)
+end
+
+"""
+    campaign_potential(c) -> GCQPotential
+
+The eval phase uses `GCQPotential` with SCTL's far field and `solve.lhs_tol` for both tolerances.
+"""
+function campaign_potential(c::CampaignInput)
+    tol = c.solve["lhs_tol"]
+    return GCQPotential(quad_tol = tol, far = SCTLFarField(tol = tol))
+end
+
 manifest_path(c::CampaignInput)  = joinpath(c.root, "manifest.tsv")
 centers_path(c::CampaignInput)   = joinpath(c.root, "centers.tsv")
 targets_path(c::CampaignInput)   = joinpath(c.root, "targets.jls")
-rho_store_path(c::CampaignInput) = joinpath(c.root, "rho_store.jls")
+rho_path(c::CampaignInput, id::Int)    = joinpath(c.root, "rho", _b4("rho", id))
 logs_dir(c::CampaignInput)       = joinpath(c.root, "logs")
 batch_path(c::CampaignInput, id::Int) = joinpath(c.root, "batches", _b4("batch", id))
 v_path(c::CampaignInput, id::Int)     = joinpath(c.root, "V", _b4("V", id))

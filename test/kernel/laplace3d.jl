@@ -23,17 +23,15 @@ end
         targets[2, i] = point.panel_point.point[2]
         targets[3, i] = point.panel_point.point[3]
     end
-    S_fmm = BI.laplace3d_pottrg_fmm3d(interface, targets, tol) * charges
-    @test norm(S_direct * charges - S_fmm) < 1e-8
+    # SCTL's far field (a direct sum below 40000 targets) against the dense sums
+    far = SCTLFarField(tol = tol)
+    S_fmm = BI._pottrg_far(far, interface, targets) * charges
+    @test norm(S_direct * charges - S_fmm) < 3e-14 * norm(S_direct * charges)          # 1.9e-15 measured
 
-    D_direct = BI.laplace3d_D(interface)
     DT_direct = BI.laplace3d_DT(interface)
-    D_direct[diagind(D_direct)] .= 0.0
     DT_direct[diagind(DT_direct)] .= 0.0
-    D_fmm = BI.laplace3d_D_fmm3d(interface, tol)
-    DT_fmm = BI.laplace3d_DT_fmm3d(interface, tol)
-    @test norm(D_direct * charges - D_fmm * charges) < 1e-8
-    @test norm(DT_direct * charges - DT_fmm * charges) < 1e-8
+    DT_fmm = BI.apply_far!(zeros(n, 1), BI.far_field_operator(far, interface), reshape(charges, n, 1))[:, 1]
+    @test norm(DT_direct * charges - DT_fmm) < 3e-14 * norm(DT_direct * charges)       # 1.9e-15 measured
 end
 
 @testset "laplace3d D constant density" begin
@@ -60,7 +58,7 @@ function direct_D_trg(points, normals, weights, targets, charges)
     return out
 end
 
-@testset "laplace3d FMM3D comparisons" begin
+@testset "laplace3d: SCTL's far field (point_charge_field, layer_field) against direct sums" begin
     Random.seed!(0)
     interface = box3d_interface()
 
@@ -86,18 +84,16 @@ end
 
     S_direct = BI.laplace3d_S(interface)
     S_direct[diagind(S_direct)] .= 0.0
-    S_fmm = BI.laplace3d_pottrg_fmm3d(interface, targets, tol) * charges
-    @test norm(S_direct * charges - S_fmm) < 5e-9
-
+    far = SCTLFarField(tol = tol)
+    X = reduce(hcat, collect.(points)); Nr = reduce(hcat, collect.(normals))
+    # the single layer at the nodes by point charges (the coincident pair skipped), and the double layer at the nodes by
+    # normal dipoles (layer_field's sign: n_s·(x_t - x_s), the negative of laplace3d_D's)
+    S_fmm = point_charge_field(far, X, weights .* charges, targets)
+    @test norm(S_direct * charges - S_fmm) < 3e-14 * norm(S_direct * charges)          # 2.1e-15 measured
     D_direct = BI.laplace3d_D(interface)
     D_direct[diagind(D_direct)] .= 0.0
-    DT_direct = BI.laplace3d_DT(interface)
-    DT_direct[diagind(DT_direct)] .= 0.0
-
-    D_fmm = BI.laplace3d_D_fmm3d(interface, tol)
-    DT_fmm = BI.laplace3d_DT_fmm3d(interface, tol)
-    @test norm(D_direct * charges - D_fmm * charges) < 5e-9
-    @test norm(DT_direct * charges - DT_fmm * charges) < 5e-9
+    D_fmm = -vec(layer_field(far, X, Nr, zeros(1, n), reshape(weights .* charges, 1, n), targets))
+    @test norm(D_direct * charges - D_fmm) < 3e-14 * norm(D_direct * charges)          # 1.8e-15 measured
 
     m = n + 2
     targets_off = zeros(Float64, 3, m)
@@ -109,12 +105,12 @@ end
     end
 
     pot_direct = BI.laplace3d_pottrg(interface, targets_off) * charges
-    pot_fmm = BI.laplace3d_pottrg_fmm3d(interface, targets_off, tol) * charges
-    @test norm(pot_direct - pot_fmm) < 5e-9
+    pot_fmm = point_charge_field(far, X, weights .* charges, targets_off)
+    @test norm(pot_direct - pot_fmm) < 3e-14 * norm(pot_direct)                        # 2.2e-15 measured
 
     D_trg_direct = direct_D_trg(points, normals, weights, targets_off, charges)
-    D_trg_fmm = BI.laplace3d_D_trg_fmm3d(interface, targets_off, tol) * charges
-    @test norm(D_trg_direct - D_trg_fmm) < 5e-9
+    D_trg_fmm = vec(layer_field(far, X, Nr, zeros(1, n), reshape(weights .* charges, 1, n), targets_off))
+    @test norm(D_trg_direct - D_trg_fmm) < 3e-14 * norm(D_trg_direct)                  # 2.5e-15 measured
 end
 
 @testset "laplace3d box flux convergence" begin

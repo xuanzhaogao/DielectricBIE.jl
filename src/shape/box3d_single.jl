@@ -47,17 +47,16 @@ function _box3d_face_quads(Lx::T, Ly::T, Lz::T) where T
 end
 
 function single_dielectric_box3d(Lx::T, Ly::T, Lz::T, n_quad::Int, l_ec::T, eps_in::T, eps_out::T, ::Type{T} = Float64; alpha::T = sqrt(T(2))) where T
-    ns, ws = gausslegendre(n_quad)
+    rule = gl_tensor_rule(n_quad)
     quads, normals = _box3d_face_quads(Lx, Ly, Lz)
 
-    panels = Vector{FlatPanel{T, 3}}()
+    panels = TensorPanel{T}[]
     for i in eachindex(quads)
         a, b, c, d = quads[i]
         normal = normals[i]
         append!(panels, rect_panel3d_adaptive_panels(
             a, b, c, d,
-            ns,
-            ws,
+            rule,
             normal,
             (true, true, true, true),
             (true, true, true, true),

@@ -36,6 +36,29 @@ end
     @test c.pair_overrides == [(1, 1), (1, 2)]
 end
 
+@testset "campaign product quadrature and removed backend choices" begin
+    fixdir = joinpath(@__DIR__, "..", "fixtures")
+    base = read(joinpath(fixdir, "system_small.toml"), String)
+    mktempdir() do dir
+        cfg(extra) = (f = joinpath(dir, "c.toml"); write(f, base * extra); load_campaign(f))
+        c = cfg("")
+        far, near = DielectricBIE.campaign_backend(c)
+        @test far isa SCTLFarField && far.tol == c.solve["lhs_tol"]
+        @test near isa GCQNearQuad && near.quad_tol == c.solve["lhs_tol"]
+        @test DielectricBIE.campaign_backend(cfg("\n[backend]\nfar = \"sctl\"\n")) == (far, near)
+        ev = DielectricBIE.campaign_potential(c)
+        @test ev isa GCQPotential && ev.quad_tol == c.solve["lhs_tol"] && ev.far.tol == c.solve["lhs_tol"]
+        for (key, vals) in [("near", ("sctl", "upsampled")), ("potential", ("sctl", "hcubature"))]
+            for val in vals
+                toml = "\n[backend]\n$key = \"$val\"\n"
+                @test_throws ArgumentError cfg(toml)
+                @test_throws "removed" cfg(toml)
+            end
+        end
+        @test_throws ArgumentError cfg("\n[backend]\nfar = \"fmm3d\"\n")
+    end
+end
+
 @testset "legacy far_pad_steps key is rejected, not silently reinterpreted" begin
     # far_pad_steps was an absolute length (position units); c_pad is a dimensionless
     # multiple of the lattice spacing. Silently falling back to the c_pad default

@@ -89,8 +89,8 @@ function rect_panel3d_rhs_adaptive_panels(
     l_ec::T,
     rhs_atol::T,
     max_depth::Int;
+    rule::TensorRule1D = gl_tensor_rule(n_quad),
 ) where T
-    ns, ws = gausslegendre(n_quad)
     Lab = norm(b .- a)
     Lda = norm(a .- d)
     n_divide_x, n_divide_y = best_grid_mn(Lab, Lda, alpha)
@@ -128,11 +128,11 @@ function rect_panel3d_rhs_adaptive_panels(
         end
     end
 
-    panels = Vector{FlatPanel{T, 3}}()
+    panels = TensorPanel{T}[]
     for tpl in refined
         is_edge = tpl.is_ab_edge || tpl.is_bc_edge || tpl.is_cd_edge || tpl.is_da_edge ||
             tpl.is_a_corner || tpl.is_b_corner || tpl.is_c_corner || tpl.is_d_corner
-        push!(panels, rect_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, ns, ws, tpl.normal; is_edge = is_edge))
+        push!(panels, _rect_tensor_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, rule, tpl.normal; is_edge = is_edge))
     end
     return panels
 end
@@ -154,7 +154,8 @@ function rect_panel3d_rhs_adaptive_panels(
     max_depth::Int,
     tkm_kmax::T;
 ) where T
-    ns, ws = gausslegendre(n_quad)
+    rule = gl_tensor_rule(n_quad)
+    ns, ws = rule.z0, rule.wz
     Lab = norm(b .- a)
     Lda = norm(a .- d)
     n_divide_x, n_divide_y = best_grid_mn(Lab, Lda, alpha)
@@ -212,11 +213,11 @@ function rect_panel3d_rhs_adaptive_panels(
         end
     end
 
-    panels = Vector{FlatPanel{T, 3}}()
+    panels = TensorPanel{T}[]
     for tpl in refined
         is_edge = tpl.is_ab_edge || tpl.is_bc_edge || tpl.is_cd_edge || tpl.is_da_edge ||
             tpl.is_a_corner || tpl.is_b_corner || tpl.is_c_corner || tpl.is_d_corner
-        push!(panels, rect_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, ns, ws, tpl.normal; is_edge = is_edge))
+        push!(panels, _rect_tensor_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, rule, tpl.normal; is_edge = is_edge))
     end
     return panels
 end
@@ -236,6 +237,7 @@ function rect_panel3d_rhs_adaptive_panels_varquad(
     rhs_atol::T,
     max_depth::Int;
     n_quad_min::Int = 2,
+    rules::Dict{Int, TensorRule1D} = Dict{Int, TensorRule1D}(),
 ) where T
     Lab = norm(b .- a)
     Lda = norm(a .- d)
@@ -274,16 +276,13 @@ function rect_panel3d_rhs_adaptive_panels_varquad(
         end
     end
 
-    quad_cache = Dict{Int, Tuple{Vector{T}, Vector{T}}}()
-    panels = Vector{FlatPanel{T, 3}}()
+    panels = TensorPanel{T}[]
     for tpl in refined
         n_quad = rhs_panel3d_quad_order(tpl, rhs, n_quad_min, n_quad_max, rhs_atol)
-        ns, ws = get!(quad_cache, n_quad) do
-            gausslegendre(n_quad)
-        end
+        rule = get!(() -> gl_tensor_rule(n_quad), rules, n_quad)
         is_edge = tpl.is_ab_edge || tpl.is_bc_edge || tpl.is_cd_edge || tpl.is_da_edge ||
             tpl.is_a_corner || tpl.is_b_corner || tpl.is_c_corner || tpl.is_d_corner
-        push!(panels, rect_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, ns, ws, tpl.normal; is_edge = is_edge))
+        push!(panels, _rect_tensor_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, rule, tpl.normal; is_edge = is_edge))
     end
     return panels
 end
@@ -303,8 +302,9 @@ function single_dielectric_box3d_rhs_adaptive(
     alpha::T = sqrt(T(2)),
 ) where T
     quads, normals = _box3d_face_quads(Lx, Ly, Lz)
+    rule = gl_tensor_rule(n_quad)
 
-    panels = Vector{FlatPanel{T, 3}}()
+    panels = TensorPanel{T}[]
     for i in eachindex(quads)
         a, b, c, d = quads[i]
         normal = normals[i]
@@ -322,6 +322,7 @@ function single_dielectric_box3d_rhs_adaptive(
             l_ec,
             rhs_atol,
             max_depth;
+            rule,
         ))
     end
 
@@ -344,8 +345,9 @@ function single_dielectric_box3d_rhs_adaptive_varquad(
     n_quad_min::Int = 2,
 ) where T
     quads, normals = _box3d_face_quads(Lx, Ly, Lz)
+    rules = Dict{Int, TensorRule1D}()
 
-    panels = Vector{FlatPanel{T, 3}}()
+    panels = TensorPanel{T}[]
     for i in eachindex(quads)
         a, b, c, d = quads[i]
         normal = normals[i]
@@ -364,6 +366,7 @@ function single_dielectric_box3d_rhs_adaptive_varquad(
             rhs_atol,
             max_depth;
             n_quad_min = n_quad_min,
+            rules,
         ))
     end
 
@@ -465,11 +468,12 @@ function single_dielectric_box3d_rhs_adaptive(
     end
 
     # add tensor product gl points to panels
-    panels = Vector{FlatPanel{T, 3}}()
+    rule = gl_tensor_rule(n_quad)
+    panels = TensorPanel{T}[]
     for tpl in refined
         is_edge = tpl.is_ab_edge || tpl.is_bc_edge || tpl.is_cd_edge || tpl.is_da_edge ||
             tpl.is_a_corner || tpl.is_b_corner || tpl.is_c_corner || tpl.is_d_corner
-        push!(panels, rect_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, ns, ws, tpl.normal; is_edge = is_edge))
+        push!(panels, _rect_tensor_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, rule, tpl.normal; is_edge = is_edge))
     end
 
     return DielectricInterface(panels, fill(eps_in, length(panels)), fill(eps_out, length(panels)))
@@ -623,11 +627,12 @@ function single_dielectric_box3d_rhs_adaptive(
     end
 
     # add tensor product gl points to panels
-    panels = Vector{FlatPanel{T, 3}}()
+    rule = gl_tensor_rule(n_quad)
+    panels = TensorPanel{T}[]
     for tpl in refined
         is_edge = tpl.is_ab_edge || tpl.is_bc_edge || tpl.is_cd_edge || tpl.is_da_edge ||
             tpl.is_a_corner || tpl.is_b_corner || tpl.is_c_corner || tpl.is_d_corner
-        push!(panels, rect_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, ns, ws, tpl.normal; is_edge = is_edge))
+        push!(panels, _rect_tensor_panel3d_discretize(tpl.a, tpl.b, tpl.c, tpl.d, rule, tpl.normal; is_edge = is_edge))
     end
 
     return DielectricInterface(panels, fill(eps_in, length(panels)), fill(eps_out, length(panels)))

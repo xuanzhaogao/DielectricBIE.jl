@@ -177,25 +177,29 @@ end
 
 """
     evaluate_batch_potential(interface, Σ, sources, targets;
-        lhs_tol, volume_tol, c_pad=5.0, range_factor=5.0) -> Φ (n_targets × K)
+        lhs_tol, volume_tol, screen_boxes, screen_epses, screen_eps_out = 1.0,
+        c_pad = 5.0, potential = nothing) -> Φ (n_targets × K)
 
 Total potential `Φ_a = u_inc[ρ_a] + u[σ_a]` of a solved batch at arbitrary targets.
 
-- `u[σ_a]`: corrected layer-potential map (FMM + hcubature near correction) built ONCE
-  for the target set, applied per column of Σ.
+- `u[σ_a]`: the layer-potential map of `potential`, a [`PotentialEvaluator`](@ref), by
+  default [`GCQPotential`](@ref)`(quad_tol = lhs_tol, far = SCTLFarField(tol = lhs_tol))`.
+  The map is built once for the target set and applied per column of Σ. `range_factor` (of the former HCubature evaluator) is
+  accepted and ignored.
 - `u_inc[rho_a]`: batch-level near/far split on the Section 3 padded near region
   B_pad (Eq. 3.9), `h_n = c_pad * ||A_rho||_2`. Near targets: TKM via
   PrecomputedVolumeField per source, on the paper's Fourier geometry
-  (Eqs. 3.11, 3.16). Far targets: ONE `nd = K` point-charge FMM (potential/4pi)
-  over the screened quadrature points.
+  (Eqs. 3.11, 3.16). Far targets: point charges over the screened quadrature points by SCTL's FMM at
+  `volume_tol`, one tree for the K densities (`_point_charge_fields`).
 
 `c_pad` is DIMENSIONLESS, a multiple of the lattice spacing; default 5.0.
 
-All `sources` must share identical grid points (the batch convention); this is checked.
+Pass `screen_boxes` and `screen_epses` to screen the volume sources, including for a single box.
+`screen_eps_out` is the exterior permittivity and defaults to 1. All sources must share identical grid points.
 
 Conventions match `four_index_matrix`: TKM returns the `1/(4π|r|)`-normalised potential
-and is used without further scaling; the scattered layer potential is the output of
-`laplace3d_pottrg_fmm3d_corrected_hcubature` applied to each column of Σ.
+and is used without further scaling; the scattered layer potential is the map of `potential`
+applied to each column of Σ.
 """
 function evaluate_batch_potential(interface, Σ::AbstractMatrix,
         sources::Vector{<:VolumeSource{Float64, 3}}, targets::Matrix{Float64};
@@ -203,7 +207,7 @@ function evaluate_batch_potential(interface, Σ::AbstractMatrix,
         range_factor::Float64 = 5.0,
         screen_boxes::Union{Nothing, Vector{<:NamedTuple}} = nothing,
         screen_epses::Union{Nothing, Vector{Float64}} = nothing,
-        screen_eps_out::Float64 = 1.0)
+        screen_eps_out::Float64 = 1.0, potential::Union{Nothing, PotentialEvaluator} = nothing)
     K = length(sources)
     nt = size(targets, 2)
     size(targets, 1) == 3 || throw(ArgumentError("targets must be 3 × n"))
@@ -215,16 +219,11 @@ function evaluate_batch_potential(interface, Σ::AbstractMatrix,
             throw(ArgumentError("evaluate_batch_potential requires all sources on identical grid points"))
     end
 
-    # hoist screening: one pass over all sources. Default interface-based (single eps region);
-    # with `screen_boxes` given, screen box-based (multi-region heterojunction interface).
-    screened = screen_boxes === nothing ?
-        [screened_volume_source(interface, vs, SharpScreening()) for vs in sources] :
-        [screened_volume_source(screen_boxes, screen_epses, screen_eps_out, vs, SharpScreening()) for vs in sources]
-
-    Φ = Matrix{Float64}(undef, nt, K)
-
+    _require_screen_boxes(screen_boxes, screen_epses)
     # scattered part: build the corrected map once, apply per column
-    pottrg = laplace3d_pottrg_fmm3d_corrected_hcubature(interface, targets, lhs_tol, lhs_tol, range_factor)
+    ev = potential === nothing ? _default_potential(interface, lhs_tol) : potential
+    pottrg = potential_operator(ev, interface, targets)
+    Φ = Matrix{Float64}(undef, nt, K)
     for a in 1:K
         Φ[:, a] = pottrg * Σ[:, a]
     end
@@ -232,6 +231,8 @@ function evaluate_batch_potential(interface, Σ::AbstractMatrix,
     # incident part: Section 3 near/far split (Eq. 3.9) on the screened source.
     # screened_volume_source preserves positions, so the geometry is identical for
     # every column and is built once.
+    screened = [screened_volume_source(screen_boxes, screen_epses, screen_eps_out, vs, SharpScreening())
+                for vs in sources]
     geom = near_field_geometry(screened[1]; c_pad = c_pad)
     near_idx = findall(i -> in_near_region(geom, targets, i), 1:nt)
     far_idx = setdiff(1:nt, near_idx)
@@ -250,10 +251,10 @@ function evaluate_batch_potential(interface, Σ::AbstractMatrix,
         end
     end
 
-    # far targets: one nd=K batched point-charge FMM, potential / (4π)
+    # far targets: point charges, the K densities on one ParticleFMM tree (1/(4π r))
     if !isempty(far_idx)
         far_targets = targets[:, far_idx]
-        # screened sources share positions; build nd=K charge matrix
+        # screened sources share positions; the K × n charge matrix
         sa1 = screened[1]
         n_src = length(sa1.weights)
         charges = Matrix{Float64}(undef, K, n_src)
@@ -263,13 +264,7 @@ function evaluate_batch_potential(interface, Σ::AbstractMatrix,
                 charges[a, s] = sa.weights[s] * sa.density[s]
             end
         end
-        vals = lfmm3d(volume_tol, sa1.positions;
-            charges = charges, targets = far_targets, pgt = 1, nd = K)
-        # vals.pottarg is (K, n_far) for nd=K
-        pt = reshape(vals.pottarg, K, length(far_idx))
-        for a in 1:K
-            Φ[far_idx, a] .+= pt[a, :] ./ (4π)
-        end
+        Φ[far_idx, :] .+= _point_charge_fields(SCTLFarField(tol = volume_tol), sa1.positions, charges, far_targets)
     end
 
     return Φ
@@ -280,14 +275,17 @@ end
         -> (; sigma, interface, sources, stats)
 
 Solve an explicit-pair batch: ONE shared interface refined on the batch envelope,
-then block GMRES over all pair densities.
+then block GMRES over all pair densities. `far` / `near` select the operator backends as in
+[`solve_dielectric_box3d_block`](@ref). `max_order` and `correct_edges`, of the former upsampling quadrature, are
+accepted for compatibility and ignored. The box panels use the product corrections of `GCQNearQuad`.
 """
 function solve_dielectric_lattice_batch(boxes::Vector{BoxGeom}, epses::Vector{Float64},
         eps_out::Float64, b::LatticeBatch;
         n_quad::Int, rhs_atol::Float64, l_ec::Float64,
         fmm_tol::Float64, up_tol::Float64 = fmm_tol, max_order::Int = 8,
         gmres_rtol::Float64, max_depth::Int = 128, itmax::Int = 500,
-        precondition::Bool = true, correct_edges::Bool = true)
+        precondition::Bool = true, correct_edges::Bool = true,
+        far::Union{Nothing, FarField} = nothing, near = nothing)
     env = envelope_volume_source(b)
     interface = multi_dielectric_box3d_rhs_adaptive(
         n_quad, l_ec, boxes, epses, env, rhs_atol;
@@ -299,6 +297,7 @@ function solve_dielectric_lattice_batch(boxes::Vector{BoxGeom}, epses::Vector{Fl
         fmm_tol = fmm_tol, up_tol = up_tol, max_order = max_order,
         rtol = gmres_rtol, itmax = itmax, precondition = precondition,
         correct_edges = correct_edges,
-        screen_boxes = boxes, screen_epses = epses, screen_eps_out = eps_out)
+        screen_boxes = boxes, screen_epses = epses, screen_eps_out = eps_out,
+        far = far, near = near === nothing ? GCQNearQuad(quad_tol = up_tol) : near)
     return (; sigma = Σ, interface = interface, sources = sources, stats = stats)
 end
