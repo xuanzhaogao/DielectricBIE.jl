@@ -93,11 +93,14 @@ end
     complex_edge_gcq_rule(dpows; tol=1e-10, nsmooth=20, qmax=nothing,
                           floor=1e-9, grid_tol=tol, integers=true)
 
-Real weighted `EdgeGCQRule` for complex density powers on [0,1]. Regularize
-by `a0 = minimum(real, dpows)` and train on real and imaginary components
-of the shifted powers through order `nsmooth`, also including smooth powers
-if `integers`. The optional `qmax` bounds the real part of the density
-exponents. Only positive-cell nodes at or above `floor` are candidates.
+Real weighted `EdgeGCQRule` for complex density powers on [0,1]. With
+`integers=true`, the family includes the smooth constant, so the weight
+exponent is `a0 = min(0, minimum(real, dpows))`. This keeps all shifted
+real parts nonnegative. With `integers=false`, use `a0 = minimum(real, dpows)`.
+
+Fit real and imaginary components of the shifted powers through order
+`nsmooth`. The optional `qmax` bounds the real part of the density exponents.
+Only positive-cell nodes at or above `floor` are candidates.
 
 The returned `pows` records real parts for information only. Use
 `complex_gcq_diagnostics` with the original powers to check the rule.
@@ -108,7 +111,8 @@ function complex_edge_gcq_rule(dpows::AbstractVector{<:Number}; tol::Real = 1e-1
                                grid_tol = tol, integers::Bool = true)
     p = ComplexF64.(dpows)
     !isempty(p) && all(isfinite, p) || throw(ArgumentError("need finite density powers"))
-    a0 = minimum(real, p)
+    amin = minimum(real, p)
+    a0 = integers ? min(0.0, amin) : amin
     a0 > -1 || throw(ArgumentError("density power with real part $a0 is not integrable"))
     0 < tol < 1 || throw(ArgumentError("tol must be in (0, 1)"))
     grid_tol === nothing || grid_tol > 0 || throw(ArgumentError("grid_tol must be positive"))
