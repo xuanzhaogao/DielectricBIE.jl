@@ -107,6 +107,10 @@ using Test
         include("solver/dielectric_box3d_gcq.jl")
     end
     include("solver/complex_dielectric_operator.jl")
+    # Cube symmetry and tetrahedron reciprocity require multiple complex dipole solves.
+    if !quick
+        include("solver/complex_dielectric_solves.jl")
+    end
     include("solver/dielectric_boxes_gcq.jl")         # small GCQ solves
     include("solver/dielectric_block_precond.jl")
     # Capacitance, potential and refinement studies use larger meshes or high-precision references.
