@@ -107,4 +107,19 @@ using Test
         err = @test_throws ArgumentError complex_edge_gcq_rule(p; tol = 1e-12)
         @test occursin("loss", sprint(showerror, err.value))
     end
+
+    @testset "inaccurate selection above floor" begin
+        p = edge_density_powers_complex(-2+0.1im, 1.0)
+        for floor in (1e-3, 1e-2)
+            err = @test_throws ArgumentError complex_edge_gcq_rule(p; tol = 1e-12, floor)
+            @test occursin("floor", sprint(showerror, err.value))
+        end
+    end
+
+    @testset "diagnostics for a truncated family" begin
+        p = edge_density_powers_complex(-6+0.3im, 1.0)
+        r = complex_edge_gcq_rule(p; tol = 1e-12, qmax = 2)
+        @test complex_gcq_diagnostics(r, p).member_error > 1e-4
+        @test complex_gcq_diagnostics(r, p; qmax = 2).member_error <= 1e-11
+    end
 end

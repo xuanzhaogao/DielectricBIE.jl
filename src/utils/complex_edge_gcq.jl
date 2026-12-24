@@ -1,12 +1,15 @@
+_complex_gcq_shift(α, a0, n) = round(real(α) - a0 + n; digits = 12)
+_complex_gcq_in_range(u, a0, qmax) = qmax === nothing || u + a0 <= qmax + 1e-12
+
 # A conjugate pair spans the same two real columns. Canonicalize its sign
 # before rounding so that conjugating all powers gives the very same rule.
 function _complex_gcq_family(p, a0, nsmooth, qmax, integers)
     bases = integers ? [p; 0.0] : p
     q = ComplexF64[]
     for α in bases, n in 0:nsmooth
-        u = round(real(α) - a0 + n; digits = 12)
+        u = _complex_gcq_shift(α, a0, n)
         v = round(abs(imag(α)); digits = 12)
-        qmax === nothing || u + a0 <= qmax + 1e-12 || continue
+        _complex_gcq_in_range(u, a0, qmax) || continue
         push!(q, complex(u, v <= 1e-12 ? 0.0 : v))
     end
     isempty(q) && throw(ArgumentError("empty complex GCQ family"))
@@ -14,6 +17,10 @@ function _complex_gcq_family(p, a0, nsmooth, qmax, integers)
 end
 
 _complex_gcq_power(x, u) = isreal(u) ? complex(x^real(u)) : exp(log(x) * u)
+
+function _complex_member_error(x, w, e)
+    return abs(sum(w .* x .^ e) - 1 / (e + 1)) / max(1, 1 / (real(e) + 1))
+end
 
 function _complex_gcq_samples(x, q)
     F = Matrix{Float64}(undef, length(x), length(q) + count(!isreal, q))
@@ -101,6 +108,8 @@ real parts nonnegative. With `integers=false`, use `a0 = minimum(real, dpows)`.
 Fit real and imaginary components of the shifted powers through order
 `nsmooth`. The optional `qmax` bounds the real part of the density exponents.
 Only positive-cell nodes at or above `floor` are candidates.
+An `ArgumentError` reports the floor if the normalized training moment
+error exceeds `1000 * tol`.
 
 The returned `pows` records real parts for information only. Use
 `complex_gcq_diagnostics` with the original powers to check the rule.
@@ -132,6 +141,11 @@ function complex_edge_gcq_rule(dpows::AbstractVector{<:Number}; tol::Real = 1e-1
     x = xq[inds]
     moments = U' * sw
     W = sw[inds] .* (U[inds, :]' \ moments)
+    weights = W ./ x .^ a0
+    # Enough candidates can remain even when the floor excludes the
+    # nodes needed to resolve the singular members.
+    err = maximum(u -> _complex_member_error(x, weights, u + a0), q)
+    err <= 1e3 * tol || throw(ArgumentError("complex GCQ moment error $err at floor = $floor exceeds 1000 * tol"))
 
     # Use the training rows throughout: F V / Σ loses weak singular directions.
     # On the terminal cell project the Gauss-Jacobi samples onto the GL
@@ -142,30 +156,31 @@ function complex_edge_gcq_rule(dpows::AbstractVector{<:Number}; tol::Real = 1e-1
     U ./= sw
     Ui = vcat(Ut, @view U[ngj+1:end, :])
     P = (Ui / U[inds, :]) * Diagonal(x .^ (-a0))
-    return EdgeGCQRule(x, W ./ x .^ a0, a0, segs, z, w, P, real.(q) .+ a0, Float64(tol))
+    return EdgeGCQRule(x, weights, a0, segs, z, w, P, real.(q) .+ a0, Float64(tol))
 end
 
 """
-    complex_gcq_diagnostics(rule, dpows; nsmooth=20, integers=true)
+    complex_gcq_diagnostics(rule, dpows; nsmooth=20, qmax=nothing, integers=true)
 
-Measure normalized quadrature error on the original complex powers and
-their shifts, nodal and integrated cardinal errors, and absolute terminal
+Measure normalized quadrature error on the original complex powers and their
+shifts using the builder's `qmax` cutoff. Pass the same family options as
+for the rule. Also measure nodal and integrated cardinal errors and absolute terminal
 integral error for the leading power. The regularized Lebesgue maxima use
 33 points per positive cell: `lebesgue_interp` includes cells whose upper
 end exceeds `xmin`, and `lebesgue_extrap` covers the remaining cells.
 For regularized weights W, report `weight_condition = Σ|W| / |ΣW|` and the
 negative weight share. Also report depth, segment count, rank and smallest node.
 """
-function complex_gcq_diagnostics(rule::EdgeGCQRule, dpows; nsmooth = 20, integers = true)
+function complex_gcq_diagnostics(rule::EdgeGCQRule, dpows; nsmooth = 20, qmax = nothing, integers = true)
     p = ComplexF64.(dpows)
     x, w, a0 = rule.x, rule.w, rule.pw
     bases = integers ? [p; 0.0] : p
-    member_error = 0.0
+    member_error = -Inf
     for α in bases, n in 0:nsmooth
-        e = α + n
-        err = abs(sum(w .* x .^ e) - 1 / (e + 1)) / max(1, 1 / (real(e) + 1))
-        member_error = max(member_error, err)
+        _complex_gcq_in_range(_complex_gcq_shift(α, a0, n), a0, qmax) || continue
+        member_error = max(member_error, _complex_member_error(x, w, α + n))
     end
+    member_error == -Inf && throw(ArgumentError("empty complex GCQ family"))
 
     t = gcq_tensor_rule(rule)
     nz = length(t.z0)
