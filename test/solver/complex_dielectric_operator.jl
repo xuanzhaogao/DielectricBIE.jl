@@ -161,7 +161,12 @@ end
         @test eltype(A) == ComplexF64
         X = randn(MersenneTwister(1), ComplexF64, DB.num_points(itf), 3)
         for (op, R) in ((A, split), (plain, Ar)), x in (X, X[:, 1])
-            ref = R * real(x) + im * (R * imag(x)) + (τ - R.diag) .* x
+            # Pack [Re x, Im x] as the complex product does, so that both
+            # sides make the same multi-density far-field call. Separate calls
+            # differ in roundoff by ~1e-13 on some CI runners.
+            k = size(x, 2)
+            V = R * [real(x) imag(x)]
+            ref = reshape(complex.(V[:, 1:k], V[:, k+1:2k]), size(x)) + (τ - R.diag) .* x
             @test norm(op * x - ref) / norm(ref) <= 1e-14
             y = similar(x)
             @test mul!(y, op, x) === y
