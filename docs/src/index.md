@@ -17,6 +17,7 @@ the corners only.
 - [Polyhedra](polyhedra.md): the method of the paper, its parameters, and how to reproduce its results.
 - [User guide](guide.md): boxes, several bodies and conductors, volume charges, many right-hand sides, operators and
   quadratures, visualization.
+- [Complex permittivity](complex.md) covers oscillatory edge rules and a lossy cube in a uniform field.
 - [Lattice campaigns](campaign.md): batched, restartable four-index calculations across a cluster.
 - [API reference](api.md): every exported function and type.
 - [Development](development.md): tests, documentation builds and releases.

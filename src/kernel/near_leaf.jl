@@ -51,7 +51,7 @@ tables call it with c = a = 0 for each cluster [0, s_k] (`tb.cx[k]`, `tb.clu[k]`
 qbw, mgl and mgj. `ws` is one direction's buffers (_NearDirWS).
 """
 function _moment_map!(G::AbstractMatrix{Float64}, r::TensorRule1D, tb::_TensorNearTables, c::Float64, a::Float64,
-                      b::Float64, ws::_NearDirWS)
+                      b::Float64, ws::_NearDirWS, prefix = nothing)
     nz = length(r.z0); nb = size(tb.pk[1], 1); ns = length(r.segs); Q = TENSOR_NEAR_Q
     _near_dir_ws!(ws, nz, nb)
     zq = tb.qz
@@ -60,10 +60,16 @@ function _moment_map!(G::AbstractMatrix{Float64}, r::TensorRule1D, tb::_TensorNe
     @inbounds for q in 1:Q
         pts[q] = a + h * (1 + zq[q]) / 2
     end
-    fill!(G, 0.0)
     lo = c + a; hi = c + b
     S = view(ws.S, 1:nz, 1:Q)
-    k1 = clamp(searchsortedlast(r.segs, (lo, Inf)), 1, ns)
+    if prefix === nothing
+        fill!(G, 0.0)
+        k1 = clamp(searchsortedlast(r.segs, (lo, Inf)), 1, ns)
+    else
+        # Only for the increasing clusters [0, h] of a single table build.
+        copyto!(G, prefix.sum)
+        k1 = prefix.next[]
+    end
     k2 = clamp(searchsortedlast(r.segs, (hi, -Inf)), 1, ns)
     for k in k1:k2
         sa, sb = r.segs[k]
@@ -84,6 +90,12 @@ function _moment_map!(G::AbstractMatrix{Float64}, r::TensorRule1D, tb::_TensorNe
             _moment_piece!(S, ws, r, tb.qz, tb.qbw, k, lo, h, pa, β, tb.mgl, false)
         end
         mul!(G, tb.pk[k], S, 1.0, 1.0)
+        # For s ≤ 2⁻⁵⁶ h, the only h-dependent argument in _moment_piece!,
+        # 2s/h - 1, rounds to exactly -1, also for every subsequent cluster.
+        if prefix !== nothing && sb <= 0x1p-56 * h
+            copyto!(prefix.sum, G)
+            prefix.next[] = k + 1
+        end
     end
     return pts, G
 end

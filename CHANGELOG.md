@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Complex permittivity for lossy dielectrics, with oscillatory edge rules for two-sector wedges
+  (`polyhedron_mesh` with `edge_powers`), `complex_dielectric_operator` and `solve_complex_dielectric`.
+
 ## 0.2.0
 
 This version contains the solver of [arXiv:2612.32916](https://arxiv.org/abs/2612.32916), *A boundary integral
