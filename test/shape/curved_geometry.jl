@@ -79,14 +79,17 @@ nonsmooth(g) = [c for c in g.curves if !c.smooth]
         @test fa[4] ≈ fb[4] rtol = 1e-12
     end
 
-    # errors: an unshared side, inconsistent materials, a corner (two graded sides meet)
+    # errors: an unshared side, inconsistent materials
     @test_throws ArgumentError CurvedGeometry(lens_patches(1.0, θ1, θ2, 4.0, 4.0, 1.0)[1:end-1])
     bad = lens_patches(1.0, π / 2, π / 2, 2.0, 8.0, 1.0)
     bad[1] = SurfacePatch(bad[1].map; eps_in = 3.0, eps_out = 1.0, flip = bad[1].flip)
     @test_throws ArgumentError CurvedGeometry(bad)
     cube = CurvedGeometry(cube_patches(4.0, 1.0))
     @test length(cube.curves) == 12 && all(c -> sort(c.angles) ≈ [π / 2, 3π / 2], cube.curves)
-    @test_throws ArgumentError curved_gcq_mesh(cube; nlev = 2, n_quad = 6)
+    cm = curved_gcq_mesh(cube; nlev = 2, n_quad = 6)
+    corners = [p for p in cm.interface.panels if p.kind == :corner]
+    @test length(corners) == 48
+    @test all(p -> p.ru === first(corners).ru && p.ru.pw < 0, corners)
 end
 
 # every panel's normal is its patch's normal at the panel's parameters, whichever side the edge is on: the split
@@ -191,7 +194,6 @@ end
     g = CurvedGeometry(cube_patches(4., 1.))
     @test length(g.vertices) == 8
     @test all(v -> length(v.corners) == 3 && isempty(v.sides), g.vertices)
-    @test_throws "vertex_powers" curved_gcq_mesh(g)
     @test_throws "vertex_floor" curved_gcq_mesh(g; vertex_powers = c -> [-0.4], vertex_floor = 1.0)
     calls = NTuple{3, Float64}[]
     powers(c) = (push!(calls, c); [-0.4])
@@ -219,7 +221,7 @@ end
     @test all(iszero, sphere.side_curve[1:2, :])
     @test length(sphere.vertices) == 2
     @test all(v -> isempty(v.corners) && length(v.sides) == 4, sphere.vertices)
-    sm = curved_gcq_mesh(sphere; nlev = 1, m = 1, n_quad = 8, vertex_powers = c -> Float64[])
+    sm = curved_gcq_mesh(sphere; nlev = 1, m = 1, n_quad = 8)
     itf = sm.interface
     @test all(p -> is_gl_panel(p) && p.anchor in ((0., 0., 1.), (0., 0., -1.)), itf.panels)
     @test sum(BI.all_weights(itf)) ≈ 4π rtol = 1e-13
@@ -254,4 +256,53 @@ end
     hm = curved_gcq_mesh(hemi; nlev = 1, n_quad = 8, vertex_powers = c -> [-0.3], edge_rule = c -> erule)
     @test count(p -> p.kind == :corner && p.rv.pw == -0.2, hm.interface.panels[findall(<=(2), hm.panel_patch)]) == 4
     @test sum(BI.all_weights(hm.interface)) ≈ 3π rtol = 1e-7
+end
+
+@testset "Automatic powers at collapsed sides" begin
+    # Symmetric tips, each with a 30° circular link. Cutting along
+    # a meridian adds a flat fan whose link is a great-circle arc.
+    function tips(ε, half)
+        ps = SurfacePatch[]
+        for j in 0:(half ? 1 : 3)
+            f = (u, v) -> (sinpi(u) * cospi((v + j)/2), sinpi(u) * sinpi((v + j)/2), -π * sqrt(3) * u)
+            push!(ps, SurfacePatch(f; eps_in = ε, eps_out = 1.0))
+        end
+        if half
+            flat(u, v) = (sinpi(u) * (2v - 1), 0.0, -π * sqrt(3) * u)
+            push!(ps, SurfacePatch(flat; eps_in = ε, eps_out = 1.0))
+        end
+        return CurvedGeometry(ps)
+    end
+
+    # Exterior Dirichlet zeros of P_γ^{-m}(-cos(π/6)), 0 < γ < 7.
+    ref = [0.34618394064835, 1.11564569868623, 1.56829663708864, 2.03778113733186,
+           2.27797007060246, 2.77773390590360, 3.01174460452789, 3.12736753380953,
+           3.45795582230278, 3.98293248320752, 4.00347795576859, 4.05363318395977,
+           4.25564943824389, 4.64583469805845, 5.00099207109095, 5.02069190640729,
+           5.13277182688180, 5.18620367865401, 5.40776380037889, 5.83779372306941,
+           6.00027559139670, 6.00738427744992, 6.06334479214186, 6.24377373958315,
+           6.38844219902570, 6.57426705364724]
+    g = tips(Inf, false)
+    @test only(BI._vertex_cone(g, first(g.vertices))).closed
+    p = BI._vertex_density_powers(g)
+    @test length(p) == 2 && all(q -> q === first(values(p)), values(p))
+    @test maximum(abs.(first(values(p)) .+ 1 .- ref)) <= 1e-10
+
+    itf = curved_gcq_mesh(tips(10.0, false); nlev = 2, m = 1, n_quad = 10, tol = 1e-9).interface
+    b = rhs_dielectric_box3d(itf, PointSource((0., 0., -π * sqrt(3) / 2), 1.), 10.)
+    A = dielectric_operator(itf; far = SCTLFarField(tol = 1e-12))
+    σ, st = solve_dielectric_box3d_gcq(A, b, itf; rtol = 1e-13)
+    @test st.solved
+    @test dot(BI.all_weights(itf), σ) ≈ 0.9 atol = 1e-9
+
+    # Half cone at ε=10, all roots below four at 192 intervals.
+    h = tips(10.0, true)
+    arcs = BI._vertex_cone(h, first(h.vertices))
+    @test length(arcs) == 2 && count(a -> isnothing(a.curve), arcs) == 1
+    half_ref = [0.65608362295642, 1.04155153713868, 1.06555235048178, 1.58278339682382,
+                2.01164014402415, 2.01278570711901, 2.10563844611284, 2.13722235500015,
+                2.66324281488133, 3.00222709090461, 3.00272482068649, 3.03405021152690,
+                3.05080272651152, 3.05351912348704, 3.17570853959401, 3.66071196977516,
+                3.75872547073998]
+    @test maximum(abs.(filter(<(4), BI._cone_exponents(arcs)) .- half_ref)) <= 1e-9
 end
