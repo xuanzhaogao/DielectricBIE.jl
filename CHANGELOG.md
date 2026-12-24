@@ -9,7 +9,9 @@
   Curved near quadrature now accepts weighted GCQ rules in both coordinates.
 
 - `polyhedron_mesh(...; corner = :vertex)`: corner panels split into two triangles with a radial GCQ rule for the
-  density powers of the vertex, computed from its tangent cone or given as `vertex_powers`.
+  density powers of the vertex. The automatic Mellin search handles multiple materials, internal
+  interfaces and bodies touching at a vertex. It refines coarse contour estimates with real solves
+  and reuses exponents across congruent vertices. Use `vertex_powers` to override it.
 
 ## 0.2.0
 
