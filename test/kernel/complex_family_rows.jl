@@ -44,6 +44,20 @@ function _complex_member_reference(α, L, u₀, h, kernel)
     return ref
 end
 
+@testset "deep real clusters match fresh moments bitwise" begin
+    r = gcq_tensor_rule(edge_gcq_rule([-0.5, -0.4]; tol = 1e-12))
+    @test length(r.segs) > 56
+    @test first(r.segs)[2] <= 0x1p-56 * r.segs[end-1][2]  # prefix reused by the final cluster
+    tables = DB._tensor_near_tables(r)
+    ws = DB._NearDirWS()
+    G = similar(first(tables.clu))
+    for k in eachindex(r.segs)
+        pts, _ = DB._moment_map!(G, r, tables, 0.0, 0.0, r.segs[k][2], ws)
+        @test reinterpret(UInt64, pts) == reinterpret(UInt64, tables.cx[k])
+        @test reinterpret(UInt64, G) == reinterpret(UInt64, tables.clu[k])
+    end
+end
+
 # Check the solver mesh and the deeper rule from the terminal-mass study.
 @testset "near rows integrate oscillatory members, tol = $tol" for tol in (1e-8, 1e-12)
     limit = tol == 1e-8 ? 10tol : 1e-10
