@@ -29,6 +29,7 @@ export TensorPanel, TensorRule1D, gl_tensor_rule, gcq_tensor_rule
 export CurvedPanel, curved_lpoint
 export GL_MAX_ASPECT, is_gl_panel, panel_aspect, check_gl_aspect
 export EdgeGCQRule, edge_gcq_rule, universal_gcq_rule, edge_density_powers, junction_powers, edge_gcq_family_error
+export edge_density_powers_complex
 
 export PointSource, VolumeSource
 export PrecomputedVolumeField, volume_field_potential, volume_field_gradient, volume_field_hessian, volume_field_derivatives,
@@ -158,6 +159,7 @@ include("shape/polyhedron_mesh.jl")  # flat-faced polyhedra from OBJ triangles, 
 # # utilities
 include("utils/linear_algebra.jl")
 include("utils/corner_singularity.jl")
+include("utils/complex_powers.jl")
 include("utils/fftw_threads.jl")    # a non-yielding FFTW threads callback (FFTW.jl's can crash)
 include("utils/best_grid.jl")
 include("utils/gaussians.jl")
