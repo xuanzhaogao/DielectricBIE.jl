@@ -30,6 +30,7 @@ export CurvedPanel, curved_lpoint
 export GL_MAX_ASPECT, is_gl_panel, panel_aspect, check_gl_aspect
 export EdgeGCQRule, edge_gcq_rule, universal_gcq_rule, edge_density_powers, junction_powers, edge_gcq_family_error
 export edge_density_powers_complex
+export complex_edge_gcq_rule, complex_gcq_diagnostics
 
 export PointSource, VolumeSource
 export PrecomputedVolumeField, volume_field_potential, volume_field_gradient, volume_field_hessian, volume_field_derivatives,
@@ -117,6 +118,7 @@ export plot_campaign_geometry
 # core types
 include("core/panels.jl")
 include("utils/edge_gcq.jl")       # needed by the tensor panels (EdgeGCQRule)
+include("utils/complex_edge_gcq.jl")
 include("core/tensor_panels.jl")
 include("core/curved_panels.jl")
 include("core/bilinear_map.jl")    # BilinearQuad and the polyhedron panels' map as data

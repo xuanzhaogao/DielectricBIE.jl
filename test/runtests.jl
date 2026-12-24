@@ -28,6 +28,7 @@ using Test
     include("utils/best_grid.jl")
     include("utils/edge_gcq.jl")
     include("utils/complex_powers.jl")
+    include("utils/complex_edge_gcq.jl")
     # The interpolation and family accuracy sweeps build high-order GCQ rules and BigFloat references.
     if !quick
         include("utils/gcq_global_interpolation.jl")

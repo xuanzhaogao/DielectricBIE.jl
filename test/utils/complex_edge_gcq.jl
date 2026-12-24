@@ -1,0 +1,81 @@
+using DielectricBIE
+using Random
+using Test
+
+@testset "complex edge GCQ rule" begin
+    # Independent check on the original, unrounded exponents. Factor out
+    # the length scaling from both the integral and its error envelope.
+    members(p) = [α + n for α in [p; 0.0] for n in 0:20]
+    function member_error(r, p, L)
+        return maximum(members(p)) do e
+            Q = sum(L .* r.w .* (L .* r.x) .^ e)
+            abs(Q - L^(1 + e) / (1 + e)) / (L^(1 + real(e)) * max(1, 1 / (1 + real(e))))
+        end
+    end
+
+    function check_stability(d)
+        @test d.lebesgue_interp <= 50
+        @test d.lebesgue_extrap <= 1000
+        @test d.weight_condition <= 1.1
+    end
+
+    @testset "production baseline" begin
+        @testset "ε = $ε" for ε in (2.0, -8.0)
+            p = edge_density_powers(ε, 1.0)
+            r = edge_gcq_rule(p; tol = 1e-12, grid_tol = 1e-12)
+            check_stability(complex_gcq_diagnostics(r, p))
+        end
+    end
+
+    @testset "real reduction" begin
+        p = edge_density_powers(2.0, 1.0)
+        r1 = edge_gcq_rule(p; tol = 1e-12, grid_tol = 1e-12)
+        r2 = complex_edge_gcq_rule(ComplexF64.(p); tol = 1e-12, floor = 0.0)
+        @test length(r2.x) == length(r1.x)
+        @test member_error(r1, p, 1.0) <= 1e-11
+        @test member_error(r2, p, 1.0) <= 1e-11
+        @show maximum(abs.(r2.x ./ r1.x .- 1))
+        @test_throws ArgumentError DielectricBIE.gcq_global_interp(r2)
+    end
+
+    @testset "ε = $ε" for ε in (-2+0.3im, -4+0.3im, -0.5+0.1im, -2+0.1im, -6+0.3im)
+        p = edge_density_powers_complex(ε, 1.0)
+        r = complex_edge_gcq_rule(p; tol = 1e-12)
+        d = complex_gcq_diagnostics(r, p)
+        @testset "members exact" begin
+            @test r isa EdgeGCQRule
+            @test r.pw == minimum(real, p)
+            @test d.member_error <= 1e-11
+            @test member_error(r, p, 2.0^-10) <= 1e-11
+        end
+        @testset "cardinal consistency" begin
+            @test d.cardinal_identity <= 1e-12
+            @test d.cardinal_weight <= 1e-11
+            check_stability(d)
+        end
+        if ε == -2+0.3im
+            @testset "interpolation" begin
+                exps = sort(unique(e -> round(e; digits = 12), members(p)); by = real)[1:20]
+                c = randn(MersenneTwister(122), ComplexF64, 20)
+                σ(s) = sum(c .* s .^ exps)
+                t = exp.(range(log(minimum(r.x)), 0.0; length = 400))
+                E = DielectricBIE.tensor_rule_interp(gcq_tensor_rule(r), t)
+                exact = σ.(t)
+                err = maximum(abs, E * σ.(r.x) .- exact) / maximum(abs, exact)
+                @show err
+                @test err <= 1e-9
+            end
+        end
+        if ε == -2+0.1im
+            @testset "floor" begin
+                @test minimum(r.x) >= 1e-9
+            end
+        end
+    end
+
+    @testset "loss guard" begin
+        p = edge_density_powers_complex(-2+0.05im, 1.0)
+        err = @test_throws ArgumentError complex_edge_gcq_rule(p; tol = 1e-12)
+        @test occursin("loss", sprint(showerror, err.value))
+    end
+end
