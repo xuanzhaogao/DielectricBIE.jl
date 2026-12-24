@@ -56,3 +56,14 @@ Development happens on `dev`: open pull requests against `dev`, not `main`. `mai
 receives `dev` when a release is cut, and registered versions are tagged from it. CI runs on
 pull requests and on pushes to both branches; the `dev` documentation is built from `dev`, the
 `stable` documentation from release tags.
+
+## Releases
+
+1. Branch from `dev`, set `version` in `Project.toml`, add the version to `CHANGELOG.md`, and open a pull request to `main`.
+2. Run the full tests and `examples/polyhedra_paper.jl`, and merge once CI passes.
+3. Tag the merge commit, which also builds the `stable` documentation:
+   `gh release create v<version> --target main --title v<version>`.
+4. Merge `main` back into `dev`.
+
+Once SCTL.jl is registered, replace step 3 by a comment `@JuliaRegistrator register` on the merge commit. TagBot then
+creates the tag and the release.
