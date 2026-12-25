@@ -40,7 +40,8 @@ The paper's parameters correspond to these keywords of `polyhedron_mesh`:
 | GCQ × GCQ corner panels | `corner = :gcq` | always |
 
 `qmax = nothing`, the default, trains the rules on a larger family. It gives a few more nodes per edge panel. `corner`
-defaults to `:gl`, so pass `corner = :gcq` for the paper's scheme.
+defaults to `:gl`, so pass `corner = :gcq` for the paper's scheme. `corner = :vertex` is an addition to the paper, see
+[Corner quadrature](#Corner-quadrature).
 
 ## A body from a triangle mesh
 
@@ -92,6 +93,46 @@ end
 Concatenate the patches and the quadrilaterals of all faces. A face shared by two bodies is meshed once, with the
 permittivities of its two sides. `CurvedGeometry` finds which patches meet at each edge and gives every edge the rule of
 its own junction, whatever the number of materials.
+
+## Corner quadrature
+
+Near a vertex the density contains terms of the form ``r^{γ-1} Φ(ω)``. A diagonal cut from the
+vertex divides the corner square into two flat triangles. On each one the Duffy map
+``y(ρ,t) = c + ρ(e + t d)`` follows rays from the vertex ``c``. The angular rule resolves the
+edge at ``t = 0``, and ``t = 1`` lies on the diagonal. The radial GCQ rule integrates the
+density powers ``γ-1`` and their smooth factors. The panel Jacobian supplies the factor ``ρ``.
+
+```julia
+interface, rules, powers = polyhedron_mesh(CurvedGeometry(patches), quads; corner = :vertex,
+                                           nlev = 1, n_quad = 12, tol = 1e-12)
+```
+
+With `vertex_powers = nothing`, the mesher intersects the tangent cone with the unit sphere.
+Each incident face gives a great-circle arc with its own interface contrast. Arcs merge
+only across smooth seams. This includes reentrant faces that span more than half a circle.
+Coplanar faces with different contrasts stay separate. Internal interfaces and bodies
+touching only at the vertex contribute to the same network of arcs.
+[`curved_gcq_mesh`](@ref) uses the same pencil and radial rules. A collapsed side
+can also contribute a curved arc, as described in [Curved surfaces](@ref).
+
+The mesher finds non-integer potential exponents ``0 < γ < 7`` by a Beyn contour search
+on a coarse one-dimensional Mellin pencil, then refines them on a finer grid by real
+secant iteration. Congruent networks with matching contrasts share a calculation within
+the mesh, including reflected copies. The returned `rules` and `powers` still describe the edges.
+
+To override the automatic calculation, supply
+`vertex_powers = c -> density_powers[c]`, where `density_powers` maps each vertex coordinate
+(a tuple of three `Float64`s) to a vector of **density** powers. Subtract one from potential
+exponents before passing them in. For example, the leading density power of a conducting
+cube is `0.454173734301360 - 1`.
+
+The default `vertex_floor = 1e-6` keeps radial nodes at least that fraction of the way along
+each ray. This limits roundoff in absolute coordinates when a point is close to both the
+vertex and an edge. The separate `floor` keyword controls edge nodes. Both floors restrict
+the choice of nodes while integrating over the entire panel.
+
+With `n_quad = 12`, `tol = 1e-12` and a direct far field, this gives the capacitance of the unit cube to 3e-15 at `nlev = 1`
+(54,528 unknowns), where `corner = :gcq` has an error of 1.2e-10.
 
 ## Perfect conductors and capacitance
 
@@ -149,7 +190,8 @@ For screened electron repulsion integrals (Sec. 5.3), see [Lattice campaigns](ca
 
 ## Accuracy
 
-- **Corners set the error.** Edges need no refinement. Raise `nlev` until the corner error is below the target.
+- **Corners set the error** with `corner = :gl` and `:gcq`. Edges need no refinement. Raise `nlev` until the corner error is
+  below the target, or use `corner = :vertex` with `nlev` = 1 or 2.
 - **Then the GL order.** For the cube's capacitance, the error levels off near 3e-12, 3e-14 and 3e-15 at `n_quad` = 8, 10
   and 12.
 - **FMM tolerance.** With PVFMM at `tol = 1e-12`, the potentials in the polarizability tests of the paper level off near
@@ -163,6 +205,7 @@ For screened electron repulsion integrals (Sec. 5.3), see [Lattice campaigns](ca
 
 ## Limitations
 
-- Corners are resolved by refinement; there is no special quadrature for them.
+- The automatic vertex search uses double precision and covers ``0 < γ < 7``. It can miss nearly
+  coincident exponents or exponents very close to integer poles. Use `vertex_powers` to supply known powers.
 - Two sides of a panel that both lie on edges must be adjacent, which the splitting into one quadrilateral per corner
   ensures.

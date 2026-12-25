@@ -74,11 +74,64 @@ struct CurveJunction
 end
 
 """
+    CurvedVertex
+
+A vertex at `position`. Each entry `(k, su, sv)` of `corners` names patch k and the two
+sides meeting there (su = 1 or 2 for u = 0 or 1, sv = 3 or 4 for v = 0 or 1).
+A patch meeting the vertex along an entire collapsed side appears in `sides` as
+`(k, s)` instead. Both lists include patches incident only through smooth seams.
+"""
+struct CurvedVertex
+    position::NTuple{3, Float64}
+    corners::Vector{NTuple{3, Int}}
+    sides::Vector{NTuple{2, Int}}
+end
+
+# Group endpoints in physical space, including chart seams. Two opposite edge
+# tangents at a chart cut are a continuation of one edge (e.g. a lens rim).
+function _curved_vertices(ps, curves, sc, ends, near)
+    vertices = CurvedVertex[]
+    rays = Vector{Vector{NTuple{3, Float64}}}()
+    function index(x)
+        i = findfirst(v -> near(v.position, x), vertices)
+        i === nothing || return i
+        push!(vertices, CurvedVertex(x, NTuple{3, Int}[], NTuple{2, Int}[]))
+        push!(rays, NTuple{3, Float64}[])
+        return length(vertices)
+    end
+    for k in eachindex(ps)
+        for s in 1:4
+            sc[s, k] == 0 || continue
+            push!(vertices[index(ends[s, k][1])].sides, (k, s))
+        end
+        for su in 1:2, sv in 3:4
+            (sc[su, k] == 0 || sc[sv, k] == 0) && continue
+            x = ends[su, k][sv == 3 ? 1 : 3]
+            push!(vertices[index(x)].corners, (k, su, sv))
+        end
+    end
+    for c in curves
+        c.smooth && continue
+        k, s = first(c.sides)
+        for t in (0.0, 1.0)
+            x = _side_point(ps[k], s, t)
+            d = _map_derivative(a -> ps[k].map(_side_uv(s, a)...), t)
+            push!(rays[index(x)], ((1 - 2t) / _norm3(d)) .* d)
+        end
+    end
+    return [v for (v, r) in zip(vertices, rays) if !isempty(v.sides) ||
+            (!isempty(r) && !(length(r) == 2 && _norm3(r[1] .+ r[2]) <= 1e-8))]
+end
+
+"""
     CurvedGeometry(patches; tol = 1e-9, varying = false)
 
 The patches, the curves they share (`curves::Vector{CurveJunction}`) and the curve of every patch side
 (`side_curve[s, k]`). Two sides are one curve when their end points coincide and each passes through the
-other's middle point, to `tol` times the size of the geometry. Every side must be shared, the
+other's middle point, to `tol` times the size of the geometry. A side collapsed to a point has
+`side_curve[s, k] == 0`. The `vertices` are these points and the ends of non-smooth edges, excluding
+chart cuts where the edge continues with the same tangent. Each `CurvedVertex` lists all incident
+patch corners and collapsed sides. Every non-collapsed side must be shared, the
 permittivities around a curve must agree, and the sector angles must be the same along it (checked at
 three points); otherwise an `ArgumentError` is thrown. With `varying = true` the sector angles may change
 along a curve: the junction then records them at the curve's middle point, `junction_angles` gives them
@@ -89,6 +142,7 @@ struct CurvedGeometry
     patches::Vector{SurfacePatch}
     curves::Vector{CurveJunction}
     side_curve::Matrix{Int}
+    vertices::Vector{CurvedVertex}
 end
 
 function CurvedGeometry(patches::AbstractVector{<:SurfacePatch}; tol::Real = 1e-9, varying::Bool = false)
@@ -98,19 +152,25 @@ function CurvedGeometry(patches::AbstractVector{<:SurfacePatch}; tol::Real = 1e-
     allx = [x for e in ends for x in e]
     scale = maximum(norm(collect(x .- y)) for x in allx for y in allx[1:min(end, 50)])
     δ = tol * scale
-    near(x, y) = norm(collect(x .- y)) <= δ
+    near(x, y) = _norm3(x .- y) <= δ
     same(s, k, s2, k2) = begin
         a0, am, a1 = ends[s, k]; b0, bm, b1 = ends[s2, k2]
         ((near(a0, b0) && near(a1, b1)) || (near(a0, b1) && near(a1, b0))) &&
             _closest_on_side(ps[k2], s2, am)[2] <= δ && _closest_on_side(ps[k], s, bm)[2] <= δ
     end
+    collapsed = map(CartesianIndices(ends)) do i
+        s, k = Tuple(i)
+        a, m, b = ends[i]
+        near(a, m) && near(a, b) && all(t -> near(a, _side_point(ps[k], s, t)), (0.25, 0.75))
+    end
     side_curve = zeros(Int, 4, np)
     groups = Vector{Vector{Tuple{Int, Int}}}()
     for k in 1:np, s in 1:4
-        side_curve[s, k] == 0 || continue
+        (collapsed[s, k] || side_curve[s, k] != 0) && continue
         grp = [(k, s)]
         for k2 in k:np, s2 in 1:4
-            (k2, s2) == (k, s) || side_curve[s2, k2] != 0 || !same(s, k, s2, k2) || push!(grp, (k2, s2))
+            (collapsed[s2, k2] || (k2, s2) == (k, s) || side_curve[s2, k2] != 0) && continue
+            same(s, k, s2, k2) && push!(grp, (k2, s2))
         end
         length(grp) >= 2 || throw(ArgumentError("side $s of patch $k is shared with no other patch: the surfaces must be closed"))
         push!(groups, grp)
@@ -119,7 +179,8 @@ function CurvedGeometry(patches::AbstractVector{<:SurfacePatch}; tol::Real = 1e-
         end
     end
     curves = [_curve_junction(ps, grp, varying) for grp in groups]
-    return CurvedGeometry(ps, curves, side_curve)
+    vertices = _curved_vertices(ps, curves, side_curve, ends, near)
+    return CurvedGeometry(ps, curves, side_curve, vertices)
 end
 
 Base.show(io::IO, g::CurvedGeometry) =

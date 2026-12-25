@@ -7,7 +7,8 @@
 # split like a face quadrant of `single_dielectric_box3d_gcq`: 2×2 toward the vertex `nlev` times, the two children
 # touching an edge are edge panels (weighted GCQ across, Gauss-Legendre along), the third is GL×GL, and the last
 # vertex child is the corner panel: GCQ × GCQ (`corner = :gcq`, each direction the rule of the edge it is measured
-# from, as in the cube) or GL × GL (`corner = :gl`). Offsets from a panel's anchor are formed from parameter differences of the
+# from, as in the cube) or GL × GL (`corner = :gl`), or two Duffy triangles (`corner = :vertex`).
+# Offsets from a panel's anchor are formed from parameter differences of the
 # bilinear map, so nodes near an edge keep their offsets to full relative precision.
 
 """
@@ -91,23 +92,55 @@ function polyhedron_quad_rects(nlev::Int)
     return rects
 end
 
+# The two halves of [0,a]². The collapsed side ρ = 0 and diagonal t = 1 have no curve id.
+# At level zero the outer sides ρ = 1 are the patch seams U = 1 and V = 1.
+function _vertex_triangle(q, e, d, radial, angular, edge, seam, gid, flip)
+    tri = BilinearQuad(q.c, e, (0.0, 0.0, 0.0), d)
+    lmap = _BilinearMap(tri, 0.0, 0.0, 1.0, 1.0, false, (0, edge, seam, 0), gid)
+    return CurvedPanel(q.c, lmap, radial, angular; kind = :corner, flip,
+                       dmap = (ρ, t) -> (e .+ t .* d, ρ .* d))
+end
+
+function _vertex_rules(g, quads, vertex_powers, vertex_floor; tol, qmax, grid_tol, ninterp, integers)
+    auto = vertex_powers === nothing ? _vertex_density_powers(g, quads) : nothing
+    positions = unique(q.c for q in quads)
+    powers = auto === nothing ? vertex_powers : c -> auto[c]
+    radial = _radial_rules(positions, powers, vertex_floor, nothing; tol, qmax, grid_tol, ninterp, integers)
+    rules = Dict(zip(positions, radial))
+    return rules
+end
+
 """
     polyhedron_mesh(g, quads; nlev = 4, n_quad = 10, n_corner = n_quad, tol = 1e-10, gmax = 20.0, qmax = nothing,
                     edge = :gcq, corner = :gl, ninterp = 14, grid_tol = :auto, density_tol = nothing,
-                    floor = 0.0, integers = true, edge_powers = nothing)
+                    floor = 0.0, integers = true, edge_powers = nothing,
+                    vertex_powers = nothing, vertex_floor = 1e-6)
 
-Mesh the patches of `polyhedron_patches` (the file header). `qmax` cuts each real GCQ rule's family at this largest
-exponent (`edge_gcq_rule`; the cut-off Q of arXiv:2612.32916, which takes `qmax = 12` for its results), with the
-junction powers computed up to at least `qmax + 2`; `nothing` keeps 20 integer shifts of each power up to `gmax`,
-a larger family with a few more nodes. `integers = false` leaves the integer powers out of the
-GCQ rules' families (`edge_gcq_rule`). `edge = :gl` puts Gauss-Legendre on the edge panels
-too (an h-graded reference, with `nlev` levels toward the vertices only: use it with care). `corner = :gcq` gives
-the corner panels the GCQ rule in both directions (`n_corner` is then unused; uses `GCQNearQuad` with planar admission).
+Mesh the flat patches of [`polyhedron_patches`](@ref), grading each quadrilateral toward its vertex.
+The edge panels use GCQ across each edge and Gauss–Legendre along it. With `edge = :gl` both directions
+use Gauss–Legendre. The final corner square has side `2.0^(-nlev)` in patch coordinates.
+
+- `corner = :gl` (default) uses `n_corner` Gauss–Legendre nodes in each direction.
+- `corner = :gcq` uses the two edge rules on the square.
+- `corner = :vertex` splits the square along its diagonal into two flat Duffy triangles. Each uses
+  the adjacent edge rule in the angular direction and a radial GCQ rule with nodes at
+  `ρ ≥ vertex_floor` on the unit interval. Both triangles are `:corner` panels.
+
+For `:vertex`, `vertex_powers(c)` may supply the density powers `γ - 1` at the vertex position
+`c::NTuple{3,Float64}`. The default `nothing` computes the non-integer potential exponents `0 < γ < 7`
+of the tangent cone, including internal interfaces, different contrasts and bodies touching only
+at the vertex. Congruent cones with matching interface contrasts share one calculation.
+`gmax` applies to edges only.
+With `edge_powers` the automatic search is not available (the geometry holds no complex permittivity): supply `vertex_powers`.
+
+`qmax` cuts every real GCQ rule's family at this largest exponent (`edge_gcq_rule`; the cut-off Q of arXiv:2612.32916,
+which takes `qmax = 12` for its results), the radial rules of `:vertex` included, with the junction powers computed up
+to at least `qmax + 2`; `nothing` keeps 20 integer shifts of each power up to `gmax`, a larger family with a few more
+nodes. `integers = false` leaves the integer family out of the GCQ rules ([`edge_gcq_rule`](@ref)).
 `ninterp` is the GCQ rules' interpolation points per fine segment (`edge_gcq_rule`; the nodes are unchanged);
 `grid_tol` (default `:auto`: `tol`, the fine grid resolves the family to `tol`, study 73; `density_tol / 10` with
 `density_tol`; `nothing` the bare dyadic grid, `edge_gcq_rule`) and `density_tol` set the component-resolved training
-and the certified rank, and `floor` keeps the GCQ nodes
-at s ≥ floor (`edge_gcq_rule`; these change the rules' nodes, hence the unknowns). Returns
+and the certified rank for edge rules. `floor` keeps the edge nodes at s ≥ floor (`edge_gcq_rule`; these change the rules' nodes, hence the unknowns). Returns
 (interface, rules, powers): the `DielectricInterface` of `CurvedPanel`s, the GCQ rule of every edge curve and
 the density powers of every curve (rules are shared between curves of equal powers).
 
@@ -126,8 +159,10 @@ function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 
                          edge::Symbol = :gcq, corner::Symbol = :gl,
                          ninterp::Int = 14, grid_tol::Union{Nothing, Real, Symbol} = :auto,
                          density_tol::Union{Nothing, Real} = nothing, floor::Real = 0.0, integers::Bool = true,
-                         edge_powers = nothing)
-    corner in (:gcq, :gl) || throw(ArgumentError("corner must be :gcq or :gl"))
+                         edge_powers = nothing, vertex_powers = nothing, vertex_floor::Real = 1e-6)
+    corner in (:gcq, :gl, :vertex) || throw(ArgumentError("corner must be :gcq, :gl or :vertex"))
+    corner == :vertex && edge_powers !== nothing && vertex_powers === nothing &&
+        throw(ArgumentError("corner = :vertex with edge_powers needs vertex_powers"))
     qmax === nothing || (gmax = max(gmax, qmax + 2))         # every power up to qmax, not only shifts of the lower ones
     if edge_powers !== nothing
         edge == :gcq || throw(ArgumentError("edge_powers requires edge = :gcq"))
@@ -147,8 +182,11 @@ function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 
     complex_cache = Dict{Tuple{Vector{Float64}, Vector{Float64}}, TensorRule1D}()
     grid_tol === :auto && (grid_tol = density_tol === nothing ? Float64(tol) : nothing)
     grid_tol isa Symbol && throw(ArgumentError("grid_tol must be a positive number, nothing or :auto, got :$grid_tol"))
+    if corner == :vertex
+        radial = _vertex_rules(g, quads, vertex_powers, vertex_floor; tol, qmax, grid_tol, ninterp, integers)
+    end
     function rule(i)
-        edge == :gl && return rgl
+        (edge == :gl || (corner == :vertex && g.curves[i].smooth)) && return rgl
         p = powers[i]
         if p isa Vector{ComplexF64}
             key = (round.(real.(p); digits = 12), round.(imag.(p); digits = 12))
@@ -184,6 +222,14 @@ function polyhedron_mesh(g::CurvedGeometry, quads; nlev::Int = 4, n_quad::Int = 
                 lmap = _BilinearMap(q, 0.0, V0, dU, dV, false, (sU0, sV0, sU1, sV1), gid)
                 dmap = (u, v) -> (dU .* xU(V0 + v * dV), dV .* xV(u * dU))
                 ru, rv, kind, flip = rule(sc[1]), rgl, :edge, false
+            elseif s == -1 && corner == :vertex
+                a = U1
+                r = radial[q.c]
+                p = _vertex_triangle(q, a .* q.A, a .* xV(a), r, rule(sc[3]), sV0, sU1, gid, false)
+                t = _vertex_triangle(q, a .* q.B, a .* xU(a), r, rule(sc[1]), sU0, sV1, gid, true)
+                push!(panels, p, t)
+                push!(ein, P.eps_in, P.eps_in); push!(eout, P.eps_out, P.eps_out)
+                continue
             else                 # GL × GL (s = -1: the corner panel at the vertex)
                 anchor = q(U0, V0)
                 lmap = _BilinearMap(q, U0, V0, dU, dV, false, (sU0, sV0, sU1, sV1), gid)

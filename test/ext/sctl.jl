@@ -71,11 +71,16 @@ BI.near_corrections(q::WrappedQuad, interface) = 2 .* BI.near_corrections(q.inne
     @test default_near_quadrature(gcq) isa GCQNearQuad
     sph = BI._precompile_sphere_mesh().interface
     @test default_near_quadrature(sph) === GCQNearQuad()
-    # on curved interfaces gcq_far is :max or :direction, and a GCQ panel's rule must be in u (both checked first)
+    # on curved interfaces gcq_far is :max or :direction
     @test_throws ArgumentError BI.near_corrections(GCQNearQuad(gcq_far = :min), sph)
     Pgcq = sph.panels[findfirst(!is_gl_panel, sph.panels)]
-    Pv = BI.CurvedPanel(Pgcq.anchor, Pgcq.lmap, Pgcq.rv, Pgcq.ru; kind = :edge, flip = Pgcq.flip)
-    @test_throws ArgumentError BI.near_corrections(GCQNearQuad(), DielectricInterface([Pv], [4.0], [1.0]))
+    # A GCQ rule may be in v: exchanging u and v only permutes the nodes.
+    Pv = BI.CurvedPanel(Pgcq.anchor, (u, v) -> Pgcq.lmap(v, u), Pgcq.rv, Pgcq.ru; kind = :edge, flip = !Pgcq.flip,
+                         dmap = (u, v) -> reverse(Pgcq.dmap(v, u)))
+    nu, nv = length(Pgcq.ru.x), length(Pgcq.rv.x)
+    perm = vec(permutedims(reshape(1:(nu * nv), nv, nu)))
+    Cu, Cv = (BI.near_corrections(GCQNearQuad(), DielectricInterface([P], [4.0], [1.0])) for P in (Pgcq, Pv))
+    @test relerr(Matrix(Cv), Matrix(Cu)[perm, perm]) < 1e-11       # 2e-13 measured
 
     # Off-surface product potential against independent cubature.
     small = BI.single_dielectric_box3d(1.0, 1.0, 1.0, 4, 0.5, 4.0, 1.0, Float64)

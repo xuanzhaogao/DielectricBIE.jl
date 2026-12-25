@@ -437,12 +437,12 @@ The defaults elsewhere are `2.0` and `120`. Each explicit setting overrides its 
 - `CurvedPanel`s with `admission = :planar`: the same builder with the planar rule (a target within `η_gcq` × a
   panel's diameter of one of its nodes; a target in a panel's plane with a parallel normal gets a zero Dᵀ row), flat
   panels only (polyhedron panels; a flat callable map with `assume_flat = true`).
-- `CurvedPanel`s with `admission = :tensor` (GCQ rule in u, the edge at u = 0): the rows of
+- `CurvedPanel`s with `admission = :tensor` (GCQ rules in either or both directions): the rows of
   [`DielectricBIE.gcq_curved_row`](@ref) minus the node rule. A target is near a panel when it lies within
   `η_gcq` × L of one of its nodes, where L is the larger mean chord across u or v (`gcq_far = :direction`
   uses the u chord). The panel's own nodes always get on-surface rows. A curved GCQ rule must have no node in its weighted
-  edge segment [0, 2^-K] (else an `ArgumentError`, before any row is computed); graded grids, the default, guarantee
-  it. The Julia quadrature uses a polynomial copy of the chart for box geometry. Nearly grazing rows may lose
+  edge segment `[0, 2^-K)`. The default graded grids guarantee this. A violation raises an `ArgumentError`
+  before any row is computed. The Julia quadrature uses a polynomial copy of the chart for box geometry. Nearly grazing rows may lose
   digits as the gap approaches the scale of the Float64 input rounding.
   `reuse` is ignored. `quad_tol`, `η_leaf` and `max_depth` do not affect these rows.
 
@@ -495,8 +495,7 @@ function _gcq_curved_near_blocks(q::GCQNearQuad, interface::DielectricInterface{
     # Check the rules at the panels' own nodes before building rows in parallel.
     for k in ids
         P = ps[k]
-        _gcq_check_vrule(P, "GCQNearQuad")
-        _gcq_check_edge_segment(P.ru, minimum(P.ru.x), "GCQNearQuad", "the smallest u-node of panel $k")
+        _gcq_check_segments(P, (minimum(P.ru.x), minimum(P.rv.x)), "GCQNearQuad", "a node of panel $k")
     end
     if isempty(ids)
         q.verbose && _log_curved_build(:dt, 0, 0, 0, 0.0, start)
@@ -873,14 +872,14 @@ the GL-only snapping of `potential_tensor`. Build the operator with targets as a
   an `ArgumentError` otherwise. On a polyhedron panel such a target is resolved by the traversal
   (`planar_slp_potential`).
   The Gauss-Legendre × Gauss-Legendre panels likewise: the traversal's rows, the self row at a target on a node.
-- `CurvedPanel`s under `admission = :tensor` (GCQ rule in u, the edge at u = 0; its own snapping, onto every panel's
+- `CurvedPanel`s under `admission = :tensor` (GCQ rules in either or both directions; its own snapping, onto every panel's
   nodes within max(1e-13 × a panel's size, 2^-48 × the extent of nodes and targets)): the Julia quadrature uses
   [`DielectricBIE.gcq_curved_row`](@ref)'s method for the targets within `η_gcq` × L of one of a
   panel's nodes (L and `gcq_far` as for [`GCQNearQuad`](@ref)) and those on it. A target lies on a panel within
   max(1e-13 × the panel's diameter, 2^-48 × the extent of nodes and targets) of its closest point there: it gets the
   panel's on-surface row at those parameters (the Duffy region around it), from every panel it lies on (a boundary
-  shared by panels). A target on a GCQ panel in its weighted edge segment [0, 2^-K] (`ru.pw ≠ 0`; the edge u = 0
-  included) is an `ArgumentError`, raised before any row is computed. This admission requires `scope = :all`.
+  shared by panels). A target on a GCQ panel in its weighted edge segment `[0, 2^-K)` in either coordinate
+  raises an `ArgumentError` before any row is computed. This admission requires `scope = :all`.
   `quad_tol`, `η_leaf` and `max_depth` do not affect these rows.
 
 One `potential_operator` map may be applied by several tasks at once: its applications run one at a time.
@@ -1085,7 +1084,6 @@ function potential_operator(ev::GCQPotential, interface::DielectricInterface{<:C
     start = time()
     ps = interface.panels
     sources = eachindex(ps)
-    foreach(P -> _gcq_check_vrule(P, "GCQPotential"), ps)
     # Snap targets so the far field and the node-rule subtraction skip the same coincident pairs.
     X0 = Matrix{Float64}(targets)
     hbox = _snap_hbox(ps, X0)
@@ -1111,7 +1109,7 @@ _gcq_target_frame(ps, P, Xt, hit, t) =
 # on P, (NaN, NaN) for the others. A target lies on P on node j of P (its parameters), or within _gcq_on_tol(P's
 # diameter, hbox) of its closest point (u*, v*) on P (_curved_closest; at least the rows' own test, on the same x), so
 # one on a boundary shared by panels lies on each. Threaded over the panels; then the ArgumentErrors of the on-panel
-# rows (_gcq_check_edge_segment: a target on P in its weighted edge segment), which would come from the threaded rows
+# rows (_gcq_check_segments: a target on P in its weighted edge segment), which would come from the threaded rows
 function _gcq_curved_sl_targets(ps, gcq, Xt::Matrix{Float64}, hit; η_gcq::Real, gcq_far::Symbol, hbox::Real)
     tree = KDTree(Xt)
     near = Vector{Tuple{Vector{Int}, Vector{NTuple{2, Float64}}}}(undef, length(ps))
@@ -1140,7 +1138,7 @@ function _gcq_curved_sl_targets(ps, gcq, Xt::Matrix{Float64}, hit; η_gcq::Real,
         near[k] = (ts[p], on[p])
     end
     for k in gcq, (t, uv) in zip(near[k]...)
-        isnan(uv[1]) || _gcq_check_edge_segment(ps[k].ru, uv[1], "GCQPotential", "target $t (panel $k)")
+        isnan(uv[1]) || _gcq_check_segments(ps[k], uv, "GCQPotential", "target $t (panel $k)")
     end
     return near
 end

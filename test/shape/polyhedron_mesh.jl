@@ -262,3 +262,170 @@ end
     @test all(isfinite, nonzeros(C))
     @test Matrix(C) == -DB.dt_node_rule_block(one, 1, collect(1:n))   # minus the node rule, bit for bit
 end
+
+@testset "Duffy corner panels" begin
+    patches, quads = polyhedron_patches(OCT_V, OCT_F; eps_in = Inf)
+    g = CurvedGeometry(patches)
+    calls = NTuple{3, Float64}[]
+    powers(c) = (push!(calls, c); [-0.58, 0.19])
+    itf, rules, _ = polyhedron_mesh(g, quads; nlev = 1, corner = :vertex, vertex_powers = powers,
+                                    vertex_floor = 1e-5, tol = 1e-9)
+    @test length(calls) == length(unique(calls)) == 6
+    @test length(itf.panels) == 5length(quads)
+    @test sum(DB.all_weights(itf)) ≈ 4sqrt(3) rtol = 1e-8
+    for (k, q) in enumerate(quads)
+        p, t = itf.panels[5k - 1:5k]
+        @test p.ru === t.ru === itf.panels[4].ru
+        @test p.ru.pw == -0.58 && minimum(p.ru.x) >= 1e-5
+        @test p.rv === t.rv === only(values(rules))
+        for (P, side, edge) in ((p, 3, q.A), (t, 1, q.B))
+            @test P.kind == :corner && P.lmap isa DB._BilinearMap
+            @test P.lmap.side_curves == (0, g.side_curve[side, k], 0, 0)
+            @test P.lmap(0.25, 0.0) == 0.125 .* edge
+            @test collect(P.anchor .+ P.lmap(1.0, 1.0)) ≈ collect(q(0.5, 0.5))
+            @test dot(P.normals[1], itf.panels[5k - 2].normals[1]) ≈ 1
+        end
+    end
+end
+
+@testset "Mellin exponents of polyhedron vertices" begin
+    # Study 78, vertex_exponents.txt, λ = 1. Its last contour stops short of
+    # 7, so include the last octahedron root from the same pencil centred at 7.
+    cube = [0.4541737343014, 1.2308703076124, 1.7842661874605, 2.1176121883964, 2.5145002416219,
+           3.0566911101252, 3.1680129347282, 3.3253756862345, 3.7918593846191, 4.0498569310170,
+           4.1615275227753, 4.1941422415211, 4.4785494868756, 4.5649517996185, 5.0323438087516,
+           5.2340699633615, 5.3655754955867, 5.3830265025625, 5.7867134216728, 5.7972697957239,
+           6.0115607400787, 6.0214675587570, 6.1180252868941, 6.1976418042218, 6.5108228583394,
+           6.5854543081255, 6.5915173126618]
+    octa = [0.4172147982809, 1.1906571970925, 1.7146578687434, 2.0734860423614, 2.1059947162480,
+           2.3235467660367, 2.4345197526233, 2.9971992408563, 3.0424086224908, 3.2228839200453,
+           3.3018977695864, 3.6612904665619, 3.6899980934168, 4.0174991708707, 4.0190567403942,
+           4.1581126777899, 4.2734277021925, 4.4154792120631, 4.5403625013845, 4.7999462045098,
+           4.9408127310254, 5.0132487572979, 5.0566678004211, 5.0811588201553, 5.0942087381878,
+           5.3339898227343, 5.5420534553222, 5.6295964515190, 5.7947425530766, 5.8339336773711,
+           6.0039722461545, 6.0061623312242, 6.0416505141504, 6.1984924776938, 6.2047960704687,
+           6.2321829232813, 6.5467886169304, 6.8042460698555, 6.8522990214299, 6.9950544776708]
+    # Triangulating the six faces adds coplanar neighbours to the fans.
+    V = reduce(hcat, [[x, y, z] for z in (0., 1.) for y in (0., 1.) for x in (0., 1.)])
+    faces = [(1, 5, 7, 3), (2, 4, 8, 6), (1, 2, 6, 5), (3, 7, 8, 4), (1, 3, 4, 2), (5, 6, 8, 7)]
+    F = reduce(hcat, [t for (a, b, c, d) in faces for t in ([a, b, c], [a, c, d])])
+    for (v, f, ref) in ((V, F, cube), (OCT_V, OCT_F, octa))
+        patches, quads = polyhedron_patches(v, f; eps_in = Inf)
+        g = CurvedGeometry(patches)
+        powers = DB._vertex_density_powers(g, quads)
+        p = first(values(powers))
+        @test all(q -> q === p, values(powers))
+        @test p .+ 1 ≈ ref atol = 5e-11
+        v === V && @test p[1] + 1 ≈ 0.454173734301360 atol = 1e-13
+    end
+    patches, quads = polyhedron_patches(OCT_V, OCT_F; eps_in = 10.0)
+    itf, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 0, corner = :vertex)
+    @test length(itf.panels) == 48
+    r = first(itf.panels).ru
+    @test all(P -> P.ru === r, itf.panels)
+    @test minimum(r.x) >= 1e-6
+    @test 1 + r.pw ≈ 0.586308340830376 atol = 1e-12
+    @test itf.panels[1].lmap.side_curves[3] != 0
+    # qmax cuts the radial family too: fewer nodes, the same surface area.
+    cut, _, _ = polyhedron_mesh(CurvedGeometry(patches), quads; nlev = 0, corner = :vertex, qmax = 12.0)
+    @test length(first(cut.panels).ru.x) < length(r.x)
+    @test sum(DB.all_weights(cut)) ≈ 4sqrt(3) rtol = 1e-9
+
+    @testset "Self and diagonal seam on the two triangles of a slanted quad" begin
+        pair = DielectricInterface{CurvedPanel, Float64}(itf.panels[1:2], itf.eps_in[1:2], itf.eps_out[1:2])
+        X, N = DB._node_coords(pair)
+        ts, B, _ = DB._near_panel_blocks(pair, :dt, X, N, DB._node_owners(pair); q = GCQNearQuad(),
+                                          policy = DB.node_rule_policy(:direct, X), node_rule = false)
+        @test all(t -> length(t) == size(X, 2), ts)
+        @test all(iszero, B)
+        # For σ = 1 the two single layers add to the closed form on the original quadrilateral.
+        q = quads[1]
+        c = [collect(x) for x in ((0.0, 0.0, 0.0), q.A, q.A .+ q.B .+ q.C, q.B)]
+        u = potential_operator(GCQPotential(far = :direct, summation = :replace), pair, X) * ones(size(X, 2))
+        ue = [polygon_slp(c, collect(y), collect(P.normals[1])) for P in pair.panels for y in P.lpoints]
+        @test maximum(abs.(u .- ue) ./ ue) < 1e-10
+    end
+end
+
+# Unit cubes in the given octants. Triangulate each interface once, on the
+# side of higher permittivity, so the diagonal of a square is a smooth seam.
+function octant_patches(boxes)
+    patches, quads = SurfacePatch[], DB.BilinearQuad[]
+    e = Matrix(1.0I, 3, 3)
+    for (o, eps_in) in boxes, d in 1:3, s in (-1, 1)
+        neighbour = Base.setindex(o, o[d] + 2s, d)
+        eps_out = get(boxes, neighbour, 1.0)
+        eps_in > eps_out || continue
+        c = (collect(o) .+ s .* e[:, d]) ./ 2
+        u, v = e[:, mod1(d + 1, 3)] / 2, s * e[:, mod1(d + 2, 3)] / 2
+        V = [c-u-v c+u-v c+u+v c-u+v]
+        p, q = polyhedron_patches(V, [1 1; 2 3; 3 4]; eps_in, eps_out)
+        append!(patches, p)
+        append!(quads, q)
+    end
+    return CurvedGeometry(patches), quads
+end
+
+@testset "Vertex networks" begin
+    # The apex of the inverted square pyramid in study 78's dented cube.
+    V = [-0.5 0.5 0.5 -0.5 0.0; -0.5 -0.5 0.5 0.5 0.0; 0.5 0.5 0.5 0.5 0.25]
+    F = [1 2 3 4 1 1; 2 3 4 1 3 4; 5 5 5 5 2 3]
+    patches, quads = polyhedron_patches(V, F; eps_in = Inf)
+    C = DB._vertex_cone(CurvedGeometry(patches), quads, [3, 6, 9, 12])
+    @test length(C) == 4 && all(a -> a.n[3] > 0, C)
+    @test first(DB._cone_exponents(C)) ≈ 0.864739386634905 atol = 1e-11
+
+    A = Dict((1, 1, 1) => 10.0, (1, 1, -1) => 2.0)
+    B = Dict((1, 1, 1) => 10.0, (-1, 1, 1) => 2.0, (1, -1, 1) => 50.0)
+    touching = Dict((1, 1, 1) => 10.0, (-1, -1, -1) => 10.0)
+    origin(g, q) = DB._vertex_cone(g, q, findall(t -> t.c == (0., 0., 0.), q))
+    for (boxes, m, ref) in (
+        (A, 5, [0.658670218305, 1.110847924764, 1.206803452429, 1.796379947646, 2.037882025878]),
+        (B, 7, [0.656558367699, 1.057679478264, 1.265245337966, 1.749636085555, 1.990159671459]),
+        (touching, 6, [0.299784401901, 1.386105073331, 1.490197032075]))
+        g, qs = octant_patches(boxes)
+        arcs = origin(g, qs)
+        @test length(arcs) == m
+        @test DB._cone_exponents(arcs)[1:length(ref)] ≈ ref atol = 1e-11
+        if boxes === B
+            other = DB._vertex_cone(g, qs, findall(t -> t.c == (0., 0., 1.), qs))
+            @test DB._congruent_cones(arcs, reverse(other))   # reflection, different arc order
+        end
+    end
+
+    g, qs = octant_patches(A)
+    itf, _, _ = polyhedron_mesh(g, qs; nlev = 0, corner = :vertex, tol = 1e-5)
+    @test length(itf.panels) == 2length(qs)
+    shared = [itf.panels[2k].ru for (k, q) in enumerate(qs) if q.c[3] == 0]
+    @test all(r -> r === first(shared), shared)
+    @test 1 + first(shared).pw ≈ 0.658670218305 atol = 1e-11
+    override, _, _ = polyhedron_mesh(g, qs; nlev = 0, corner = :vertex, vertex_powers = c -> [-0.2], tol = 1e-5)
+    @test all(p -> p.ru.pw == -0.2, override.panels)
+
+    # Without the internal interface in A this is a straight wedge. Its
+    # two noninteger edge exponents recur with every integer shift.
+    wedge = origin(octant_patches(Dict(o => 10.0 for o in keys(A)))...)
+    @test [a.length for a in wedge] ≈ [π, π]
+    γ = 2acos((9/11) / 2) / π
+    @test DB._cone_exponents(wedge) ≈ sort([γ .+ (0:6); (2 - γ) .+ (0:5)]) atol = 1e-11
+
+    # Removing both internal interfaces in B leaves a flat reentrant face.
+    reentrant = origin(octant_patches(Dict(o => 10.0 for o in keys(B)))...)
+    @test sort([a.length for a in reentrant]) ≈ [π/2, π/2, 3π/2]
+    r = DB._cone_exponents(reentrant)
+    @test first(r) ≈ 0.759859994569505 atol = 1e-11
+    @test last(r) ≈ 6.995606676438 atol = 1e-10
+
+    # Weak contrast leaves two distinct roots very close to the pole at 1.
+    weak = origin(octant_patches(Dict((1, 1, 1) => 1.000001))...)
+    @test DB._cone_exponents(weak)[1:2] ≈ [0.999999840845099, 1.000000079577437] atol = 1e-12
+end
+
+@testset "Vertex corners with edge_powers need vertex_powers" begin
+    patches, quads = polyhedron_patches(OCT_V, OCT_F; eps_in = 10.0)
+    g = CurvedGeometry(patches)
+    kw = (; nlev = 0, corner = :vertex, tol = 1e-6, edge_powers = c -> nothing)
+    @test_throws "vertex_powers" polyhedron_mesh(g, quads; kw...)
+    itf, _, _ = polyhedron_mesh(g, quads; kw..., vertex_powers = c -> [-0.4])
+    @test length(itf.panels) == 48
+end

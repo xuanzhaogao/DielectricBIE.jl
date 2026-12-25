@@ -2,8 +2,8 @@
 #
 # A `CurvedPanel` is the image of [0,1]^2 under a smooth map y(u,v) = anchor + lmap(u,v), with a
 # `TensorRule1D` in each direction, so the GCQ edge rules of `TensorPanel` carry over unchanged
-# (GCQ in u with the edge at u = 0, Gauss-Legendre in v). The map is stored relative to an anchor
-# point on the edge: GCQ nodes lie 1e-6 … 1e-12 from the edge, and `lmap` must give their offsets
+# (GCQ in one or both directions). The map is stored relative to an anchor
+# point on the edge or at a vertex: GCQ nodes lie 1e-6 … 1e-12 from the edge, and `lmap` must give their offsets
 # without cancellation (the mesher computes it so). Normals and Jacobians come from the tangents y_u, y_v:
 # from `dmap` when given (the mesher passes the patch map's derivatives by the chain rule), else from
 # ForwardDiff of `lmap`; the normal is ±(y_u × y_v) / |y_u × y_v|, the sign set by `flip`.
@@ -12,7 +12,8 @@
     CurvedPanel(anchor, lmap, ru, rv; kind = :gl, flip = false, dmap = nothing)
 
 Panel y(u,v) = anchor + lmap(u,v), (u,v) ∈ [0,1]², with rule `ru` in u and `rv` in v
-(`TensorRule1D`; `kind = :edge` for a GCQ rule in u with the edge at u = 0). `lmap` returns a
+(`TensorRule1D`; `kind = :edge` for a GCQ rule in u with the edge at u = 0,
+`:corner` for a vertex panel with radial u and angular v). `lmap` returns a
 3-tuple; `dmap(u, v)` returns the tangents (y_u, y_v), and without it `lmap` is differentiated by
 ForwardDiff. Stores per-node local and absolute points,
 unit normals (along y_u × y_v, negated with `flip`) and weights J ru.w rv.w, J = |y_u × y_v|.

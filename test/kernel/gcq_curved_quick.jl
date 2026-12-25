@@ -109,3 +109,37 @@ end
         @test isequal(B.blocks, Bcsc.blocks)
     end
 end
+
+@testset "Curved weighted rows in both coordinates" begin
+    # The same patch transposed, including the break next to the singular segment.
+    gl = BI.gl_tensor_rule(8)
+    r = BI.gcq_tensor_rule(edge_gcq_rule([-1/3]; tol = 1e-8))
+    f(u, v) = (u, v, 0.2u^2 + 0.3v^2)
+    P = CurvedPanel((0., 0., 0.), f, r, gl)
+    Q = CurvedPanel(P.anchor, (u, v) -> f(v, u), gl, r; flip = true)
+    for u in (r.x[1], r.segs[1][2], 0.5)
+        x = f(u, 0.4)
+        n = BI.curved_frame(P, u, 0.4)[3]
+        sl = BI.gcq_curved_row(:sl, P, x; on = (u, 0.4))
+        for kind in (:dt, :sl)
+            a = BI.gcq_curved_row(kind, P, x; n, on = (u, 0.4))
+            b = BI.gcq_curved_row(kind, Q, x; n, on = (0.4, u))
+            bt = vec(transpose(reshape(b, length(r.x), :)))
+            @test gcq_row_error(kind, bt, a, sl, BI._gcq_curved_diam(P)) <= 1e-12
+        end
+    end
+    @test_throws "weighted edge segment" BI.gcq_curved_row(:sl, Q, f(0., 0.4); on = (0.4, 0.))
+
+    # A spherical Duffy triangle. On the unit sphere Dᵀ = S/2 pointwise.
+    tri(u, v) = ((u, u*v, 1.) ./ sqrt(1 + u^2 * (1 + v^2))) .- (0., 0., 1.)
+    T = CurvedPanel((0., 0., 1.), tri, r, r; kind = :corner)
+    ws = BI._CurvedNearWS(T)
+    for on in ((r.x[1], r.x[1]), (0.5, 0.25), (2.0^-19, 2.0^-18))
+        x = tri(on...)
+        n = T.anchor .+ x
+        d = BI.gcq_curved_row(:dt, T, x; n, on, ws)
+        s = BI.gcq_curved_row(:sl, T, x; on, ws)
+        @test sum(abs, 2d - s) <= 1e-12 * sum(abs, s)
+        @test iszero(ws.caps)
+    end
+end

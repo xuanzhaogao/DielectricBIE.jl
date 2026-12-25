@@ -4,6 +4,15 @@
 
 ### Added
 
+- `CurvedGeometry` records vertices and collapsed patch sides. `curved_gcq_mesh` computes
+  radial density powers from the tangent cone by default, including smooth closed links,
+  mixed curved and flat faces, and multiple materials. The search covers noninteger
+  potential exponents `0 < γ < 7`. Use `vertex_powers` to supply density powers directly.
+  Curved near quadrature accepts weighted GCQ rules in both coordinates.
+- `polyhedron_mesh(...; corner = :vertex)`: corner panels split into two triangles with a radial GCQ rule for the
+  density powers of the vertex. The automatic Mellin search handles multiple materials, internal
+  interfaces and bodies touching at a vertex. It refines coarse contour estimates with real solves
+  and reuses exponents across congruent vertices. Use `vertex_powers` to override it.
 - Complex permittivity for lossy dielectrics, with oscillatory edge rules for two-sector wedges
   (`polyhedron_mesh` with `edge_powers`), `complex_dielectric_operator` and `solve_complex_dielectric`.
 

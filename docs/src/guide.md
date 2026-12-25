@@ -399,8 +399,52 @@ The GCQ solvers take the same keywords:
 
 ### Curved surfaces
 
+Build a [`CurvedGeometry`](@ref) from oriented [`SurfacePatch`](@ref) maps on the unit square.
+Shared sides form curves. A side that maps to one point represents a tip or a smooth pole and has
+`side_curve[s, k] == 0`. The list `g.vertices` contains these points and the ends of non-smooth
+edges. A chart seam crossing a continuing edge, such as the rim of a lens, adds no vertex.
+Each [`CurvedVertex`](@ref) records its position, incident corners and collapsed sides.
+
+By default [`curved_gcq_mesh`](@ref) computes the density powers at each vertex.
+It intersects the tangent cone with the unit sphere. An ordinary patch corner gives
+a great-circle arc. At a collapsed side the rays are the normalized inward derivatives
+along that side. Smooth seams join the arcs, including those of an entire circular or
+elliptic cone. The periodic trapezoid rule applies to a smooth closed curve.
+Two half circles at a pole on a continuing edge give the edge powers and their
+integer shifts. A smooth pole needs only ordinary Gauss–Legendre quadrature.
+
+The Mellin search covers noninteger potential powers ``0 < γ < 7``. Integer powers
+are included separately by default. Very close roots or roots near integer poles
+can be missed in double precision. To override the search, pass
+`vertex_powers = c -> density_powers[c]`, where each key is a position
+(a 3-tuple) and each value is a vector of **density** powers ``γ-1``.
+An empty vector selects Gauss–Legendre. The four charts below have smooth poles.
+
+```julia
+function sphere_patch(j)
+    f(u, v) = (sinpi(u) * cospi((v+j)/2), sinpi(u) * sinpi((v+j)/2), cospi(u))
+    SurfacePatch(f; eps_in = 10.0, eps_out = 1.0)
+end
+g = CurvedGeometry(sphere_patch.(0:3))
+mesh = curved_gcq_mesh(g; nlev = 1, m = 1, n_quad = 12)
+```
+
+The mesh grades both coordinates at a corner, including corners reached through smooth seams.
+Each final corner rectangle splits along its diagonal into two curved Duffy triangles.
+The radial rule uses the vertex powers, with GCQ nodes at normalized radii ≥ `vertex_floor`
+(default `1e-6`). At a collapsed side the patch is already radial and the first strip takes
+this rule directly. The angular rule resolves the adjacent edge at angular coordinate zero,
+or uses Gauss–Legendre along a smooth seam. For a varying edge angle use
+`CurvedGeometry(patches; varying = true)` and supply an `edge_rule` valid along the edge.
+Accuracy results for constant angles do not extend to varying angles.
+
 With `admission = :tensor`, curved GCQ and Gauss–Legendre panels use a Float64 box tree and a polar rule for self rows
-via [`DielectricBIE.gcq_curved_row`](@ref). `quad_tol`, `η_leaf` and `max_depth` do not affect these rows.
+via [`DielectricBIE.gcq_curved_row`](@ref). Either coordinate can have a weighted, segmented rule.
+On-panel targets must lie at or beyond the first break of each weighted rule.
+At grazing incidence, roundoff in the normal component of a displacement limits
+the accuracy of individual adjoint double-layer rows. In particular, a solve can
+give an accurate total charge even when some rows have larger relative errors.
+`quad_tol`, `η_leaf` and `max_depth` do not affect these rows.
 
 ### Deprecated wrappers
 
